@@ -23,6 +23,9 @@ export interface ServerConfig {
   maxFramesPerMatch: number;
   maxCmdsPerPlayerPerTick: number;
   maxReplayChunkBytes: number;
+  maxFrameHistoryBytes: number;
+  maxFrameHistoryFrames: number;
+  maxReplayFramesPerResp: number;
 }
 
 const FORBIDDEN_HOST_PORTS = new Set<number>([80, 443]);
@@ -130,5 +133,23 @@ export function loadConfigFromEnv(
       512,
     ),
     maxReplayChunkBytes: 512 * 1024, // 512 KB chunk cap (< 1 MB outer frame cap)
+    maxFrameHistoryBytes: parseIntInRange(
+      env.MAX_FRAME_HISTORY_BYTES,
+      3 * 1024 * 1024,
+      64 * 1024,
+      64 * 1024 * 1024,
+    ),
+    maxFrameHistoryFrames: parseIntInRange(
+      env.MAX_FRAME_HISTORY_FRAMES,
+      9000,
+      100,
+      54000,
+    ),
+    maxReplayFramesPerResp: parseIntInRange(
+      env.MAX_REPLAY_FRAMES_PER_RESP,
+      900,
+      10,
+      5000,
+    ),
   };
 }

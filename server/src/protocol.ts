@@ -776,13 +776,24 @@ export function encodeReplayRespPayload(
   latestServerFrame: number,
   maxChunkBytes: number,
   framePayloads: ReadonlyArray<Buffer>,
+  maxFrames = 0xffff,
+  startIdx = 0,
+  endIdxExclusive = framePayloads.length,
 ): { payload: Buffer; packedCount: number; hasMore: boolean } {
   const headerSize = 11;
+  const safeStart = Math.max(0, startIdx);
+  const safeEnd = Math.min(
+    framePayloads.length,
+    Math.max(safeStart, endIdxExclusive),
+  );
+  const availableCount = safeEnd - safeStart;
+  const frameLimit = Math.min(0xffff, Math.max(1, Math.trunc(maxFrames)));
   let bodyBytes = 0;
   let packedCount = 0;
 
-  for (const fp of framePayloads) {
-    if (packedCount >= 0xffff) {
+  for (let idx = safeStart; idx < safeEnd; idx++) {
+    const fp = framePayloads[idx]!;
+    if (packedCount >= frameLimit) {
       break;
     }
     if (packedCount > 0 && headerSize + bodyBytes + fp.length > maxChunkBytes) {
@@ -792,7 +803,7 @@ export function encodeReplayRespPayload(
     packedCount += 1;
   }
 
-  const hasMore = packedCount < framePayloads.length;
+  const hasMore = packedCount < availableCount;
   const effectiveFrom = packedCount > 0 ? fromFrame >>> 0 : 0;
   const out = Buffer.allocUnsafe(headerSize + bodyBytes);
   out.writeUInt32BE(effectiveFrom, 0);
@@ -802,7 +813,7 @@ export function encodeReplayRespPayload(
 
   let offset = headerSize;
   for (let i = 0; i < packedCount; i++) {
-    const fp = framePayloads[i]!;
+    const fp = framePayloads[safeStart + i]!;
     fp.copy(out, offset);
     offset += fp.length;
   }

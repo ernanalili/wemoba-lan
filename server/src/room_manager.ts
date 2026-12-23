@@ -208,7 +208,7 @@ function verifyCreateSecret(
 }
 
 const MAX_TRACKED_AUTH_FAIL_IPS = 4096;
-const MAX_FRAME_HISTORY_BYTES = 6 * 1024 * 1024; // 6 MiB per room (~180 MiB max for 30 rooms)
+const END_MATCH_IDEMPOTENT_WINDOW_MS = 15000;
 
 export class ClientSession {
   readonly sessionId: string;
@@ -347,6 +347,8 @@ interface Room {
 
   // Active match fields
   matchId: string | null;
+  lastEndedMatchId: string | null;
+  lastMatchEndedAtMs: number | null;
   randomSeed: number;
   matchInit: MatchInitPayload | null;
   loadingStartedAtMs: number | null;
@@ -992,6 +994,8 @@ export class RoomManager {
       joinSeqCounter: 1,
       slots: new Map<number, RoomPlayer>([[0, hostPlayer]]),
       matchId: null,
+      lastEndedMatchId: null,
+      lastMatchEndedAtMs: null,
       randomSeed: 0,
       matchInit: null,
       loadingStartedAtMs: null,
@@ -1377,8 +1381,35 @@ export class RoomManager {
     const prevReady = player.ready;
 
     const req = parseJsonPayload<SelectHeroReq>(payload);
+    let candidateHeroId = player.heroId;
     if (req.hero_id !== undefined) {
-      player.heroId = sanitizeNonNegInt(req.hero_id, player.heroId);
+      candidateHeroId = sanitizeNonNegInt(req.hero_id, player.heroId);
+      // Clone mode (mapId === 1914) explicitly allows duplicate heroes on the same team.
+      if (room.mapId !== 1914 && candidateHeroId > 0) {
+        for (const other of room.slots.values()) {
+          if (
+            other.playerId !== player.playerId &&
+            other.team === player.team &&
+            other.heroId === candidateHeroId
+          ) {
+            this.rejectWithLog(
+              session,
+              MsgType.SELECT_HERO_REQ,
+              payload.length,
+              'HERO_ALREADY_PICKED',
+              '队友已选择该英雄，请更换其他英雄',
+              {
+                team: player.team,
+                heroId: candidateHeroId,
+                conflictSlot: other.slot,
+                conflictPlayerId: other.playerId,
+              },
+            );
+            return;
+          }
+        }
+      }
+      player.heroId = candidateHeroId;
     }
     if (req.skin_id !== undefined) {
       player.skinId = sanitizeNonNegInt(req.skin_id, player.skinId);
@@ -2172,16 +2203,49 @@ export class RoomManager {
     const end = toFrame === 0 ? latest : Math.min(toFrame, latest);
     const historyClipped = fromFrame > 0 && fromFrame < earliest;
 
-    const slice =
-      latest > 0 && room.frameHistory.length > 0 && start <= end
-        ? room.frameHistory.slice(start - earliest, end - earliest + 1)
-        : [];
+    if (historyClipped) {
+      const emptyEncoded = encodeReplayRespPayload(
+        0,
+        latest,
+        this.config.maxReplayChunkBytes,
+        [],
+        1,
+        0,
+        0,
+      );
+      const emptyPkt = encodePacket(
+        MsgType.REPLAY_RESP,
+        emptyEncoded.payload,
+        this.config.maxPacketBytes,
+      );
+      logger.warn('MATCH', 'replay_history_clipped', {
+        roomCode: room.roomCode,
+        matchId: room.matchId,
+        playerId: player.playerId,
+        slot: player.slot,
+        reqFrom: fromFrame,
+        reqTo: toFrame,
+        latestFrame: latest,
+        earliestBuffered: earliest,
+        respBytes: emptyEncoded.payload.length,
+      });
+      session.sendRaw(emptyPkt);
+      return;
+    }
+
+    const hasRange =
+      latest > 0 && room.frameHistory.length > 0 && start <= end;
+    const startIdx = hasRange ? start - earliest : 0;
+    const endIdxExclusive = hasRange ? end - earliest + 1 : 0;
 
     const encoded = encodeReplayRespPayload(
       start,
       latest,
       this.config.maxReplayChunkBytes,
-      slice,
+      room.frameHistory,
+      this.config.maxReplayFramesPerResp,
+      startIdx,
+      endIdxExclusive,
     );
     const pkt = encodePacket(
       MsgType.REPLAY_RESP,
@@ -2189,8 +2253,7 @@ export class RoomManager {
       this.config.maxPacketBytes,
     );
 
-    const logFn = historyClipped ? logger.warn : logger.info;
-    logFn('MATCH', 'replay_frames_sent', {
+    logger.info('MATCH', 'replay_frames_sent', {
       roomCode: room.roomCode,
       matchId: room.matchId,
       playerId: player.playerId,
@@ -2220,6 +2283,35 @@ export class RoomManager {
     }
     const { room, player } = ctx;
     if (room.state !== 'IN_BATTLE' && room.state !== 'LOADING') {
+      if (room.state === 'LOBBY' && room.lastEndedMatchId !== null) {
+        let reqMatchId: string | undefined;
+        try {
+          const maybeReq = parseJsonPayload<EndMatchReq>(payload);
+          if (typeof maybeReq.match_id === 'string') {
+            reqMatchId = maybeReq.match_id.trim();
+          }
+        } catch {
+          reqMatchId = undefined;
+        }
+        const exactMatchId =
+          reqMatchId !== undefined &&
+          reqMatchId.length > 0 &&
+          reqMatchId === room.lastEndedMatchId;
+        const recentNoId =
+          reqMatchId === undefined &&
+          room.lastMatchEndedAtMs !== null &&
+          Date.now() - room.lastMatchEndedAtMs <= END_MATCH_IDEMPOTENT_WINDOW_MS;
+        if (exactMatchId || recentNoId) {
+          logger.info('MATCH', 'end_match_ignored_idempotent', {
+            roomCode: room.roomCode,
+            lastEndedMatchId: room.lastEndedMatchId,
+            playerId: player.playerId,
+            slot: player.slot,
+            matchedBy: exactMatchId ? 'match_id' : 'recent_window',
+          });
+          return;
+        }
+      }
       this.rejectWithLog(
         session,
         MsgType.END_MATCH_REQ,
@@ -2438,7 +2530,8 @@ export class RoomManager {
     room.frameHistory.push(broadcastPayload);
     room.frameHistoryBytes += broadcastPayload.length;
     while (
-      room.frameHistoryBytes > MAX_FRAME_HISTORY_BYTES &&
+      (room.frameHistoryBytes > this.config.maxFrameHistoryBytes ||
+        room.frameHistory.length > this.config.maxFrameHistoryFrames) &&
       room.frameHistory.length > 0
     ) {
       const evicted = room.frameHistory.shift()!;
@@ -2525,6 +2618,8 @@ export class RoomManager {
 
     room.state = 'LOBBY';
     room.lastActivityAtMs = nowMs;
+    room.lastEndedMatchId = endedMatchId;
+    room.lastMatchEndedAtMs = nowMs;
     room.matchId = null;
     room.randomSeed = 0;
     room.matchInit = null;

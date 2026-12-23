@@ -44,7 +44,11 @@ namespace WemobaLan
         private static int _lastObserved3DHeroId = 0;
         private static int _lastObserved3DSkinId = -1;
         private static float _next3DPickBroadcastTime = 0f;
+        private static float _nextHeroForbidRefreshTime = 0f;
         private static bool _guestDismissedHeroSelect = false;
+
+        private static readonly Dictionary<int, bool> _teammateGrayedIconIds = new Dictionary<int, bool>();
+        private static readonly UIEventListener.VoidDelegate _onlineHeroIconClickDelegate = new UIEventListener.VoidDelegate(OnOnlineHeroIconClicked);
 
         // Zero-MethodSpec reflection bridge for Messenger.Broadcast<EventDelegate.Callback>("UI_RegBackImp", cb)
         private static bool _regBackMethodProbed = false;
@@ -153,6 +157,7 @@ namespace WemobaLan
                 return;
             }
             // Disarm PickingHeroViaNativeUI FIRST so PVPHeroSelectCtrl::OnHide never double-triggers
+            RestoreAllTeammateGrayedHeroIcons(ActiveHeroSelectPanel);
             WemobaLanSession.PickingHeroViaNativeUI = false;
             WemobaLanSession.HostWaitingAutoStart = false;
             ActiveHeroSelectPanel = null;
@@ -465,6 +470,7 @@ namespace WemobaLan
                 {
                     _pendingReturnToRoomPanel = false;
                     _postExitVerifyDeadline = 0f;
+                    RestoreAllTeammateGrayedHeroIcons(ActiveHeroSelectPanel);
                     ClearTeamPanelDragState(ActiveTeamPanel);
                     BroadcastRegBackImp(null);
                     ActiveTeamPanel = null;
@@ -852,6 +858,7 @@ namespace WemobaLan
                 _pendingReturnToRoomPanel = false;
 
                 CloseJoinDialogsIfOpen();
+                RestoreAllTeammateGrayedHeroIcons(ActiveHeroSelectPanel);
                 ClearTeamPanelDragState(ActiveTeamPanel);
                 BroadcastRegBackImp(null);
                 ActiveTeamPanel = null;
@@ -948,7 +955,7 @@ namespace WemobaLan
                 }
                 else
                 {
-                    WemobaLanSession.EnsureDefaultHeroSelected();
+                    WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
                     WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
                 }
                 EnterNative3DHeroSelect();
@@ -1007,7 +1014,7 @@ namespace WemobaLan
                 }
                 else
                 {
-                    WemobaLanSession.EnsureDefaultHeroSelected();
+                    WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
                     WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
                 }
                 EnterNative3DHeroSelect();
@@ -1074,6 +1081,8 @@ namespace WemobaLan
 
         public static void OnLeftRoom()
         {
+            BroadcastRegBackImp(null);
+            RestoreAllTeammateGrayedHeroIcons(ActiveHeroSelectPanel);
             ClearTeamPanelDragState(ActiveTeamPanel);
             _emptySlotUiPosMap.Clear();
             _slotHeadSignatureMap.Clear();
@@ -1995,7 +2004,7 @@ namespace WemobaLan
                     }
                     else
                     {
-                        WemobaLanSession.EnsureDefaultHeroSelected();
+                        WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
                         WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
                     }
                     EnterNative3DHeroSelect();
@@ -2014,7 +2023,7 @@ namespace WemobaLan
             }
             else
             {
-                WemobaLanSession.EnsureDefaultHeroSelected();
+                WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
                 WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
             }
             EnterNative3DHeroSelect();
@@ -2147,6 +2156,367 @@ namespace WemobaLan
             }
         }
 
+        private static PVPHeroSelectCtrl FindParentHeroSelectCtrl(Transform tr)
+        {
+            while (tr != null)
+            {
+                PVPHeroSelectCtrl c = tr.GetComponent(typeof(PVPHeroSelectCtrl)) as PVPHeroSelectCtrl;
+                if (c != null)
+                {
+                    return c;
+                }
+                tr = tr.parent;
+            }
+            return null;
+        }
+
+        private static void OnOnlineHeroIconClicked(GameObject go)
+        {
+            if (go == null) return;
+            PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
+            if (ctrl == null || ctrl.gameObject == null || !ctrl.gameObject.activeInHierarchy)
+            {
+                ctrl = FindParentHeroSelectCtrl(go.transform);
+            }
+
+            if (WemobaLanSession.IsOnlineRoom &&
+                WemobaLanSession.PickingHeroViaNativeUI &&
+                !WemobaLanSession.IsOnlineGame &&
+                WemobaLanSession.CurrentRoom != null)
+            {
+                int clickedHeroId = 0;
+                PVPHeroIconCtrl iconCtrl = go.GetComponent(typeof(PVPHeroIconCtrl)) as PVPHeroIconCtrl;
+                if (iconCtrl != null && iconCtrl.heroID > 0)
+                {
+                    clickedHeroId = iconCtrl.heroID;
+                }
+                else if (!string.IsNullOrEmpty(go.name))
+                {
+                    int.TryParse(go.name, out clickedHeroId);
+                }
+
+                if (clickedHeroId > 0 && WemobaLanSession.IsHeroPickedByTeammate(WemobaLanSession.CurrentRoom, clickedHeroId))
+                {
+                    ShowToast("队友已选择该英雄，请更换其他英雄");
+                    return;
+                }
+            }
+
+            if (ctrl != null)
+            {
+                ctrl.SelectHeroFuc(go);
+            }
+        }
+
+        private static void RestoreAllTeammateGrayedHeroIcons(PVPHeroSelectCtrl ctrl)
+        {
+            if (ctrl != null && ctrl.heroList != null)
+            {
+                int count = ctrl.heroList.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    PVPHeroIconCtrl ic = ctrl.heroList[i];
+                    if (ic == null) continue;
+                    int icKey = ic.GetInstanceID();
+                    if (_teammateGrayedIconIds.Remove(icKey))
+                    {
+                        try
+                        {
+                            ic.BeOtherSelected(false);
+                            bool nativelyLockedOrBanned =
+                                (ic.lockObj != null && ic.lockObj.activeSelf) ||
+                                (ic.banObj != null && ic.banObj.activeSelf);
+                            if (!nativelyLockedOrBanned)
+                            {
+                                ic.SetHeadEnable(false);
+                            }
+                            if (ic.icon != null)
+                            {
+                                ic.icon.alpha = 1.0f;
+                            }
+                            if (ic.border != null)
+                            {
+                                ic.border.alpha = 1.0f;
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            _teammateGrayedIconIds.Clear();
+        }
+
+        private static void SyncHeroSelectTeammateForbidVisuals(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap, int roomMapId)
+        {
+            if (ctrl == null || ctrl.heroList == null)
+            {
+                return;
+            }
+            bool allowTeamDuplicate = (roomMapId == 1914);
+            int count = ctrl.heroList.Count;
+            for (int i = 0; i < count; i++)
+            {
+                PVPHeroIconCtrl ic = ctrl.heroList[i];
+                if (ic == null || ic.gameObject == null) continue;
+
+                try
+                {
+                    UIEventListener listener = ic.gameObject.GetComponent(typeof(UIEventListener)) as UIEventListener;
+                    if (listener != null && !object.ReferenceEquals(listener.onClick, _onlineHeroIconClickDelegate))
+                    {
+                        listener.onClick = _onlineHeroIconClickDelegate;
+                    }
+                }
+                catch
+                {
+                }
+
+                int icKey = ic.GetInstanceID();
+                bool pickedByTeammate = (!allowTeamDuplicate &&
+                                         snap != null &&
+                                         ic.heroID > 0 &&
+                                         WemobaLanSession.IsHeroPickedByTeammate(snap, ic.heroID));
+                try
+                {
+                    ic.BeOtherSelected(pickedByTeammate);
+                    if (pickedByTeammate)
+                    {
+                        _teammateGrayedIconIds[icKey] = true;
+                        ic.SetHeadEnable(true);
+                        if (ic.icon != null)
+                        {
+                            ic.icon.alpha = 0.45f;
+                        }
+                        if (ic.border != null)
+                        {
+                            ic.border.alpha = 0.6f;
+                        }
+                    }
+                    else if (_teammateGrayedIconIds.Remove(icKey))
+                    {
+                        bool nativelyLockedOrBanned =
+                            (ic.lockObj != null && ic.lockObj.activeSelf) ||
+                            (ic.banObj != null && ic.banObj.activeSelf);
+                        if (!nativelyLockedOrBanned)
+                        {
+                            ic.SetHeadEnable(false);
+                        }
+                        if (ic.icon != null)
+                        {
+                            ic.icon.alpha = 1.0f;
+                        }
+                        if (ic.border != null)
+                        {
+                            ic.border.alpha = 1.0f;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void EnsureOnlineHeroSelectChatControls(PVPHeroSelectCtrl ctrl, int teamSize, int roomMapId)
+        {
+            if (ctrl == null || !WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                return;
+            }
+            try
+            {
+                if (ctrl.chatBtn != null)
+                {
+                    ctrl.chatBtn.inRoom = true;
+                    ctrl.chatBtn.Show();
+                }
+                if (ctrl.chatView != null)
+                {
+                    ctrl.chatView.Show();
+                }
+                if (ctrl.fastChat != null)
+                {
+                    bool allowStageFastChat = (teamSize >= 3 && roomMapId != 1908);
+                    if (allowStageFastChat)
+                    {
+                        ctrl.fastChat.Show();
+                    }
+                    else
+                    {
+                        ctrl.fastChat.Hide();
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void SyncOnlineHeroSelectSummonerSkills(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap, int teamSize, int roomMapId)
+        {
+            if (ctrl == null || ctrl.HerosTalentSkillCtrl == null || snap == null)
+            {
+                return;
+            }
+            try
+            {
+                if (teamSize < 5)
+                {
+                    ctrl.HerosTalentSkillCtrl.HideTalentSkill();
+                    return;
+                }
+
+                WemobaLanSession.EnsureNonZeroPvp5v5CountForTalentUI();
+                if (BattleServerLogicCtrl.stTeamASkill == null ||
+                    BattleServerLogicCtrl.stTeamASkill.astRoleSkillList == null ||
+                    BattleServerLogicCtrl.stTeamASkill.astRoleSkillList.Length < 5)
+                {
+                    BattleServerLogicCtrl.stTeamASkill = CreateSafeTeamRoleSkill(teamSize);
+                }
+                if (BattleServerLogicCtrl.stTeamBSkill == null ||
+                    BattleServerLogicCtrl.stTeamBSkill.astRoleSkillList == null ||
+                    BattleServerLogicCtrl.stTeamBSkill.astRoleSkillList.Length < 5)
+                {
+                    BattleServerLogicCtrl.stTeamBSkill = CreateSafeTeamRoleSkill(teamSize);
+                }
+
+                int myServerTeam = (WemobaLanSession.MyTeam == 1) ? 1 : 2;
+                int skillCntForMap = (roomMapId == 1901) ? 1 : 2;
+                int localStageHero = (ctrl.heroModel != null) ? ctrl.heroModel.heroId : 0;
+                bool[] slotHasSkills = new bool[5];
+
+                for (int idx = 0; idx < 5; idx++)
+                {
+                    CSPlayerRoleSkill slotEntryA = BattleServerLogicCtrl.stTeamASkill.astRoleSkillList[idx];
+                    if (slotEntryA == null)
+                    {
+                        slotEntryA = new CSPlayerRoleSkill();
+                        BattleServerLogicCtrl.stTeamASkill.astRoleSkillList[idx] = slotEntryA;
+                    }
+                    if (slotEntryA.stRoleSkill == null)
+                    {
+                        slotEntryA.stRoleSkill = new RoleSkillUsed();
+                    }
+                    if (slotEntryA.stRoleSkill.SkillList == null || slotEntryA.stRoleSkill.SkillList.Length < 2)
+                    {
+                        slotEntryA.stRoleSkill.SkillList = new int[2];
+                    }
+
+                    CSPlayerRoleSkill slotEntryB = BattleServerLogicCtrl.stTeamBSkill.astRoleSkillList[idx];
+                    if (slotEntryB != null && slotEntryB.stRoleSkill != null)
+                    {
+                        slotEntryB.stRoleSkill.iSkillCnt = 0;
+                        if (slotEntryB.stRoleSkill.SkillList != null && slotEntryB.stRoleSkill.SkillList.Length >= 2)
+                        {
+                            slotEntryB.stRoleSkill.SkillList[0] = 0;
+                            slotEntryB.stRoleSkill.SkillList[1] = 0;
+                        }
+                    }
+
+                    if (idx >= teamSize)
+                    {
+                        slotEntryA.stRoleSkill.iSkillCnt = 0;
+                        slotEntryA.stRoleSkill.SkillList[0] = 0;
+                        slotEntryA.stRoleSkill.SkillList[1] = 0;
+                        slotHasSkills[idx] = false;
+                        continue;
+                    }
+
+                    int serverSlot = (myServerTeam == 1) ? idx : (teamSize + idx);
+                    RoomPlayerView pv = FindPlayerByServerSlot(snap, serverSlot);
+                    bool isMe = (pv != null && !pv.IsAi && pv.PlayerId == WemobaLanSession.PlayerId);
+                    bool showSlot = false;
+                    if (isMe)
+                    {
+                        showSlot = (localStageHero > 0 || pv.HeroId > 0 || roomMapId == 1908);
+                    }
+                    else if (pv != null)
+                    {
+                        showSlot = (pv.HeroId > 0 || (roomMapId == 1908 && (pv.Ready || pv.SummonerSkill2 == 1)));
+                    }
+
+                    slotHasSkills[idx] = showSlot;
+                    if (showSlot)
+                    {
+                        int packedSum = isMe
+                            ? WemobaLanSession.SelectedSummonerSkillId
+                            : ((pv != null) ? pv.SummonerSkillId : 101);
+                        int s0;
+                        int s1;
+                        WemobaLanSession.UnpackSummonerSkills(packedSum, out s0, out s1);
+                        slotEntryA.ullRoleID = (ulong)(serverSlot + 1);
+                        slotEntryA.stRoleSkill.iSkillCnt = skillCntForMap;
+                        slotEntryA.stRoleSkill.SkillList[0] = s0;
+                        slotEntryA.stRoleSkill.SkillList[1] = (skillCntForMap >= 2) ? s1 : 0;
+                    }
+                    else
+                    {
+                        slotEntryA.stRoleSkill.iSkillCnt = 0;
+                        slotEntryA.stRoleSkill.SkillList[0] = 0;
+                        slotEntryA.stRoleSkill.SkillList[1] = 0;
+                    }
+                }
+
+                List<TalentSkillItemCtrl> mList = ctrl.HerosTalentSkillCtrl.mTeamSkillList;
+                if (mList != null)
+                {
+                    for (int idx = 0; idx < 5; idx++)
+                    {
+                        int k0 = idx * 2;
+                        int k1 = k0 + 1;
+                        bool show0 = slotHasSkills[idx];
+                        bool show1 = slotHasSkills[idx] && (skillCntForMap >= 2);
+                        if (k0 < mList.Count && mList[k0] != null && mList[k0].gameObject != null)
+                        {
+                            mList[k0].gameObject.SetActive(show0);
+                        }
+                        if (k1 < mList.Count && mList[k1] != null && mList[k1].gameObject != null)
+                        {
+                            mList[k1].gameObject.SetActive(show1);
+                        }
+                    }
+                }
+
+                ctrl.HerosTalentSkillCtrl.UpdateContent(BattleServerLogicCtrl.stTeamASkill, BattleServerLogicCtrl.stTeamBSkill);
+
+                if (mList != null)
+                {
+                    for (int idx = 0; idx < 5; idx++)
+                    {
+                        int k0 = idx * 2;
+                        int k1 = k0 + 1;
+                        bool show0 = slotHasSkills[idx];
+                        bool show1 = slotHasSkills[idx] && (skillCntForMap >= 2);
+                        if (k0 < mList.Count && mList[k0] != null && mList[k0].gameObject != null && mList[k0].gameObject.activeSelf != show0)
+                        {
+                            mList[k0].gameObject.SetActive(show0);
+                        }
+                        if (k1 < mList.Count && mList[k1] != null && mList[k1].gameObject != null && mList[k1].gameObject.activeSelf != show1)
+                        {
+                            mList[k1].gameObject.SetActive(show1);
+                        }
+                    }
+                }
+
+                List<TalentSkillItemCtrl> eList = ctrl.HerosTalentSkillCtrl.eTeamSkillList;
+                if (eList != null)
+                {
+                    for (int k = 0; k < eList.Count; k++)
+                    {
+                        if (eList[k] != null && eList[k].gameObject != null && eList[k].gameObject.activeSelf)
+                        {
+                            eList[k].gameObject.SetActive(false);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
         public static void EnterNative3DHeroSelect()
         {
             if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
@@ -2159,6 +2529,7 @@ namespace WemobaLan
                 int teamSize = (snap.Mode == "1v1") ? 1 : ((snap.Mode == "3v3") ? 3 : 5);
                 int mapId = ResolveRoomDisplayMapId(snap);
 
+                WemobaLanSession.EnsureNonZeroPvp5v5CountForTalentUI();
                 MainlandPlayType pt = (MainlandPlayType)((teamSize == 1) ? 5 : ((teamSize == 3) ? 7 : 11));
                 MobaGameType.mainLandType = pt;
                 MobaGameType.gameType = (GameType)0;
@@ -2174,6 +2545,7 @@ namespace WemobaLan
                 _pendingReturnToRoomPanel = false;
                 _lastObserved3DHeroId = 0;
                 _lastObserved3DSkinId = -1;
+                _nextHeroForbidRefreshTime = 0f;
 
                 if (UIEntryMgr.Instance != null)
                 {
@@ -2238,10 +2610,13 @@ namespace WemobaLan
                 if (ctrl.timeClip2 != null) ctrl.timeClip2.SetActive(false);
                 if (ctrl.timeTxt != null) ctrl.timeTxt.text = "vs";
 
-                int roomMapId = (WemobaLanSession.CurrentRoom != null)
-                    ? ResolveRoomDisplayMapId(WemobaLanSession.CurrentRoom)
+                RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+                int teamSize = (snap != null && snap.Mode == "1v1") ? 1 : ((snap != null && snap.Mode == "3v3") ? 3 : 5);
+                int roomMapId = (snap != null)
+                    ? ResolveRoomDisplayMapId(snap)
                     : 1902;
-                RoomPlayerView me = FindLocalPlayerInSnapshot(WemobaLanSession.CurrentRoom);
+                EnsureOnlineHeroSelectChatControls(ctrl, teamSize, roomMapId);
+                RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
 
                 if (roomMapId == 1908 && (me == null || me.HeroId <= 0))
                 {
@@ -2258,9 +2633,31 @@ namespace WemobaLan
                 }
                 else if (ctrl.heroModel != null && ctrl.heroModel.heroId > 0)
                 {
+                    // In non-Clone modes, if native singleInit() defaulted onto a hero already held by a same-team teammate,
+                    // automatically switch the local unready preview to the first available hero in heroList.
+                    if (roomMapId != 1914 &&
+                        (me == null || !me.Ready) &&
+                        WemobaLanSession.IsHeroPickedByTeammate(snap, ctrl.heroModel.heroId) &&
+                        ctrl.heroList != null)
+                    {
+                        for (int i = 0; i < ctrl.heroList.Count; i++)
+                        {
+                            PVPHeroIconCtrl candidate = ctrl.heroList[i];
+                            if (candidate != null &&
+                                candidate.heroID > 0 &&
+                                candidate.gameObject != null &&
+                                !WemobaLanSession.IsHeroPickedByTeammate(snap, candidate.heroID))
+                            {
+                                ctrl.SelectHeroFuc(candidate.gameObject);
+                                break;
+                            }
+                        }
+                    }
+
                     _lastObserved3DHeroId = ctrl.heroModel.heroId;
                     _lastObserved3DSkinId = (int)ctrl.heroModel.heroSkin;
-                    if (me == null || me.HeroId != _lastObserved3DHeroId || me.SkinId != _lastObserved3DSkinId)
+                    if (!WemobaLanSession.IsHeroPickedByTeammate(snap, _lastObserved3DHeroId) &&
+                        (me == null || me.HeroId != _lastObserved3DHeroId || me.SkinId != _lastObserved3DSkinId))
                     {
                         WemobaLanSession.RequestSelectHero(_lastObserved3DHeroId, _lastObserved3DSkinId, false, 1);
                     }
@@ -2277,6 +2674,7 @@ namespace WemobaLan
 
         public static void OnHeroSelectHidden(PVPHeroSelectCtrl ctrl)
         {
+            RestoreAllTeammateGrayedHeroIcons(ctrl);
             if (ActiveHeroSelectPanel == ctrl)
             {
                 ActiveHeroSelectPanel = null;
@@ -2361,8 +2759,12 @@ namespace WemobaLan
                     }
                 }
 
+                int roomMapId = ResolveRoomDisplayMapId(snap);
+                EnsureOnlineHeroSelectChatControls(ctrl, teamSize, roomMapId);
                 UpdateHeroSelectSideHeads(ctrl.myTeam, snap, myTeamIsBlue ? 1 : 2, teamSize);
                 UpdateHeroSelectSideHeads(ctrl.enemyTeam, snap, myTeamIsBlue ? 2 : 1, teamSize);
+                SyncOnlineHeroSelectSummonerSkills(ctrl, snap, teamSize, roomMapId);
+                SyncHeroSelectTeammateForbidVisuals(ctrl, snap, roomMapId);
             }
             catch
             {
@@ -2489,6 +2891,13 @@ namespace WemobaLan
             {
                 WemobaLanSession.HostWaitingAutoStart = false;
                 WemobaLanSession.RequestStartMatch();
+                return true;
+            }
+
+            if (heroId > 0 && WemobaLanSession.IsHeroPickedByTeammate(WemobaLanSession.CurrentRoom, heroId))
+            {
+                ShowToast("队友已选择该英雄，请更换其他英雄");
+                RefreshHeroSelectStage(ctrl);
                 return true;
             }
 
@@ -2721,20 +3130,34 @@ namespace WemobaLan
                 if (snap != null)
                 {
                     int teamSize = (snap.Mode == "1v1") ? 1 : ((snap.Mode == "3v3") ? 3 : 5);
+                    int roomMapId = ResolveRoomDisplayMapId(snap);
                     bool myTeamIsBlue = (WemobaLanSession.MyTeam == 1);
-                    // Native single-player PVPHeroSelectCtrl::HeroSelected populates random fake AI bot heads into myTeam/enemyTeam;
-                    // sanitize them on the exact same frame so online room slots never flicker or show fake AI portraits!
+                    // Native single-player PVPHeroSelectCtrl::HeroSelected populates random fake AI bot heads into myTeam/enemyTeam
+                    // and writes ShowTalentSkills onto slot 0; sanitize & re-align on the exact same frame!
                     if (heroChanged ||
+                        sumChanged ||
                         NeedsSideHeadsSanitization(ActiveHeroSelectPanel.myTeam, snap, myTeamIsBlue ? 1 : 2, teamSize) ||
                         NeedsSideHeadsSanitization(ActiveHeroSelectPanel.enemyTeam, snap, myTeamIsBlue ? 2 : 1, teamSize))
                     {
                         RefreshHeroSelectStage(ActiveHeroSelectPanel);
+                    }
+                    else if (now >= _nextHeroForbidRefreshTime)
+                    {
+                        _nextHeroForbidRefreshTime = now + 0.25f;
+                        EnsureOnlineHeroSelectChatControls(ActiveHeroSelectPanel, teamSize, roomMapId);
+                        SyncHeroSelectTeammateForbidVisuals(ActiveHeroSelectPanel, snap, roomMapId);
                     }
                 }
 
                 bool wasReady = WemobaLanSession.IsLocalPlayerReadyInSnapshot();
                 if (heroChanged && wasReady)
                 {
+                    if (WemobaLanSession.IsHeroPickedByTeammate(snap, curHero))
+                    {
+                        ShowToast("队友已选择该英雄，请更换其他英雄");
+                        RefreshHeroSelectStage(ActiveHeroSelectPanel);
+                        return;
+                    }
                     // Player switched to a different hero after locking -> unlock automatically & sync new hero immediately
                     _lastObserved3DHeroId = curHero;
                     _lastObserved3DSkinId = curSkin;
@@ -2751,7 +3174,10 @@ namespace WemobaLan
                     _lastObserved3DSkinId = curSkin;
                     _next3DPickBroadcastTime = now + 0.25f;
 
-                    WemobaLanSession.RequestSelectHero(curHero, curSkin, wasReady, 1);
+                    if (!WemobaLanSession.IsHeroPickedByTeammate(snap, curHero))
+                    {
+                        WemobaLanSession.RequestSelectHero(curHero, curSkin, wasReady, 1);
+                    }
                 }
             }
         }

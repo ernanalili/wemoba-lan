@@ -911,6 +911,12 @@ namespace WemobaLan
 
         public static BattleTeamType ResolveLocalBattleTeamType(BattleTeamType fallback)
         {
+            if (CoreEntry.gameContext != null)
+            {
+                // Clear stale OwnerPlayerObjID from any previous match (e.g. Red-team LAN -> Offline/Blue)
+                // before BattleCreator creates RedTeam(1..5), so GameUIUtil.isPlayer never paints an enemy green.
+                CoreEntry.gameContext.OwnerPlayerObjID = 0;
+            }
             if (WemobaLanSession.IsOnlineGame)
             {
                 return (WemobaLanSession.MyTeam == 1)
@@ -931,13 +937,859 @@ namespace WemobaLan
             return new LocalBattleDriver();
         }
 
-        public static bool ShouldApplyMoveMeshAdjust(BattleActor actor)
+        private static uint _lastShopBuyArmId = 0u;
+        private static float _lastShopBuyTime = -10f;
+        private static int _lastRequestedOnlineLockTargetId = 0;
+        private static float _lastRequestedOnlineLockTime = -10f;
+        private static bool _natureGrowthMethodProbed = false;
+        private static MethodInfo _closedGetNatureGrowthMethod = null;
+        private static int _cachedNatureGrowthMainlandId = int.MinValue;
+        private static PVPNatureGrowthDesc _cachedNatureGrowthDesc = null;
+        private static readonly List<BattleActor> _lockCandidateScratch = new List<BattleActor>(32);
+        private static readonly List<BattleActor> _lockMinionScratch = new List<BattleActor>(24);
+        private static readonly List<BattleActor> _lockBuildingScratch = new List<BattleActor>(12);
+        private static List<ActorInfo> _quadRangeScratch = new List<ActorInfo>(48);
+
+        public static void ResetOnlineBattleHooksState()
+        {
+            _lastShopBuyArmId = 0u;
+            _lastShopBuyTime = -10f;
+            _lastRequestedOnlineLockTargetId = 0;
+            _lastRequestedOnlineLockTime = -10f;
+            _cachedNatureGrowthMainlandId = int.MinValue;
+            _cachedNatureGrowthDesc = null;
+            _lockCandidateScratch.Clear();
+            _lockMinionScratch.Clear();
+            _lockBuildingScratch.Clear();
+            _quadRangeScratch.Clear();
+        }
+
+        public static bool IsHumanControlledOperationActor(BattleActor actor)
         {
             if (!WemobaLanSession.IsOnlineGame)
             {
                 return BattleUitls.isPlayer(actor);
             }
-            return actor != null && actor.ActorType == 0 && !WemobaLanSession.ShouldActorUseAutoAI(actor);
+            return actor != null && !actor.IsInvalid && actor.ActorType == 0 && !WemobaLanSession.ShouldActorUseAutoAI(actor);
+        }
+
+        public static bool ShouldApplyMoveMeshAdjust(BattleActor actor)
+        {
+            return IsHumanControlledOperationActor(actor);
+        }
+
+        public static bool GetEffectiveIsSwitchByDist(SkillHandlerMgr mgr)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            return mgr != null && mgr.isSwitchByDist;
+        }
+
+        public static void NormalizeOnlinePlayerOperation(PlayerOperation op)
+        {
+            if (!WemobaLanSession.IsOnlineGame || op == null)
+            {
+                return;
+            }
+            // Eliminate local touchscreen / UI preference divergence across all 10 phones:
+            // SelectCurAim (isAutoCast == false) never reads local BattleActorPicker.IsJoystickInUse.
+            op.canSeekTarget = true;
+            op.isAutoCast = false;
+            op.isLunPan = true;
+            op.isDragSpellMode = false;
+        }
+
+        public static void ShowAimTipForOwnerOnly(string tip, Color col, Vector3 pos, float dur, string icon, BattleActor owner)
+        {
+            if (WemobaLanSession.IsOnlineGame && !BattleUitls.isPlayer(owner))
+            {
+                return;
+            }
+            TipsMgr.ShowTransParentTips(tip, col, pos, dur, icon);
+        }
+
+        public static bool ShouldBlockOnlineHumanAutoFlag(AISystem ai, Bev_AIAutoControlType flagType, bool bOpen)
+        {
+            if (!WemobaLanSession.IsOnlineGame || !bOpen || ai == null || ai.m_Owner == null)
+            {
+                return false;
+            }
+            BattleActor owner = ai.m_Owner;
+            if (owner.ActorType != 0 || WemobaLanSession.ShouldActorUseAutoAI(owner))
+            {
+                return false;
+            }
+            int ft = (int)flagType;
+            // Block all auto-combat flags (incl. CASTSKILL=0, NORMALSKILL=1, SEEKPATH=2, SEEKTARGET=3, ESCAPE=4)
+            // on human-controlled heroes while permitting CLOSEAUTOSKILL=11.
+            return ft != 11;
+        }
+
+        public static bool ShouldRunAloneScanerEffect(BattleActor actor)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return BattleUitls.isPlayer(actor);
+            }
+            return actor != null && !actor.IsInvalid;
+        }
+
+        public static bool ShouldSkipOnlineHeroAIFoundation(ActorAIHeroFoundtion aiFound)
+        {
+            if (!WemobaLanSession.IsOnlineGame || aiFound == null || aiFound.m_Owner == null)
+            {
+                return false;
+            }
+            BattleActor owner = aiFound.m_Owner;
+            return owner.ActorType == 0 && !WemobaLanSession.ShouldActorUseAutoAI(owner);
+        }
+
+        public static void OnCmdMoveForwardUpdateDownMoved(AISystem ai)
+        {
+            if (ai == null || !BattleUitls.isPlayer(ai.m_Owner))
+            {
+                return;
+            }
+            SkillHandlerMgr mgr = SkillHandlerMgr.Instance;
+            if (mgr != null && mgr.isAreaFingerDown)
+            {
+                mgr.isDownMoved = true;
+            }
+        }
+
+        private static PVPNatureGrowthDesc GetNatureGrowthDescNoGeneric(int mainlandId)
+        {
+            if (mainlandId == _cachedNatureGrowthMainlandId && _cachedNatureGrowthDesc != null)
+            {
+                return _cachedNatureGrowthDesc;
+            }
+            GameDataMgr dm = CoreEntry.dataMgr;
+            if (dm == null)
+            {
+                return null;
+            }
+            try
+            {
+                if (!_natureGrowthMethodProbed)
+                {
+                    _natureGrowthMethodProbed = true;
+                    MethodInfo[] methods = typeof(GameDataMgr).GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                    for (int i = 0; i < methods.Length; i++)
+                    {
+                        MethodInfo mi = methods[i];
+                        if (mi.Name == "GetGameData" && mi.IsGenericMethodDefinition &&
+                            mi.GetGenericArguments().Length == 1)
+                        {
+                            ParameterInfo[] ps = mi.GetParameters();
+                            if (ps.Length == 1 && ps[0].ParameterType == typeof(int))
+                            {
+                                _closedGetNatureGrowthMethod = mi.MakeGenericMethod(new Type[] { typeof(PVPNatureGrowthDesc) });
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (_closedGetNatureGrowthMethod != null)
+                {
+                    PVPNatureGrowthDesc desc = _closedGetNatureGrowthMethod.Invoke(dm, new object[] { mainlandId }) as PVPNatureGrowthDesc;
+                    _cachedNatureGrowthMainlandId = mainlandId;
+                    _cachedNatureGrowthDesc = desc;
+                    return desc;
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        public static bool InterceptOnlineBattleTimerUpdate(BattleTimer timer)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (timer == null || !timer.mStart)
+            {
+                return true;
+            }
+
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            int frames = WemobaLanLockstepDriver.ExecutedAuthoritativeFrames;
+            if (frames < 0) frames = 0;
+            float logicElapsedSec = (float)frames / (float)fps;
+            int tsec = frames / fps;
+
+            BattleDriver drv = BattleDriver.Instance;
+            Battle battle = (drv != null) ? drv.CurrentBattle : null;
+            if (battle == null)
+            {
+                return true;
+            }
+
+            timer._elapsedSec = tsec - (int)timer._startCountDown;
+            if (timer._elapsedSec >= 0 && timer._elapsedSec <= (int)timer._countDown)
+            {
+                int remain = (int)timer._countDown - timer._elapsedSec;
+                if (remain > 0)
+                {
+                    timer.Countdown(remain);
+                }
+                else if (!timer.gaming)
+                {
+                    timer.GO();
+                }
+            }
+            else
+            {
+                if (!timer.gaming)
+                {
+                    timer.GO();
+                }
+                if (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.gamePlayData != null)
+                {
+                    CoreEntry.uiMgr.DataRoot.gamePlayData.UpdateBattleStartCountdown(0);
+                }
+            }
+
+            if (tsec >= 0 && tsec <= (int)timer._openDoorTime)
+            {
+                int doorRemain = (int)timer._openDoorTime - tsec;
+                if (doorRemain <= 0 && !timer.openDoor)
+                {
+                    timer.OpenDoor();
+                }
+            }
+            else if (!timer.openDoor)
+            {
+                timer.OpenDoor();
+            }
+
+            if (!timer.playVoice)
+            {
+                timer.PlayStartVoice();
+            }
+
+            if (timer.lasttsec < 0)
+            {
+                timer.lasttsec = 0;
+            }
+
+            if (timer.lasttsec < tsec && battle.RedTeam != null && battle.BlueTeam != null)
+            {
+                PVPNatureGrowthDesc growthDesc = GetNatureGrowthDescNoGeneric(timer.mainlandID);
+                while (timer.lasttsec < tsec)
+                {
+                    int curSec = timer.lasttsec + 1;
+                    int curElapsedSec = curSec - (int)timer._startCountDown;
+                    timer._elapsedSec = curElapsedSec;
+
+                    int baseGold = 2;
+                    int goldIncr = 0;
+                    if (growthDesc != null && growthDesc.astNatureGoldGrowthList != null)
+                    {
+                        int prevLastTime = 0;
+                        int elapsedMs = curElapsedSec * 1000;
+                        NatureGrowItem[] items = growthDesc.astNatureGoldGrowthList;
+                        for (int k = 0; k < items.Length; k++)
+                        {
+                            NatureGrowItem gi = items[k];
+                            if (gi == null) continue;
+                            if (elapsedMs > prevLastTime && elapsedMs <= gi.iLastTime)
+                            {
+                                goldIncr = gi.iIncr;
+                                break;
+                            }
+                            prevLastTime = gi.iLastTime;
+                        }
+                    }
+
+                    List<BattleActor> redMembers = battle.RedTeam.Members;
+                    if (redMembers != null)
+                    {
+                        for (int i = 0; i < redMembers.Count; i++)
+                        {
+                            BattleActor ra = redMembers[i];
+                            if (ra != null && (ra is BattleHero))
+                            {
+                                timer.UpdatePlayerGold(ra, curSec, goldIncr, baseGold);
+                            }
+                        }
+                    }
+
+                    List<BattleActor> blueMembers = battle.BlueTeam.Members;
+                    if (blueMembers != null)
+                    {
+                        for (int i = 0; i < blueMembers.Count; i++)
+                        {
+                            BattleActor ba = blueMembers[i];
+                            if (ba != null && (ba is BattleHero))
+                            {
+                                timer.UpdatePlayerGold(ba, curSec, goldIncr, baseGold);
+                            }
+                        }
+                    }
+
+                    timer.lasttsec = curSec;
+                    battle.UpdateKillingSoundQueue(curSec);
+                }
+
+                timer._elapsedSec = tsec - (int)timer._startCountDown;
+                if (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.gamePlayData != null)
+                {
+                    CoreEntry.uiMgr.DataRoot.gamePlayData.UpdateBattleTimeSec(logicElapsedSec);
+                }
+                BattleRatingPointSystem rps = battle.GetBattleRatingPointSystem();
+                if (rps != null)
+                {
+                    rps.UpdateBattleTimeSec(logicElapsedSec);
+                }
+            }
+
+            if (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null)
+            {
+                UIDataRoot dr = CoreEntry.uiMgr.DataRoot;
+                if (dr.gamePlayData != null)
+                {
+                    dr.gamePlayData.UpdateFrame(logicElapsedSec);
+                }
+                if (dr.gameHeroInfo != null)
+                {
+                    dr.gameHeroInfo.UpdateSuperSoliderTip();
+                }
+            }
+            return true;
+        }
+
+        public static BattleActor.TargetSelectType ConvertActorTypeToTargetSelectType(int aType)
+        {
+            // Strictly separate Heroes (0, 11=Clone, 12=SummonHero) from Monsters/Bosses/Minions/Buildings:
+            // prevents 3=Boss/Dragon from ever polluting Hero-Lock ('切敌').
+            switch (aType)
+            {
+                case 0:
+                case 11:
+                case 12:
+                    return BattleActor.TargetSelectType.TST_HERO;
+                case 1:
+                case 2:
+                case 3:
+                case 4:
+                case 5:
+                case 6:
+                case 13:
+                case 16:
+                    return BattleActor.TargetSelectType.TST_DOG_FACE;
+                default:
+                    return BattleActor.TargetSelectType.TST_ALL;
+            }
+        }
+
+        public static bool ShouldRejectPickTarget(BattleActor controlActor, BattleActor targetActor)
+        {
+            if (controlActor == null || targetActor == null || controlActor.IsInvalid || targetActor.IsInvalid)
+            {
+                return true;
+            }
+            return !WemobaLanLockstepDriver.IsValidEnemyAimTarget(controlActor, targetActor);
+        }
+
+        public static bool ShouldRejectSetTarget(BattleActor controlActor, ActorInfo targetInfo)
+        {
+            // Always allow targetInfo == null so curAim & target halo can be cleared cleanly!
+            if (targetInfo == null)
+            {
+                return false;
+            }
+            BattleActor target = targetInfo.battleActor;
+            if (target == null || target.IsInvalid)
+            {
+                return true;
+            }
+            if (targetInfo.IsDead() || (targetInfo.attrib != null && targetInfo.attrib.bIsDead))
+            {
+                return true;
+            }
+            if (controlActor != null && !controlActor.IsInvalid)
+            {
+                if (target.ActorId == controlActor.ActorId)
+                {
+                    return true;
+                }
+                if (controlActor.Team != null && target.Team != null &&
+                    controlActor.Team.m_TeamType == target.Team.m_TeamType)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int GetCenterDistanceD4(BattleActor a, BattleActor b)
+        {
+            if (a == null || b == null || a.actorInfo == null || b.actorInfo == null ||
+                a.actorInfo.Transform == null || b.actorInfo.Transform == null)
+            {
+                return int.MaxValue;
+            }
+            LogicVector3 delta = a.actorInfo.Transform.position - b.actorInfo.Transform.position;
+            return delta.magnitudeD4;
+        }
+
+        private static int GetEdgeDistanceD4(BattleActor self, BattleActor target)
+        {
+            int centerDist = GetCenterDistanceD4(self, target);
+            if (centerDist == int.MaxValue) return int.MaxValue;
+            int r = (target != null && target.radius > 0u && target.radius < 200000u) ? (int)target.radius : 0;
+            int edge = centerDist - r;
+            return (edge > 0) ? edge : 0;
+        }
+
+        private static int GetActorCurrentHp(BattleActor actor)
+        {
+            if (actor == null || actor.actorInfo == null || actor.actorInfo.attrib == null)
+            {
+                return int.MaxValue;
+            }
+            int hp = actor.actorInfo.attrib.GetAttrValue((AttrType)1);
+            return (hp > 0) ? hp : int.MaxValue;
+        }
+
+        private static int GetNormalAttackRangeD4(BattleActor actor)
+        {
+            try
+            {
+                if (actor != null && actor.actorInfo != null && actor.actorInfo.behavior != null)
+                {
+                    List<Moba.Skill.MobaSkill> skills = actor.actorInfo.behavior.mobaSkills;
+                    if (skills != null && skills.Count > 0 && skills[0] != null && skills[0].skillData != null)
+                    {
+                        int dist = skills[0].skillData.iDist;
+                        if (dist > 0)
+                        {
+                            return dist;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return 60000;
+        }
+
+        public static void OnPostResetTargetList(BattleActor controlActor, int area)
+        {
+            if (controlActor == null || controlActor.IsInvalid || controlActor.mTargetList == null || controlActor.Team == null)
+            {
+                return;
+            }
+            try
+            {
+                // 1. Purge any residual dead / self / same-team ally entries
+                for (int i = controlActor.mTargetList.Count - 1; i >= 0; i--)
+                {
+                    BattleActor.TargetInfo ti = controlActor.mTargetList[i];
+                    BattleActor ba = (ti != null && ti.mActorInfo != null) ? ti.mActorInfo.battleActor : null;
+                    if (!WemobaLanLockstepDriver.IsValidEnemyAimTarget(controlActor, ba))
+                    {
+                        controlActor.mTargetList.RemoveAt(i);
+                    }
+                }
+
+                // 2. Ensure alive selectable enemy Defense Towers (5) & Crystal Base (6 / 4) within area
+                //    are always registered even when static buildings are absent from MapQuadTreeMgr!
+                Battle battle = controlActor.OwnerBattle;
+                if (battle == null) return;
+                BattleTeam enemyTeam = (controlActor.Team.m_TeamType == BattleTeamType.TeamType_Blue)
+                    ? battle.RedTeam
+                    : battle.BlueTeam;
+                if (enemyTeam == null || enemyTeam.Members == null) return;
+
+                List<BattleActor> enemyMembers = enemyTeam.Members;
+                for (int i = 0; i < enemyMembers.Count; i++)
+                {
+                    BattleActor eb = enemyMembers[i];
+                    if (eb == null) continue;
+                    int at = eb.ActorType;
+                    if (at != 5 && at != 6 && at != 4) continue;
+                    if (!WemobaLanLockstepDriver.IsValidEnemyAimTarget(controlActor, eb)) continue;
+                    if (GetEdgeDistanceD4(controlActor, eb) <= area)
+                    {
+                        BattleActorPicker.AddToTargetList(controlActor, eb.actorInfo);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsHeroCandidateType(int aType)
+        {
+            return aType == 0 || aType == 11 || aType == 12;
+        }
+
+        private static bool IsTowerOrBaseType(int aType)
+        {
+            return aType == 5 || aType == 6 || aType == 4;
+        }
+
+        private static bool IsMinionOrMonsterType(int aType)
+        {
+            return aType == 1 || aType == 2 || aType == 3 || aType == 13 || aType == 16;
+        }
+
+        private static void AddUniqueCandidate(List<BattleActor> list, BattleActor actor)
+        {
+            if (actor == null) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].ActorId == actor.ActorId)
+                {
+                    return;
+                }
+            }
+            list.Add(actor);
+        }
+
+        private static void SortCandidatesByRangeHpDist(List<BattleActor> list, BattleActor self, int attackRangeD4)
+        {
+            // Deterministic insertion sort (0 GC, 0 LINQ, 100% stable tie-break by ActorId)
+            for (int i = 1; i < list.Count; i++)
+            {
+                BattleActor key = list[i];
+                int keyDist = GetEdgeDistanceD4(self, key);
+                bool keyInAtk = (keyDist <= attackRangeD4);
+                int keyHp = GetActorCurrentHp(key);
+
+                int j = i - 1;
+                while (j >= 0)
+                {
+                    BattleActor cur = list[j];
+                    int curDist = GetEdgeDistanceD4(self, cur);
+                    bool curInAtk = (curDist <= attackRangeD4);
+                    int curHp = GetActorCurrentHp(cur);
+
+                    bool keyBetter = false;
+                    if (keyInAtk != curInAtk)
+                    {
+                        keyBetter = keyInAtk;
+                    }
+                    else if (keyHp != curHp)
+                    {
+                        keyBetter = (keyHp < curHp);
+                    }
+                    else if (keyDist != curDist)
+                    {
+                        keyBetter = (keyDist < curDist);
+                    }
+                    else
+                    {
+                        keyBetter = (key.ActorId < cur.ActorId);
+                    }
+
+                    if (!keyBetter) break;
+                    list[j + 1] = cur;
+                    j--;
+                }
+                list[j + 1] = key;
+            }
+        }
+
+        private static BattleActor PickCycledTarget(List<BattleActor> ordered, BattleActor self, bool allowCycle)
+        {
+            if (ordered == null || ordered.Count == 0)
+            {
+                return null;
+            }
+            if (!allowCycle || ordered.Count == 1)
+            {
+                return ordered[0];
+            }
+            int anchorId = (self != null && self.curAim != null && !self.curAim.IsInvalid) ? self.curAim.ActorId : 0;
+            float now = Time.realtimeSinceStartup;
+            if (now - _lastRequestedOnlineLockTime < 0.65f && _lastRequestedOnlineLockTargetId > 0)
+            {
+                anchorId = _lastRequestedOnlineLockTargetId;
+            }
+            if (anchorId > 0)
+            {
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    if (ordered[i].ActorId == anchorId)
+                    {
+                        return ordered[(i + 1) % ordered.Count];
+                    }
+                }
+            }
+            return ordered[0];
+        }
+
+        public static bool InterceptOnlineCreateLockInput(Mediator mediator, BattleInputArgs_Lock.LockType lockType)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (mediator == null || WemobaLanSession.MatchEndReported)
+            {
+                return true;
+            }
+            BattleDriver drv = BattleDriver.Instance;
+            Battle battle = (drv != null) ? drv.CurrentBattle : null;
+            if (drv == null || battle == null || battle.PlayerManager == null || drv.CurrentInputCollection == null)
+            {
+                return true;
+            }
+
+            int myPid = WemobaLanSession.MySlot + 1;
+            Moba.BattlePlayer bp = battle.PlayerManager.GetPlayerById(myPid);
+            BattleActor myActor = (bp != null) ? bp.GetControlledActor() : null;
+            if (myActor == null || myActor.IsInvalid || myActor.actorInfo == null || myActor.actorInfo.IsDead())
+            {
+                return true;
+            }
+
+            if (myActor.m_BuffCtrlEffect != null && myActor.m_BuffCtrlEffect.IsNoNormalAttInDebuff())
+            {
+                try
+                {
+                    TipsMgr.ShowTransParentTips(
+                        "无法普通攻击",
+                        new Color(0.99607843f, 0.99607843f, 0.99607843f),
+                        new Vector3(0f, -180f, 0f),
+                        1.0f,
+                        string.Empty);
+                    if (FmodMgr.Instance != null)
+                    {
+                        FmodMgr.Instance.OneSoundPlay("AudioEvent/General/Warn_4", false);
+                    }
+                }
+                catch
+                {
+                }
+                return true;
+            }
+
+            int visRange = BattleActorPicker.visualRange;
+            if (visRange < 110000) visRange = 110000;
+            int atkRange = GetNormalAttackRangeD4(myActor);
+            int whiteLimit = (BattleActorPicker.whiteDis > 0) ? Mathf.Min(visRange, BattleActorPicker.whiteDis) : visRange;
+            BattleTeamType myTeamType = (myActor.Team != null) ? myActor.Team.m_TeamType : BattleTeamType.TeamType_Blue;
+            BattleTeam enemyTeam = (myTeamType == BattleTeamType.TeamType_Blue) ? battle.RedTeam : battle.BlueTeam;
+
+            _lockCandidateScratch.Clear();
+            _lockMinionScratch.Clear();
+            _lockBuildingScratch.Clear();
+            _quadRangeScratch.Clear();
+
+            // Gather nearby enemy & neutral units from MapQuadTreeMgr + full enemyTeam.Members (incl. Heroes, Towers & Base)
+            MapQuadTreeMgr quad = battle.GetMapQuadTreeMgr();
+            if (quad != null && myActor.actorInfo.Transform != null)
+            {
+                quad.GetRangeActors(ref _quadRangeScratch, myActor.actorInfo.Transform.position, visRange, myTeamType, 2);
+            }
+
+            int lt = (int)lockType;
+            if (lt == 1)
+            {
+                // LockHero (1): Strictly alive selectable ENEMY HEROES only (never allies, dead, minions, bosses, or towers!)
+                if (enemyTeam != null && enemyTeam.Members != null)
+                {
+                    List<BattleActor> em = enemyTeam.Members;
+                    for (int i = 0; i < em.Count; i++)
+                    {
+                        BattleActor cand = em[i];
+                        if (cand != null && IsHeroCandidateType(cand.ActorType) &&
+                            WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand) &&
+                            GetEdgeDistanceD4(myActor, cand) <= visRange)
+                        {
+                            AddUniqueCandidate(_lockCandidateScratch, cand);
+                        }
+                    }
+                }
+                for (int i = 0; i < _quadRangeScratch.Count; i++)
+                {
+                    ActorInfo ai = _quadRangeScratch[i];
+                    BattleActor cand = (ai != null) ? ai.battleActor : null;
+                    if (cand != null && IsHeroCandidateType(cand.ActorType) &&
+                        WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand) &&
+                        GetEdgeDistanceD4(myActor, cand) <= visRange)
+                    {
+                        AddUniqueCandidate(_lockCandidateScratch, cand);
+                    }
+                }
+                SortCandidatesByRangeHpDist(_lockCandidateScratch, myActor, atkRange);
+            }
+            else if (lt == 2)
+            {
+                // LockDogFace (2): '补兵 / 推塔' — collect enemy Defense Towers/Base AND enemy/neutral Minions/Monsters
+                if (enemyTeam != null && enemyTeam.Members != null)
+                {
+                    List<BattleActor> em = enemyTeam.Members;
+                    for (int i = 0; i < em.Count; i++)
+                    {
+                        BattleActor cand = em[i];
+                        if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
+                        int edgeDist = GetEdgeDistanceD4(myActor, cand);
+                        if (edgeDist > visRange) continue;
+                        if (IsTowerOrBaseType(cand.ActorType))
+                        {
+                            AddUniqueCandidate(_lockBuildingScratch, cand);
+                        }
+                        else if (IsMinionOrMonsterType(cand.ActorType))
+                        {
+                            AddUniqueCandidate(_lockMinionScratch, cand);
+                        }
+                    }
+                }
+                for (int i = 0; i < _quadRangeScratch.Count; i++)
+                {
+                    ActorInfo ai = _quadRangeScratch[i];
+                    BattleActor cand = (ai != null) ? ai.battleActor : null;
+                    if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
+                    bool isNeutral = (cand.Team != null && cand.Team.m_TeamType == BattleTeamType.TeamType_White);
+                    int maxR = isNeutral ? whiteLimit : visRange;
+                    if (GetEdgeDistanceD4(myActor, cand) > maxR) continue;
+                    if (IsTowerOrBaseType(cand.ActorType))
+                    {
+                        AddUniqueCandidate(_lockBuildingScratch, cand);
+                    }
+                    else if (IsMinionOrMonsterType(cand.ActorType))
+                    {
+                        AddUniqueCandidate(_lockMinionScratch, cand);
+                    }
+                }
+
+                SortCandidatesByRangeHpDist(_lockMinionScratch, myActor, atkRange);
+                SortCandidatesByRangeHpDist(_lockBuildingScratch, myActor, atkRange);
+
+                // Interleave top enemy Tower/Base right alongside top low-HP Minion so tapping '补兵/推塔' immediately
+                // reaches and switches to the enemy Defense Tower/Crystal without wading through 6 full-HP minions!
+                if (_lockMinionScratch.Count > 0 && _lockBuildingScratch.Count > 0)
+                {
+                    BattleActor topMinion = _lockMinionScratch[0];
+                    BattleActor topTower = _lockBuildingScratch[0];
+                    bool towerInAtk = (GetEdgeDistanceD4(myActor, topTower) <= atkRange);
+                    bool minionInAtk = (GetEdgeDistanceD4(myActor, topMinion) <= atkRange);
+                    if (towerInAtk && !minionInAtk)
+                    {
+                        AddUniqueCandidate(_lockCandidateScratch, topTower);
+                        AddUniqueCandidate(_lockCandidateScratch, topMinion);
+                    }
+                    else
+                    {
+                        AddUniqueCandidate(_lockCandidateScratch, topMinion);
+                        AddUniqueCandidate(_lockCandidateScratch, topTower);
+                    }
+                }
+                for (int i = 0; i < _lockBuildingScratch.Count; i++)
+                {
+                    AddUniqueCandidate(_lockCandidateScratch, _lockBuildingScratch[i]);
+                }
+                for (int i = 0; i < _lockMinionScratch.Count; i++)
+                {
+                    AddUniqueCandidate(_lockCandidateScratch, _lockMinionScratch[i]);
+                }
+            }
+            else
+            {
+                // LockAny (0): Main Normal Attack button — keep valid curAim in chase range, else Hero -> Minion -> Tower/Base
+                if (WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, myActor.curAim) &&
+                    GetEdgeDistanceD4(myActor, myActor.curAim) <= visRange)
+                {
+                    AddUniqueCandidate(_lockCandidateScratch, myActor.curAim);
+                }
+                else
+                {
+                    if (enemyTeam != null && enemyTeam.Members != null)
+                    {
+                        List<BattleActor> em = enemyTeam.Members;
+                        for (int i = 0; i < em.Count; i++)
+                        {
+                            BattleActor cand = em[i];
+                            if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
+                            if (GetEdgeDistanceD4(myActor, cand) > visRange) continue;
+                            if (IsHeroCandidateType(cand.ActorType)) AddUniqueCandidate(_lockCandidateScratch, cand);
+                            else if (IsTowerOrBaseType(cand.ActorType)) AddUniqueCandidate(_lockBuildingScratch, cand);
+                            else if (IsMinionOrMonsterType(cand.ActorType)) AddUniqueCandidate(_lockMinionScratch, cand);
+                        }
+                    }
+                    for (int i = 0; i < _quadRangeScratch.Count; i++)
+                    {
+                        ActorInfo ai = _quadRangeScratch[i];
+                        BattleActor cand = (ai != null) ? ai.battleActor : null;
+                        if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
+                        bool isNeutral = (cand.Team != null && cand.Team.m_TeamType == BattleTeamType.TeamType_White);
+                        if (GetEdgeDistanceD4(myActor, cand) > (isNeutral ? whiteLimit : visRange)) continue;
+                        if (IsHeroCandidateType(cand.ActorType)) AddUniqueCandidate(_lockCandidateScratch, cand);
+                        else if (IsTowerOrBaseType(cand.ActorType)) AddUniqueCandidate(_lockBuildingScratch, cand);
+                        else if (IsMinionOrMonsterType(cand.ActorType)) AddUniqueCandidate(_lockMinionScratch, cand);
+                    }
+                    SortCandidatesByRangeHpDist(_lockCandidateScratch, myActor, atkRange);
+                    SortCandidatesByRangeHpDist(_lockMinionScratch, myActor, atkRange);
+                    SortCandidatesByRangeHpDist(_lockBuildingScratch, myActor, atkRange);
+                    for (int i = 0; i < _lockMinionScratch.Count; i++) AddUniqueCandidate(_lockCandidateScratch, _lockMinionScratch[i]);
+                    for (int i = 0; i < _lockBuildingScratch.Count; i++) AddUniqueCandidate(_lockCandidateScratch, _lockBuildingScratch[i]);
+                }
+            }
+
+            BattleActor chosen = PickCycledTarget(_lockCandidateScratch, myActor, lt == 1 || lt == 2);
+            int curFrame = drv.GetCurrentFrame();
+            if (chosen != null)
+            {
+                _lastRequestedOnlineLockTargetId = chosen.ActorId;
+                _lastRequestedOnlineLockTime = Time.realtimeSinceStartup;
+
+                BattleInputArgs_Pick pickArgs = new BattleInputArgs_Pick();
+                pickArgs.Init(chosen.ActorId);
+                BattleInput pickInput = new BattleInput();
+                pickInput.Init(7, curFrame, myPid, pickArgs);
+                drv.CurrentInputCollection.Append(pickInput);
+            }
+            else if (lt == 1 || lt == 2)
+            {
+                // No selectable target of the requested category in range: show owner-only hint without empty air-swing
+                try
+                {
+                    string noTargetMsg = (CoreEntry.dataMgr != null) ? CoreEntry.dataMgr.GetString("1016") : null;
+                    if (string.IsNullOrEmpty(noTargetMsg))
+                    {
+                        noTargetMsg = (lt == 1) ? "附近没有可攻击的敌方英雄" : "附近没有可攻击的小兵或防御塔";
+                    }
+                    TipsMgr.ShowTransParentTips(
+                        noTargetMsg,
+                        new Color(0.99607843f, 0.99607843f, 0.99607843f),
+                        new Vector3(0f, -180f, 0f),
+                        1.0f,
+                        string.Empty);
+                }
+                catch
+                {
+                }
+                return true;
+            }
+
+            int normalSkillId = (myActor.behavior != null) ? myActor.behavior.GetNormalSkillID() : 0;
+            if (normalSkillId > 0)
+            {
+                BattleInput skillInput = mediator.CreateSkillInput(
+                    normalSkillId,
+                    false,
+                    LogicVector3.Zero(),
+                    LogicVector3.Zero(),
+                    curFrame);
+                if (skillInput != null)
+                {
+                    drv.CurrentInputCollection.Append(skillInput);
+                }
+            }
+
+            drv.ControllerFramTick();
+            return true;
         }
 
         public static void OnPvpBattleTestInitParams(PvpBattleTest test)
@@ -960,6 +1812,7 @@ namespace WemobaLan
             _allyToggledOffThisPress = false;
             _allyPressStartTime = 0f;
             _savedCameraMoveMode = BattleCamera.eCameraMoveMode.StapMoveMode;
+            ResetOnlineBattleHooksState();
 
             if (WemobaLanSession.IsOnlineGame && battle != null && WemobaLanSession.CurrentMatchInit != null)
             {
@@ -970,6 +1823,9 @@ namespace WemobaLan
                     battle.m_BattleRand.BeginRandom((long)seed);
                 }
                 WemobaLanDetRandom.SeedAll(seed);
+                // ROOT-7: Re-seed static System.Random fields on skill nodes at the start of every online match!
+                Moba.Skill.GetAroundPosNode.sRand = CreateDetRandom();
+                Moba.Skill.RandomSummonPosNode.sRand = CreateDetRandom();
             }
         }
 
@@ -1540,14 +2396,16 @@ namespace WemobaLan
                     BattleResult res = battle.GetBattleResult();
                     if (res != null)
                     {
+                        // ROOT-4 fix: BattleResultType is absolute (1 = RedWin -> team 2, 2 = BlueWin -> team 1),
+                        // NEVER relative to local WemobaLanSession.MyTeam!
                         int rt = (int)res.ResultType;
                         if (rt == 1)
                         {
-                            winTeam = WemobaLanSession.MyTeam;
+                            winTeam = 2;
                         }
                         else if (rt == 2)
                         {
-                            winTeam = (WemobaLanSession.MyTeam == 1) ? 2 : 1;
+                            winTeam = 1;
                         }
                     }
                 }
@@ -1559,6 +2417,184 @@ namespace WemobaLan
             WemobaLanSession.ReportEndMatch(winTeam, "BASE_DESTROYED");
         }
 
+        public static bool IsResultFrameOpenOrLoading()
+        {
+            try
+            {
+                if (UIManager.Instance != null && UIManager.Instance._interface != null)
+                {
+                    UIInterface rf;
+                    if (UIManager.Instance._interface.TryGetValue("ResultFrame", out rf) && rf != null && !rf.Destroyed)
+                    {
+                        if (rf.bIsLoadWaiting || (rf.go != null && rf.go.activeInHierarchy))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        public static BattleResult PrepareAuthoritativeBattleResultAndStats(Battle battle, int winningTeam, bool isSurrender)
+        {
+            BattleResult res = null;
+            try
+            {
+                if (battle != null)
+                {
+                    res = battle.GetBattleResult();
+                }
+                if (res == null && CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
+                {
+                    res = CoreEntry.gameContext.battleInfo.battleResult;
+                }
+                if (res == null && BattleServerLogicCtrl.PVPResult != null)
+                {
+                    res = BattleServerLogicCtrl.PVPResult;
+                }
+            }
+            catch
+            {
+            }
+            if (res == null)
+            {
+                res = new BattleResult();
+            }
+
+            int effectiveWinTeam = winningTeam;
+            if (effectiveWinTeam != 1 && effectiveWinTeam != 2)
+            {
+                int existingRt = (int)res.ResultType;
+                if (existingRt == 2) effectiveWinTeam = 1;
+                else if (existingRt == 1) effectiveWinTeam = 2;
+                else effectiveWinTeam = (WemobaLanSession.MyTeam == 2) ? 2 : 1;
+            }
+
+            // BattleResultType: 2 = BlueWin (winningTeam == 1), 1 = RedWin (winningTeam == 2)
+            res.ResultType = (effectiveWinTeam == 1) ? (BattleResultType)2 : (BattleResultType)1;
+            if ((int)res.BattleWinType == 0)
+            {
+                res.BattleWinType = isSurrender ? (BattleWinType)10 : (BattleWinType)3;
+            }
+
+            try
+            {
+                if (battle != null && battle.mResultEvaluator != null)
+                {
+                    battle.mResultEvaluator.m_result = res;
+                }
+                if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
+                {
+                    CoreEntry.gameContext.battleInfo.battleResult = res;
+                }
+                BattleServerLogicCtrl.PVPResult = res;
+            }
+            catch
+            {
+            }
+
+            // Ensure full 10-player PVC statistics (KDA, MVP, equipment, gold) are populated BEFORE ResultFrame opens!
+            try
+            {
+                BattleInfo bInfo = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
+                if (battle != null && bInfo != null && bInfo.GetPVCBattleStatistic() == null)
+                {
+                    PVCMobaBattle pvcBattle = battle as PVCMobaBattle;
+                    if (pvcBattle != null)
+                    {
+                        if (pvcBattle.mBlueTeamHeros != null && pvcBattle.mBlueTeamHeros.Count == 0 &&
+                            battle.BlueTeam != null && battle.BlueTeam.Members != null)
+                        {
+                            for (int i = 0; i < battle.BlueTeam.Members.Count; i++)
+                            {
+                                BattleActor ba = battle.BlueTeam.Members[i];
+                                if (ba != null && ba.ActorType == 0) pvcBattle.mBlueTeamHeros.Add(ba);
+                            }
+                        }
+                        if (pvcBattle.mRedTeamHeros != null && pvcBattle.mRedTeamHeros.Count == 0 &&
+                            battle.RedTeam != null && battle.RedTeam.Members != null)
+                        {
+                            for (int i = 0; i < battle.RedTeam.Members.Count; i++)
+                            {
+                                BattleActor ra = battle.RedTeam.Members[i];
+                                if (ra != null && ra.ActorType == 0) pvcBattle.mRedTeamHeros.Add(ra);
+                            }
+                        }
+                    }
+
+                    BattlePvcMobaResultEvaluator pvcEval = battle.mResultEvaluator as BattlePvcMobaResultEvaluator;
+                    if (pvcEval != null)
+                    {
+                        pvcEval.m_result = res;
+                        BattleActor heroSoul = null;
+                        pvcEval.CalcKDA();
+                        pvcEval.SetMVP(ref heroSoul);
+                        pvcEval.SetPVCBattleStatistic(heroSoul);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] PrepareAuthoritativeBattleResultAndStats stats warning: " + ex.Message);
+            }
+
+            return res;
+        }
+
+        public static BattleResult EnsureValidBattleResult(BattleResult battleResult)
+        {
+            if (battleResult != null && (int)battleResult.ResultType != 0)
+            {
+                return battleResult;
+            }
+            try
+            {
+                if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null &&
+                    CoreEntry.gameContext.battleInfo.battleResult != null &&
+                    (int)CoreEntry.gameContext.battleInfo.battleResult.ResultType != 0)
+                {
+                    return CoreEntry.gameContext.battleInfo.battleResult;
+                }
+                if (BattleServerLogicCtrl.PVPResult != null && (int)BattleServerLogicCtrl.PVPResult.ResultType != 0)
+                {
+                    return BattleServerLogicCtrl.PVPResult;
+                }
+                Battle curBattle = BattleUitls.CurrentBattle;
+                if (curBattle != null)
+                {
+                    BattleResult curRes = curBattle.GetBattleResult();
+                    if (curRes != null && (int)curRes.ResultType != 0)
+                    {
+                        return curRes;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            int wt = WemobaLanSession.LastMatchWinningTeam;
+            bool isSurr = (WemobaLanSession.LastMatchEndReason == "SURRENDER");
+            return PrepareAuthoritativeBattleResultAndStats(BattleUitls.CurrentBattle, wt, isSurr);
+        }
+
+        public static object EnsureValidResultFrameParam(object param)
+        {
+            BattleResult br = param as BattleResult;
+            if (br != null && (int)br.ResultType != 0)
+            {
+                return br;
+            }
+            if (!WemobaLanSession.IsOnlineGame && !WemobaLanSession.MatchEndReported && param != null)
+            {
+                return param;
+            }
+            return EnsureValidBattleResult(br);
+        }
+
         public static bool GuardShowBattleResultFrame(BattleResultEfx efx)
         {
             if (efx == null) return false;
@@ -1566,6 +2602,13 @@ namespace WemobaLan
             efx.m_bResultFrameShow = true;
             try
             {
+                if (WemobaLanSession.IsOnlineGame || WemobaLanSession.MatchEndReported)
+                {
+                    PrepareAuthoritativeBattleResultAndStats(
+                        BattleUitls.CurrentBattle,
+                        WemobaLanSession.LastMatchWinningTeam,
+                        WemobaLanSession.LastMatchEndReason == "SURRENDER");
+                }
                 if (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.ResultData != null)
                 {
                     ResultData rd = CoreEntry.uiMgr.DataRoot.ResultData;
@@ -1756,6 +2799,20 @@ namespace WemobaLan
                     }
                 }
 
+                private static bool IsOnlineShopBuyDebounced(uint itemId)
+                {
+                    float now = Time.realtimeSinceStartup;
+                    float dt = now - _lastShopBuyTime;
+                    // P1-4: 250ms same-item debounce + 120ms rapid-tap guard under network latency
+                    if (dt >= 0f && ((itemId == _lastShopBuyArmId && dt < 0.25f) || dt < 0.12f))
+                    {
+                        return true;
+                    }
+                    _lastShopBuyArmId = itemId;
+                    _lastShopBuyTime = now;
+                    return false;
+                }
+
                 public static bool InterceptQuickBuyArm(uint armId)
                 {
                     if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
@@ -1783,6 +2840,10 @@ namespace WemobaLan
                         return true;
                     }
                     if (!bInfo.HasAnyMaterial(objId, armId) && bInfo.GetAllArmCount(objId) >= 6)
+                    {
+                        return true;
+                    }
+                    if (IsOnlineShopBuyDebounced(armId))
                     {
                         return true;
                     }
@@ -1823,6 +2884,10 @@ namespace WemobaLan
                         TipsMgr.ShowSysTips("装备栏已满", null, string.Empty, 1.5f);
                         return true;
                     }
+                    if (IsOnlineShopBuyDebounced(armId))
+                    {
+                        return true;
+                    }
                     WemobaLanSession.QueueExtCommand(ExtCmdId.BUY_ARM, (int)armId, 0, 0);
                     return true;
                 }
@@ -1841,6 +2906,8 @@ namespace WemobaLan
                     }
                     uint armId = shop.selHandler.GetSelArmItemId();
                     if (armId == 0u) return true;
+                    _lastShopBuyArmId = 0u;
+                    _lastShopBuyTime = -10f;
                     WemobaLanSession.QueueExtCommand(ExtCmdId.SELL_ARM, (int)armId, 0, 0);
                     ClearShopSelectionAndDetail(shop);
                     return true;
@@ -1879,6 +2946,10 @@ namespace WemobaLan
                     if (nextPrice > shop.getPlayerMoney())
                     {
                         ShowShopSysTipByKey("1091", "金币不足");
+                        return true;
+                    }
+                    if (IsOnlineShopBuyDebounced(nextAttrId))
+                    {
                         return true;
                     }
                     WemobaLanSession.QueueExtCommand(ExtCmdId.BUY_ATTR_ARM, (int)nextAttrId, 0, 0);

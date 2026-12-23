@@ -386,7 +386,48 @@ namespace WemobaPatcher
                 "FmodMgr",
                 "FChatRecord",
                 "FChatMiniPanel",
-                "FChatPanel"
+                "FChatPanel",
+                "Moba.PlayerOperation",
+                "Moba.AreaOperation",
+                "Moba.DirOperation",
+                "Moba.OperationMgr",
+                "SkillHandlerMgr",
+                "Moba.Bev_AIAutoControlType",
+                "Moba.Bev_AIAutoHostMode",
+                "Moba.ActorAIFoundtion",
+                "Moba.ActorAIHeroFoundtion",
+                "Moba.BevActionMovingSkill",
+                "MAMI_Logic.AloneScanerEffect",
+                "Moba.BattleTimer",
+                "Moba.BattleRatingPointSystem",
+                "UIDataRoot",
+                "MAMI.MobaGamePlayData",
+                "Mediator",
+                "V",
+                "Moba.BattleInputCollection",
+                "Moba.BattleInputArgs",
+                "Moba.BattleInputArgs_MoveEnd",
+                "Moba.BattleInputArgs_Pick",
+                "Moba.BattleInputArgs_Lock",
+                "Moba.BattleInputHander",
+                "Moba.BattleActorPicker",
+                "Moba.MapQuadTreeMgr",
+                "Moba.BattleActorManager",
+                "Moba.BattlePlayerManager",
+                "Moba.BattlePlayer",
+                "Moba.BattleActorBuffCtrlEffect",
+                "MAMI_Logic.ActorBehavior",
+                "MAMI_Logic.LogicTransform",
+                "Moba.Skill.MobaSkill",
+                "Moba.Skill.MobaSkillData",
+                "Moba.BattleResult",
+                "Moba.BattleResultType",
+                "Moba.BattleWinType",
+                "Moba.BattleResultEvaluator",
+                "Moba.BattlePvcMobaResultEvaluator",
+                "Moba.PVCMobaBattle",
+                "Moba.BattleInfo",
+                "Moba.BattleTeamType"
             };
 
             foreach (string typeName in fullTypePromotions)
@@ -527,6 +568,9 @@ namespace WemobaPatcher
 
                 // 14. Clean Lobby World Chat (100% Purge GodxWorldChatLocal Fake Bots, Keep Only User Open-Source Notice)
                 ApplyFeatureKCleanLobbyWorldChat(mod, hooksType);
+
+                // 15. Package 1 Online Lockstep Desync Root Elimination (ROOT-1..7), Target/Tower Switch & Settlement Null-Safety
+                ApplyOnlineLockstepDesyncAndTargetFixes(mod, hooksType);
 
                 // Verify AssemblyNameReferences never pulled .NET 4.x
                 foreach (AssemblyNameReference aref in mod.AssemblyReferences)
@@ -3063,5 +3107,395 @@ namespace WemobaPatcher
 
                     Console.WriteLine("[WemobaPatcher] Applied Clean Lobby World Chat (GodxWorldChatLocal Tick/Reset/Emit/BuildPeople/BeginScene -> ret, FChatMiniPanel/FChatPanel Update -> ret, All+World+System notice persistence).");
                 }
+
+        // ---------------- Feature L: Package 1 Online Lockstep Desync Root Elimination (ROOT-1..7), Target/Tower Switch & Blank Settlement Guards ----------------
+
+        private static int ReplaceIsPlayerCallsInMethod(MethodDefinition md, MethodReference replacementHook)
+        {
+            ExpandShortBranches(md.Body);
+            int count = 0;
+            foreach (Instruction ins in md.Body.Instructions)
+            {
+                if (ins.OpCode == OpCodes.Call)
+                {
+                    MethodReference mr = ins.Operand as MethodReference;
+                    if (mr != null &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.FullName == "Moba.BattleUitls" &&
+                        string.Equals(mr.Name, "isPlayer", StringComparison.OrdinalIgnoreCase) &&
+                        mr.Parameters.Count == 1)
+                    {
+                        ins.Operand = replacementHook;
+                        count++;
+                    }
+                }
+            }
+            return count;
+        }
+
+        private static int ReplaceIsSwitchByDistFieldReadsInType(TypeDefinition td, MethodReference getSwitchByDistHook)
+        {
+            int count = 0;
+            foreach (MethodDefinition md in td.Methods)
+            {
+                if (!md.HasBody) continue;
+                bool expanded = false;
+                foreach (Instruction ins in md.Body.Instructions)
+                {
+                    if (ins.OpCode == OpCodes.Ldfld)
+                    {
+                        FieldReference fr = ins.Operand as FieldReference;
+                        if (fr != null &&
+                            fr.Name == "isSwitchByDist" &&
+                            fr.DeclaringType != null &&
+                            fr.DeclaringType.Name == "SkillHandlerMgr")
+                        {
+                            if (!expanded)
+                            {
+                                ExpandShortBranches(md.Body);
+                                expanded = true;
+                            }
+                            ins.OpCode = OpCodes.Call;
+                            ins.Operand = getSwitchByDistHook;
+                            count++;
+                        }
+                    }
+                }
+            }
+            return count;
+        }
+
+        private static int GuardAimNoTargetTipsInOperationMethod(MethodDefinition md, FieldReference ownerField, MethodReference ownerTipHook)
+        {
+            ExpandShortBranches(md.Body);
+            ILProcessor il = md.Body.GetILProcessor();
+            List<Instruction> targets = new List<Instruction>();
+            foreach (Instruction ins in md.Body.Instructions)
+            {
+                if (ins.OpCode == OpCodes.Call)
+                {
+                    MethodReference mr = ins.Operand as MethodReference;
+                    if (mr != null &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.Name == "TipsMgr" &&
+                        mr.Name == "ShowTransParentTips" &&
+                        mr.Parameters.Count == 5)
+                    {
+                        targets.Add(ins);
+                    }
+                }
+            }
+            foreach (Instruction callIns in targets)
+            {
+                il.InsertBefore(callIns, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(callIns, il.Create(OpCodes.Ldfld, ownerField));
+                callIns.Operand = ownerTipHook;
+            }
+            return targets.Count;
+        }
+
+        private static int ReplaceNullCanBeSelectWithArg0(MethodDefinition md)
+        {
+            ExpandShortBranches(md.Body);
+            var ins = md.Body.Instructions;
+            int count = 0;
+            for (int i = 1; i < ins.Count; i++)
+            {
+                if ((ins[i].OpCode == OpCodes.Callvirt || ins[i].OpCode == OpCodes.Call) &&
+                    ins[i - 1].OpCode == OpCodes.Ldnull)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (mr != null &&
+                        mr.Name == "CanBeSelect" &&
+                        mr.Parameters.Count == 1 &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.FullName == "Moba.BattleActor")
+                    {
+                        ins[i - 1].OpCode = OpCodes.Ldarg_0;
+                        ins[i - 1].Operand = null;
+                        count++;
+                    }
+                }
+            }
+            return count;
+        }
+
+        private static void PrependArg1Sanitizer(MethodDefinition md, MethodReference sanitizerHook)
+        {
+            if (md.Parameters.Count < 1)
+            {
+                throw new InvalidOperationException("Expected at least 1 parameter on " + md.FullName);
+            }
+            ParameterDefinition p0 = md.Parameters[0];
+            ExpandShortBranches(md.Body);
+            ILProcessor il = md.Body.GetILProcessor();
+            Instruction origFirst = md.Body.Instructions[0];
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_1));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Call, sanitizerHook));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Starg, p0));
+        }
+
+        private static void ApplyOnlineLockstepDesyncAndTargetFixes(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            MethodReference isOnlineMatch = ImportHook(mod, hooksType, "IsOnlineMatch", 0);
+            MethodReference isHumanOpActor = ImportHook(mod, hooksType, "IsHumanControlledOperationActor", 1);
+            MethodReference shouldMeshAdjust = ImportHook(mod, hooksType, "ShouldApplyMoveMeshAdjust", 1);
+            MethodReference getSwitchByDist = ImportHook(mod, hooksType, "GetEffectiveIsSwitchByDist", 1);
+            MethodReference normalizePlayerOp = ImportHook(mod, hooksType, "NormalizeOnlinePlayerOperation", 1);
+            MethodReference showAimTipOwnerOnly = ImportHook(mod, hooksType, "ShowAimTipForOwnerOnly", 6);
+
+            // 1. ROOT-1: Symmetric remote human skill/attack aiming (PlayerOperation / AreaOperation / OperationMgr / SkillHandlerMgr)
+            TypeDefinition playerOpType = RequireType(mod, "Moba.PlayerOperation");
+            TypeDefinition areaOpType = RequireType(mod, "Moba.AreaOperation");
+            FieldDefinition opOwnerFd = RequireField(playerOpType, "owner");
+
+            MethodDefinition playerSetCurAim = RequireMethod(playerOpType, "SetCurAim", 0);
+            MethodDefinition areaSetCurAim = RequireMethod(areaOpType, "SetCurAim", 0);
+            MethodDefinition playerGetTargetPos = RequireMethod(playerOpType, "GetTargetPos", 0);
+
+            if (ReplaceIsPlayerCallsInMethod(playerSetCurAim, isHumanOpActor) != 1)
+            {
+                throw new InvalidOperationException("Expected 1 BattleUitls::isPlayer in Moba.PlayerOperation::SetCurAim");
+            }
+            if (ReplaceIsPlayerCallsInMethod(areaSetCurAim, isHumanOpActor) != 1)
+            {
+                throw new InvalidOperationException("Expected 1 BattleUitls::isPlayer in Moba.AreaOperation::SetCurAim");
+            }
+            if (ReplaceIsPlayerCallsInMethod(playerGetTargetPos, isHumanOpActor) != 1)
+            {
+                throw new InvalidOperationException("Expected 1 BattleUitls::isPlayer in Moba.PlayerOperation::GetTargetPos");
+            }
+
+            if (GuardAimNoTargetTipsInOperationMethod(playerSetCurAim, opOwnerFd, showAimTipOwnerOnly) != 1)
+            {
+                throw new InvalidOperationException("Expected 1 ShowTransParentTips in Moba.PlayerOperation::SetCurAim");
+            }
+            if (GuardAimNoTargetTipsInOperationMethod(areaSetCurAim, opOwnerFd, showAimTipOwnerOnly) != 1)
+            {
+                throw new InvalidOperationException("Expected 1 ShowTransParentTips in Moba.AreaOperation::SetCurAim");
+            }
+
+            TypeDefinition pickerType = RequireType(mod, "Moba.BattleActorPicker");
+            int opSwitchReads = ReplaceIsSwitchByDistFieldReadsInType(playerOpType, getSwitchByDist);
+            int pickerSwitchReads = ReplaceIsSwitchByDistFieldReadsInType(pickerType, getSwitchByDist);
+            if (opSwitchReads != 3 || pickerSwitchReads != 1)
+            {
+                throw new InvalidOperationException("Unexpected isSwitchByDist site counts (PlayerOperation=" + opSwitchReads + ", BattleActorPicker=" + pickerSwitchReads + ")");
+            }
+
+            TypeDefinition opMgrType = RequireType(mod, "Moba.OperationMgr");
+            MethodDefinition getOpMd = RequireMethodByFirstParam(opMgrType, "GetOperation", 2, "Moba.Skill.MobaSkill");
+            InsertBeforeEveryRet(
+                getOpMd,
+                normalizePlayerOp,
+                il => new Instruction[] { il.Create(OpCodes.Dup) }
+            );
+
+            // 2. ROOT-3 & ROOT-5: Seal remote human AI auto-combat resurrection & 5 asymmetric local leaks
+            TypeDefinition aiSysType = RequireType(mod, "Moba.AISystem");
+            FieldDefinition aiOwnerFd = RequireField(aiSysType, "m_Owner");
+            MethodDefinition setSeekFlagsMd = RequireMethod(aiSysType, "SetSeekNormalFlags", 1);
+            ExpandShortBranches(setSeekFlagsMd.Body);
+            {
+                var sIns = setSeekFlagsMd.Body.Instructions;
+                MethodReference firstCall = (sIns.Count >= 4) ? (sIns[0].Operand as MethodReference) : null;
+                FieldReference ownerRef = (sIns.Count >= 4) ? (sIns[2].Operand as FieldReference) : null;
+                if (firstCall == null || firstCall.Name != "GetOwnerControlledActor" ||
+                    sIns[1].OpCode != OpCodes.Ldarg_0 ||
+                    ownerRef == null || ownerRef.Name != "m_Owner" ||
+                    sIns[3].OpCode != OpCodes.Beq)
+                {
+                    throw new InvalidOperationException("Unexpected header IL in Moba.AISystem::SetSeekNormalFlags");
+                }
+                AssertNoExternalBranchTargetsRange(setSeekFlagsMd, 1, 3);
+                sIns[0].OpCode = OpCodes.Ldarg_0;
+                sIns[0].Operand = null;
+                sIns[1].OpCode = OpCodes.Ldfld;
+                sIns[1].Operand = aiOwnerFd;
+                sIns[2].OpCode = OpCodes.Call;
+                sIns[2].Operand = isHumanOpActor;
+                sIns[3].OpCode = OpCodes.Brtrue;
+            }
+
+            PrependBoolInterceptVoid(
+                RequireMethod(aiSysType, "SetAutoFlag", 2),
+                ImportHook(mod, hooksType, "ShouldBlockOnlineHumanAutoFlag", 3),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1),
+                Instruction.Create(OpCodes.Ldarg_2)
+            );
+
+            MethodDefinition movingSkillDoMoving = RequireMethod(RequireType(mod, "Moba.BevActionMovingSkill"), "_DoMoving", 1);
+            if (ReplaceIsPlayerCallsInMethod(movingSkillDoMoving, shouldMeshAdjust) != 1)
+            {
+                throw new InvalidOperationException("Expected 1 BattleUitls::isPlayer in Moba.BevActionMovingSkill::_DoMoving");
+            }
+
+            MethodDefinition aloneScanerTick = RequireMethod(RequireType(mod, "MAMI_Logic.AloneScanerEffect"), "FrameTick", 1);
+            if (ReplaceIsPlayerCallsInMethod(aloneScanerTick, ImportHook(mod, hooksType, "ShouldRunAloneScanerEffect", 1)) != 1)
+            {
+                throw new InvalidOperationException("Expected 1 BattleUitls::isPlayer in MAMI_Logic.AloneScanerEffect::FrameTick");
+            }
+
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.ActorAIHeroFoundtion"), "OnFixedUpdate", 0),
+                ImportHook(mod, hooksType, "ShouldSkipOnlineHeroAIFoundation", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+
+            MethodDefinition bevMovingDoEnter = RequireMethod(RequireType(mod, "Moba.BevActionMoving"), "_DoEnter", 1);
+            if (ReplaceIsPlayerCallsInMethod(bevMovingDoEnter, isHumanOpActor) != 1)
+            {
+                throw new InvalidOperationException("Expected 1 BattleUitls::isPlayer in Moba.BevActionMoving::_DoEnter");
+            }
+
+            MethodDefinition cmdMoveForwardMd = RequireMethod(aiSysType, "CmdMoveForward", 1);
+            ExpandShortBranches(cmdMoveForwardMd.Body);
+            {
+                MethodReference updateDownMovedHook = ImportHook(mod, hooksType, "OnCmdMoveForwardUpdateDownMoved", 1);
+                var cIns = cmdMoveForwardMd.Body.Instructions;
+                bool patchedDownMoved = false;
+                for (int i = 0; i + 5 < cIns.Count; i++)
+                {
+                    FieldReference f1 = cIns[i + 1].Operand as FieldReference;
+                    FieldReference f5 = cIns[i + 5].Operand as FieldReference;
+                    if (cIns[i].OpCode == OpCodes.Call &&
+                        cIns[i + 1].OpCode == OpCodes.Ldfld && f1 != null && f1.Name == "isAreaFingerDown" &&
+                        cIns[i + 2].OpCode == OpCodes.Brfalse &&
+                        cIns[i + 3].OpCode == OpCodes.Call &&
+                        cIns[i + 4].OpCode == OpCodes.Ldc_I4_1 &&
+                        cIns[i + 5].OpCode == OpCodes.Stfld && f5 != null && f5.Name == "isDownMoved")
+                    {
+                        AssertNoExternalBranchTargetsRange(cmdMoveForwardMd, i + 1, i + 5);
+                        cIns[i].OpCode = OpCodes.Ldarg_0;
+                        cIns[i].Operand = null;
+                        cIns[i + 1].OpCode = OpCodes.Call;
+                        cIns[i + 1].Operand = updateDownMovedHook;
+                        for (int k = i + 2; k <= i + 5; k++)
+                        {
+                            cIns[k].OpCode = OpCodes.Nop;
+                            cIns[k].Operand = null;
+                        }
+                        patchedDownMoved = true;
+                        break;
+                    }
+                }
+                if (!patchedDownMoved)
+                {
+                    throw new InvalidOperationException("Expected isAreaFingerDown -> isDownMoved block not found in Moba.AISystem::CmdMoveForward");
+                }
+            }
+
+            // 3. ROOT-2: Deterministic logic-frame BattleTimer (0 wall-clock Time.time desync, exact frame-120 OpenDoor & gold catch-up)
+            TypeDefinition timerType = RequireType(mod, "Moba.BattleTimer");
+            PrependBoolInterceptVoid(
+                RequireMethod(timerType, "Update", 0),
+                ImportHook(mod, hooksType, "InterceptOnlineBattleTimerUpdate", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+            PrependBoolInterceptVoid(RequireMethod(timerType, "ReSetStartTime", 1), isOnlineMatch);
+            PrependBoolInterceptVoid(RequireMethod(timerType, "ServerTimeCallBack", 0), isOnlineMatch);
+
+            // 4. ROOT-6 + Target-Switch / Defense-Tower-Switch Full-Chain Fixes
+            TypeDefinition mediatorType = RequireType(mod, "Mediator");
+            PrependBoolInterceptVoid(
+                RequireMethod(mediatorType, "CreateLockInput", 1),
+                ImportHook(mod, hooksType, "InterceptOnlineCreateLockInput", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+
+            MethodDefinition convertTargetTypeMd = RequireMethod(pickerType, "ConvertActorType2TargetType", 1);
+            MethodReference convertHookRef = ImportHook(mod, hooksType, "ConvertActorTypeToTargetSelectType", 1);
+            convertTargetTypeMd.Body.Variables.Clear();
+            convertTargetTypeMd.Body.ExceptionHandlers.Clear();
+            convertTargetTypeMd.Body.InitLocals = false;
+            convertTargetTypeMd.Body.Instructions.Clear();
+            {
+                ILProcessor cil = convertTargetTypeMd.Body.GetILProcessor();
+                cil.Append(cil.Create(OpCodes.Ldarg_0));
+                cil.Append(cil.Create(OpCodes.Call, convertHookRef));
+                cil.Append(cil.Create(OpCodes.Ret));
+            }
+
+            MethodDefinition setTargetMd = RequireMethod(pickerType, "SetTarget", 3);
+            MethodDefinition resetTargetListMd = RequireMethod(pickerType, "ResetTargetList", 2);
+            MethodDefinition resetTargetListUsedMd = RequireMethod(pickerType, "ResetTargetListUsed", 2);
+
+            int nullCanBeSelectFixed =
+                ReplaceNullCanBeSelectWithArg0(setTargetMd) +
+                ReplaceNullCanBeSelectWithArg0(resetTargetListMd) +
+                ReplaceNullCanBeSelectWithArg0(resetTargetListUsedMd);
+            if (nullCanBeSelectFixed < 3)
+            {
+                throw new InvalidOperationException("Expected at least 3 CanBeSelect(null) sites in BattleActorPicker, replaced " + nullCanBeSelectFixed);
+            }
+
+            PrependBoolInterceptVoid(
+                setTargetMd,
+                ImportHook(mod, hooksType, "ShouldRejectSetTarget", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+
+            InsertBeforeEveryRet(
+                resetTargetListMd,
+                ImportHook(mod, hooksType, "OnPostResetTargetList", 2),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
+            );
+
+            MethodDefinition handlePickMd = RequireMethod(RequireType(mod, "Moba.BattleInputHander"), "HandlePick", 2);
+            ExpandShortBranches(handlePickMd.Body);
+            {
+                MethodReference rejectPickHook = ImportHook(mod, hooksType, "ShouldRejectPickTarget", 2);
+                MethodReference getCtrlActorRef = RequireMethod(RequireType(mod, "Moba.BattlePlayer"), "GetControlledActor", 0);
+                var pIns = handlePickMd.Body.Instructions;
+                ILProcessor pil = handlePickMd.Body.GetILProcessor();
+                bool patchedHandlePick = false;
+                for (int i = 5; i < pIns.Count; i++)
+                {
+                    MethodReference mr = pIns[i].Operand as MethodReference;
+                    if (pIns[i].OpCode == OpCodes.Call &&
+                        mr != null &&
+                        mr.Name == "SetTarget" &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.FullName == "Moba.BattleActorPicker" &&
+                        pIns[i - 5].OpCode == OpCodes.Ldloc_0)
+                    {
+                        Instruction setTargetBlockStart = pIns[i - 5];
+                        Instruction retIns = pIns[pIns.Count - 1];
+                        if (retIns.OpCode != OpCodes.Ret)
+                        {
+                            throw new InvalidOperationException("Expected trailing ret in Moba.BattleInputHander::HandlePick");
+                        }
+                        pil.InsertBefore(setTargetBlockStart, pil.Create(OpCodes.Ldloc_0));
+                        pil.InsertBefore(setTargetBlockStart, pil.Create(OpCodes.Callvirt, getCtrlActorRef));
+                        pil.InsertBefore(setTargetBlockStart, pil.Create(OpCodes.Ldloc_2));
+                        pil.InsertBefore(setTargetBlockStart, pil.Create(OpCodes.Call, rejectPickHook));
+                        pil.InsertBefore(setTargetBlockStart, pil.Create(OpCodes.Brtrue, retIns));
+                        patchedHandlePick = true;
+                        break;
+                    }
+                }
+                if (!patchedHandlePick)
+                {
+                    throw new InvalidOperationException("Expected BattleActorPicker::SetTarget call block not found in Moba.BattleInputHander::HandlePick");
+                }
+            }
+
+            // 5. ROOT-4: Blank Settlement Crash & Null BattleResult Defense-in-Depth
+            TypeDefinition resultDataType = RequireType(mod, "Moba.ResultData");
+            MethodReference ensureBattleResRef = ImportHook(mod, hooksType, "EnsureValidBattleResult", 1);
+            PrependArg1Sanitizer(RequireMethod(resultDataType, "GetWinLoseResult", 1), ensureBattleResRef);
+            PrependArg1Sanitizer(RequireMethod(resultDataType, "RefreshResult", 1), ensureBattleResRef);
+
+            TypeDefinition resultFrameType = RequireType(mod, "ResultFrameCtrl");
+            PrependArg1Sanitizer(
+                RequireMethod(resultFrameType, "OnShow", 1),
+                ImportHook(mod, hooksType, "EnsureValidResultFrameParam", 1)
+            );
+
+            Console.WriteLine("[WemobaPatcher] Applied Package 1 Online Lockstep Desync Root Elimination (ROOT-1..7), Target/Tower Switch Fixes & Blank Settlement Null-Safety Guards.");
+        }
     }
 }
