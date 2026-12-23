@@ -44,6 +44,9 @@ NO_INDEX = 0xFFFFFFFF
 ANDROID_NS_URI = "http://schemas.android.com/apk/res/android"
 TARGET_SDK_NEW = 28
 
+APACHE_HTTP_LEGACY_LIB = "org.apache.http.legacy"
+FOREGROUND_SERVICE_PERM = "android.permission.FOREGROUND_SERVICE"
+
 NEW_ATTR_SPECS: List[Tuple[str, int, int, int]] = [
     ("usesCleartextTraffic", 0x010104EC, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
     ("resizeableActivity", 0x010104F6, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
@@ -178,6 +181,10 @@ def remap_chunks(chunks: List[Tuple[int, int, bytearray]], old_rmap_len: int, in
     if insert_count == 0:
         return
     for ct, chdr, buf in chunks:
+        # Remap common ResXMLTree_node header comment index at offset +12 (BUG-P2-03 completeness)
+        if len(buf) >= 16:
+            comment_idx = struct.unpack_from("<I", buf, 12)[0]
+            struct.pack_into("<I", buf, 12, remap_idx(comment_idx, old_rmap_len, insert_count))
         if ct in (RES_XML_START_NAMESPACE_TYPE, RES_XML_END_NAMESPACE_TYPE):
             prefix, uri = struct.unpack_from("<II", buf, 16)
             struct.pack_into("<II", buf, 16, remap_idx(prefix, old_rmap_len, insert_count), remap_idx(uri, old_rmap_len, insert_count))
@@ -294,6 +301,61 @@ def make_meta_data_chunks(
     ]
 
 
+def make_uses_library_chunks(
+    line_num: int,
+    android_ns_idx: int,
+    uses_lib_tag_idx: int,
+    name_attr_idx: int,
+    required_attr_idx: int,
+    lib_name_idx: int,
+    required: bool,
+    rmap: List[int],
+) -> List[Tuple[int, int, bytearray]]:
+    attrs = [
+        (android_ns_idx, name_attr_idx, lib_name_idx, 8, 0, TYPE_STRING, lib_name_idx),
+        (android_ns_idx, required_attr_idx, NO_INDEX, 8, 0, TYPE_INT_BOOLEAN, 0xFFFFFFFF if required else 0),
+    ]
+    start_buf = bytearray(struct.pack("<HHI", RES_XML_START_ELEMENT_TYPE, 16, 36))
+    start_buf.extend(struct.pack("<II", line_num, NO_INDEX))
+    start_buf.extend(struct.pack("<IIHHHHHH", NO_INDEX, uses_lib_tag_idx, 20, 20, 0, 0, 0, 0))
+    start_buf = write_start_element_attrs(start_buf, 16, attrs, rmap)
+
+    end_buf = bytearray()
+    end_buf.extend(struct.pack("<HHI", RES_XML_END_ELEMENT_TYPE, 16, 24))
+    end_buf.extend(struct.pack("<II", line_num, NO_INDEX))
+    end_buf.extend(struct.pack("<II", NO_INDEX, uses_lib_tag_idx))
+    return [
+        (RES_XML_START_ELEMENT_TYPE, 16, start_buf),
+        (RES_XML_END_ELEMENT_TYPE, 16, end_buf),
+    ]
+
+
+def make_uses_permission_chunks(
+    line_num: int,
+    android_ns_idx: int,
+    uses_perm_tag_idx: int,
+    name_attr_idx: int,
+    perm_name_idx: int,
+    rmap: List[int],
+) -> List[Tuple[int, int, bytearray]]:
+    attrs = [
+        (android_ns_idx, name_attr_idx, perm_name_idx, 8, 0, TYPE_STRING, perm_name_idx),
+    ]
+    start_buf = bytearray(struct.pack("<HHI", RES_XML_START_ELEMENT_TYPE, 16, 36))
+    start_buf.extend(struct.pack("<II", line_num, NO_INDEX))
+    start_buf.extend(struct.pack("<IIHHHHHH", NO_INDEX, uses_perm_tag_idx, 20, 20, 0, 0, 0, 0))
+    start_buf = write_start_element_attrs(start_buf, 16, attrs, rmap)
+
+    end_buf = bytearray()
+    end_buf.extend(struct.pack("<HHI", RES_XML_END_ELEMENT_TYPE, 16, 24))
+    end_buf.extend(struct.pack("<II", line_num, NO_INDEX))
+    end_buf.extend(struct.pack("<II", NO_INDEX, uses_perm_tag_idx))
+    return [
+        (RES_XML_START_ELEMENT_TYPE, 16, start_buf),
+        (RES_XML_END_ELEMENT_TYPE, 16, end_buf),
+    ]
+
+
 def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     strings, _, rmap, chunks = parse_axml(data)
     str_count = len(strings)
@@ -309,6 +371,8 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     target_sdk: Optional[int] = None
     app_attrs: Dict[str, Tuple[int, int, str]] = {}
     meta_entries: Dict[str, Tuple[int, int, str]] = {}
+    uses_libs: Dict[str, Optional[int]] = {}
+    uses_perms = set()
     components_missing_exported: List[str] = []
 
     stack: List[Dict[str, object]] = []
@@ -365,6 +429,14 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
                 mname = parsed_attrs.get("name", (0, 0, ""))[2]
                 mval = parsed_attrs.get("value", (0, 0, ""))
                 meta_entries[mname] = mval
+            elif ename == "uses-library" and len(stack) >= 2 and stack[-2]["tag"] == "application":
+                lname = parsed_attrs.get("name", (0, 0, ""))[2]
+                lreq = parsed_attrs.get("required", (0, 0xFFFFFFFF, ""))[1] if "required" in parsed_attrs else None
+                uses_libs[lname] = lreq
+            elif ename == "uses-permission" and len(stack) >= 2 and stack[-2]["tag"] == "manifest":
+                pname = parsed_attrs.get("name", (0, 0, ""))[2]
+                if pname:
+                    uses_perms.add(pname)
         elif ct == RES_XML_END_ELEMENT_TYPE:
             ns, name = struct.unpack_from("<II", buf, 16)
             chk_str(ns, f"end.ns@{ci}")
@@ -408,13 +480,21 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     if nc_type != TYPE_STRING or strings[nc_val] != "portrait|landscape" or nc_raw != "portrait|landscape":
         raise AssertionError(f"[{label}] Bad notch.config: {meta_entries['notch.config']}")
 
+    if APACHE_HTTP_LEGACY_LIB not in uses_libs or uses_libs[APACHE_HTTP_LEGACY_LIB] != 0:
+        raise AssertionError(
+            f"[{label}] Missing or invalid <uses-library android:name=\"{APACHE_HTTP_LEGACY_LIB}\" android:required=\"false\" />: {uses_libs}"
+        )
+
+    if FOREGROUND_SERVICE_PERM not in uses_perms:
+        raise AssertionError(f"[{label}] Missing <uses-permission android:name=\"{FOREGROUND_SERVICE_PERM}\" />")
+
     if components_missing_exported:
         raise AssertionError(f"[{label}] Components with <intent-filter> missing android:exported: {components_missing_exported}")
 
     print(
         f"[patch_manifest] VERIFIED {label}: {len(data):,} bytes, "
         f"strings={str_count}, rmap={rmap_len}, targetSdk={target_sdk}, "
-        f"resizeable/cleartext/extractNativeLibs=true, "
+        f"resizeable/cleartext/extractNativeLibs=true, apache-http-legacy=OK, fg-service-perm=OK, "
         f"meta-data(3/3 OK), exported-missing=0, ResourceID-order=OK"
     )
 
@@ -454,10 +534,15 @@ def patch_manifest(in_bytes: bytes) -> bytes:
 
     android_ns_idx = ensure_string(ANDROID_NS_URI)
     meta_tag_idx = ensure_string("meta-data")
+    uses_lib_tag_idx = ensure_string("uses-library")
+    uses_perm_tag_idx = ensure_string("uses-permission")
+    apache_lib_name_idx = ensure_string(APACHE_HTTP_LEGACY_LIB)
+    fg_perm_name_idx = ensure_string(FOREGROUND_SERVICE_PERM)
     name_attr_idx = rid_to_attr_idx[0x01010003]
     value_attr_idx = rid_to_attr_idx[0x01010024]
     exported_attr_idx = rid_to_attr_idx[0x01010010]
     target_sdk_attr_idx = rid_to_attr_idx[0x01010270]
+    required_attr_idx = rid_to_attr_idx[0x0101028E]
 
     # Ensure meta-data strings exist
     meta_prepared: List[Tuple[int, int, int, int]] = []
@@ -483,9 +568,13 @@ def patch_manifest(in_bytes: bytes) -> bytes:
     #    - mark components with <intent-filter> missing exported
     #    - locate </application> to insert 3 <meta-data> children
     stack: List[Dict[str, object]] = []
+    app_start_chunk_idx: Optional[int] = None
+    app_start_line = 0
     app_end_chunk_idx: Optional[int] = None
     app_end_line = 0
     existing_app_meta_names = set()
+    existing_uses_libs = set()
+    existing_uses_perms = set()
 
     for ci, (ct, chdr, buf) in enumerate(chunks):
         if ct == RES_XML_START_ELEMENT_TYPE:
@@ -524,6 +613,8 @@ def patch_manifest(in_bytes: bytes) -> bytes:
                 chunks[ci] = (ct, chdr, write_start_element_attrs(buf, chdr, new_attrs, rmap, id_idx, cls_idx, sty_idx))
 
             elif ename == "application":
+                app_start_chunk_idx = ci
+                app_start_line = line_num
                 present_rids = {rmap[a[1]] for a in attrs if 0 <= a[1] < len(rmap)}
                 new_attrs = list(attrs)
                 for attr_name, rid, atype, aval in NEW_ATTR_SPECS:
@@ -540,6 +631,14 @@ def patch_manifest(in_bytes: bytes) -> bytes:
             elif ename == "meta-data" and len(stack) >= 1 and stack[-1]["tag"] == "application":
                 if node["comp_name"]:
                     existing_app_meta_names.add(node["comp_name"])
+
+            elif ename == "uses-library" and len(stack) >= 1 and stack[-1]["tag"] == "application":
+                if node["comp_name"]:
+                    existing_uses_libs.add(node["comp_name"])
+
+            elif ename == "uses-permission" and len(stack) >= 1 and stack[-1]["tag"] == "manifest":
+                if node["comp_name"]:
+                    existing_uses_perms.add(node["comp_name"])
 
             stack.append(node)
 
@@ -564,11 +663,24 @@ def patch_manifest(in_bytes: bytes) -> bytes:
                     attrs.append((android_ns_idx, exported_attr_idx, NO_INDEX, 8, 0, TYPE_INT_BOOLEAN, exp_val))
                     chunks[start_ci] = (sct, schdr, write_start_element_attrs(sbuf, schdr, attrs, rmap, id_idx, cls_idx, sty_idx))
 
-    if app_end_chunk_idx is None:
-        raise RuntimeError("</application> not found in AndroidManifest.xml")
+    if app_start_chunk_idx is None or app_end_chunk_idx is None:
+        raise RuntimeError("<application>...</application> not found in AndroidManifest.xml")
 
-    # 3. Insert missing <meta-data> children before </application>
+    # 3. Insert missing <uses-library org.apache.http.legacy> and <meta-data> children before </application>
     inject_chunks: List[Tuple[int, int, bytearray]] = []
+    if APACHE_HTTP_LEGACY_LIB not in existing_uses_libs:
+        inject_chunks.extend(
+            make_uses_library_chunks(
+                line_num=app_end_line,
+                android_ns_idx=android_ns_idx,
+                uses_lib_tag_idx=uses_lib_tag_idx,
+                name_attr_idx=name_attr_idx,
+                required_attr_idx=required_attr_idx,
+                lib_name_idx=apache_lib_name_idx,
+                required=False,
+                rmap=rmap,
+            )
+        )
     for (mname, _, _), (mname_idx, mtype, raw_idx, data_val) in zip(META_DATA_SPECS, meta_prepared):
         if mname in existing_app_meta_names:
             continue
@@ -589,6 +701,18 @@ def patch_manifest(in_bytes: bytes) -> bytes:
 
     if inject_chunks:
         chunks = chunks[:app_end_chunk_idx] + inject_chunks + chunks[app_end_chunk_idx:]
+
+    # 3b. Insert FOREGROUND_SERVICE <uses-permission> right before <application> (required on targetSdk >= 28)
+    if FOREGROUND_SERVICE_PERM not in existing_uses_perms:
+        perm_chunks = make_uses_permission_chunks(
+            line_num=app_start_line,
+            android_ns_idx=android_ns_idx,
+            uses_perm_tag_idx=uses_perm_tag_idx,
+            name_attr_idx=name_attr_idx,
+            perm_name_idx=fg_perm_name_idx,
+            rmap=rmap,
+        )
+        chunks = chunks[:app_start_chunk_idx] + perm_chunks + chunks[app_start_chunk_idx:]
 
     # 4. Reassemble full RES_XML_TYPE buffer
     sp_bytes = build_string_pool(strings, sp_flags)

@@ -48,6 +48,7 @@ namespace WemobaLan
             WemobaLanSession.Socket.SetBackgroundPaused(paused);
             if (!paused)
             {
+                LanHooks.ReassertAndroidFullscreenAndCutout(true);
                 HandleResumeFromBackground();
             }
         }
@@ -56,6 +57,7 @@ namespace WemobaLan
         {
             if (hasFocus)
             {
+                LanHooks.ReassertAndroidFullscreenAndCutout(true);
                 HandleResumeFromBackground();
             }
         }

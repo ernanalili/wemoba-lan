@@ -96,7 +96,9 @@ namespace WemobaLan
         }
 
         private static bool _aiDefaultHardInitialized = false;
-        private static bool _androidCutoutApplied = false;
+        private static float _lastCutoutReassertTime = -100f;
+        private static IntPtr _cachedActivityGlobalRef = IntPtr.Zero;
+        private static MethodInfo _closedGetStaticAndroidObj = null;
         private static int _lastAdaptedScreenW = 0;
         private static int _lastAdaptedScreenH = 0;
 
@@ -105,7 +107,7 @@ namespace WemobaLan
             try
             {
                 ApplyFrameRateAndVSync();
-                ApplyAndroidFullscreenAndCutout();
+                ReassertAndroidFullscreenAndCutout(false);
                 if (!_aiDefaultHardInitialized)
                 {
                     _aiDefaultHardInitialized = true;
@@ -136,8 +138,6 @@ namespace WemobaLan
         private static void ApplyAndroidFullscreenAndCutoutOnUiThread()
         {
             IntPtr versionClass = IntPtr.Zero;
-            IntPtr unityPlayerClass = IntPtr.Zero;
-            IntPtr activity = IntPtr.Zero;
             IntPtr activityClass = IntPtr.Zero;
             IntPtr window = IntPtr.Zero;
             IntPtr windowClass = IntPtr.Zero;
@@ -149,6 +149,12 @@ namespace WemobaLan
             IntPtr insetsClass = IntPtr.Zero;
             try
             {
+                IntPtr activity = _cachedActivityGlobalRef;
+                if (activity == IntPtr.Zero)
+                {
+                    return;
+                }
+
                 int sdkInt = 0;
                 versionClass = AndroidJNI.FindClass("android/os/Build$VERSION");
                 if (versionClass != IntPtr.Zero && !ClearPendingJniException())
@@ -159,22 +165,6 @@ namespace WemobaLan
                         sdkInt = AndroidJNI.GetStaticIntField(versionClass, sdkFid);
                         ClearPendingJniException();
                     }
-                }
-
-                unityPlayerClass = AndroidJNI.FindClass("com/unity3d/player/UnityPlayer");
-                if (unityPlayerClass == IntPtr.Zero || ClearPendingJniException())
-                {
-                    return;
-                }
-                IntPtr curActFid = AndroidJNI.GetStaticFieldID(unityPlayerClass, "currentActivity", "Landroid/app/Activity;");
-                if (curActFid == IntPtr.Zero || ClearPendingJniException())
-                {
-                    return;
-                }
-                activity = AndroidJNI.GetStaticObjectField(unityPlayerClass, curActFid);
-                if (activity == IntPtr.Zero || ClearPendingJniException())
-                {
-                    return;
                 }
 
                 activityClass = AndroidJNI.FindClass("android/app/Activity");
@@ -214,7 +204,9 @@ namespace WemobaLan
                                 IntPtr cutoutFid = AndroidJNI.GetFieldID(lpClass, "layoutInDisplayCutoutMode", "I");
                                 if (cutoutFid != IntPtr.Zero && !ClearPendingJniException())
                                 {
-                                    AndroidJNI.SetIntField(lp, cutoutFid, 1); // LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                                    // API 30+ (Android 11..17): LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS (3); API 28-29: SHORT_EDGES (1)
+                                    int cutoutMode = (sdkInt >= 30) ? 3 : 1;
+                                    AndroidJNI.SetIntField(lp, cutoutFid, cutoutMode);
                                     ClearPendingJniException();
                                     jvalue attrArg = new jvalue();
                                     attrArg.l = lp;
@@ -223,6 +215,18 @@ namespace WemobaLan
                                 }
                             }
                         }
+                    }
+                }
+
+                if (sdkInt >= 30)
+                {
+                    IntPtr setFitsMid = AndroidJNI.GetMethodID(windowClass, "setDecorFitsSystemWindows", "(Z)V");
+                    if (!ClearPendingJniException() && setFitsMid != IntPtr.Zero)
+                    {
+                        jvalue fitsArg = new jvalue();
+                        fitsArg.z = false;
+                        AndroidJNI.CallVoidMethod(window, setFitsMid, new jvalue[] { fitsArg });
+                        ClearPendingJniException();
                     }
                 }
 
@@ -279,9 +283,9 @@ namespace WemobaLan
                     }
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                Debug.LogWarning("[WemobaLan] ApplyAndroidFullscreenAndCutoutOnUiThread warning: " + ex.Message);
+                // Intentionally never call UnityEngine.Debug.Log* on Android UI thread (Unity 4.7 thread-safety).
             }
             finally
             {
@@ -294,37 +298,73 @@ namespace WemobaLan
                 if (windowClass != IntPtr.Zero) AndroidJNI.DeleteLocalRef(windowClass);
                 if (window != IntPtr.Zero) AndroidJNI.DeleteLocalRef(window);
                 if (activityClass != IntPtr.Zero) AndroidJNI.DeleteLocalRef(activityClass);
-                if (activity != IntPtr.Zero) AndroidJNI.DeleteLocalRef(activity);
-                if (unityPlayerClass != IntPtr.Zero) AndroidJNI.DeleteLocalRef(unityPlayerClass);
                 if (versionClass != IntPtr.Zero) AndroidJNI.DeleteLocalRef(versionClass);
             }
         }
 
         public static void ApplyAndroidFullscreenAndCutout()
         {
-            if (_androidCutoutApplied || Application.platform != RuntimePlatform.Android)
+            ReassertAndroidFullscreenAndCutout(false);
+        }
+
+        public static void ReassertAndroidFullscreenAndCutout(bool force)
+        {
+            if (Application.platform != RuntimePlatform.Android)
             {
                 return;
             }
-            _androidCutoutApplied = true;
+            float now = Time.realtimeSinceStartup;
+            if (!force && (now - _lastCutoutReassertTime) < 1.0f)
+            {
+                return;
+            }
+            _lastCutoutReassertTime = now;
+
+            AndroidJavaClass unityPlayer = null;
+            AndroidJavaObject activity = null;
             try
             {
-                AndroidJavaClass unityPlayer = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
-                MethodInfo getStatic = typeof(AndroidJavaObject).GetMethod("GetStatic", new Type[] { typeof(string) });
-                if (getStatic == null || !getStatic.IsGenericMethodDefinition)
+                if (_closedGetStaticAndroidObj == null)
                 {
-                    return;
+                    MethodInfo getStatic = typeof(AndroidJavaObject).GetMethod("GetStatic", new Type[] { typeof(string) });
+                    if (getStatic == null || !getStatic.IsGenericMethodDefinition)
+                    {
+                        return;
+                    }
+                    _closedGetStaticAndroidObj = getStatic.MakeGenericMethod(new Type[] { typeof(AndroidJavaObject) });
                 }
-                MethodInfo closedGetStatic = getStatic.MakeGenericMethod(new Type[] { typeof(AndroidJavaObject) });
-                AndroidJavaObject activity = closedGetStatic.Invoke(unityPlayer, new object[] { "currentActivity" }) as AndroidJavaObject;
+
+                unityPlayer = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+                activity = _closedGetStaticAndroidObj.Invoke(unityPlayer, new object[] { "currentActivity" }) as AndroidJavaObject;
                 if (activity != null)
                 {
-                    activity.Call("runOnUiThread", new object[] { new AndroidJavaRunnable(ApplyAndroidFullscreenAndCutoutOnUiThread) });
+                    IntPtr rawAct = activity.GetRawObject();
+                    if (rawAct != IntPtr.Zero)
+                    {
+                        IntPtr oldRef = _cachedActivityGlobalRef;
+                        _cachedActivityGlobalRef = AndroidJNI.NewGlobalRef(rawAct);
+                        if (oldRef != IntPtr.Zero)
+                        {
+                            AndroidJNI.DeleteGlobalRef(oldRef);
+                        }
+                        activity.Call("runOnUiThread", new object[] { new AndroidJavaRunnable(ApplyAndroidFullscreenAndCutoutOnUiThread) });
+                    }
                 }
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[WemobaLan] ApplyAndroidFullscreenAndCutout warning: " + ex.Message);
+                Debug.LogWarning("[WemobaLan] ReassertAndroidFullscreenAndCutout warning: " + ex.Message);
+            }
+            finally
+            {
+                if (activity != null)
+                {
+                    try { activity.Dispose(); } catch { }
+                }
+                if (unityPlayer != null)
+                {
+                    try { unityPlayer.Dispose(); } catch { }
+                }
             }
         }
 
@@ -342,6 +382,7 @@ namespace WemobaLan
             }
             _lastAdaptedScreenW = curW;
             _lastAdaptedScreenH = curH;
+            ReassertAndroidFullscreenAndCutout(false);
 
             try
             {
@@ -394,6 +435,31 @@ namespace WemobaLan
                 if (moneyBar != null)
                 {
                     FixMoneyBarOverflow(moneyBar);
+                }
+
+                UnityEngine.Object[] menus = UnityEngine.Object.FindObjectsOfType(typeof(MainMenuCtrl));
+                if (menus != null)
+                {
+                    for (int i = 0; i < menus.Length; i++)
+                    {
+                        MainMenuCtrl menu = menus[i] as MainMenuCtrl;
+                        if (menu != null)
+                        {
+                            AdaptMainMenuTopBar21x9(menu);
+                        }
+                    }
+                }
+
+                RankMainUICtrl rank = UnityEngine.Object.FindObjectOfType(typeof(RankMainUICtrl)) as RankMainUICtrl;
+                if (rank != null)
+                {
+                    AdaptRankDrawer21x9(rank);
+                }
+
+                LoginCtrl login = UnityEngine.Object.FindObjectOfType(typeof(LoginCtrl)) as LoginCtrl;
+                if (login != null)
+                {
+                    ApplyLoginVersionNotice(login);
                 }
             }
             catch
