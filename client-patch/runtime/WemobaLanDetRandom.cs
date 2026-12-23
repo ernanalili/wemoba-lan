@@ -31,13 +31,19 @@ namespace WemobaLan
             return skinId == LEGACY_HIJACK_SKIN_ID || skinId == 10283 || skinId == 10391;
         }
 
+        private const ulong FNV_OFFSET_BASIS_64 = 14695981039346656037UL;
+        private const ulong FNV_PRIME_64 = 1099511628211UL;
+
         private static uint _baseSeed = 1u;
         private static uint _detRandomCounter = 0u;
+        private static ulong _logicRngDigest = 0UL;
         private static readonly RandSeq _auxLogicRand = new RandSeq();
         private static bool _auxLogicRandSeeded = false;
 
-        // Isolated RNG stream for render-rate Battle.OnUpdate / SkillFlowMgr.GraphicUpdate so variable
-        // 30fps/60fps/120fps visual ticks can never perturb authoritative 15Hz lockstep RNG state.
+        // Explicit authoritative logic whitelist: ONLY authoritative 15Hz lockstep frames
+        // (_authLogicScopeDepth > 0 && _visualOnlyScopeDepth == 0) advance _auxLogicRand / _detRandomCounter;
+        // all async loading, 30/60/120fps render ticks, UI, audio, and disconnect idle frames use _visualOnlyRand.
+        private static int _authLogicScopeDepth = 0;
         private static int _visualOnlyScopeDepth = 0;
         private static uint _visualRandomCounter = 0u;
         private static readonly RandSeq _visualOnlyRand = new RandSeq();
@@ -48,6 +54,19 @@ namespace WemobaLan
 
         private static Dictionary<int, List<int>> _ownedNonDefaultSkinsByHero = null;
         private static int _cachedOwnSkinListCount = -1;
+
+        public static void BeginAuthoritativeLogicScope()
+        {
+            _authLogicScopeDepth++;
+        }
+
+        public static void EndAuthoritativeLogicScope()
+        {
+            if (_authLogicScopeDepth > 0)
+            {
+                _authLogicScopeDepth--;
+            }
+        }
 
         public static void BeginVisualOnlyScope()
         {
@@ -65,8 +84,10 @@ namespace WemobaLan
         public static void ResetBattleState()
         {
             _baseSeed = 1u;
+            _authLogicScopeDepth = 0;
             _visualOnlyScopeDepth = 0;
             _detRandomCounter = 0u;
+            _logicRngDigest = 0UL;
             _visualRandomCounter = 0u;
             _auxLogicRandSeeded = false;
             _visualRandSeeded = false;
@@ -76,6 +97,7 @@ namespace WemobaLan
         {
             if (seed == 0u) seed = 1u;
             _baseSeed = seed;
+            _authLogicScopeDepth = 0;
             _visualOnlyScopeDepth = 0;
 
             int s1 = (int)(Mix32(seed ^ 0x9E3779B9u) & 0x7FFFFFFFu);
@@ -123,6 +145,7 @@ namespace WemobaLan
             RandomSummonPosNode.sRand = new System.Random(s3);
 
             _detRandomCounter = 0u;
+            _logicRngDigest = 0UL;
             _visualRandomCounter = 0u;
         }
 
@@ -131,13 +154,36 @@ namespace WemobaLan
             get { return _detRandomCounter; }
         }
 
+        public static ulong LogicRngDigest
+        {
+            get { return _logicRngDigest; }
+        }
+
+        private static bool IsInAuthoritativeRngScope()
+        {
+            return _authLogicScopeDepth > 0 && _visualOnlyScopeDepth <= 0;
+        }
+
+        private static void MixLogicRngSample(uint tag, int val)
+        {
+            ulong h = (_logicRngDigest == 0UL) ? FNV_OFFSET_BASIS_64 : _logicRngDigest;
+            h ^= (ulong)(tag & 0xFFu);
+            h *= FNV_PRIME_64;
+            uint u = (uint)val;
+            h ^= (ulong)(u & 0xFFu); h *= FNV_PRIME_64;
+            h ^= (ulong)((u >> 8) & 0xFFu); h *= FNV_PRIME_64;
+            h ^= (ulong)((u >> 16) & 0xFFu); h *= FNV_PRIME_64;
+            h ^= (ulong)((u >> 24) & 0xFFu); h *= FNV_PRIME_64;
+            _logicRngDigest = h;
+        }
+
         public static System.Random CreateDetRandom()
         {
             if (!WemobaLanSession.IsOnlineGame)
             {
                 return new System.Random();
             }
-            if (_visualOnlyScopeDepth > 0)
+            if (!IsInAuthoritativeRngScope())
             {
                 _visualRandomCounter++;
                 uint visMixed = Mix32((_baseSeed ^ 0x517CC1B7u) + (_visualRandomCounter * 0x6D2B79F5u));
@@ -149,6 +195,7 @@ namespace WemobaLan
             uint mixed = Mix32(_baseSeed + (_detRandomCounter * 0x6D2B79F5u));
             int seed = (int)(mixed & 0x7FFFFFFFu);
             if (seed == 0) seed = 1;
+            MixLogicRngSample(1u, seed);
             return new System.Random(seed);
         }
 
@@ -159,7 +206,7 @@ namespace WemobaLan
                 return UnityEngine.Random.Range(min, max);
             }
             if (max <= min) return min;
-            if (_visualOnlyScopeDepth > 0)
+            if (!IsInAuthoritativeRngScope())
             {
                 if (_visualRandSeeded)
                 {
@@ -170,14 +217,20 @@ namespace WemobaLan
                 uint visSpan = (uint)(max - min);
                 return min + (int)(visMixed % visSpan);
             }
+            int result;
             if (_auxLogicRandSeeded)
             {
-                return _auxLogicRand.NextRange(min, max);
+                result = _auxLogicRand.NextRange(min, max);
             }
-            _detRandomCounter++;
-            uint mixed = Mix32(_baseSeed ^ (_detRandomCounter * 0x27D4EB2Du));
-            uint span = (uint)(max - min);
-            return min + (int)(mixed % span);
+            else
+            {
+                _detRandomCounter++;
+                uint mixed = Mix32(_baseSeed ^ (_detRandomCounter * 0x27D4EB2Du));
+                uint span = (uint)(max - min);
+                result = min + (int)(mixed % span);
+            }
+            MixLogicRngSample(2u, result);
+            return result;
         }
 
         public static uint Mix32(uint x)

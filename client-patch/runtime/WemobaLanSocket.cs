@@ -10,6 +10,13 @@ namespace WemobaLan
 {
     public sealed class WemobaLanSocket
     {
+        private sealed class ConnectAttemptState
+        {
+            public int Gen;
+            public string Host;
+            public int Port;
+        }
+
         private static readonly MethodInfo InternalSocketConnectMethod = typeof(Socket).GetMethod(
             "Connect",
             BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
@@ -20,9 +27,30 @@ namespace WemobaLan
 
         private static readonly byte[] EmptyPayload = new byte[0];
 
+        private sealed class DnsInFlightLookup
+        {
+            public readonly object Sync = new object();
+            public string Host;
+            public IPHostEntry Entry;
+            public Exception Error;
+            public bool Completed;
+            public int WaiterCount;
+        }
+
+        private static readonly object _dnsCacheSync = new object();
+        private static string _lastResolvedHost = "";
+        private static IPAddress[] _lastResolvedAddrs = null;
+        private static long _lastResolvedAtMs = 0L;
+        private static int _cachedConnectFailures = 0;
+        private static DnsInFlightLookup _inFlightDns = null;
+
         private const int CONNECT_TIMEOUT_MS = 5000;
+        private const int SEND_TIMEOUT_MS = 10000;
+        private const long DNS_CACHE_TTL_MS = 300000L;
         private const int MAX_OUTBOX_FRAMES = 4096;
         private const int MAX_INBOX_PACKETS = 4096;
+        private const int INBOX_CONTROL_RESERVE = 64;
+        private const int INBOX_PONG_RESERVE = 8;
         private const long HEARTBEAT_INTERVAL_MS = 4500L;
         private const long HEARTBEAT_TIMEOUT_MS = 20000L;
         private const long RESUME_PROBE_TIMEOUT_MS = 3500L;
@@ -47,6 +75,7 @@ namespace WemobaLan
         private long _lastPingSentMs;
         private long _lastRecvMs;
         private long _resumePongDeadlineMs;
+        private bool _resumeProbePingSent;
         private bool _disconnectNotified;
         private volatile bool _pausedInBackground;
 
@@ -63,30 +92,39 @@ namespace WemobaLan
 
         public void SetBackgroundPaused(bool paused)
         {
-            _pausedInBackground = paused;
-            if (paused)
+            lock (_sync)
             {
-                lock (_sync)
+                bool wasPaused = _pausedInBackground;
+                _pausedInBackground = paused;
+                if (paused)
                 {
                     _resumePongDeadlineMs = 0;
+                    _resumeProbePingSent = false;
+                }
+                else if (wasPaused && _connected && _running && _socket != null)
+                {
+                    if (_resumePongDeadlineMs == 0)
+                    {
+                        _resumePongDeadlineMs = LanProtocol.NowUnixMs() + RESUME_PROBE_TIMEOUT_MS;
+                        _resumeProbePingSent = false;
+                    }
                 }
             }
         }
 
         public void OnResumeFromBackground()
         {
-            _pausedInBackground = false;
-            if (!_connected || !_running) return;
-
             long now = LanProtocol.NowUnixMs();
             int seqToSend = 0;
             lock (_sync)
             {
+                _pausedInBackground = false;
                 if (!_connected || !_running || _socket == null) return;
                 if (_resumePongDeadlineMs == 0)
                 {
                     _resumePongDeadlineMs = now + RESUME_PROBE_TIMEOUT_MS;
                 }
+                _resumeProbePingSent = true;
                 _lastPingSentMs = now;
                 _pingSeq++;
                 seqToSend = _pingSeq;
@@ -102,37 +140,47 @@ namespace WemobaLan
         {
             Disconnect();
 
-            _host = string.IsNullOrEmpty(host) ? "moba.920xingke.com" : host.Trim();
-            _port = (port > 0 && port <= 65535) ? port : 19100;
+            string resolvedHost = string.IsNullOrEmpty(host) ? "moba.920xingke.com" : host.Trim();
+            int resolvedPort = (port > 0 && port <= 65535) ? port : 19100;
 
             int myGen = Interlocked.Increment(ref _connectGen);
             lock (_sync)
             {
+                _host = resolvedHost;
+                _port = resolvedPort;
                 _lastError = "";
                 _inbox.Clear();
                 _outbox.Clear();
                 _lastPingSentMs = 0;
                 _lastRecvMs = 0;
                 _resumePongDeadlineMs = 0;
+                _resumeProbePingSent = false;
                 _disconnectNotified = false;
+                _running = true;
+                _connecting = true;
+                _connected = false;
             }
 
-            _running = true;
-            _connecting = true;
-            _connected = false;
+            ConnectAttemptState attempt = new ConnectAttemptState();
+            attempt.Gen = myGen;
+            attempt.Host = resolvedHost;
+            attempt.Port = resolvedPort;
 
             Thread connectThread = new Thread(ConnectWorker);
             connectThread.IsBackground = true;
             connectThread.Name = "WemobaLanConnect";
-            connectThread.Start(myGen);
+            connectThread.Start(attempt);
         }
 
         private void ConnectWorker(object state)
         {
-            int myGen = (int)state;
+            ConnectAttemptState attempt = (ConnectAttemptState)state;
+            int myGen = attempt.Gen;
+            string targetHost = attempt.Host;
+            int targetPort = attempt.Port;
             try
             {
-                IPAddress[] addrs = ResolveCandidateAddresses(_host);
+                IPAddress[] addrs = ResolveCandidateAddresses(targetHost);
                 if (addrs == null || addrs.Length == 0)
                 {
                     throw new InvalidOperationException("无法解析联机服务器地址");
@@ -156,28 +204,59 @@ namespace WemobaLan
                     IPAddress ipAddr = addrs[i];
                     Socket sock = null;
                     Timer timeoutTimer = null;
+                    object attemptLock = new object();
+                    bool attemptDone = false;
                     bool timedOut = false;
 
                     try
                     {
                         sock = new Socket(ipAddr.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
                         sock.NoDelay = true;
-                        IPEndPoint ep = new IPEndPoint(ipAddr, _port);
+                        try { sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.SendTimeout, SEND_TIMEOUT_MS); } catch { }
+                        IPEndPoint ep = new IPEndPoint(ipAddr, targetPort);
 
                         Socket localSock = sock;
                         timeoutTimer = new Timer(delegate(object _)
                         {
-                            timedOut = true;
-                            try { localSock.Close(); } catch { }
+                            bool shouldClose = false;
+                            lock (attemptLock)
+                            {
+                                if (!attemptDone)
+                                {
+                                    attemptDone = true;
+                                    timedOut = true;
+                                    shouldClose = true;
+                                }
+                            }
+                            if (shouldClose)
+                            {
+                                try { localSock.Close(); } catch { }
+                            }
                         }, null, CONNECT_TIMEOUT_MS, -1);
 
                         try
                         {
                             InternalSocketConnectMethod.Invoke(sock, new object[] { ep, false });
+                            lock (attemptLock)
+                            {
+                                attemptDone = true;
+                            }
                         }
                         catch (TargetInvocationException tie)
                         {
+                            lock (attemptLock)
+                            {
+                                attemptDone = true;
+                            }
                             if (tie.InnerException != null) throw tie.InnerException;
+                            throw;
+                        }
+                        catch
+                        {
+                            lock (attemptLock)
+                            {
+                                attemptDone = true;
+                            }
                             throw;
                         }
                         finally
@@ -195,6 +274,7 @@ namespace WemobaLan
                         }
 
                         sock.NoDelay = true;
+                        try { sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.SendTimeout, SEND_TIMEOUT_MS); } catch { }
                         connectedSock = sock;
                         break;
                     }
@@ -214,8 +294,10 @@ namespace WemobaLan
 
                 if (connectedSock == null)
                 {
+                    RecordCachedConnectResult(targetHost, false);
                     throw (lastEx != null) ? lastEx : new SocketException((int)SocketError.HostNotFound);
                 }
+                RecordCachedConnectResult(targetHost, true);
 
                 if (!_running || myGen != _connectGen)
                 {
@@ -223,6 +305,8 @@ namespace WemobaLan
                     return;
                 }
 
+                Thread recvThread;
+                Thread sendThread;
                 lock (_sync)
                 {
                     if (!_running || myGen != _connectGen)
@@ -236,17 +320,21 @@ namespace WemobaLan
                     _lastPingSentMs = 0;
                     _lastRecvMs = LanProtocol.NowUnixMs();
                     _resumePongDeadlineMs = 0;
+                    _resumeProbePingSent = false;
+
+                    _recvThread = new Thread(ReceiveLoop);
+                    _recvThread.IsBackground = true;
+                    _recvThread.Name = "WemobaLanRecv";
+                    recvThread = _recvThread;
+
+                    _sendThread = new Thread(SendLoop);
+                    _sendThread.IsBackground = true;
+                    _sendThread.Name = "WemobaLanSend";
+                    sendThread = _sendThread;
                 }
 
-                _recvThread = new Thread(ReceiveLoop);
-                _recvThread.IsBackground = true;
-                _recvThread.Name = "WemobaLanRecv";
-                _recvThread.Start(connectedSock);
-
-                _sendThread = new Thread(SendLoop);
-                _sendThread.IsBackground = true;
-                _sendThread.Name = "WemobaLanSend";
-                _sendThread.Start(connectedSock);
+                recvThread.Start(connectedSock);
+                sendThread.Start(connectedSock);
             }
             catch (Exception ex)
             {
@@ -263,20 +351,43 @@ namespace WemobaLan
             }
         }
 
-        private static IPAddress[] ResolveCandidateAddresses(string host)
+        private static IPAddress[] CloneAddressArray(IPAddress[] src)
         {
-            IPAddress parsed;
-            if (IPAddress.TryParse(host, out parsed))
-            {
-                return new IPAddress[] { parsed };
-            }
+            if (src == null || src.Length == 0) return new IPAddress[0];
+            IPAddress[] copy = new IPAddress[src.Length];
+            Array.Copy(src, 0, copy, 0, src.Length);
+            return copy;
+        }
 
-            IPHostEntry entry = Dns.GetHostEntry(host);
+        private static void RecordCachedConnectResult(string host, bool succeeded)
+        {
+            lock (_dnsCacheSync)
+            {
+                if (!string.Equals(_lastResolvedHost, host, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+                if (succeeded)
+                {
+                    _cachedConnectFailures = 0;
+                    if (_lastResolvedAtMs <= 0L)
+                    {
+                        _lastResolvedAtMs = LanProtocol.NowUnixMs();
+                    }
+                }
+                else
+                {
+                    _cachedConnectFailures++;
+                }
+            }
+        }
+
+        private static IPAddress[] OrderResolvedAddresses(IPHostEntry entry)
+        {
             if (entry == null || entry.AddressList == null || entry.AddressList.Length == 0)
             {
-                return new IPAddress[0];
+                return null;
             }
-
             List<IPAddress> ordered = new List<IPAddress>(entry.AddressList.Length);
             for (int i = 0; i < entry.AddressList.Length; i++)
             {
@@ -292,7 +403,177 @@ namespace WemobaLan
                     ordered.Add(entry.AddressList[i]);
                 }
             }
-            return ordered.ToArray();
+            return ordered.Count > 0 ? ordered.ToArray() : null;
+        }
+
+        private static IPAddress[] TryGetCachedAddresses(string host, bool requireFresh)
+        {
+            long now = LanProtocol.NowUnixMs();
+            lock (_dnsCacheSync)
+            {
+                if (_lastResolvedAddrs != null &&
+                    _lastResolvedAddrs.Length > 0 &&
+                    string.Equals(_lastResolvedHost, host, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (requireFresh)
+                    {
+                        bool withinTtl = _lastResolvedAtMs > 0L && (now - _lastResolvedAtMs) <= DNS_CACHE_TTL_MS;
+                        bool forceProbeAfterFailures = (_cachedConnectFailures > 0) && ((_cachedConnectFailures % 4) == 0);
+                        if (!withinTtl || forceProbeAfterFailures)
+                        {
+                            return null;
+                        }
+                    }
+                    return CloneAddressArray(_lastResolvedAddrs);
+                }
+            }
+            return null;
+        }
+
+        private static IPAddress[] ResolveCandidateAddresses(string host)
+        {
+            IPAddress parsed;
+            if (IPAddress.TryParse(host, out parsed))
+            {
+                return new IPAddress[] { parsed };
+            }
+
+            IPAddress[] freshCached = TryGetCachedAddresses(host, true);
+            if (freshCached != null && freshCached.Length > 0)
+            {
+                return freshCached;
+            }
+
+            IPHostEntry entry = null;
+            Exception dnsError = null;
+
+            try
+            {
+                DnsInFlightLookup lookup = null;
+                bool startNewThread = false;
+                lock (_dnsCacheSync)
+                {
+                    if (_inFlightDns != null &&
+                        !_inFlightDns.Completed &&
+                        string.Equals(_inFlightDns.Host, host, StringComparison.OrdinalIgnoreCase))
+                    {
+                        lookup = _inFlightDns;
+                    }
+                    else
+                    {
+                        lookup = new DnsInFlightLookup();
+                        lookup.Host = host;
+                        _inFlightDns = lookup;
+                        startNewThread = true;
+                    }
+                }
+
+                if (startNewThread)
+                {
+                    DnsInFlightLookup activeLookup = lookup;
+                    Thread dnsThread = new Thread(delegate()
+                    {
+                        IPHostEntry resolvedEntry = null;
+                        Exception err = null;
+                        try
+                        {
+                            resolvedEntry = Dns.GetHostEntry(activeLookup.Host);
+                        }
+                        catch (Exception ex)
+                        {
+                            err = ex;
+                        }
+
+                        IPAddress[] bgOrdered = OrderResolvedAddresses(resolvedEntry);
+                        lock (_dnsCacheSync)
+                        {
+                            if (bgOrdered != null && bgOrdered.Length > 0)
+                            {
+                                _lastResolvedHost = activeLookup.Host;
+                                _lastResolvedAddrs = CloneAddressArray(bgOrdered);
+                                _lastResolvedAtMs = LanProtocol.NowUnixMs();
+                                _cachedConnectFailures = 0;
+                            }
+                            if (object.ReferenceEquals(_inFlightDns, activeLookup))
+                            {
+                                _inFlightDns = null;
+                            }
+                        }
+                        lock (activeLookup.Sync)
+                        {
+                            activeLookup.Entry = resolvedEntry;
+                            activeLookup.Error = err;
+                            activeLookup.Completed = true;
+                            int pulses = activeLookup.WaiterCount + 2;
+                            for (int w = 0; w < pulses; w++)
+                            {
+                                Monitor.Pulse(activeLookup.Sync);
+                            }
+                        }
+                    });
+                    dnsThread.IsBackground = true;
+                    dnsThread.Name = "WemobaLanDns";
+                    dnsThread.Start();
+                }
+
+                lock (lookup.Sync)
+                {
+                    if (!lookup.Completed)
+                    {
+                        lookup.WaiterCount++;
+                        try
+                        {
+                            Monitor.Wait(lookup.Sync, CONNECT_TIMEOUT_MS);
+                        }
+                        finally
+                        {
+                            if (lookup.WaiterCount > 0)
+                            {
+                                lookup.WaiterCount--;
+                            }
+                        }
+                    }
+                    if (lookup.Completed)
+                    {
+                        entry = lookup.Entry;
+                        dnsError = lookup.Error;
+                    }
+                    else
+                    {
+                        entry = null;
+                        dnsError = new SocketException((int)SocketError.TimedOut);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                dnsError = ex;
+            }
+
+            IPAddress[] resolved = OrderResolvedAddresses(entry);
+            if (resolved != null && resolved.Length > 0)
+            {
+                lock (_dnsCacheSync)
+                {
+                    _lastResolvedHost = host;
+                    _lastResolvedAddrs = CloneAddressArray(resolved);
+                    _lastResolvedAtMs = LanProtocol.NowUnixMs();
+                    _cachedConnectFailures = 0;
+                }
+                return resolved;
+            }
+
+            IPAddress[] cachedFallback = TryGetCachedAddresses(host, false);
+            if (cachedFallback != null && cachedFallback.Length > 0)
+            {
+                return cachedFallback;
+            }
+
+            if (dnsError != null)
+            {
+                throw dnsError;
+            }
+            return new IPAddress[0];
         }
 
         private static string SanitizeError(string msg)
@@ -316,10 +597,13 @@ namespace WemobaLan
             {
                 sock = _socket;
                 _socket = null;
+                _inbox.Clear();
                 _outbox.Clear();
                 _lastRecvMs = 0;
                 _resumePongDeadlineMs = 0;
+                _resumeProbePingSent = false;
                 _disconnectNotified = false;
+                Monitor.Pulse(_sync);
                 Monitor.Pulse(_sync);
             }
 
@@ -350,6 +634,7 @@ namespace WemobaLan
                 {
                     _outbox.Enqueue(wireFrame);
                     Monitor.Pulse(_sync);
+                    Monitor.Pulse(_sync);
                 }
             }
             if (faultSock != null)
@@ -376,10 +661,13 @@ namespace WemobaLan
                 if (!_connected || !_running || _socket == null) return;
                 if (!_pausedInBackground)
                 {
-                    if (_resumePongDeadlineMs > 0 && now > _resumePongDeadlineMs)
+                    if (_resumePongDeadlineMs > 0)
                     {
-                        timeoutSock = _socket;
-                        timeoutReason = "后台恢复连接超时，正在重连";
+                        if (now > _resumePongDeadlineMs)
+                        {
+                            timeoutSock = _socket;
+                            timeoutReason = "后台恢复连接超时，正在重连";
+                        }
                     }
                     else if (_lastRecvMs > 0 && now - _lastRecvMs > HEARTBEAT_TIMEOUT_MS)
                     {
@@ -389,9 +677,17 @@ namespace WemobaLan
                 }
                 if (timeoutSock == null)
                 {
-                    if (now - _lastPingSentMs < HEARTBEAT_INTERVAL_MS)
+                    bool needImmediateResumeProbe =
+                        !_pausedInBackground &&
+                        _resumePongDeadlineMs > 0 &&
+                        (!_resumeProbePingSent || _lastPingSentMs < (_resumePongDeadlineMs - RESUME_PROBE_TIMEOUT_MS));
+                    if (!needImmediateResumeProbe && (now - _lastPingSentMs < HEARTBEAT_INTERVAL_MS))
                     {
                         return;
+                    }
+                    if (_resumePongDeadlineMs > 0)
+                    {
+                        _resumeProbePingSent = true;
                     }
                     _lastPingSentMs = now;
                     _pingSeq++;
@@ -417,6 +713,7 @@ namespace WemobaLan
             {
                 _lastRecvMs = now;
                 _resumePongDeadlineMs = 0;
+                _resumeProbePingSent = false;
             }
             if (clientTs > 0)
             {
@@ -459,14 +756,22 @@ namespace WemobaLan
             Socket sock = (Socket)state;
             try
             {
-                while (_running && _connected)
+                while (_running && _connected && _socket == sock)
                 {
                     byte[] next = null;
                     lock (_sync)
                     {
-                        if (_outbox.Count == 0 && _running && _connected)
+                        if (!_running || !_connected || _socket != sock)
+                        {
+                            return;
+                        }
+                        if (_outbox.Count == 0)
                         {
                             Monitor.Wait(_sync, 100);
+                        }
+                        if (!_running || !_connected || _socket != sock)
+                        {
+                            return;
                         }
                         if (_outbox.Count > 0)
                         {
@@ -476,7 +781,10 @@ namespace WemobaLan
 
                     if (next == null)
                     {
-                        TickHeartbeat();
+                        if (_running && _connected && _socket == sock)
+                        {
+                            TickHeartbeat();
+                        }
                         continue;
                     }
 
@@ -505,7 +813,7 @@ namespace WemobaLan
             byte[] msgTypeBuf = new byte[1];
             try
             {
-                while (_running && _connected)
+                while (_running && _connected && _socket == sock)
                 {
                     if (!ReadExact(sock, headerBuf, 0, 4))
                     {
@@ -548,14 +856,27 @@ namespace WemobaLan
                     long recvNow = LanProtocol.NowUnixMs();
                     lock (_sync)
                     {
+                        if (!_running || _socket != sock)
+                        {
+                            return;
+                        }
                         _lastRecvMs = recvNow;
                         _resumePongDeadlineMs = 0;
+                        _resumeProbePingSent = false;
+                        if (_pausedInBackground &&
+                            msgType == MsgType.FRAME_BROADCAST &&
+                            _inbox.Count >= MAX_INBOX_PACKETS - INBOX_CONTROL_RESERVE)
+                        {
+                            continue;
+                        }
+                        if (_pausedInBackground &&
+                            msgType == MsgType.PONG &&
+                            _inbox.Count >= MAX_INBOX_PACKETS - INBOX_PONG_RESERVE)
+                        {
+                            continue;
+                        }
                         if (_inbox.Count >= MAX_INBOX_PACKETS)
                         {
-                            if (_pausedInBackground && msgType == MsgType.FRAME_BROADCAST)
-                            {
-                                continue;
-                            }
                             overflow = true;
                         }
                         else
@@ -605,7 +926,9 @@ namespace WemobaLan
                     _socket = null;
                     _lastRecvMs = 0;
                     _resumePongDeadlineMs = 0;
+                    _resumeProbePingSent = false;
                     _disconnectNotified = true;
+                    Monitor.Pulse(_sync);
                     Monitor.Pulse(_sync);
                     notify = true;
                 }

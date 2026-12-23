@@ -173,6 +173,36 @@ function sanitizePositiveInt(
   return raw;
 }
 
+const BLACKLISTED_SKIN_IDS = new Set<number>([65500, 10283, 10391]);
+
+const VALID_MAP_IDS_BY_MODE: Record<MatchMode, ReadonlySet<number>> = {
+  '1v1': new Set<number>([1]),
+  '3v3': new Set<number>([1, 3]),
+  '5v5': new Set<number>([1901, 1902, 1908, 1913, 1914]),
+};
+
+function sanitizeSkinId(raw: unknown, fallback: number): number {
+  const cleanFallback = BLACKLISTED_SKIN_IDS.has(fallback) ? 0 : fallback;
+  const candidate = sanitizeNonNegInt(raw, cleanFallback);
+  return BLACKLISTED_SKIN_IDS.has(candidate) ? 0 : candidate;
+}
+
+function sanitizeMapIdForMode(
+  mode: MatchMode,
+  raw: unknown,
+  fallback: number,
+): number {
+  const validSet = VALID_MAP_IDS_BY_MODE[mode];
+  const safeFallback = validSet.has(fallback)
+    ? fallback
+    : MODE_SPECS[mode].defaultMapId;
+  const candidate = sanitizePositiveInt(raw, safeFallback);
+  return validSet.has(candidate) ? candidate : safeFallback;
+}
+
+const MAX_SESSION_SEND_BUFFER_BYTES = 2 * 1024 * 1024; // 2 MB outbound backpressure circuit breaker
+const MAX_REPLAY_WRITABLE_BUFFER_BYTES = 512 * 1024; // 512 KB outbound replay throttle
+
 export type TransportStream = net.Socket | Duplex;
 
 export function normalizeClientIp(rawAddr: string | undefined): string {
@@ -255,8 +285,27 @@ export class ClientSession {
     this.lastSeenMs = Date.now();
   }
 
+  getWritableBufferedBytes(): number {
+    const len = (this.socket as net.Socket).writableLength;
+    return typeof len === 'number' && Number.isFinite(len) && len > 0 ? len : 0;
+  }
+
   sendRaw(packet: Buffer): void {
     if (this.closed || this.socket.destroyed || !this.socket.writable) {
+      return;
+    }
+    const writableLength = this.getWritableBufferedBytes();
+    if (writableLength + packet.length > MAX_SESSION_SEND_BUFFER_BYTES) {
+      logger.warn('CONN', 'tcp_backpressure_overflow', {
+        sessionId: this.sessionId,
+        remoteAddr: this.remoteAddr,
+        roomCode: this.roomCode,
+        playerId: this.playerId,
+        writableLength,
+        packetBytes: packet.length,
+        limitBytes: MAX_SESSION_SEND_BUFFER_BYTES,
+      });
+      this.close('backpressure_overflow');
       return;
     }
     try {
@@ -270,12 +319,14 @@ export class ClientSession {
     if (this.closed || this.socket.destroyed || !this.socket.writable) {
       return;
     }
+    let pkt: Buffer;
     try {
-      const pkt = encodeJsonPacket(msgType, data, this.maxPacketBytes);
-      this.socket.write(pkt);
+      pkt = encodeJsonPacket(msgType, data, this.maxPacketBytes);
     } catch {
       this.close('write_error');
+      return;
     }
+    this.sendRaw(pkt);
   }
 
   sendError(code: string, message: string, reqMsgType?: number): void {
@@ -352,6 +403,7 @@ interface Room {
   lastActivityAtMs: number;
   state: RoomPhase;
   hostPlayerId: string;
+  clientBuild: number;
   mapId: number;
   mainlandPlayType: number;
   joinSeqCounter: number;
@@ -904,6 +956,18 @@ export class RoomManager {
     }
 
     const req = parseJsonPayload<CreateRoomReq>(payload);
+    const clientBuild = sanitizeNonNegInt(req.client_build, 0);
+    if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
+      this.rejectWithLog(
+        session,
+        MsgType.CREATE_ROOM_REQ,
+        payload.length,
+        'VERSION_MISMATCH',
+        `安装包版本过旧（当前 v${clientBuild}，需 v${this.config.minClientBuild}），请更新最新包后再联机`,
+        { clientBuild, minClientBuild: this.config.minClientBuild },
+      );
+      return;
+    }
 
     if (this.config.createRoomSecret.length > 0) {
       if (
@@ -980,7 +1044,7 @@ export class RoomManager {
       isAi: false,
       aiDifficulty: 0,
       heroId: sanitizeNonNegInt(req.hero_id, 0),
-      skinId: sanitizeNonNegInt(req.skin_id, 0),
+      skinId: sanitizeSkinId(req.skin_id, 0),
       summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 1),
       summonerSkill2: sanitizeNonNegInt(req.summoner_skill_2, 0),
       stoneIds: normalizeStoneIds(req.stone_ids),
@@ -1004,7 +1068,8 @@ export class RoomManager {
       lastActivityAtMs: nowMs,
       state: 'LOBBY',
       hostPlayerId: playerId,
-      mapId: sanitizePositiveInt(req.map_id, spec.defaultMapId),
+      clientBuild,
+      mapId: sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId),
       mainlandPlayType: sanitizePositiveInt(
         req.mainland_play_type,
         spec.defaultMainlandPlayType,
@@ -1042,6 +1107,7 @@ export class RoomManager {
 
     logger.info('ROOM', 'room_created', {
       roomCode,
+      clientBuild,
       mode,
       mapId: room.mapId,
       playType: room.mainlandPlayType,
@@ -1082,6 +1148,18 @@ export class RoomManager {
 
     // Never check create_secret here: friends join zero-friction with 6-digit room_code only
     const req = parseJsonPayload<JoinRoomReq>(payload);
+    const clientBuild = sanitizeNonNegInt(req.client_build, 0);
+    if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'VERSION_MISMATCH',
+        `安装包版本过旧（当前 v${clientBuild}，需 v${this.config.minClientBuild}），请更新最新包后再联机`,
+        { clientBuild, minClientBuild: this.config.minClientBuild },
+      );
+      return;
+    }
     const roomCode =
       typeof req.room_code === 'string' ? req.room_code.trim() : '';
     if (!/^\d{6}$/.test(roomCode)) {
@@ -1114,6 +1192,18 @@ export class RoomManager {
           ip: session.clientIp,
           lookupMissCount: missCount,
         },
+      );
+      return;
+    }
+
+    if (room.clientBuild > 0 && clientBuild !== room.clientBuild) {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'VERSION_MISMATCH',
+        `与房主版本不一致（本机 v${clientBuild}，房主 v${room.clientBuild}），请统一安装包版本`,
+        { targetRoom: roomCode, clientBuild, roomClientBuild: room.clientBuild },
       );
       return;
     }
@@ -1206,7 +1296,7 @@ export class RoomManager {
     room.joinSeqCounter += 1;
     room.lastActivityAtMs = nowMs;
     let initHeroId = sanitizeNonNegInt(req.hero_id, 0);
-    let initSkinId = sanitizeNonNegInt(req.skin_id, 0);
+    let initSkinId = sanitizeSkinId(req.skin_id, 0);
     if (this.isHeroTakenOnTeam(room, team, initHeroId, playerId)) {
       initHeroId = 0;
       initSkinId = 0;
@@ -1446,7 +1536,7 @@ export class RoomManager {
       player.heroId = candidateHeroId;
     }
     if (req.skin_id !== undefined) {
-      player.skinId = sanitizeNonNegInt(req.skin_id, player.skinId);
+      player.skinId = sanitizeSkinId(req.skin_id, player.skinId);
     }
     if (req.summoner_skill_id !== undefined) {
       player.summonerSkillId = sanitizeNonNegInt(
@@ -1660,7 +1750,7 @@ export class RoomManager {
 
     const req = parseJsonPayload<StartMatchReq>(payload);
     if (req.map_id !== undefined) {
-      room.mapId = sanitizePositiveInt(req.map_id, room.mapId);
+      room.mapId = sanitizeMapIdForMode(room.mode, req.map_id, room.mapId);
     }
     if (req.mainland_play_type !== undefined) {
       room.mainlandPlayType = sanitizePositiveInt(
@@ -1751,11 +1841,12 @@ export class RoomManager {
       const existing = room.slots.get(slot);
       if (existing && !existing.isAi) {
         existing.stoneIds = normalizeStoneIds(existing.stoneIds);
+        existing.skinId = sanitizeSkinId(existing.skinId, 0);
         if (existing.heroId === 0 && room.mapId !== 1908) {
           const autoPicked = pickDeterministicBotHeroAndSkin(existing.team);
           existing.heroId = autoPicked.heroId;
           if (existing.skinId === 0) {
-            existing.skinId = autoPicked.skinId;
+            existing.skinId = sanitizeSkinId(autoPicked.skinId, 0);
           }
         }
       }
@@ -2055,6 +2146,18 @@ export class RoomManager {
 
   private handleReconnect(session: ClientSession, payload: Buffer): void {
     const req = parseJsonPayload<ReconnectReq>(payload);
+    const clientBuild = sanitizeNonNegInt(req.client_build, 0);
+    if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
+      this.rejectWithLog(
+        session,
+        MsgType.RECONNECT_REQ,
+        payload.length,
+        'VERSION_MISMATCH',
+        `安装包版本过旧（当前 v${clientBuild}，需 v${this.config.minClientBuild}），请更新最新包后再联机`,
+        { clientBuild, minClientBuild: this.config.minClientBuild },
+      );
+      return;
+    }
     const roomCode =
       typeof req.room_code === 'string' ? req.room_code.trim() : '';
     const playerId =
@@ -2092,6 +2195,18 @@ export class RoomManager {
         'ROOM_NOT_FOUND',
         `Room ${roomCode} does not exist or has expired`,
         { requestedRoom: roomCode, requestedPlayer: playerId },
+      );
+      return;
+    }
+
+    if (room.clientBuild > 0 && clientBuild !== room.clientBuild) {
+      this.rejectWithLog(
+        session,
+        MsgType.RECONNECT_REQ,
+        payload.length,
+        'VERSION_MISMATCH',
+        `与房间版本不一致（本机 v${clientBuild}，房间 v${room.clientBuild}），请统一安装包版本`,
+        { requestedRoom: roomCode, clientBuild, roomClientBuild: room.clientBuild },
       );
       return;
     }
@@ -2248,6 +2363,20 @@ export class RoomManager {
         'BAD_REPLAY_REQ',
         `Invalid replay range: fromFrame (${fromFrame}) > toFrame (${toFrame})`,
       );
+      return;
+    }
+    const writableLength = session.getWritableBufferedBytes();
+    if (writableLength > MAX_REPLAY_WRITABLE_BUFFER_BYTES) {
+      logger.warn('MATCH', 'replay_throttled_backpressure', {
+        roomCode: room.roomCode,
+        matchId: room.matchId,
+        playerId: player.playerId,
+        slot: player.slot,
+        reqFrom: fromFrame,
+        reqTo: toFrame,
+        writableLength,
+        limitBytes: MAX_REPLAY_WRITABLE_BUFFER_BYTES,
+      });
       return;
     }
 
@@ -2507,7 +2636,30 @@ export class RoomManager {
     );
     room.tickTimer = setTimeout(() => {
       room.tickTimer = null;
-      this.stepLockstepTick(room);
+      try {
+        this.stepLockstepTick(room);
+      } catch (err) {
+        const errMsg = (err as Error)?.message || String(err);
+        logger.error('MATCH', 'lockstep_tick_exception', {
+          roomCode: room.roomCode,
+          matchId: room.matchId,
+          state: room.state,
+          frame: room.currentFrame,
+          reason: errMsg,
+        });
+        for (const p of room.slots.values()) {
+          if (!p.isAi && p.session) {
+            const s = p.session;
+            s.roomCode = null;
+            s.playerId = null;
+            s.sendError(
+              'INTERNAL_ERROR',
+              'Match terminated due to internal lockstep error',
+            );
+          }
+        }
+        this.destroyRoom(room, 'lockstep_tick_exception');
+      }
     }, delayMs);
   }
 

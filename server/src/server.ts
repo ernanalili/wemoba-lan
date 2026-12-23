@@ -8,6 +8,7 @@ import { formatOpcode, logger } from './logger.ts';
 import {
   encodeJsonPacket,
   FrameDecoder,
+  MAX_C2S_PACKET_LENGTH,
   MsgType,
   ProtocolError,
 } from './protocol.ts';
@@ -17,6 +18,21 @@ import {
   RoomManager,
   type TransportStream,
 } from './room_manager.ts';
+
+const UNAUTH_CONN_TIMEOUT_MS = 20000;
+const UNAUTH_ACTIVE_EXTEND_MS = 45000;
+
+function isValidJsonObjectPayload(payload: Buffer): boolean {
+  if (payload.length === 0) {
+    return true;
+  }
+  try {
+    const parsed: unknown = JSON.parse(payload.toString('utf8'));
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
 
 export interface BoundEndpoints {
   tcp: ListenEndpoint;
@@ -232,9 +248,13 @@ export class WeMobaLanServer {
       this.config.maxPacketBytes,
       clientIp,
     );
-    const decoder = new FrameDecoder(this.config.maxPacketBytes);
+    const decoder = new FrameDecoder(
+      Math.min(this.config.maxPacketBytes, MAX_C2S_PACKET_LENGTH),
+    );
 
     let cleanedUp = false;
+    let hasBoundRoomOnce = false;
+    let unauthTimer: NodeJS.Timeout | null = null;
     const cleanup = (
       triggerReason: string,
       errCode?: string,
@@ -244,6 +264,11 @@ export class WeMobaLanServer {
         return;
       }
       cleanedUp = true;
+
+      if (unauthTimer !== null) {
+        clearTimeout(unauthTimer);
+        unauthTimer = null;
+      }
 
       const boundRoom = session.roomCode;
       const boundPlayer = session.playerId;
@@ -269,7 +294,9 @@ export class WeMobaLanServer {
       const isAbnormal =
         effectiveReason === 'socket_error' ||
         effectiveReason === 'protocol_error' ||
-        effectiveReason === 'heartbeat_timeout';
+        effectiveReason === 'heartbeat_timeout' ||
+        effectiveReason === 'unauthenticated_timeout' ||
+        effectiveReason === 'backpressure_overflow';
       const logFn = isAbnormal ? logger.warn : logger.info;
       logFn('CONN', 'tcp_disconnected', {
         sessionId: session.sessionId,
@@ -309,6 +336,38 @@ export class WeMobaLanServer {
       totalConns: this.roomManager.getConnectedSessionCount(),
     });
 
+    const armUnauthTimer = (timeoutMs: number): void => {
+      if (unauthTimer !== null) {
+        clearTimeout(unauthTimer);
+        unauthTimer = null;
+      }
+      if (cleanedUp || session.closed || hasBoundRoomOnce) {
+        return;
+      }
+      unauthTimer = setTimeout(() => {
+        unauthTimer = null;
+        if (
+          !cleanedUp &&
+          !session.closed &&
+          !hasBoundRoomOnce &&
+          session.playerId === null &&
+          session.roomCode === null
+        ) {
+          logger.warn('CONN', 'tcp_evicted_unauthenticated', {
+            sessionId: session.sessionId,
+            remoteAddr: session.remoteAddr,
+            ip: clientIp,
+            timeoutMs,
+          });
+          session.close('unauthenticated_timeout');
+          cleanup('unauthenticated_timeout');
+        }
+      }, timeoutMs);
+      unauthTimer.unref();
+    };
+
+    armUnauthTimer(UNAUTH_CONN_TIMEOUT_MS);
+
     stream.on('data', (chunk: Buffer) => {
       try {
         const packets = decoder.push(chunk);
@@ -317,6 +376,26 @@ export class WeMobaLanServer {
             break;
           }
           this.roomManager.handlePacket(session, pkt.msgType, pkt.payload);
+          if (
+            !hasBoundRoomOnce &&
+            (session.playerId !== null || session.roomCode !== null)
+          ) {
+            hasBoundRoomOnce = true;
+            if (unauthTimer !== null) {
+              clearTimeout(unauthTimer);
+              unauthTimer = null;
+            }
+          } else if (
+            !hasBoundRoomOnce &&
+            !cleanedUp &&
+            !session.closed &&
+            (pkt.msgType === MsgType.PING ||
+              pkt.msgType === MsgType.CREATE_ROOM_REQ ||
+              pkt.msgType === MsgType.JOIN_ROOM_REQ) &&
+            isValidJsonObjectPayload(pkt.payload)
+          ) {
+            armUnauthTimer(UNAUTH_ACTIVE_EXTEND_MS);
+          }
         }
       } catch (err) {
         const protoCode =

@@ -5,7 +5,8 @@ import { Buffer } from 'node:buffer';
  *   [4 bytes uint32 BE: N][1 byte uint8: MsgType][N - 1 bytes: Payload]
  *   where N = 1 + Payload.byteLength, 1 <= N <= 1_048_576 (1 MB).
  */
-export const MAX_PACKET_LENGTH = 1024 * 1024; // 1 MB hard cap
+export const MAX_PACKET_LENGTH = 1024 * 1024; // 1 MB hard cap (S2C replay chunks)
+export const MAX_C2S_PACKET_LENGTH = 16 * 1024; // 16 KB hard cap for inbound client frames
 export const MAX_SINGLE_CMD_BYTES = 65535; // uint16 max for opaque MOBAProtocol command
 export const STONE_SLOT_COUNT = 6;
 
@@ -194,6 +195,7 @@ export interface CreateRoomReq {
   stone_ids?: number[];
   map_id?: number;
   mainland_play_type?: number;
+  client_build?: number;
 }
 
 export interface CreateRoomResp {
@@ -215,6 +217,7 @@ export interface JoinRoomReq {
   summoner_skill_id?: number;
   summoner_skill_2?: number;
   stone_ids?: number[];
+  client_build?: number;
 }
 
 export interface JoinRoomResp {
@@ -321,6 +324,7 @@ export interface ReconnectReq {
   room_code: string;
   player_id: string;
   last_synced_frame?: number;
+  client_build?: number;
 }
 
 export interface ReconnectResp {
@@ -625,17 +629,11 @@ export function encodeFrameInputPayload(
 }
 
 export function decodeFrameInputPayload(payload: Buffer): DecodedFrameInput {
-  if (payload.length < 4) {
+  const expectedBytes = 4 + COMM_SYNC_STRUCT_BYTES;
+  if (payload.length !== expectedBytes) {
     throw new ProtocolError(
       'BAD_FRAME_INPUT',
-      `MSG_FRAME_INPUT payload too short (${payload.length} < 4)`,
-    );
-  }
-  const rawLen = payload.length - 4;
-  if (rawLen > MAX_SINGLE_CMD_BYTES) {
-    throw new ProtocolError(
-      'CMD_TOO_LARGE',
-      `MSG_FRAME_INPUT command bytes ${rawLen} exceeds ${MAX_SINGLE_CMD_BYTES}`,
+      `MSG_FRAME_INPUT invalid payload length (${payload.length} !== ${expectedBytes})`,
     );
   }
   const clientFrameHint = payload.readUInt32BE(0);

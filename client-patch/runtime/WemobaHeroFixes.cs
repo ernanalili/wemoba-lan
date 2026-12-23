@@ -23,9 +23,10 @@ namespace WemobaLan
         private static readonly Dictionary<string, bool> _skinBuffTemplateExistsCache = new Dictionary<string, bool>();
 
         /// <summary>
-        /// Batch H1 [P0 #90 吞神童子]:
+        /// Batch H1 [P0 #90 吞神童子] + Audit #5 [P1-6]:
         /// When Buff 190200 (5s seal) triggers AddNewBuffOneShotLocal -> Buff 190201 (2s stun),
-        /// immediately consume/remove Buff 190200 so it cannot re-trigger infinite stuns during 5s.
+        /// mark Buff 190200 finished without re-entrantly mutating ActorBuffMgr.mBuffList / OnSkillCasting
+        /// mid-dispatch; ActorBuffMgr::FrameTick reaps it cleanly and ApplyNewBuff skips finished buffs.
         /// </summary>
         public static void OnPostAddNewBuffOneShot(AddNewBuffOneShotLocal effect, ActorInfo target)
         {
@@ -36,23 +37,48 @@ namespace WemobaLan
             if (effect.ownerBuff.buffId == 190200 && effect.effectDesc.iIntParam1 == 190201)
             {
                 Buff sealBuff = effect.ownerBuff;
-                sealBuff.bFinished = true;
-                if (sealBuff.owner != null && sealBuff.owner.behavior != null)
+                if (!sealBuff.bFinished)
                 {
-                    sealBuff.owner.behavior.RemoveBuff(sealBuff, true, false);
+                    sealBuff.bFinished = true;
                 }
             }
         }
 
         /// <summary>
-        /// Batch H1 [P0 #90 吞神童子]:
-        /// Right after ActorBehavior::TriggerSkillCasting(...) inside MobaSkill::PlaySkill,
-        /// re-check authoritative VERTIGO(5) / DISABLE_ALL_SKILL(4) state. If a reactive seal buff
-        /// (such as #90's Buff 190200 -> 190201 stun) just stunned/silenced the caster on cast start,
-        /// abort this non-cleanse skill cleanly instead of firing its projectile/damage anyway.
+        /// Audit #5 [P0-7]: Sample whether caster was ALREADY stunned/silenced before TriggerSkillCasting,
+        /// so passive / delayed child sub-skills (e.g. #41 shield burst 1411001..1411004, #27 passive bomb)
+        /// triggered while already under crowd-control are never falsely aborted.
+        /// </summary>
+        public static bool IsSkillCasterDisabledBeforeTrigger(MobaSkill skill)
+        {
+            if (skill == null || skill.owner == null || skill.owner.attrib == null)
+            {
+                return false;
+            }
+            ActorAttribute attr = skill.owner.attrib;
+            return attr.GetState_Client((ActorStateType)5) || attr.GetState_Client((ActorStateType)4);
+        }
+
+        /// <summary>
+        /// Legacy 2-arg overload kept for backwards binary/compile compatibility.
         /// </summary>
         public static bool ShouldAbortSkillAfterCastingTrigger(MobaSkill skill, SkillInfoCarrier carrier)
         {
+            return ShouldAbortSkillAfterCastingTriggerV2(skill, carrier, false);
+        }
+
+        /// <summary>
+        /// Batch H1 [P0 #90 吞神童子] + Audit #5 [P0-7]:
+        /// Right after ActorBehavior::TriggerSkillCasting(...) inside MobaSkill::PlaySkill,
+        /// abort ONLY when the caster was NOT disabled before TriggerSkillCasting and just became
+        /// stunned (VERTIGO=5) or silenced (DISABLE_ALL_SKILL=4) reactively on cast start.
+        /// </summary>
+        public static bool ShouldAbortSkillAfterCastingTriggerV2(MobaSkill skill, SkillInfoCarrier carrier, bool wasDisabledBefore)
+        {
+            if (wasDisabledBefore)
+            {
+                return false;
+            }
             if (skill == null || skill.owner == null || skill.owner.attrib == null)
             {
                 return false;
@@ -72,6 +98,10 @@ namespace WemobaLan
             if (carrier != null)
             {
                 carrier.DeleteThis();
+            }
+            if (skill.owner.battleActor != null && skill.skillData != null)
+            {
+                skill.owner.battleActor.OnFinishQianYao(skill.skillData.iSkillId);
             }
             return true;
         }

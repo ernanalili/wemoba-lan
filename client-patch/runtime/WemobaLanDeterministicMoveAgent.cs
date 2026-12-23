@@ -56,6 +56,8 @@ namespace WemobaLan
         private LogicVector3 _lastRequestedTarget;
         private int _lastRequestedMinDistD4;
         private int _lastDoVersion;
+        private bool _hasPathAnchorPos;
+        private LogicVector3 _lastPathAnchorPos;
 
         private LogicVector3 _logicFaceDir;
         private bool _hasLogicFaceDir;
@@ -66,6 +68,7 @@ namespace WemobaLan
         private Vector3 _visualForward;
         private bool _hasVisualState;
         private bool _visualGlideActive;
+        private bool _steppedThisLogicTick;
 
         public WemobaLanDeterministicMoveAgent(BattleActor actor)
             : base(actor)
@@ -158,6 +161,7 @@ namespace WemobaLan
             _pathCount = 0;
             _pathIndex = 0;
             _hasLastTarget = false;
+            _hasPathAnchorPos = false;
             _stepRemainder = 0;
         }
 
@@ -212,9 +216,7 @@ namespace WemobaLan
 
         private void SnapVisualBeforeTick()
         {
-            // Stage A Audit #1 [P0-1] & Audit #4 [P0-SYNC-1]:
-            // UNCONDITIONALLY restore Transform.position and authoritative faceToD4 before EVERY OnFixedUpdate
-            // so render-frame interpolation or external animation drift can NEVER leak into simulation logic!
+            _steppedThisLogicTick = false;
             if (mActor == null || mActor.IsInvalid || mActor.actorInfo == null || mActor.actorInfo.Transform == null)
             {
                 return;
@@ -227,7 +229,16 @@ namespace WemobaLan
             if (trans != null)
             {
                 LogicTransform lt = mActor.actorInfo.Transform;
-                trans.position = lt.position.ToFloat();
+                Vector3 logicFloat = lt.position.ToFloat();
+                if (IsEnable())
+                {
+                    trans.position = logicFloat;
+                }
+                else
+                {
+                    // Preserve visual airborne Y arc (e.g. knockup BeatFly) while keeping XZ locked to authoritative logic
+                    trans.position = new Vector3(logicFloat.x, trans.position.y, logicFloat.z);
+                }
                 if (!mActor.isLockMoveDir && (lt.faceToD4.x != 0 || lt.faceToD4.z != 0))
                 {
                     _logicFaceDir = lt.faceToD4;
@@ -249,6 +260,7 @@ namespace WemobaLan
                 return;
             }
             LogicTransform lt = mActor.actorInfo.Transform;
+            LogicVector3 prevLogicPos = _currLogicPos;
             LogicVector3 finalPos = lt.position;
             Vector3 finalFloat = finalPos.ToFloat();
             _currLogicPos = finalPos;
@@ -276,21 +288,69 @@ namespace WemobaLan
                     if (tSnap != null)
                     {
                         tSnap.position = finalFloat;
+                        if (!mActor.isLockMoveDir && _visualForward.sqrMagnitude > 0.0001f)
+                        {
+                            tSnap.forward = _visualForward;
+                        }
                     }
                 }
                 return;
             }
 
-            // Detect large 3D jump (blink/teleport/respawn/knockup > 2.5m) -> snap immediately instead of sliding
+            // Detect large 3D jump (blink/teleport/respawn/knockup > 2.5m) -> snap position & forward immediately
             Vector3 diff = finalFloat - _visualPos;
             if (diff.sqrMagnitude > 6.25f)
             {
                 _visualPos = finalFloat;
+                if (_hasLogicFaceDir)
+                {
+                    Vector3 fJump = _logicFaceDir.ToFloat();
+                    if (fJump.sqrMagnitude > 0.0001f) _visualForward = fJump.normalized;
+                }
                 _visualGlideActive = false;
                 Transform tJump = GetActorTransform();
                 if (tJump != null)
                 {
                     tJump.position = finalFloat;
+                    if (!mActor.isLockMoveDir && _visualForward.sqrMagnitude > 0.0001f)
+                    {
+                        tJump.forward = _visualForward;
+                    }
+                }
+                return;
+            }
+
+            // If stopped and either externally displaced (short blink/push <= 2.5m) or externally rotated (attack/skill turn),
+            // terminate residual walk glide immediately so actor never moonwalks or snaps back to pre-turn forward.
+            long extDx = (long)finalPos.x - (long)prevLogicPos.x;
+            long extDz = (long)finalPos.z - (long)prevLogicPos.z;
+            bool movedExternally = !_steppedThisLogicTick && ((extDx * extDx + extDz * extDz) > 100L * 100L);
+            bool stoppedTurned = false;
+            if (_isStopped && _hasLogicFaceDir && _visualForward.sqrMagnitude > 0.0001f)
+            {
+                Vector3 authFwd = _logicFaceDir.ToFloat();
+                if (authFwd.sqrMagnitude > 0.0001f && Vector3.Dot(authFwd.normalized, _visualForward) < 0.96f)
+                {
+                    stoppedTurned = true;
+                }
+            }
+            if (movedExternally || stoppedTurned)
+            {
+                _visualPos = finalFloat;
+                if (_hasLogicFaceDir)
+                {
+                    Vector3 fAlign = _logicFaceDir.ToFloat();
+                    if (fAlign.sqrMagnitude > 0.0001f) _visualForward = fAlign.normalized;
+                }
+                _visualGlideActive = false;
+                Transform tAlign = GetActorTransform();
+                if (tAlign != null)
+                {
+                    tAlign.position = finalFloat;
+                    if (!mActor.isLockMoveDir && _visualForward.sqrMagnitude > 0.0001f)
+                    {
+                        tAlign.forward = _visualForward;
+                    }
                 }
                 return;
             }
@@ -360,12 +420,22 @@ namespace WemobaLan
 
         public override void OnRespawn()
         {
+            bool hadPendingSpeed = _hasPendingSpeed;
+            float pendingSpeedVal = _pendingSpeed;
+            int prevSpeedD4 = _speedD4;
             EnsureRegistered();
             DisableNativeNavMeshAgentIfPresent();
             _enabled = true;
-            _speedD4 = 46410;
+            if (prevSpeedD4 <= 0)
+            {
+                _speedD4 = 46410;
+            }
             ClearVar();
             _hasPendingSpeed = false;
+            if (hadPendingSpeed && pendingSpeedVal >= 0f)
+            {
+                ApplySpeedFloat(pendingSpeedVal);
+            }
             SyncVisualBaselineFromLogic();
         }
 
@@ -458,6 +528,7 @@ namespace WemobaLan
             _isStopped = true;
             _hasPendingTarget = false;
             _pendingRetryTicks = 0;
+            _visualGlideActive = false;
             ClearPath();
         }
 
@@ -499,10 +570,16 @@ namespace WemobaLan
 
             LogicVector3 srcLogic = mActor.actorInfo.Transform.position;
             int doVer = GetGlobalDoVersion();
+            int fpsReuse = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : LOGIC_FPS;
+            long jumpLimitReuse = ((long)_speedD4 / (long)fpsReuse) * 2L + 500L;
+            long anchorDx = _hasPathAnchorPos ? ((long)srcLogic.x - (long)_lastPathAnchorPos.x) : 0L;
+            long anchorDz = _hasPathAnchorPos ? ((long)srcLogic.z - (long)_lastPathAnchorPos.z) : 0L;
+            bool anchorValid = _hasPathAnchorPos && ((anchorDx * anchorDx + anchorDz * anchorDz) <= jumpLimitReuse * jumpLimitReuse);
 
-            // Reuse existing valid path if target, stoppingDistance and dynamic obstacle version are unchanged
+            // Reuse existing valid path only if target, stoppingDistance, DO version, and actor anchor position are unchanged
             if (!_isStopped &&
                 _hasLastTarget &&
+                anchorValid &&
                 _pathCount >= 2 &&
                 _pathIndex < _pathCount &&
                 _lastDoVersion == doVer &&
@@ -631,8 +708,8 @@ namespace WemobaLan
             }
             else
             {
-                // Audit #1 [P1-2 & P1-4]: Pure D4 integer distance check + distinguish wall-hugging (on-mesh)
-                // from off-mesh camp spawn so heroes never clip through walls while off-mesh monsters never freeze.
+                // Strictly clamp non-monster units on any NavMesh wall hit; for monsters, tolerate 0.6m Y slope
+                // with <= 0.15m XZ check so sloped wall-hugging clamps cleanly while off-mesh camp spawns still move.
                 EnsureCornerCapacity(2);
                 _pathCorners[0] = srcLogic;
                 LogicVector3 fallbackEnd = dstLogic;
@@ -642,17 +719,22 @@ namespace WemobaLan
                     LogicVector3 hitLogic = LogicVector3.FromFloat(rayHit.position);
                     long rdx = (long)hitLogic.x - (long)srcLogic.x;
                     long rdz = (long)hitLogic.z - (long)srcLogic.z;
-                    if ((rdx * rdx + rdz * rdz) > 2000L * 2000L)
+                    bool isMonsterActor = (mActor.ActorType == 2 || mActor.ActorType == 3);
+                    if (!isMonsterActor || (rdx * rdx + rdz * rdz) > 2000L * 2000L)
                     {
                         fallbackEnd = hitLogic;
                     }
                     else
                     {
                         NavMeshHit onMeshCheck;
-                        if (NavMesh.SamplePosition(srcVec, out onMeshCheck, 0.05f, -1))
+                        if (NavMesh.SamplePosition(srcVec, out onMeshCheck, 0.6f, -1))
                         {
-                            // Source is truly on-mesh hugging a wall: clamp to hit position instead of walking through wall
-                            fallbackEnd = hitLogic;
+                            float hdx = onMeshCheck.position.x - srcVec.x;
+                            float hdz = onMeshCheck.position.z - srcVec.z;
+                            if ((hdx * hdx + hdz * hdz) <= 0.0225f)
+                            {
+                                fallbackEnd = hitLogic;
+                            }
                         }
                     }
                 }
@@ -665,6 +747,8 @@ namespace WemobaLan
             _lastRequestedTarget = dstLogic;
             _lastRequestedMinDistD4 = minDistD4;
             _lastDoVersion = doVer;
+            _lastPathAnchorPos = srcLogic;
+            _hasPathAnchorPos = true;
             _hasLastTarget = true;
             _isStopped = false;
 
@@ -736,10 +820,33 @@ namespace WemobaLan
                 return;
             }
 
-            // Audit #1 [P2-3]: Re-plan path mid-walk if dynamic obstacle version changed (e.g. tower fell / wall spawned)
-            if (_hasLastTarget && _lastDoVersion != GetGlobalDoVersion())
+            LogicVector3 curPos = mActor.actorInfo.Transform.position;
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : LOGIC_FPS;
+            long jumpThreshD4 = ((long)_speedD4 / (long)fps) * 2L + 500L;
+            bool jumpedExternally = false;
+            if (_hasLastTarget)
             {
+                if (!_hasPathAnchorPos)
+                {
+                    jumpedExternally = true;
+                }
+                else
+                {
+                    long jdx = (long)curPos.x - (long)_lastPathAnchorPos.x;
+                    long jdz = (long)curPos.z - (long)_lastPathAnchorPos.z;
+                    if ((jdx * jdx + jdz * jdz) > jumpThreshD4 * jumpThreshD4)
+                    {
+                        jumpedExternally = true;
+                    }
+                }
+            }
+
+            // Re-plan path mid-walk if dynamic obstacle version changed OR actor was externally displaced (flash/pull)
+            if (_hasLastTarget && (jumpedExternally || _lastDoVersion != GetGlobalDoVersion()))
+            {
+                _hasPathAnchorPos = false;
                 TrySetTargetLogic(_lastRequestedTarget, _minDistD4);
+                curPos = mActor.actorInfo.Transform.position;
             }
             if (_pathCount < 2 || _pathIndex >= _pathCount)
             {
@@ -747,7 +854,6 @@ namespace WemobaLan
                 return;
             }
 
-            LogicVector3 curPos = mActor.actorInfo.Transform.position;
             if (!_hasVisualState)
             {
                 _visualPos = curPos.ToFloat();
@@ -773,7 +879,6 @@ namespace WemobaLan
             }
 
             // Exact 1/15s step budget with remainder accumulation (0 drift)
-            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : LOGIC_FPS;
             long numer = (long)_speedD4 + (long)_stepRemainder;
             long budgetD4 = numer / (long)fps;
             _stepRemainder = (int)(numer % (long)fps);
@@ -851,6 +956,9 @@ namespace WemobaLan
                 am.Moveing();
             }
 
+            _steppedThisLogicTick = true;
+            _lastPathAnchorPos = curPos;
+            _hasPathAnchorPos = true;
             _visualGlideActive = true;
             _currLogicPos = curPos;
 

@@ -10,6 +10,7 @@ namespace WemobaLan
     public sealed class WemobaLanRoomOverlay : MonoBehaviour
     {
         public static WemobaLanRoomOverlay Instance;
+        private static float _lastResumeHandledTime = -10f;
 
         public static void EnsureAttached()
         {
@@ -64,10 +65,20 @@ namespace WemobaLan
 
         private static void HandleResumeFromBackground()
         {
-            if (!WemobaLanSession.Socket.IsConnected)
+            float now = Time.realtimeSinceStartup;
+            if (now - _lastResumeHandledTime < 0.5f)
             {
                 return;
             }
+            if (!WemobaLanSession.Socket.IsConnected)
+            {
+                if (WemobaLanSession.IsOnlineGame && !WemobaLanSession.MatchEndReported)
+                {
+                    WemobaLanSession.TriggerForegroundReconnect();
+                }
+                return;
+            }
+            _lastResumeHandledTime = now;
             if (WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
             {
                 WemobaLanSession.Socket.OnResumeFromBackground();

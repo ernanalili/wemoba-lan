@@ -41,6 +41,12 @@ namespace WemobaLan
         public const byte FRAME_STATE_HASH = 0x34;
     }
 
+    public static class LanBuildInfo
+    {
+        // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
+        public const int CLIENT_BUILD_VERSION = 5;
+    }
+
     public static class ExtCmdId
     {
         public const int BUY_ARM = 16;

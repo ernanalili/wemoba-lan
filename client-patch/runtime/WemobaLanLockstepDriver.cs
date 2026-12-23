@@ -10,6 +10,7 @@ namespace WemobaLan
     public sealed class WemobaLanLockstepDriver : BattleDriver
     {
         public static int ExecutedAuthoritativeFrames = 0;
+        public static bool IsInAuthoritativeLogicFrame = false;
 
         private static readonly SlotSyncCommand[] EmptyCommands = new SlotSyncCommand[0];
 
@@ -18,8 +19,12 @@ namespace WemobaLan
         private readonly SyncCmdProxy _syncCmd = new SyncCmdProxy();
         private readonly List<comm_sync_struct> _outgoingBatch = new List<comm_sync_struct>(16);
         private readonly BattleInputCollection _dummyLogicInputCollection = new BattleInputCollection();
+        private readonly int[] _lastSkillIdxBySlot = new int[16];
 
         private float _lastMoveForwardSendTime = 0f;
+        private float _lastLocalNonNormalSkillSendTime = -10f;
+        private int _lastMoveForwardDirX = 0;
+        private int _lastMoveForwardDirZ = 0;
         private bool _hasPendingMoveForward = false;
         private comm_sync_struct _pendingMoveForward;
         private int _lastSyncedAimActorId = 0;
@@ -27,6 +32,7 @@ namespace WemobaLan
         // Local 15Hz tick accumulator used once MatchEndReported == true so PvcMobaPhase_Complete
         // smoothly plays the crystal explosion timeline and opens the native Victory/Defeat settlement screen!
         private bool _postMatchLocalTickInit = false;
+        private bool _postMatchResidualDrained = false;
         private float _lastPostMatchLocalTickTime = 0f;
         private float _postMatchUnfinishedElapsed = 0f;
         private float _lastPostMatchWallTime = 0f;
@@ -35,7 +41,7 @@ namespace WemobaLan
         private bool _forcedLobbyExit = false;
         private bool _remoteSettlementApplied = false;
         private int _pendingExplicitPickActorId = 0;
-        private float _pendingExplicitPickExpireTime = 0f;
+        private int _prePickAimActorId = 0;
 
         public WemobaLanLockstepDriver()
             : base()
@@ -64,18 +70,23 @@ namespace WemobaLan
             int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
             _currFrame = 0L;
             ExecutedAuthoritativeFrames = 0;
+            IsInAuthoritativeLogicFrame = false;
             _currFrameInterval = 10000L / (long)fps;
             m_bBattleRuning = false;
 
             _lastMoveForwardSendTime = 0f;
+            _lastLocalNonNormalSkillSendTime = -10f;
+            _lastMoveForwardDirX = 0;
+            _lastMoveForwardDirZ = 0;
             _hasPendingMoveForward = false;
             _pendingMoveForward = new comm_sync_struct();
             _lastSyncedAimActorId = 0;
             _pendingExplicitPickActorId = 0;
-            _pendingExplicitPickExpireTime = 0f;
+            _prePickAimActorId = 0;
             _outgoingBatch.Clear();
 
             _postMatchLocalTickInit = false;
+            _postMatchResidualDrained = false;
             _lastPostMatchLocalTickTime = 0f;
             _postMatchUnfinishedElapsed = 0f;
             _lastPostMatchWallTime = 0f;
@@ -98,11 +109,19 @@ namespace WemobaLan
             ClearAndRecycleInputCollection(_dummyLogicInputCollection);
 
             ExecutedAuthoritativeFrames = 0;
+            IsInAuthoritativeLogicFrame = false;
+            _lastMoveForwardSendTime = 0f;
+            _lastLocalNonNormalSkillSendTime = -10f;
+            _lastMoveForwardDirX = 0;
+            _lastMoveForwardDirZ = 0;
             _hasPendingMoveForward = false;
             _pendingMoveForward = new comm_sync_struct();
             _lastSyncedAimActorId = 0;
+            _pendingExplicitPickActorId = 0;
+            _prePickAimActorId = 0;
             _outgoingBatch.Clear();
             _postMatchLocalTickInit = false;
+            _postMatchResidualDrained = false;
             _lastPostMatchLocalTickTime = 0f;
             _postMatchUnfinishedElapsed = 0f;
             _lastPostMatchWallTime = 0f;
@@ -337,6 +356,15 @@ namespace WemobaLan
 
             base.Start();
 
+            // Re-align deterministic RNG barrier right after all scene singletons, BattleActors,
+            // and EliteSkillMgr nodes finish initializing so cold-start & warm-second-match start Frame 1 identically.
+            uint alignSeed = (init.RandomSeed == 0u) ? 1u : init.RandomSeed;
+            if (mBattle.m_BattleRand != null)
+            {
+                mBattle.m_BattleRand.BeginRandom((long)alignSeed);
+            }
+            WemobaLanDetRandom.SeedAll(alignSeed);
+
             m_bBattleRuning = WemobaLanSession.IsBattleStarted;
             WemobaLanSession.SendBattleLoaded();
         }
@@ -384,18 +412,6 @@ namespace WemobaLan
         public override void OnUpdate()
         {
             base.OnUpdate();
-            if (CurrentBattle != null && !_forcedResultFrame && !m_bBattleIsFinished)
-            {
-                WemobaLanDetRandom.BeginVisualOnlyScope();
-                try
-                {
-                    CurrentBattle.OnUpdate(Time.deltaTime);
-                }
-                finally
-                {
-                    WemobaLanDetRandom.EndVisualOnlyScope();
-                }
-            }
             WemobaLanSession.PollNetwork();
 
             if ((WemobaLanSession.IsBattleStarted || WemobaLanSession.MatchEndReported) &&
@@ -417,10 +433,10 @@ namespace WemobaLan
                 {
                     ClearAndRecycleInputCollection(mCurrentInputCollection);
                     _hasPendingMoveForward = false;
-                    // Drive post-match 15Hz wall-clock tick from OnUpdate as well so settlement timeline
-                    // never stalls even if Unity FixedUpdate frequency drops or timeScale was altered.
-                    StepLockstepFrames();
                 }
+                // Immediately consume arrived server frames on the current render frame (idempotent, 0 desync)
+                // before visual CurrentBattle.OnUpdate advances animations and VFX.
+                StepLockstepFrames();
             }
             else if (WemobaLanSession.MatchEndReported && _forcedResultFrame && !_forcedLobbyExit && !m_bBattleIsFinished)
             {
@@ -442,6 +458,19 @@ namespace WemobaLan
                     {
                         ForceExitBattleToLobby();
                     }
+                }
+            }
+
+            if (CurrentBattle != null && !_forcedResultFrame && !m_bBattleIsFinished)
+            {
+                WemobaLanDetRandom.BeginVisualOnlyScope();
+                try
+                {
+                    CurrentBattle.OnUpdate(Time.deltaTime);
+                }
+                finally
+                {
+                    WemobaLanDetRandom.EndVisualOnlyScope();
                 }
             }
         }
@@ -548,8 +577,31 @@ namespace WemobaLan
             if (!_hasPendingMoveForward) return;
             _pendingMoveForward.frame_cnt = (int)_currFrame;
             _outgoingBatch.Add(_pendingMoveForward);
+            _lastMoveForwardDirX = _pendingMoveForward.t5;
+            _lastMoveForwardDirZ = _pendingMoveForward.t6;
             _hasPendingMoveForward = false;
             _lastMoveForwardSendTime = now;
+        }
+
+        private bool HasSignificantMoveForwardTurn(int dirX, int dirZ)
+        {
+            long prevX = (long)_lastMoveForwardDirX;
+            long prevZ = (long)_lastMoveForwardDirZ;
+            long curX = (long)dirX;
+            long curZ = (long)dirZ;
+            long prevSq = prevX * prevX + prevZ * prevZ;
+            long curSq = curX * curX + curZ * curZ;
+            if (prevSq <= 0L || curSq <= 0L)
+            {
+                return curSq > 0L;
+            }
+            long dot = prevX * curX + prevZ * curZ;
+            if (dot <= 0L)
+            {
+                return true;
+            }
+            double denom = Math.Sqrt((double)prevSq * (double)curSq);
+            return (denom <= 1.0) || ((double)dot < 0.82 * denom);
         }
 
         private void TryAppendUnsyncedLocalAimPick(BattleActor myActor, int myPid, float now, bool forceSendEvenIfSame)
@@ -558,26 +610,33 @@ namespace WemobaLan
             {
                 return;
             }
-            // Audit #1 [P1-5]: While an explicit Pick(cmd_id=7) is in flight to server, NEVER overwrite it
-            // with stale pre-echo myActor.curAim!
-            if (_pendingExplicitPickActorId > 0 && now < _pendingExplicitPickExpireTime)
-            {
-                return;
-            }
             if (myActor.actorInfo != null && myActor.actorInfo.IsDead())
             {
                 _lastSyncedAimActorId = 0;
                 _pendingExplicitPickActorId = 0;
+                _prePickAimActorId = 0;
                 return;
             }
             BattleActor aim = myActor.curAim;
             if (!IsValidEnemyAimTarget(myActor, aim))
             {
-                _lastSyncedAimActorId = 0;
+                if (_pendingExplicitPickActorId == 0)
+                {
+                    _lastSyncedAimActorId = 0;
+                }
                 return;
             }
             int aimId = aim.ActorId;
-            if (!forceSendEvenIfSame && aimId == _lastSyncedAimActorId)
+            if (_pendingExplicitPickActorId > 0)
+            {
+                // While Pick(B) is awaiting server echo, block stale pre-echo curAim (A) regardless of RTT (>450ms safe),
+                // while immediately passing through if local target-lock UI switched curAim to a brand-new target C.
+                if (aimId == _prePickAimActorId || aimId == _pendingExplicitPickActorId)
+                {
+                    return;
+                }
+            }
+            else if (!forceSendEvenIfSame && aimId == _lastSyncedAimActorId)
             {
                 return;
             }
@@ -604,6 +663,11 @@ namespace WemobaLan
             pickSync.t1 = aimId;
             _outgoingBatch.Add(pickSync);
             _lastSyncedAimActorId = aimId;
+            if (_pendingExplicitPickActorId > 0)
+            {
+                _pendingExplicitPickActorId = aimId;
+                _prePickAimActorId = aimId;
+            }
         }
 
         private void CaptureAndSendLocalInputs(bool fromUiControllerTick)
@@ -620,22 +684,15 @@ namespace WemobaLan
                 {
                     _lastSyncedAimActorId = 0;
                     _pendingExplicitPickActorId = 0;
+                    _prePickAimActorId = 0;
                 }
-                if (myActor.curAim != null && !IsValidEnemyAimTarget(myActor, myActor.curAim))
+                else if (myActor.curAim == null || !IsValidEnemyAimTarget(myActor, myActor.curAim))
                 {
-                    try
+                    // Never mutate myActor.curAim locally on render frames; deterministic clearing runs in ExecuteSingleAuthoritativeFrame.
+                    if (_pendingExplicitPickActorId == 0)
                     {
-                        BattleActorPicker.SetTarget(myActor, null, false);
+                        _lastSyncedAimActorId = 0;
                     }
-                    catch
-                    {
-                        myActor.curAim = null;
-                    }
-                    _lastSyncedAimActorId = 0;
-                }
-                else if (myActor.curAim == null)
-                {
-                    _lastSyncedAimActorId = 0;
                 }
             }
 
@@ -695,16 +752,28 @@ namespace WemobaLan
 
                         if (encoded.cmd_id == 2)
                         {
-                            _pendingMoveForward = encoded;
-                            _hasPendingMoveForward = true;
+                            if (isConnected)
+                            {
+                                float sinceSkill = now - _lastLocalNonNormalSkillSendTime;
+                                if (sinceSkill >= 0f && sinceSkill < 0.095f && !HasSignificantMoveForwardTurn(encoded.t5, encoded.t6))
+                                {
+                                    continue;
+                                }
+                                _pendingMoveForward = encoded;
+                                _hasPendingMoveForward = true;
+                            }
+                            else
+                            {
+                                _hasPendingMoveForward = false;
+                            }
                         }
                         else
                         {
                             if (isConnected)
                             {
-                                FlushPendingMoveForwardToBatch(now);
                                 if (encoded.cmd_id == 7)
                                 {
+                                    FlushPendingMoveForwardToBatch(now);
                                     BattleActor picked = (CurrentBattle != null && CurrentBattle.ActorManager != null)
                                         ? CurrentBattle.ActorManager.GetActorById(encoded.t1)
                                         : null;
@@ -712,25 +781,57 @@ namespace WemobaLan
                                     {
                                         continue;
                                     }
+                                    _prePickAimActorId = (myActor != null && myActor.curAim != null && !myActor.curAim.IsInvalid)
+                                        ? myActor.curAim.ActorId
+                                        : 0;
                                     _lastSyncedAimActorId = encoded.t1;
                                     _pendingExplicitPickActorId = encoded.t1;
-                                    _pendingExplicitPickExpireTime = now + 0.45f;
                                     batchHasExplicitPick = true;
                                 }
                                 else if (encoded.cmd_id == 4)
                                 {
-                                    // Only prepend stale myActor.curAim Pick when this batch does NOT already
-                                    // carry an explicit Pick(cmd_id=7) and no explicit Pick is currently in flight.
+                                    int normalSkillId = (myActor != null && myActor.behavior != null)
+                                        ? myActor.behavior.GetNormalSkillID()
+                                        : 0;
+                                    bool isNonNormalSkill = (encoded.t1 > 0 && encoded.t1 != normalSkillId);
+                                    if (isNonNormalSkill)
+                                    {
+                                        if (_hasPendingMoveForward)
+                                        {
+                                            _lastMoveForwardDirX = _pendingMoveForward.t5;
+                                            _lastMoveForwardDirZ = _pendingMoveForward.t6;
+                                        }
+                                        _hasPendingMoveForward = false;
+                                        _lastLocalNonNormalSkillSendTime = now;
+                                    }
+                                    else
+                                    {
+                                        FlushPendingMoveForwardToBatch(now);
+                                    }
+                                    // Only prepend unsynced myActor.curAim Pick when curAim actually differs from
+                                    // _lastSyncedAimActorId, this batch carries no explicit Pick(7), and none is in flight.
                                     if (!batchHasExplicitPick)
                                     {
-                                        TryAppendUnsyncedLocalAimPick(myActor, myPid, now, true);
+                                        TryAppendUnsyncedLocalAimPick(myActor, myPid, now, false);
                                     }
+                                }
+                                else if (encoded.cmd_id == 3)
+                                {
+                                    _hasPendingMoveForward = false;
+                                    _lastMoveForwardDirX = 0;
+                                    _lastMoveForwardDirZ = 0;
+                                }
+                                else
+                                {
+                                    FlushPendingMoveForwardToBatch(now);
                                 }
                                 _outgoingBatch.Add(encoded);
                             }
                             else if (encoded.cmd_id == 3)
                             {
                                 _hasPendingMoveForward = false;
+                                _lastMoveForwardDirX = 0;
+                                _lastMoveForwardDirZ = 0;
                             }
                         }
                     }
@@ -750,6 +851,9 @@ namespace WemobaLan
 
             if (!isConnected)
             {
+                _hasPendingMoveForward = false;
+                _pendingExplicitPickActorId = 0;
+                _prePickAimActorId = 0;
                 // Preserve queued extended commands (shop buy/sell, skill upgrade, auto-AI toggle)
                 // in WemobaLanSession until auto-reconnect restores the socket.
                 return;
@@ -762,13 +866,41 @@ namespace WemobaLan
 
             WemobaLanSession.DrainPendingExtCommands(_outgoingBatch);
 
-            if (_outgoingBatch.Count > 0)
+            int batchCount = _outgoingBatch.Count;
+            if (batchCount == 1)
             {
                 uint hint = (uint)_currFrame;
-                for (int i = 0; i < _outgoingBatch.Count; i++)
+                byte[] wire = LanProtocol.EncodeFrameInputWireFrame(hint, _outgoingBatch[0]);
+                WemobaLanSession.Socket.SendRawFrame(wire);
+            }
+            else if (batchCount > 1)
+            {
+                uint hint = (uint)_currFrame;
+                byte[][] encodedFrames = new byte[batchCount][];
+                int totalBytes = 0;
+                for (int i = 0; i < batchCount; i++)
                 {
-                    byte[] wire = LanProtocol.EncodeFrameInputWireFrame(hint, _outgoingBatch[i]);
-                    WemobaLanSession.Socket.SendRawFrame(wire);
+                    byte[] part = LanProtocol.EncodeFrameInputWireFrame(hint, _outgoingBatch[i]);
+                    encodedFrames[i] = part;
+                    if (part != null)
+                    {
+                        totalBytes += part.Length;
+                    }
+                }
+                if (totalBytes > 0)
+                {
+                    byte[] combined = new byte[totalBytes];
+                    int offset = 0;
+                    for (int i = 0; i < batchCount; i++)
+                    {
+                        byte[] part = encodedFrames[i];
+                        if (part != null && part.Length > 0)
+                        {
+                            Buffer.BlockCopy(part, 0, combined, offset, part.Length);
+                            offset += part.Length;
+                        }
+                    }
+                    WemobaLanSession.Socket.SendRawFrame(combined);
                 }
             }
         }
@@ -842,23 +974,58 @@ namespace WemobaLan
                 {
                 }
 
-                int drainedResidual = 0;
-                uint highestBuffered = WemobaLanSession.HighestReceivedFrame;
-                while (!m_bWillEndBattle && !m_bBattleIsFinished && drainedResidual < 32 && (uint)_currFrame < highestBuffered)
+                float now = Time.realtimeSinceStartup;
+                if (!_postMatchLocalTickInit)
                 {
-                    uint pendingNext = (uint)(_currFrame + 1L);
-                    ServerFrameBroadcast residualFb;
-                    if (!WemobaLanSession.TryConsumeServerFrame(pendingNext, out residualFb))
+                    _postMatchLocalTickInit = true;
+                    _lastPostMatchLocalTickTime = now - 0.066f;
+                    _lastPostMatchWallTime = now;
+                    _postMatchUnfinishedElapsed = 0f;
+                    _postMatchTotalElapsed = 0f;
+                }
+
+                float wallDt = now - _lastPostMatchWallTime;
+                _lastPostMatchWallTime = now;
+                if (wallDt < 0f) wallDt = 0f;
+                if (wallDt > 0.5f) wallDt = 0.5f;
+                _postMatchTotalElapsed += wallDt;
+
+                if (!_postMatchResidualDrained)
+                {
+                    uint highestBuffered = WemobaLanSession.HighestReceivedFrame;
+                    if (highestBuffered <= (uint)_currFrame || (highestBuffered - (uint)_currFrame) > 45u)
                     {
-                        residualFb = new ServerFrameBroadcast();
-                        residualFb.FrameNo = pendingNext;
-                        residualFb.Commands = EmptyCommands;
+                        _postMatchResidualDrained = true;
                     }
-                    ExecuteSingleAuthoritativeFrame(residualFb, (highestBuffered - (uint)_currFrame) > 2u);
-                    drainedResidual++;
-                    if (CheckAndFinishBattleIfNeeded())
+                    else
                     {
-                        return;
+                        int drainedResidual = 0;
+                        while (!m_bWillEndBattle && !m_bBattleIsFinished && drainedResidual < 32 && (uint)_currFrame < highestBuffered)
+                        {
+                            uint pendingNext = (uint)(_currFrame + 1L);
+                            ServerFrameBroadcast residualFb;
+                            if (!WemobaLanSession.TryConsumeServerFrame(pendingNext, out residualFb))
+                            {
+                                if ((highestBuffered - pendingNext) > 4u)
+                                {
+                                    _postMatchResidualDrained = true;
+                                    break;
+                                }
+                                residualFb = new ServerFrameBroadcast();
+                                residualFb.FrameNo = pendingNext;
+                                residualFb.Commands = EmptyCommands;
+                            }
+                            ExecuteSingleAuthoritativeFrame(residualFb, (highestBuffered - (uint)_currFrame) > 2u);
+                            drainedResidual++;
+                            if (CheckAndFinishBattleIfNeeded())
+                            {
+                                return;
+                            }
+                        }
+                        if ((uint)_currFrame >= highestBuffered)
+                        {
+                            _postMatchResidualDrained = true;
+                        }
                     }
                 }
 
@@ -868,7 +1035,7 @@ namespace WemobaLan
                     return;
                 }
 
-                if ((uint)_currFrame < highestBuffered)
+                if (!_postMatchResidualDrained)
                 {
                     return;
                 }
@@ -885,22 +1052,6 @@ namespace WemobaLan
                 {
                     ApplyRemoteAuthoritativeSettlement(WemobaLanSession.LastMatchWinningTeam, true);
                 }
-
-                float now = Time.realtimeSinceStartup;
-                if (!_postMatchLocalTickInit)
-                {
-                    _postMatchLocalTickInit = true;
-                    _lastPostMatchLocalTickTime = now - 0.066f;
-                    _lastPostMatchWallTime = now;
-                    _postMatchUnfinishedElapsed = 0f;
-                    _postMatchTotalElapsed = 0f;
-                }
-
-                float wallDt = now - _lastPostMatchWallTime;
-                _lastPostMatchWallTime = now;
-                if (wallDt < 0f) wallDt = 0f;
-                if (wallDt > 0.5f) wallDt = 0.5f;
-                _postMatchTotalElapsed += wallDt;
 
                 int localStepped = 0;
                 while (now - _lastPostMatchLocalTickTime >= 0.066f && localStepped < 2 && !m_bWillEndBattle && !m_bBattleIsFinished)
@@ -976,14 +1127,14 @@ namespace WemobaLan
 
             // Smooth 4-tier adaptive catch-up (eliminates WiFi micro-jitter teleportation while
             // accelerating background-resume / reconnect replay catch-up):
-            //   backlog <= 2   -> max 1 frame per tick
-            //   3..9           -> max 2 frames per tick
+            //   backlog <= 1   -> max 1 frame per tick
+            //   2..9           -> max 2 frames per tick
             //   10..45         -> max 8 frames per tick
             //   > 45           -> max 20 frames per tick (fast resume after backgrounding/reconnect)
             long backlog = (long)WemobaLanSession.HighestReceivedFrame - _currFrame;
-            int maxSteps = (backlog > 45L) ? 20 : ((backlog >= 10L) ? 8 : ((backlog >= 3L) ? 2 : 1));
+            int maxSteps = (backlog > 45L) ? 20 : ((backlog >= 10L) ? 8 : ((backlog >= 2L) ? 2 : 1));
             // Audit #1 [P2-2]: Only disable visual smoothing during real catch-up (>=10 frames),
-            // never on normal 3-frame WiFi micro-jitter (eliminates walking micro-teleports).
+            // never on normal 2..3-frame WiFi micro-jitter (eliminates walking micro-teleports).
             bool isCatchingUp = (backlog >= 10L);
 
             int stepped = 0;
@@ -1145,10 +1296,15 @@ namespace WemobaLan
                 BattleActor actor = members[i];
                 if (actor != null && !actor.IsInvalid && actor.ActorType == 0 && !WemobaLanSession.ShouldActorUseAutoAI(actor))
                 {
-                    actor.EnableAutoAI(false);
+                    // Preserve official press-once-to-auto-attack flags:
+                    // BEV_AUTO_NORMALSKILL (1), BEV_AUTO_SEEKTARGET (3), and BEV_SEMI_AUTO (1).
                     if (actor.m_AISystem != null)
                     {
-                        actor.m_AISystem.SetAIAutoHostMode((Bev_AIAutoHostMode)0);
+                        for (int t = 0; t < 15; t++)
+                        {
+                            if (t == 1 || t == 3) continue;
+                            actor.m_AISystem.SetAutoFlag((Bev_AIAutoControlType)t, false);
+                        }
                     }
                 }
             }
@@ -1181,33 +1337,63 @@ namespace WemobaLan
             }
             ClearAndRecycleInputCollection(mLastInputCollection);
 
-            // Audit #1 [P2-1]: Isolate mCurrentInputCollection AND snap all visuals to authoritative logic
-            // BEFORE executing extended commands (CAST_JIAXUE etc.) and OnFixedUpdate!
+            // Isolate mCurrentInputCollection, mark authoritative logic frame & RNG scope,
+            // snap all visuals to logic, and deterministically sanitize invalid curAim across all heroes.
             BattleInputCollection savedLocalInputs = mCurrentInputCollection;
             ClearAndRecycleInputCollection(_dummyLogicInputCollection);
             mCurrentInputCollection = _dummyLogicInputCollection;
+            IsInAuthoritativeLogicFrame = true;
+            WemobaLanDetRandom.BeginAuthoritativeLogicScope();
             try
             {
                 WemobaLanDeterministicMoveAgent.SnapAllVisualsToLogicBeforeTick();
+                SanitizeAllHeroesInvalidAims();
 
                 if (fb.Commands != null && fb.Commands.Length > 0)
                 {
+                    for (int s = 0; s < 16; s++)
+                    {
+                        _lastSkillIdxBySlot[s] = -1;
+                    }
+                    for (int i = 0; i < fb.Commands.Length; i++)
+                    {
+                        SlotSyncCommand scPre = fb.Commands[i];
+                        if (!scPre.HasValidStruct) continue;
+                        int slotPre = (int)scPre.PlayerSlot;
+                        if (slotPre >= 0 && slotPre < 16 && scPre.Cmd.cmd_id == 4)
+                        {
+                            _lastSkillIdxBySlot[slotPre] = i;
+                        }
+                    }
+
                     for (int i = 0; i < fb.Commands.Length; i++)
                     {
                         SlotSyncCommand sc = fb.Commands[i];
                         if (!sc.HasValidStruct) continue;
 
+                        int slotIdx = (int)sc.PlayerSlot;
                         comm_sync_struct cs = sc.Cmd;
-                        cs.player_id = (int)sc.PlayerSlot + 1;
+                        if (slotIdx >= 0 && slotIdx < 16 &&
+                            _lastSkillIdxBySlot[slotIdx] >= 0 &&
+                            i > _lastSkillIdxBySlot[slotIdx] &&
+                            (cs.cmd_id == 1 || cs.cmd_id == 2 || cs.cmd_id == 3))
+                        {
+                            continue;
+                        }
+
+                        cs.player_id = slotIdx + 1;
                         cs.frame_cnt = (int)fb.FrameNo;
 
                         if (cs.cmd_id >= 1 && cs.cmd_id <= 7)
                         {
-                            if (cs.cmd_id == 7 && (int)sc.PlayerSlot == WemobaLanSession.MySlot &&
-                                _pendingExplicitPickActorId == cs.t1)
+                            if (cs.cmd_id == 7 && (int)sc.PlayerSlot == WemobaLanSession.MySlot)
                             {
-                                _pendingExplicitPickActorId = 0;
-                                _pendingExplicitPickExpireTime = 0f;
+                                if (_pendingExplicitPickActorId == cs.t1 || _pendingExplicitPickActorId == 0)
+                                {
+                                    _pendingExplicitPickActorId = 0;
+                                    _prePickAimActorId = 0;
+                                }
+                                _lastSyncedAimActorId = cs.t1;
                             }
                             BattleInput bi = BattleInput.CreateBySyncData(ref cs);
                             if (bi != null)
@@ -1250,11 +1436,14 @@ namespace WemobaLan
                 _syncCmd.mSyncCmd.BeforeLogicUpdate();
                 CurrentBattle.OnFixedUpdate((int)_currFrameInterval, 1, mLastInputCollection);
                 _syncCmd.mSyncCmd.AfterLogicUpdate();
+                LanHooks.TickAuthoritativeBattleTimer(CurrentBattle, (int)fb.FrameNo);
                 EnforceHumanHeroesNoAutoAI();
                 WemobaLanDeterministicMoveAgent.CommitLogicPositionsAfterTick(isCatchingUp);
             }
             finally
             {
+                WemobaLanDetRandom.EndAuthoritativeLogicScope();
+                IsInAuthoritativeLogicFrame = false;
                 ClearAndRecycleInputCollection(_dummyLogicInputCollection);
                 mCurrentInputCollection = savedLocalInputs;
             }
@@ -1330,6 +1519,51 @@ namespace WemobaLan
             }
         }
 
+        private void SanitizeAllHeroesInvalidAims()
+        {
+            if (CurrentBattle == null) return;
+            BattleActor localActor = GetLocalControlledActor();
+            SanitizeTeamHeroesInvalidAims(CurrentBattle.BlueTeam, localActor);
+            SanitizeTeamHeroesInvalidAims(CurrentBattle.RedTeam, localActor);
+        }
+
+        private void SanitizeTeamHeroesInvalidAims(BattleTeam team, BattleActor localActor)
+        {
+            if (team == null || team.Members == null) return;
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor hero = members[i];
+                if (hero == null || hero.IsInvalid || hero.ActorType != 0) continue;
+                if (hero.curAim != null && !IsValidEnemyAimTarget(hero, hero.curAim))
+                {
+                    try
+                    {
+                        BattleActorPicker.SetTarget(hero, null, false);
+                    }
+                    catch
+                    {
+                    }
+                    hero.curAim = null;
+                    hero.LastSelAim = null;
+                    if (hero.AIActorAIVisual != null)
+                    {
+                        try
+                        {
+                            hero.AIActorAIVisual.LockTarget(null, (AILockTargetType)3, (AITargetInputType)1);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (hero == localActor && _pendingExplicitPickActorId == 0)
+                    {
+                        _lastSyncedAimActorId = 0;
+                    }
+                }
+            }
+        }
+
         private void ComputeAndSendFrameStateHash(uint frameNo)
         {
             try
@@ -1343,6 +1577,7 @@ namespace WemobaLan
                 HashTeamHeroesForSyncProbe(CurrentBattle.BlueTeam, ref posH, ref hpH, ref goldH);
                 HashTeamHeroesForSyncProbe(CurrentBattle.RedTeam, ref posH, ref hpH, ref goldH);
                 rngH = FnvMixInt32(rngH, (int)WemobaLanDetRandom.DetRandomCounter);
+                rngH = FnvMixUInt64(rngH, WemobaLanDetRandom.LogicRngDigest);
 
                 ulong totalH = FNV_OFFSET_BASIS_64;
                 totalH = FnvMixUInt64(totalH, posH);

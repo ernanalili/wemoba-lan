@@ -617,7 +617,6 @@ namespace WemobaLan
             WemobaLanSession.ServerHost = newHost;
             WemobaLanSession.ServerPort = newPort;
             WemobaLanSession.SavePrefs();
-            WemobaLanSession.ConnectOnly();
             if (ctrl != null && ctrl.idTxt != null)
             {
                 ResetRoomTipsInputField(ctrl.idTxt, "服务器已更新，请输入6位房号", 32);
@@ -2865,6 +2864,45 @@ namespace WemobaLan
                         WemobaLanSession.RequestSelectHero(rolledHero, rolledSkin, false, WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
                     }
                 }
+                else
+                {
+                    Debug.LogWarning("[WemobaLan] ResolveLocalStageHeroConflict: no free hero icon available, stageHero=" + stageHeroId + " fallback=" + fallbackHeroId);
+                    int revertHero = (me != null && me.HeroId > 0 && !WemobaLanSession.IsHeroPickedByTeammate(snap, me.HeroId)) ? me.HeroId : 0;
+                    int revertSkin = (revertHero > 0 && me != null && me.HeroId == revertHero && me.SkinId > 0 && WemobaLanDetRandom.IsValidSkinForHero(revertHero, me.SkinId))
+                        ? me.SkinId
+                        : 0;
+                    _lastObserved3DHeroId = revertHero;
+                    _lastObserved3DSkinId = revertSkin;
+                    WemobaLanSession.SelectedHeroId = revertHero;
+                    WemobaLanSession.SelectedSkinId = revertSkin;
+                    if (ctrl.heroModel != null)
+                    {
+                        ctrl.heroModel.RemoveHero();
+                        if (revertHero > 0)
+                        {
+                            HeroSkinDesc revertDesc = (revertSkin > 0) ? HeroSkinMgr.GetSkinDesc(revertSkin) : null;
+                            if (revertDesc == null)
+                            {
+                                HeroDescCompress revertCfg = HeroCache.GetHeroConfigByID(revertHero);
+                                if (revertCfg != null && revertCfg.stDefaultSkin != null && revertCfg.stDefaultSkin.iSkinID > 0)
+                                {
+                                    revertDesc = HeroSkinMgr.GetSkinDesc(revertCfg.stDefaultSkin.iSkinID);
+                                }
+                            }
+                            if (revertDesc != null)
+                            {
+                                ctrl.heroModel.SetHeroModel(revertDesc);
+                            }
+                            ctrl.heroModel.heroId = revertHero;
+                            ctrl.heroModel.heroSkin = (uint)revertSkin;
+                        }
+                        else
+                        {
+                            ctrl.heroModel.heroId = 0;
+                            ctrl.heroModel.heroSkin = 0;
+                        }
+                    }
+                }
             }
             catch
             {
@@ -3126,6 +3164,12 @@ namespace WemobaLan
         {
             if (item == null || !item.isTop || item.heroId <= 0 || item.skinId <= 0)
             {
+                return false;
+            }
+            if (item.skinId == 65500 || item.skinId == 10283 || item.skinId == 10391 ||
+                !WemobaLanDetRandom.IsValidSkinForHero(item.heroId, item.skinId))
+            {
+                Debug.LogWarning("[WemobaLan] Blocked invalid or blacklisted skin: hero=" + item.heroId + " skin=" + item.skinId);
                 return false;
             }
             try

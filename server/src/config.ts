@@ -17,6 +17,7 @@ export interface ServerConfig {
   allowHumanAutoAiTakeover: boolean;
   maxPacketBytes: number;
   createRoomSecret: string;
+  minClientBuild: number;
   maxConnsPerIp: number;
   maxRooms: number;
   authFailWindowMs: number;
@@ -54,8 +55,11 @@ export function parseListenAddr(
     }
   }
 
+  if (!/^\d+$/.test(portStr)) {
+    throw new Error(`Invalid port in ${envName}="${trimmed}"`);
+  }
   const port = Number.parseInt(portStr, 10);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
     throw new Error(`Invalid port in ${envName}="${trimmed}"`);
   }
   if (FORBIDDEN_HOST_PORTS.has(port)) {
@@ -73,11 +77,15 @@ function parseIntInRange(
   min: number,
   max: number,
 ): number {
-  if (!raw || raw.trim().length === 0) {
+  if (!raw) {
     return fallback;
   }
-  const val = Number.parseInt(raw.trim(), 10);
-  if (!Number.isInteger(val) || val < min || val > max) {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || !/^\d+$/.test(trimmed)) {
+    return fallback;
+  }
+  const val = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(val) || val < min || val > max) {
     return fallback;
   }
   return val;
@@ -115,7 +123,8 @@ export function loadConfigFromEnv(
     allowHumanAutoAiTakeover: env.ALLOW_HUMAN_AUTO_AI_TAKEOVER === '1',
     maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
     createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
-    maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 10, 1, 1000),
+    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 5, 0, 1000000),
+    maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 36, 1, 1000),
     maxRooms: parseIntInRange(env.MAX_ROOMS, 30, 1, 5000),
     authFailWindowMs: parseIntInRange(
       env.AUTH_FAIL_WINDOW_MS,

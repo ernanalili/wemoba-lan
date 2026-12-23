@@ -8,17 +8,21 @@ Patches applied:
   2. Adds explicit android:exported to every component with <intent-filter> missing it:
      - Activity with MAIN/LAUNCHER or VIEW scheme -> exported="true"
      - Receiver without explicit exported -> exported="false"
-  3. Adds <application> attributes:
+  3. Adds <application> attributes (and strips any overriding android:networkSecurityConfig):
      - android:resizeableActivity="true"    (0x010104f6)
      - android:usesCleartextTraffic="true"  (0x010104ec)
      - android:extractNativeLibs="true"     (0x01010506)
-  4. Appends full-brand fullscreen / notch <meta-data> children to <application>:
+  4. Hardens UnityPlayerNativeActivity against split-screen / floating-window / foldable / dark-mode
+     Activity recreation disconnects on Android 9-17:
+     - android:configChanges |= 0x40005fff (includes density 0x1000 & colorMode 0x4000)
+     - android:launchMode = "singleTask" (2)
+  5. Appends full-brand fullscreen / notch <meta-data> children to <application>:
      - <meta-data android:name="android.max_aspect" android:value="3.0" /> (float 0x04)
      - <meta-data android:name="android.notch_support" android:value="true" /> (bool 0x12)
      - <meta-data android:name="notch.config" android:value="portrait|landscape" /> (string 0x03)
-  5. Properly maintains StringPool (4-byte aligned, UTF-16LE), ResourceMap, string index remapping,
+  6. Properly maintains StringPool (4-byte aligned, UTF-16LE), ResourceMap, string index remapping,
      ascending ResourceID attribute ordering inside every START_ELEMENT, and total RES_XML_TYPE size.
-  6. Built-in independent read-back verification (and standalone `--verify` mode).
+  7. Built-in independent read-back verification (and standalone `--verify` mode).
 """
 
 import struct
@@ -37,6 +41,7 @@ RES_XML_RESOURCE_MAP_TYPE = 0x0180
 TYPE_STRING = 0x03
 TYPE_FLOAT = 0x04
 TYPE_INT_DEC = 0x10
+TYPE_INT_HEX = 0x11
 TYPE_INT_BOOLEAN = 0x12
 
 NO_INDEX = 0xFFFFFFFF
@@ -45,12 +50,26 @@ ANDROID_NS_URI = "http://schemas.android.com/apk/res/android"
 TARGET_SDK_NEW = 28
 
 APACHE_HTTP_LEGACY_LIB = "org.apache.http.legacy"
+INTERNET_PERM = "android.permission.INTERNET"
 FOREGROUND_SERVICE_PERM = "android.permission.FOREGROUND_SERVICE"
+
+UNITY_MAIN_ACTIVITY = "com.tencent.tmgp.gods.UnityPlayerNativeActivity"
+RID_LAUNCH_MODE = 0x0101001D
+RID_CONFIG_CHANGES = 0x0101001F
+RID_NETWORK_SECURITY_CONFIG = 0x01010527
+LAUNCH_MODE_SINGLE_TASK = 2
+UNITY_CONFIG_CHANGES_MASK = 0x40005FFF
+CONFIG_DENSITY_BIT = 0x1000
 
 NEW_ATTR_SPECS: List[Tuple[str, int, int, int]] = [
     ("usesCleartextTraffic", 0x010104EC, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
     ("resizeableActivity", 0x010104F6, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
     ("extractNativeLibs", 0x01010506, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
+]
+
+REQUIRED_ACTIVITY_ATTR_RIDS: List[Tuple[str, int]] = [
+    ("launchMode", RID_LAUNCH_MODE),
+    ("configChanges", RID_CONFIG_CHANGES),
 ]
 
 META_DATA_SPECS: List[Tuple[str, int, object]] = [
@@ -372,6 +391,8 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
 
     target_sdk: Optional[int] = None
     app_attrs: Dict[str, Tuple[int, int, str]] = {}
+    app_rids = set()
+    unity_act_attrs: Optional[Dict[str, Tuple[int, int, str]]] = None
     meta_entries: Dict[str, Tuple[int, int, str]] = {}
     uses_libs: Dict[str, Optional[int]] = {}
     uses_perms = set()
@@ -393,14 +414,18 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
             prev_rid = -1
             saw_non_rid = False
             parsed_attrs: Dict[str, Tuple[int, int, str]] = {}
+            elem_rids = set()
             for ans, aname, araw, asz, ares0, atype, aval in attrs:
                 if asz != 8 or ares0 != 0:
                     raise AssertionError(f"[{label}] Bad TypedValue header ({asz},{ares0}) on <{ename}>")
                 chk_str(ans, f"{ename}.attr.ns@{ci}")
                 attr_name = chk_str(aname, f"{ename}.attr.name@{ci}")
                 raw_s = chk_str(araw, f"{ename}.attr.raw@{ci}")
+                str_s = raw_s
                 if atype == TYPE_STRING:
-                    chk_str(aval, f"{ename}.{attr_name}.val@{ci}")
+                    val_s = chk_str(aval, f"{ename}.{attr_name}.val@{ci}")
+                    if val_s:
+                        str_s = val_s
                 if 0 <= aname < rmap_len:
                     if saw_non_rid:
                         raise AssertionError(f"[{label}] ResourceID attr '{attr_name}' follows non-ResourceID attr in <{ename}>")
@@ -410,9 +435,10 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
                             f"[{label}] ResourceID order violation in <{ename}>: 0x{rid:08x} < 0x{prev_rid:08x}"
                         )
                     prev_rid = rid
+                    elem_rids.add(rid)
                 else:
                     saw_non_rid = True
-                parsed_attrs[attr_name] = (atype, aval, raw_s)
+                parsed_attrs[attr_name] = (atype, aval, str_s)
 
             node_info = {
                 "tag": ename,
@@ -427,6 +453,9 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
                 target_sdk = parsed_attrs["targetSdkVersion"][1]
             elif ename == "application":
                 app_attrs = parsed_attrs
+                app_rids = elem_rids
+            elif ename == "activity" and parsed_attrs.get("name", (0, 0, ""))[2] == UNITY_MAIN_ACTIVITY:
+                unity_act_attrs = parsed_attrs
             elif ename == "meta-data" and len(stack) >= 2 and stack[-2]["tag"] == "application":
                 mname = parsed_attrs.get("name", (0, 0, ""))[2]
                 mval = parsed_attrs.get("value", (0, 0, ""))
@@ -458,12 +487,29 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     if target_sdk != TARGET_SDK_NEW:
         raise AssertionError(f"[{label}] targetSdkVersion={target_sdk}, expected {TARGET_SDK_NEW}")
 
+    if "networkSecurityConfig" in app_attrs or RID_NETWORK_SECURITY_CONFIG in app_rids:
+        raise AssertionError(f"[{label}] <application> must not retain android:networkSecurityConfig")
+
     for attr_name, _, _, _ in NEW_ATTR_SPECS:
         if attr_name not in app_attrs:
             raise AssertionError(f"[{label}] <application> missing {attr_name}")
         atype, aval, _ = app_attrs[attr_name]
         if atype != TYPE_INT_BOOLEAN or aval != 0xFFFFFFFF:
             raise AssertionError(f"[{label}] <application> {attr_name} unexpected ({atype}, 0x{aval:x})")
+
+    if unity_act_attrs is None:
+        raise AssertionError(f"[{label}] Missing <activity android:name=\"{UNITY_MAIN_ACTIVITY}\">")
+    if "configChanges" not in unity_act_attrs:
+        raise AssertionError(f"[{label}] {UNITY_MAIN_ACTIVITY} missing android:configChanges")
+    unity_cfg = unity_act_attrs["configChanges"][1]
+    if (unity_cfg & CONFIG_DENSITY_BIT) == 0 or (unity_cfg & UNITY_CONFIG_CHANGES_MASK) != UNITY_CONFIG_CHANGES_MASK:
+        raise AssertionError(
+            f"[{label}] {UNITY_MAIN_ACTIVITY} configChanges=0x{unity_cfg:08x} missing required bits 0x{UNITY_CONFIG_CHANGES_MASK:08x}"
+        )
+    if "launchMode" not in unity_act_attrs or unity_act_attrs["launchMode"][1] != LAUNCH_MODE_SINGLE_TASK:
+        raise AssertionError(
+            f"[{label}] {UNITY_MAIN_ACTIVITY} launchMode={unity_act_attrs.get('launchMode')}, expected {LAUNCH_MODE_SINGLE_TASK} (singleTask)"
+        )
 
     expected_float_bits = struct.unpack("<I", struct.pack("<f", 3.0))[0]
     if "android.max_aspect" not in meta_entries:
@@ -487,6 +533,9 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
             f"[{label}] Missing or invalid <uses-library android:name=\"{APACHE_HTTP_LEGACY_LIB}\" android:required=\"false\" />: {uses_libs}"
         )
 
+    if INTERNET_PERM not in uses_perms:
+        raise AssertionError(f"[{label}] Missing <uses-permission android:name=\"{INTERNET_PERM}\" />")
+
     if FOREGROUND_SERVICE_PERM not in uses_perms:
         raise AssertionError(f"[{label}] Missing <uses-permission android:name=\"{FOREGROUND_SERVICE_PERM}\" />")
 
@@ -496,7 +545,9 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     print(
         f"[patch_manifest] VERIFIED {label}: {len(data):,} bytes, "
         f"strings={str_count}, rmap={rmap_len}, targetSdk={target_sdk}, "
-        f"resizeable/cleartext/extractNativeLibs=true, apache-http-legacy=OK, fg-service-perm=OK, "
+        f"resizeable/cleartext/extractNativeLibs=true, no-networkSecurityConfig=OK, "
+        f"unityActivity(configChanges=0x{unity_cfg:08x}, launchMode=singleTask), "
+        f"internet/fg-service-perm=OK, apache-http-legacy=OK, "
         f"meta-data(3/3 OK), exported-missing=0, ResourceID-order=OK"
     )
 
@@ -511,6 +562,11 @@ def patch_manifest(in_bytes: bytes) -> bytes:
     for attr_name, rid, _, _ in NEW_ATTR_SPECS:
         if rid not in existing_rmap_set:
             to_insert.append((attr_name, rid))
+            existing_rmap_set.add(rid)
+    for attr_name, rid in REQUIRED_ACTIVITY_ATTR_RIDS:
+        if rid not in existing_rmap_set:
+            to_insert.append((attr_name, rid))
+            existing_rmap_set.add(rid)
 
     if to_insert:
         insert_names = [p[0] for p in to_insert]
@@ -543,6 +599,8 @@ def patch_manifest(in_bytes: bytes) -> bytes:
     name_attr_idx = rid_to_attr_idx[0x01010003]
     value_attr_idx = rid_to_attr_idx[0x01010024]
     exported_attr_idx = rid_to_attr_idx[0x01010010]
+    launch_mode_attr_idx = rid_to_attr_idx[RID_LAUNCH_MODE]
+    config_changes_attr_idx = rid_to_attr_idx[RID_CONFIG_CHANGES]
     target_sdk_attr_idx = rid_to_attr_idx[0x01010270]
     required_attr_idx = rid_to_attr_idx[0x0101028E]
 
@@ -566,7 +624,8 @@ def patch_manifest(in_bytes: bytes) -> bytes:
 
     # 2. Walk chunks:
     #    - update targetSdkVersion -> 28
-    #    - add resizeableActivity, usesCleartextTraffic, extractNativeLibs to <application>
+    #    - strip networkSecurityConfig and add resizeableActivity, usesCleartextTraffic, extractNativeLibs to <application>
+    #    - harden UnityPlayerNativeActivity configChanges |= 0x40005fff & launchMode = singleTask (2)
     #    - mark components with <intent-filter> missing exported
     #    - locate </application> to insert 3 <meta-data> children
     stack: List[Dict[str, object]] = []
@@ -574,6 +633,7 @@ def patch_manifest(in_bytes: bytes) -> bytes:
     app_start_line = 0
     app_end_chunk_idx: Optional[int] = None
     app_end_line = 0
+    patched_unity_activity = False
     existing_app_meta_names = set()
     existing_uses_libs = set()
     existing_uses_perms = set()
@@ -620,8 +680,15 @@ def patch_manifest(in_bytes: bytes) -> bytes:
             elif ename == "application":
                 app_start_chunk_idx = ci
                 app_start_line = line_num
-                present_rids = {rmap[a[1]] for a in attrs if 0 <= a[1] < len(rmap)}
-                new_attrs = list(attrs)
+                new_attrs = [
+                    a
+                    for a in attrs
+                    if not (
+                        (0 <= a[1] < len(rmap) and rmap[a[1]] == RID_NETWORK_SECURITY_CONFIG)
+                        or (0 <= a[1] < len(strings) and strings[a[1]] == "networkSecurityConfig")
+                    )
+                ]
+                present_rids = {rmap[a[1]] for a in new_attrs if 0 <= a[1] < len(rmap)}
                 for attr_name, rid, atype, aval in NEW_ATTR_SPECS:
                     aidx = rid_to_attr_idx[rid]
                     if rid in present_rids:
@@ -632,6 +699,35 @@ def patch_manifest(in_bytes: bytes) -> bytes:
                     else:
                         new_attrs.append((android_ns_idx, aidx, NO_INDEX, 8, 0, atype, aval))
                 chunks[ci] = (ct, chdr, write_start_element_attrs(buf, chdr, new_attrs, rmap, id_idx, cls_idx, sty_idx))
+
+            elif ename == "activity" and node["comp_name"] == UNITY_MAIN_ACTIVITY:
+                patched_unity_activity = True
+                new_act_attrs = []
+                saw_launch_mode = False
+                saw_config_changes = False
+                for a in attrs:
+                    if a[1] == launch_mode_attr_idx:
+                        new_act_attrs.append(
+                            (android_ns_idx, launch_mode_attr_idx, NO_INDEX, 8, 0, TYPE_INT_DEC, LAUNCH_MODE_SINGLE_TASK)
+                        )
+                        saw_launch_mode = True
+                    elif a[1] == config_changes_attr_idx:
+                        merged_cfg = (a[6] | UNITY_CONFIG_CHANGES_MASK) & 0xFFFFFFFF
+                        new_act_attrs.append(
+                            (android_ns_idx, config_changes_attr_idx, NO_INDEX, 8, 0, TYPE_INT_HEX, merged_cfg)
+                        )
+                        saw_config_changes = True
+                    else:
+                        new_act_attrs.append(a)
+                if not saw_launch_mode:
+                    new_act_attrs.append(
+                        (android_ns_idx, launch_mode_attr_idx, NO_INDEX, 8, 0, TYPE_INT_DEC, LAUNCH_MODE_SINGLE_TASK)
+                    )
+                if not saw_config_changes:
+                    new_act_attrs.append(
+                        (android_ns_idx, config_changes_attr_idx, NO_INDEX, 8, 0, TYPE_INT_HEX, UNITY_CONFIG_CHANGES_MASK)
+                    )
+                chunks[ci] = (ct, chdr, write_start_element_attrs(buf, chdr, new_act_attrs, rmap, id_idx, cls_idx, sty_idx))
 
             elif ename == "meta-data" and len(stack) >= 1 and stack[-1]["tag"] == "application":
                 if node["comp_name"]:
@@ -670,6 +766,8 @@ def patch_manifest(in_bytes: bytes) -> bytes:
 
     if app_start_chunk_idx is None or app_end_chunk_idx is None:
         raise RuntimeError("<application>...</application> not found in AndroidManifest.xml")
+    if not patched_unity_activity:
+        raise RuntimeError(f"<activity android:name=\"{UNITY_MAIN_ACTIVITY}\"> not found in AndroidManifest.xml")
 
     # 3. Insert missing <uses-library org.apache.http.legacy> and <meta-data> children before </application>
     inject_chunks: List[Tuple[int, int, bytearray]] = []
