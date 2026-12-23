@@ -40,10 +40,19 @@ def copy_raw_entry(src_fp, info: zipfile.ZipInfo, dst_zf: zipfile.ZipFile) -> No
     # Exclude bit 3 (data descriptor) since we know exact CRC & sizes up front
     out_info.flag_bits = info.flag_bits & ~0x08
 
+    # For resources.arsc, convert DEFLATED -> ZIP_STORED and align payload strictly to 4 bytes
+    # (required by Android 11–17 when targetSdk >= 30 and harmless/faster on all versions).
+    if out_info.filename == "resources.arsc" and out_info.compress_type != zipfile.ZIP_STORED:
+        raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+        out_info.compress_type = zipfile.ZIP_STORED
+        out_info.file_size = len(raw_bytes)
+        out_info.compress_size = len(raw_bytes)
+        out_info.CRC = zlib.crc32(raw_bytes) & 0xFFFFFFFF
+
     # Maintain 4-byte alignment for any uncompressed (ZIP_STORED) entry
     if out_info.compress_type == zipfile.ZIP_STORED:
         fname_bytes = out_info.filename.encode("utf-8")
-        cur_pos = dst_zf.fp.tell()
+        cur_pos = dst_zf.start_dir
         next_data_pos = cur_pos + 30 + len(fname_bytes)
         pad = (4 - (next_data_pos % 4)) % 4
         out_info.extra = b"\x00" * pad
