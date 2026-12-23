@@ -18,8 +18,8 @@ ENV NODE_ENV=production \
     TCP_ADDR=0.0.0.0:19100 \
     HTTP_ADDR=0.0.0.0:19101 \
     TICK_MS=66 \
-    LOAD_TIMEOUT_MS=20000 \
-    HEARTBEAT_TIMEOUT_MS=30000
+    LOAD_TIMEOUT_MS=105000 \
+    HEARTBEAT_TIMEOUT_MS=75000
 
 COPY package.json ./
 COPY --from=builder /build/dist ./dist

@@ -34,6 +34,8 @@ namespace WemobaLan
         private bool _forcedResultFrame = false;
         private bool _forcedLobbyExit = false;
         private bool _remoteSettlementApplied = false;
+        private int _pendingExplicitPickActorId = 0;
+        private float _pendingExplicitPickExpireTime = 0f;
 
         public WemobaLanLockstepDriver()
             : base()
@@ -69,6 +71,8 @@ namespace WemobaLan
             _hasPendingMoveForward = false;
             _pendingMoveForward = new comm_sync_struct();
             _lastSyncedAimActorId = 0;
+            _pendingExplicitPickActorId = 0;
+            _pendingExplicitPickExpireTime = 0f;
             _outgoingBatch.Clear();
 
             _postMatchLocalTickInit = false;
@@ -428,9 +432,9 @@ namespace WemobaLan
                     if (_lastPostMatchWallTime > 0f)
                     {
                         float dtPost = nowPost - _lastPostMatchWallTime;
-                        if (dtPost > 0f && dtPost <= 0.5f)
+                        if (dtPost > 0f)
                         {
-                            _postMatchTotalElapsed += dtPost;
+                            _postMatchTotalElapsed += (dtPost > 0.5f ? 0.5f : dtPost);
                         }
                     }
                     _lastPostMatchWallTime = nowPost;
@@ -554,9 +558,16 @@ namespace WemobaLan
             {
                 return;
             }
+            // Audit #1 [P1-5]: While an explicit Pick(cmd_id=7) is in flight to server, NEVER overwrite it
+            // with stale pre-echo myActor.curAim!
+            if (_pendingExplicitPickActorId > 0 && now < _pendingExplicitPickExpireTime)
+            {
+                return;
+            }
             if (myActor.actorInfo != null && myActor.actorInfo.IsDead())
             {
                 _lastSyncedAimActorId = 0;
+                _pendingExplicitPickActorId = 0;
                 return;
             }
             BattleActor aim = myActor.curAim;
@@ -608,6 +619,7 @@ namespace WemobaLan
                 if (myActor.actorInfo != null && myActor.actorInfo.IsDead())
                 {
                     _lastSyncedAimActorId = 0;
+                    _pendingExplicitPickActorId = 0;
                 }
                 if (myActor.curAim != null && !IsValidEnemyAimTarget(myActor, myActor.curAim))
                 {
@@ -632,7 +644,19 @@ namespace WemobaLan
                 try
                 {
                     int count = mCurrentInputCollection.GetCount();
+                    // Audit #1 [P1-5]: Pre-scan entire batch so even [PlaySkill(4), Pick(7)] ordering never
+                    // injects a stale pre-echo myActor.curAim Pick!
                     bool batchHasExplicitPick = false;
+                    for (int k = 0; k < count; k++)
+                    {
+                        BattleInput biPre = mCurrentInputCollection.GetAt(k);
+                        if (biPre != null && biPre.args != null && biPre.cmdId == 7)
+                        {
+                            batchHasExplicitPick = true;
+                            break;
+                        }
+                    }
+
                     for (int i = 0; i < count; i++)
                     {
                         BattleInput bi = mCurrentInputCollection.GetAt(i);
@@ -689,12 +713,14 @@ namespace WemobaLan
                                         continue;
                                     }
                                     _lastSyncedAimActorId = encoded.t1;
+                                    _pendingExplicitPickActorId = encoded.t1;
+                                    _pendingExplicitPickExpireTime = now + 0.45f;
                                     batchHasExplicitPick = true;
                                 }
                                 else if (encoded.cmd_id == 4)
                                 {
                                     // Only prepend stale myActor.curAim Pick when this batch does NOT already
-                                    // carry an explicit Pick(cmd_id=7) (otherwise it would overwrite target switching!).
+                                    // carry an explicit Pick(cmd_id=7) and no explicit Pick is currently in flight.
                                     if (!batchHasExplicitPick)
                                     {
                                         TryAppendUnsyncedLocalAimPick(myActor, myPid, now, true);
@@ -828,7 +854,7 @@ namespace WemobaLan
                         residualFb.FrameNo = pendingNext;
                         residualFb.Commands = EmptyCommands;
                     }
-                    ExecuteSingleAuthoritativeFrame(residualFb);
+                    ExecuteSingleAuthoritativeFrame(residualFb, (highestBuffered - (uint)_currFrame) > 2u);
                     drainedResidual++;
                     if (CheckAndFinishBattleIfNeeded())
                     {
@@ -956,7 +982,9 @@ namespace WemobaLan
             //   > 45           -> max 20 frames per tick (fast resume after backgrounding/reconnect)
             long backlog = (long)WemobaLanSession.HighestReceivedFrame - _currFrame;
             int maxSteps = (backlog > 45L) ? 20 : ((backlog >= 10L) ? 8 : ((backlog >= 3L) ? 2 : 1));
-            bool isCatchingUp = (backlog > 2L);
+            // Audit #1 [P2-2]: Only disable visual smoothing during real catch-up (>=10 frames),
+            // never on normal 3-frame WiFi micro-jitter (eliminates walking micro-teleports).
+            bool isCatchingUp = (backlog >= 10L);
 
             int stepped = 0;
             while (stepped < maxSteps && !m_bWillEndBattle && !m_bBattleIsFinished)
@@ -1153,66 +1181,72 @@ namespace WemobaLan
             }
             ClearAndRecycleInputCollection(mLastInputCollection);
 
-            if (fb.Commands != null && fb.Commands.Length > 0)
-            {
-                for (int i = 0; i < fb.Commands.Length; i++)
-                {
-                    SlotSyncCommand sc = fb.Commands[i];
-                    if (!sc.HasValidStruct) continue;
-
-                    comm_sync_struct cs = sc.Cmd;
-                    cs.player_id = (int)sc.PlayerSlot + 1;
-                    cs.frame_cnt = (int)fb.FrameNo;
-
-                    if (cs.cmd_id >= 1 && cs.cmd_id <= 7)
-                    {
-                        BattleInput bi = BattleInput.CreateBySyncData(ref cs);
-                        if (bi != null)
-                        {
-                            if (cs.cmd_id == 2)
-                            {
-                                BattleInputArgs_MoveForward mfIn = bi.args as BattleInputArgs_MoveForward;
-                                if (mfIn != null)
-                                {
-                                    mfIn.screenDir = new LogicVector3(cs.t5, 0, cs.t6);
-                                    mfIn.mode = (cs.t7 != 0) ? cs.t7 : 1;
-                                }
-                            }
-                            else if (cs.cmd_id == 4)
-                            {
-                                BattleInputArgs_PlaySkill psIn = bi.args as BattleInputArgs_PlaySkill;
-                                if (psIn != null)
-                                {
-                                    psIn.dir.z = cs.t7;
-                                    psIn.bManual = ((cs.t2 & 1) != 0);
-                                    int friendActorId = (int)((uint)cs.t2 >> 1);
-                                    if (friendActorId > 0)
-                                    {
-                                        bi.mExtFriendActor = FindHeroActorById(friendActorId);
-                                    }
-                                }
-                            }
-                            bi.playerID = cs.player_id;
-                            bi.frame = cs.frame_cnt;
-                            mLastInputCollection.Append(bi);
-                        }
-                    }
-                    else if (cs.cmd_id >= 16 && cs.cmd_id <= 22)
-                    {
-                        ExecuteExtendedFrameCommand((int)sc.PlayerSlot, cs);
-                    }
-                }
-            }
-
-            // Isolate mCurrentInputCollection while running authoritative OnFixedUpdate so any internal
-            // handler (e.g. BattleInputHander::HandleLock) can never inject remote derived commands into
-            // the local player's outgoing input queue.
+            // Audit #1 [P2-1]: Isolate mCurrentInputCollection AND snap all visuals to authoritative logic
+            // BEFORE executing extended commands (CAST_JIAXUE etc.) and OnFixedUpdate!
             BattleInputCollection savedLocalInputs = mCurrentInputCollection;
             ClearAndRecycleInputCollection(_dummyLogicInputCollection);
             mCurrentInputCollection = _dummyLogicInputCollection;
             try
             {
                 WemobaLanDeterministicMoveAgent.SnapAllVisualsToLogicBeforeTick();
+
+                if (fb.Commands != null && fb.Commands.Length > 0)
+                {
+                    for (int i = 0; i < fb.Commands.Length; i++)
+                    {
+                        SlotSyncCommand sc = fb.Commands[i];
+                        if (!sc.HasValidStruct) continue;
+
+                        comm_sync_struct cs = sc.Cmd;
+                        cs.player_id = (int)sc.PlayerSlot + 1;
+                        cs.frame_cnt = (int)fb.FrameNo;
+
+                        if (cs.cmd_id >= 1 && cs.cmd_id <= 7)
+                        {
+                            if (cs.cmd_id == 7 && (int)sc.PlayerSlot == WemobaLanSession.MySlot &&
+                                _pendingExplicitPickActorId == cs.t1)
+                            {
+                                _pendingExplicitPickActorId = 0;
+                                _pendingExplicitPickExpireTime = 0f;
+                            }
+                            BattleInput bi = BattleInput.CreateBySyncData(ref cs);
+                            if (bi != null)
+                            {
+                                if (cs.cmd_id == 2)
+                                {
+                                    BattleInputArgs_MoveForward mfIn = bi.args as BattleInputArgs_MoveForward;
+                                    if (mfIn != null)
+                                    {
+                                        mfIn.screenDir = new LogicVector3(cs.t5, 0, cs.t6);
+                                        mfIn.mode = (cs.t7 != 0) ? cs.t7 : 1;
+                                    }
+                                }
+                                else if (cs.cmd_id == 4)
+                                {
+                                    BattleInputArgs_PlaySkill psIn = bi.args as BattleInputArgs_PlaySkill;
+                                    if (psIn != null)
+                                    {
+                                        psIn.dir.z = cs.t7;
+                                        psIn.bManual = ((cs.t2 & 1) != 0);
+                                        int friendActorId = (int)((uint)cs.t2 >> 1);
+                                        if (friendActorId > 0)
+                                        {
+                                            bi.mExtFriendActor = FindHeroActorById(friendActorId);
+                                        }
+                                    }
+                                }
+                                bi.playerID = cs.player_id;
+                                bi.frame = cs.frame_cnt;
+                                mLastInputCollection.Append(bi);
+                            }
+                        }
+                        else if (cs.cmd_id >= 16 && cs.cmd_id <= 22)
+                        {
+                            ExecuteExtendedFrameCommand((int)sc.PlayerSlot, cs);
+                        }
+                    }
+                }
+
                 _syncCmd.mSyncCmd.BeforeLogicUpdate();
                 CurrentBattle.OnFixedUpdate((int)_currFrameInterval, 1, mLastInputCollection);
                 _syncCmd.mSyncCmd.AfterLogicUpdate();
@@ -1259,16 +1293,21 @@ namespace WemobaLan
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor a = members[i];
-                if (a == null || a.ActorType != 0) continue;
+                if (a == null) continue;
+                int at = a.ActorType;
+                if (at != 0 && at != 5 && at != 6) continue;
                 int aid = a.ActorId;
                 ActorInfo ai = a.actorInfo;
                 if (ai == null) continue;
 
-                posH = FnvMixInt32(posH, aid);
-                if (ai.Transform != null)
+                if (at == 0)
                 {
-                    posH = FnvMixInt32(posH, ai.Transform.position.x);
-                    posH = FnvMixInt32(posH, ai.Transform.position.z);
+                    posH = FnvMixInt32(posH, aid);
+                    if (ai.Transform != null)
+                    {
+                        posH = FnvMixInt32(posH, ai.Transform.position.x);
+                        posH = FnvMixInt32(posH, ai.Transform.position.z);
+                    }
                 }
 
                 hpH = FnvMixInt32(hpH, aid);
@@ -1279,12 +1318,15 @@ namespace WemobaLan
                 hpH = FnvMixInt32(hpH, maxHp);
                 hpH = FnvMixInt32(hpH, isDead);
 
-                goldH = FnvMixInt32(goldH, aid);
-                goldH = FnvMixInt32(goldH, ai.Money);
-                int lvl = (ai.RoleData != null) ? (int)ai.RoleData.Level : 0;
-                goldH = FnvMixInt32(goldH, lvl);
-                goldH = FnvMixInt32(goldH, ai.AllMoney);
-                goldH = FnvMixInt32(goldH, ai.ConsumeMoney);
+                if (at == 0)
+                {
+                    goldH = FnvMixInt32(goldH, aid);
+                    goldH = FnvMixInt32(goldH, ai.Money);
+                    int lvl = (ai.RoleData != null) ? (int)ai.RoleData.Level : 0;
+                    goldH = FnvMixInt32(goldH, lvl);
+                    goldH = FnvMixInt32(goldH, ai.AllMoney);
+                    goldH = FnvMixInt32(goldH, ai.ConsumeMoney);
+                }
             }
         }
 

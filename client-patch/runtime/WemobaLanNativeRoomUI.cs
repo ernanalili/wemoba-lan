@@ -611,6 +611,7 @@ namespace WemobaLan
 
         private static void ApplyServerSwitch(PVPRoomTipsCtrl ctrl, string newHost, int newPort)
         {
+            WemobaLanSession.ClearPendingEndMatch();
             WemobaLanSession.Socket.Disconnect();
             WemobaLanSession.ResetOnlineState("SERVER SWITCHED");
             WemobaLanSession.ServerHost = newHost;
@@ -2732,6 +2733,9 @@ namespace WemobaLan
                             if (candidate != null &&
                                 candidate.heroID > 0 &&
                                 candidate.gameObject != null &&
+                                (candidate.lockObj == null || !candidate.lockObj.activeSelf) &&
+                                (candidate.banObj == null || !candidate.banObj.activeSelf) &&
+                                WemobaLanDetRandom.IsValidPlayableHero(candidate.heroID) &&
                                 !WemobaLanSession.IsHeroPickedByTeammate(snap, candidate.heroID))
                             {
                                 ctrl.SelectHeroFuc(candidate.gameObject);
@@ -2829,6 +2833,9 @@ namespace WemobaLan
                         {
                             PVPHeroIconCtrl ic = ctrl.heroList[i];
                             if (ic != null && ic.heroID > 0 && ic.gameObject != null &&
+                                (ic.lockObj == null || !ic.lockObj.activeSelf) &&
+                                (ic.banObj == null || !ic.banObj.activeSelf) &&
+                                WemobaLanDetRandom.IsValidPlayableHero(ic.heroID) &&
                                 !WemobaLanSession.IsHeroPickedByTeammate(snap, ic.heroID))
                             {
                                 chosen = ic;
@@ -2843,11 +2850,20 @@ namespace WemobaLan
                     ctrl.SelectHeroFuc(chosen.gameObject);
                     int rolledHero = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? ctrl.heroModel.heroId : chosen.heroID;
                     int rolledSkin = (ctrl.heroModel != null) ? (int)ctrl.heroModel.heroSkin : 0;
+                    // Audit #3 [P0-2]: Never re-send a still-conflicting heroId if SelectHeroFuc rejected the slot!
+                    if (WemobaLanSession.IsHeroPickedByTeammate(snap, rolledHero))
+                    {
+                        rolledHero = chosen.heroID;
+                        rolledSkin = 0;
+                    }
                     _lastObserved3DHeroId = rolledHero;
                     _lastObserved3DSkinId = rolledSkin;
                     WemobaLanSession.SelectedHeroId = rolledHero;
                     WemobaLanSession.SelectedSkinId = rolledSkin;
-                    WemobaLanSession.RequestSelectHero(rolledHero, rolledSkin, false, WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
+                    if (!WemobaLanSession.IsHeroPickedByTeammate(snap, rolledHero))
+                    {
+                        WemobaLanSession.RequestSelectHero(rolledHero, rolledSkin, false, WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
+                    }
                 }
             }
             catch

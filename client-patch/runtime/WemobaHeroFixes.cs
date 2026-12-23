@@ -19,6 +19,9 @@ namespace WemobaLan
         // MobaResDBMeta.SkillEffectType.SET_HURT == 0 (verified from SkillPhase/DoHurtEffect)
         private const int SKILL_EFFECT_SET_HURT = 0;
 
+        // Audit #2 [P2-4]: Cache SkillFlow template existence so missing skin buff paths don't repeatedly ParseTemplate
+        private static readonly Dictionary<string, bool> _skinBuffTemplateExistsCache = new Dictionary<string, bool>();
+
         /// <summary>
         /// Batch H1 [P0 #90 吞神童子]:
         /// When Buff 190200 (5s seal) triggers AddNewBuffOneShotLocal -> Buff 190201 (2s stun),
@@ -85,18 +88,21 @@ namespace WemobaLan
             {
                 return replacedPath;
             }
+            bool exists;
+            if (_skinBuffTemplateExistsCache.TryGetValue(replacedPath, out exists))
+            {
+                return exists ? replacedPath : defaultPath;
+            }
             try
             {
-                if (SkillFlowMgr.ParseTemplate(replacedPath) == null)
-                {
-                    return defaultPath;
-                }
+                exists = (SkillFlowMgr.ParseTemplate(replacedPath) != null);
             }
             catch
             {
-                return defaultPath;
+                exists = false;
             }
-            return replacedPath;
+            _skinBuffTemplateExistsCache[replacedPath] = exists;
+            return exists ? replacedPath : defaultPath;
         }
 
         /// <summary>

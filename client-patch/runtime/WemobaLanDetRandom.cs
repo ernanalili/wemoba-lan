@@ -64,6 +64,7 @@ namespace WemobaLan
 
         public static void ResetBattleState()
         {
+            _baseSeed = 1u;
             _visualOnlyScopeDepth = 0;
             _detRandomCounter = 0u;
             _visualRandomCounter = 0u;

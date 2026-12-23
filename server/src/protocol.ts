@@ -888,10 +888,10 @@ function readUInt64LEHex(buf: Buffer, offset: number): string {
 }
 
 export function decodeFrameStateHashPayload(buf: Buffer): DecodedFrameStateHash {
-  if (buf.length < 44) {
+  if (buf.length !== 44) {
     throw new ProtocolError(
       'BAD_FRAME_STATE_HASH',
-      `MSG_FRAME_STATE_HASH too short (${buf.length} < 44)`,
+      `MSG_FRAME_STATE_HASH invalid length (${buf.length} !== 44)`,
     );
   }
   return {

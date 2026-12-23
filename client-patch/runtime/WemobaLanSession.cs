@@ -656,7 +656,7 @@ namespace WemobaLan
             StatusMessage = "JOINING ROOM [" + code + "]...";
         }
 
-        private static void ClearPendingEndMatch()
+        public static void ClearPendingEndMatch()
         {
             _hasPendingEndMatch = false;
             _pendingEndMatchId = "";
@@ -1060,6 +1060,7 @@ namespace WemobaLan
             ResolveAuthoritativeBattleOutcome(winningTeam, reason, out resolvedWinTeam, out resolvedReason);
 
             MatchEndReported = true;
+            SetBattleReconnectSpinner(false, null);
             LastMatchWinningTeam = resolvedWinTeam;
             LastMatchEndReason = resolvedReason;
 
@@ -1219,8 +1220,9 @@ namespace WemobaLan
                     StatusMessage = "CONNECTED";
                 }
 
-                if (_showingReconnectNetDelay && IsOnlineGame && IsBattleStarted &&
-                    HighestReceivedFrame <= LastExecutedFrame + 15u)
+                if (_showingReconnectNetDelay &&
+                    (MatchEndReported || _replayAbortedClipped || !IsOnlineGame ||
+                     (IsBattleStarted && HighestReceivedFrame <= LastExecutedFrame + 15u)))
                 {
                     SetBattleReconnectSpinner(false, null);
                 }
@@ -1375,20 +1377,22 @@ namespace WemobaLan
                             _nextAutoReconnectTime = 0f;
                             return;
                         }
-                        if (reqType == (int)MsgType.RECONNECT_REQ &&
-                            (code == "ROOM_NOT_FOUND" || code == "PLAYER_NOT_FOUND"))
+                        if (reqType == (int)MsgType.RECONNECT_REQ)
                         {
                             SetBattleReconnectSpinner(false, null);
-                            ClearPendingEndMatch();
-                            _nextAutoReconnectTime = 0f;
-                            if (IsOnlineGame)
+                            if (code == "ROOM_NOT_FOUND" || code == "PLAYER_NOT_FOUND")
                             {
-                                WemobaLanNativeRoomUI.ShowToast("对局已结束或房间已失效", 2.4f);
-                                MatchEndReported = true;
-                                IsOnlineRoom = false;
-                                IsBattleStarted = false;
+                                ClearPendingEndMatch();
+                                _nextAutoReconnectTime = 0f;
+                                if (IsOnlineGame)
+                                {
+                                    WemobaLanNativeRoomUI.ShowToast("对局已结束或房间已失效", 2.4f);
+                                    MatchEndReported = true;
+                                    IsOnlineRoom = false;
+                                    IsBattleStarted = false;
+                                }
+                                return;
                             }
-                            return;
                         }
 
                         string safeMsg = (msg ?? "").Replace(LEGACY_SERVER_IP, "").Replace(DEFAULT_SERVER_HOST, "");
@@ -1505,26 +1509,17 @@ namespace WemobaLan
                     {
                         if (MatchEndReported && !_hasPendingEndMatch) break;
                         JsonData jd = LanProtocol.ParseJson(pkt.Payload);
-                        string recRoomCode = LanProtocol.GetString(jd, "room_code", RoomCode);
-                        if (!string.IsNullOrEmpty(recRoomCode)) RoomCode = recRoomCode;
-                        MySlot = LanProtocol.GetInt(jd, "slot", MySlot);
-                        MyTeam = LanProtocol.GetInt(jd, "team", MyTeam);
                         string st = LanProtocol.GetString(jd, "state", "LOBBY");
-                        uint srvFrame = LanProtocol.GetUInt(jd, "current_frame", 0);
-                        if (LanProtocol.HasKey(jd, "room"))
-                        {
-                            CurrentRoom = LanProtocol.ParseRoomSnapshot(jd["room"]);
-                            if (CurrentRoom != null)
-                            {
-                                SyncMySlotFromSnapshot(CurrentRoom);
-                            }
-                        }
 
+                        // Audit #3 [P1-2]: Handle pending END_MATCH_REQ FIRST before mutating global RoomCode/CurrentRoom
+                        // so a background lobby delivery can never re-pollute already-cleared lobby state!
                         if (_hasPendingEndMatch)
                         {
-                            string srvMatchId = (CurrentRoom != null && !string.IsNullOrEmpty(CurrentRoom.MatchId))
-                                ? CurrentRoom.MatchId
-                                : "";
+                            string srvMatchId = "";
+                            if (LanProtocol.HasKey(jd, "room") && jd["room"] != null && jd["room"].IsObject)
+                            {
+                                srvMatchId = LanProtocol.GetString(jd["room"], "match_id", "");
+                            }
                             if (string.IsNullOrEmpty(srvMatchId) &&
                                 LanProtocol.HasKey(jd, "match_init") && jd["match_init"] != null && jd["match_init"].IsObject)
                             {
@@ -1550,8 +1545,24 @@ namespace WemobaLan
                             }
                             IsOnlineRoom = false;
                             IsBattleStarted = false;
+                            RoomCode = "";
+                            CurrentRoom = null;
                             StatusMessage = "MATCH SETTLED";
                             break;
+                        }
+
+                        string recRoomCode = LanProtocol.GetString(jd, "room_code", RoomCode);
+                        if (!string.IsNullOrEmpty(recRoomCode)) RoomCode = recRoomCode;
+                        MySlot = LanProtocol.GetInt(jd, "slot", MySlot);
+                        MyTeam = LanProtocol.GetInt(jd, "team", MyTeam);
+                        uint srvFrame = LanProtocol.GetUInt(jd, "current_frame", 0);
+                        if (LanProtocol.HasKey(jd, "room"))
+                        {
+                            CurrentRoom = LanProtocol.ParseRoomSnapshot(jd["room"]);
+                            if (CurrentRoom != null)
+                            {
+                                SyncMySlotFromSnapshot(CurrentRoom);
+                            }
                         }
 
                         if (st != "ENDED")
@@ -1716,6 +1727,7 @@ namespace WemobaLan
                             if (_replayNoProgressCount >= MAX_REPLAY_NO_PROGRESS_RETRIES && !_replayAbortedClipped)
                             {
                                 _replayAbortedClipped = true;
+                                SetBattleReconnectSpinner(false, null);
                                 StatusMessage = "SYNC LOST (NEED F:" + reqCursor + ", SRV F:" + latest + ")";
                                 Debug.LogWarning("[WemobaLan] Stopping REPLAY_REQ loop after " + _replayNoProgressCount +
                                     " consecutive no-progress responses (reqFrame=" + reqCursor +

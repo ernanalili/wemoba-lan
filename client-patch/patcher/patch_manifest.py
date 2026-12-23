@@ -135,6 +135,8 @@ def parse_axml(data: bytes):
 
 
 def build_string_pool(strings: List[str], flags: int = 0) -> bytes:
+    # Clear SORTED_FLAG (0x01) because appending new strings invalidates sorted binary search
+    flags = flags & ~0x01
     str_cnt = len(strings)
     offsets: List[int] = []
     str_blob = bytearray()
@@ -594,8 +596,11 @@ def patch_manifest(in_bytes: bytes) -> bytes:
                 stack[-1]["has_intent_filter"] = True
 
             for ans, aname, araw, asz, ares0, atype, aval in attrs:
-                if aname == name_attr_idx and araw != NO_INDEX:
-                    node["comp_name"] = strings[araw]
+                if aname == name_attr_idx:
+                    if atype == TYPE_STRING and aval != NO_INDEX and aval < len(strings):
+                        node["comp_name"] = strings[aval]
+                    elif araw != NO_INDEX and araw < len(strings):
+                        node["comp_name"] = strings[araw]
                 if aname == exported_attr_idx:
                     node["has_exported"] = True
 

@@ -1118,7 +1118,9 @@ export class RoomManager {
       return;
     }
 
-    if (typeof req.player_id === 'string' && req.player_id.trim().length > 0) {
+    // Audit #3 [P1-1]: Only allow existing player_id idempotent JOIN_ROOM_RESP re-entry while in LOBBY;
+    // in LOADING / IN_BATTLE fall through to MATCH_ALREADY_STARTED so clients never strand in lobby UI receiving battle frames.
+    if (room.state === 'LOBBY' && typeof req.player_id === 'string' && req.player_id.trim().length > 0) {
       const existing = this.findHumanById(room, req.player_id.trim());
       if (existing) {
         if (session.roomCode && session.roomCode !== roomCode) {
@@ -3264,7 +3266,8 @@ export class RoomManager {
 
     const decoded = decodeFrameStateHashPayload(payload);
     const frameNo = decoded.frameNo;
-    if (frameNo <= 0) {
+    // Audit #3 [P1-3]: Reject invalid/future client frameNo so spoofed values cannot corrupt or clear buckets
+    if (frameNo <= 0 || frameNo > room.currentFrame + 15) {
       return;
     }
 
@@ -3352,13 +3355,18 @@ export class RoomManager {
       }
     }
 
-    // Prune stale buckets older than 600 frames (~40s) to bound memory
+    // Prune stale buckets using authoritative room.currentFrame (never client frameNo) + hard 64-bucket cap
     if (room.frameHashBuckets.size > 64) {
-      const cutoff = frameNo - 600;
+      const cutoff = room.currentFrame - 600;
       for (const oldFrame of room.frameHashBuckets.keys()) {
         if (oldFrame < cutoff) {
           room.frameHashBuckets.delete(oldFrame);
         }
+      }
+      while (room.frameHashBuckets.size > 64) {
+        const oldestKey = room.frameHashBuckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        room.frameHashBuckets.delete(oldestKey);
       }
     }
   }

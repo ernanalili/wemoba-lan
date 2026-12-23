@@ -230,22 +230,25 @@ namespace WemobaLan
                     }
                 }
 
-                IntPtr getDecorMid = AndroidJNI.GetMethodID(windowClass, "getDecorView", "()Landroid/view/View;");
-                if (!ClearPendingJniException() && getDecorMid != IntPtr.Zero)
+                if (sdkInt < 30)
                 {
-                    decorView = AndroidJNI.CallObjectMethod(window, getDecorMid, new jvalue[0]);
-                    if (decorView != IntPtr.Zero && !ClearPendingJniException())
+                    IntPtr getDecorMid = AndroidJNI.GetMethodID(windowClass, "getDecorView", "()Landroid/view/View;");
+                    if (!ClearPendingJniException() && getDecorMid != IntPtr.Zero)
                     {
-                        viewClass = AndroidJNI.FindClass("android/view/View");
-                        if (viewClass != IntPtr.Zero && !ClearPendingJniException())
+                        decorView = AndroidJNI.CallObjectMethod(window, getDecorMid, new jvalue[0]);
+                        if (decorView != IntPtr.Zero && !ClearPendingJniException())
                         {
-                            IntPtr setVisMid = AndroidJNI.GetMethodID(viewClass, "setSystemUiVisibility", "(I)V");
-                            if (setVisMid != IntPtr.Zero && !ClearPendingJniException())
+                            viewClass = AndroidJNI.FindClass("android/view/View");
+                            if (viewClass != IntPtr.Zero && !ClearPendingJniException())
                             {
-                                jvalue visArg = new jvalue();
-                                visArg.i = 0x1706; // FULLSCREEN|HIDE_NAVIGATION|LAYOUT_STABLE|LAYOUT_HIDE_NAVIGATION|LAYOUT_FULLSCREEN|IMMERSIVE_STICKY
-                                AndroidJNI.CallVoidMethod(decorView, setVisMid, new jvalue[] { visArg });
-                                ClearPendingJniException();
+                                IntPtr setVisMid = AndroidJNI.GetMethodID(viewClass, "setSystemUiVisibility", "(I)V");
+                                if (setVisMid != IntPtr.Zero && !ClearPendingJniException())
+                                {
+                                    jvalue visArg = new jvalue();
+                                    visArg.i = 0x1706; // FULLSCREEN|HIDE_NAVIGATION|LAYOUT_STABLE|LAYOUT_HIDE_NAVIGATION|LAYOUT_FULLSCREEN|IMMERSIVE_STICKY
+                                    AndroidJNI.CallVoidMethod(decorView, setVisMid, new jvalue[] { visArg });
+                                    ClearPendingJniException();
+                                }
                             }
                         }
                     }
@@ -314,7 +317,10 @@ namespace WemobaLan
                 return;
             }
             float now = Time.realtimeSinceStartup;
-            if (!force && (now - _lastCutoutReassertTime) < 1.0f)
+            // Audit #4 [P0-JNI-1]: Keep 50ms debounce even on force=true to coalesce same-frame
+            // OnApplicationPause(false) + OnApplicationFocus(true) bursts.
+            float minGap = force ? 0.05f : 1.0f;
+            if ((now - _lastCutoutReassertTime) < minGap)
             {
                 return;
             }
@@ -341,11 +347,15 @@ namespace WemobaLan
                     IntPtr rawAct = activity.GetRawObject();
                     if (rawAct != IntPtr.Zero)
                     {
-                        IntPtr oldRef = _cachedActivityGlobalRef;
-                        _cachedActivityGlobalRef = AndroidJNI.NewGlobalRef(rawAct);
-                        if (oldRef != IntPtr.Zero)
+                        // Audit #4 [P0-JNI-1]: Reuse existing GlobalRef whenever Activity is unchanged
+                        // (never DeleteGlobalRef while Android UI thread may still be reading it!).
+                        if (_cachedActivityGlobalRef == IntPtr.Zero)
                         {
-                            AndroidJNI.DeleteGlobalRef(oldRef);
+                            _cachedActivityGlobalRef = AndroidJNI.NewGlobalRef(rawAct);
+                        }
+                        else if (!AndroidJNI.IsSameObject(_cachedActivityGlobalRef, rawAct))
+                        {
+                            _cachedActivityGlobalRef = AndroidJNI.NewGlobalRef(rawAct);
                         }
                         activity.Call("runOnUiThread", new object[] { new AndroidJavaRunnable(ApplyAndroidFullscreenAndCutoutOnUiThread) });
                     }
@@ -5195,7 +5205,8 @@ namespace WemobaLan
                 return Time.time;
             }
             int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
-            return (float)WemobaLanLockstepDriver.ExecutedAuthoritativeFrames / (float)fps;
+            // Audit #4 [P1-SYNC-4]: Base offset +1000.0f prevents early-match (0..20s) collisions with 0f uninitialized timestamps
+            return 1000.0f + ((float)WemobaLanLockstepDriver.ExecutedAuthoritativeFrames / (float)fps);
         }
 
         private static bool IsSkillNodeVisualOnly(Moba.Skill.SkillNode n)
@@ -5203,15 +5214,15 @@ namespace WemobaLan
             if (n == null) return true;
             string tname = n.GetType().Name;
             if (string.IsNullOrEmpty(tname)) return false;
+            // Audit #4 [P0-SYNC-2]: Strict presentation-only whitelist (never match generic "Effect" which hits gameplay Buff/HurtEffect nodes!)
             return (tname.IndexOf("Camera", StringComparison.OrdinalIgnoreCase) >= 0) ||
                    (tname.IndexOf("Shake", StringComparison.OrdinalIgnoreCase) >= 0) ||
                    (tname.IndexOf("Sound", StringComparison.OrdinalIgnoreCase) >= 0) ||
                    (tname.IndexOf("Audio", StringComparison.OrdinalIgnoreCase) >= 0) ||
                    (tname.IndexOf("Voice", StringComparison.OrdinalIgnoreCase) >= 0) ||
                    (tname.IndexOf("Tip", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                   (tname.IndexOf("UI", StringComparison.OrdinalIgnoreCase) >= 0) ||
                    (tname.IndexOf("Screen", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                   (tname.IndexOf("Effect", StringComparison.OrdinalIgnoreCase) >= 0);
+                   (tname.IndexOf("Vibrate", StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
         private static bool IsNodeOutPointVisualOnly(Moba.Skill.NodeOutPoint outPt)
@@ -5220,12 +5231,16 @@ namespace WemobaLan
             {
                 return true;
             }
+            // Audit #4 [P0-SYNC-2]: Only treat as local visual-only if ALL outgoing connections are pure presentation leaves
             for (int i = 0; i < outPt.outConnections.Count; i++)
             {
                 Moba.Skill.SkillNodeConnection conn = outPt.outConnections[i];
-                if (conn != null && conn.nextNodeTemplate != null && !IsSkillNodeVisualOnly(conn.nextNodeTemplate))
+                if (conn != null && conn.nextNodeTemplate != null)
                 {
-                    return false;
+                    if (!IsSkillNodeVisualOnly(conn.nextNodeTemplate))
+                    {
+                        return false;
+                    }
                 }
             }
             return true;
@@ -5395,7 +5410,11 @@ namespace WemobaLan
 
         public static void OnOnlinePullBuffFrameTick(PullBuffEffect effect, int iFrame)
         {
-            if (!WemobaLanSession.IsOnlineGame || effect == null || effect.mMoveNode == null)
+            if (!WemobaLanSession.IsOnlineGame || effect == null || effect.mMoveNode == null || iFrame <= 0)
+            {
+                return;
+            }
+            if (effect.ownerBuff != null && (effect.ownerBuff.bFinished || effect.ownerBuff.bIsStoped))
             {
                 return;
             }
@@ -5414,7 +5433,7 @@ namespace WemobaLan
 
         public static void OnOnlineHeroTrackMoveFrameUpdate(Moba.Skill.HeroTrackMove node, long lLogicDeltaTime)
         {
-            if (!WemobaLanSession.IsOnlineGame || node == null)
+            if (!WemobaLanSession.IsOnlineGame || node == null || node.mActor == null || node.mActor.IsInvalid)
             {
                 return;
             }

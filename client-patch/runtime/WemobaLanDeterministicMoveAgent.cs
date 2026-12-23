@@ -66,7 +66,6 @@ namespace WemobaLan
         private Vector3 _visualForward;
         private bool _hasVisualState;
         private bool _visualGlideActive;
-        private bool _visualOverrideApplied;
 
         public WemobaLanDeterministicMoveAgent(BattleActor actor)
             : base(actor)
@@ -165,12 +164,11 @@ namespace WemobaLan
         private void ClearVar()
         {
             _disableRefCount = 0;
-            _lastSpeed = 0f;
+            _lastSpeed = -1f;
             _isStopped = true;
             _hasPendingTarget = false;
             _pendingRetryTicks = 0;
             _visualGlideActive = false;
-            _visualOverrideApplied = false;
             ClearPath();
         }
 
@@ -189,10 +187,13 @@ namespace WemobaLan
                 if (trans != null)
                 {
                     trans.position = _visualPos;
+                    if (!mActor.isLockMoveDir && _hasLogicFaceDir)
+                    {
+                        trans.forward = _visualForward;
+                    }
                 }
             }
             _visualGlideActive = false;
-            _visualOverrideApplied = false;
         }
 
         private Transform GetActorTransform()
@@ -211,22 +212,27 @@ namespace WemobaLan
 
         private void SnapVisualBeforeTick()
         {
-            if (!_visualOverrideApplied)
+            // Stage A Audit #1 [P0-1] & Audit #4 [P0-SYNC-1]:
+            // UNCONDITIONALLY restore Transform.position and authoritative faceToD4 before EVERY OnFixedUpdate
+            // so render-frame interpolation or external animation drift can NEVER leak into simulation logic!
+            if (mActor == null || mActor.IsInvalid || mActor.actorInfo == null || mActor.actorInfo.Transform == null)
             {
                 return;
             }
-            _visualOverrideApplied = false;
-            if (mActor == null || mActor.IsInvalid || mActor.actorInfo == null || mActor.actorInfo.Transform == null)
+            if (mActor.actorInfo.IsDead())
             {
                 return;
             }
             Transform trans = GetActorTransform();
             if (trans != null)
             {
-                trans.position = mActor.actorInfo.Transform.position.ToFloat();
-                if (!mActor.isLockMoveDir && _hasLogicFaceDir)
+                LogicTransform lt = mActor.actorInfo.Transform;
+                trans.position = lt.position.ToFloat();
+                if (!mActor.isLockMoveDir && (lt.faceToD4.x != 0 || lt.faceToD4.z != 0))
                 {
-                    Vector3 fwd = _logicFaceDir.ToFloat();
+                    _logicFaceDir = lt.faceToD4;
+                    _hasLogicFaceDir = true;
+                    Vector3 fwd = lt.faceToD4.ToFloat();
                     if (fwd.sqrMagnitude > 0.0001f)
                     {
                         trans.forward = fwd;
@@ -240,14 +246,21 @@ namespace WemobaLan
             if (mActor == null || mActor.IsInvalid || mActor.actorInfo == null || mActor.actorInfo.Transform == null)
             {
                 _visualGlideActive = false;
-                _visualOverrideApplied = false;
                 return;
             }
-            LogicVector3 finalPos = mActor.actorInfo.Transform.position;
+            LogicTransform lt = mActor.actorInfo.Transform;
+            LogicVector3 finalPos = lt.position;
             Vector3 finalFloat = finalPos.ToFloat();
             _currLogicPos = finalPos;
 
-            if (!_hasVisualState || isCatchingUp || mActor.actorInfo.IsDead())
+            // Sync authoritative facing (including external skill/attack turns) so we never overwrite with stale _logicFaceDir
+            if (lt.faceToD4.x != 0 || lt.faceToD4.z != 0)
+            {
+                _logicFaceDir = lt.faceToD4;
+                _hasLogicFaceDir = true;
+            }
+
+            if (!_hasVisualState || isCatchingUp || mActor.actorInfo.IsDead() || !IsEnable())
             {
                 _visualPos = finalFloat;
                 if (_hasLogicFaceDir)
@@ -257,23 +270,23 @@ namespace WemobaLan
                 }
                 _hasVisualState = true;
                 _visualGlideActive = false;
-                _visualOverrideApplied = false;
-                Transform tSnap = GetActorTransform();
-                if (tSnap != null)
+                if (isCatchingUp)
                 {
-                    tSnap.position = finalFloat;
+                    Transform tSnap = GetActorTransform();
+                    if (tSnap != null)
+                    {
+                        tSnap.position = finalFloat;
+                    }
                 }
                 return;
             }
 
-            // Detect large jump (blink/teleport/respawn > 2.5m) -> snap immediately instead of sliding across map
+            // Detect large 3D jump (blink/teleport/respawn/knockup > 2.5m) -> snap immediately instead of sliding
             Vector3 diff = finalFloat - _visualPos;
-            float distSqXZ = diff.x * diff.x + diff.z * diff.z;
-            if (distSqXZ > 6.25f)
+            if (diff.sqrMagnitude > 6.25f)
             {
                 _visualPos = finalFloat;
                 _visualGlideActive = false;
-                _visualOverrideApplied = false;
                 Transform tJump = GetActorTransform();
                 if (tJump != null)
                 {
@@ -294,7 +307,6 @@ namespace WemobaLan
                     {
                         trans.forward = _visualForward;
                     }
-                    _visualOverrideApplied = true;
                 }
             }
         }
@@ -304,6 +316,7 @@ namespace WemobaLan
             EnsureRegistered();
             DisableNativeNavMeshAgentIfPresent();
             _enabled = true;
+            _speedD4 = 46410;
             ClearVar();
             _hasPendingSpeed = false;
             SyncVisualBaselineFromLogic();
@@ -314,6 +327,7 @@ namespace WemobaLan
             EnsureRegistered();
             DisableNativeNavMeshAgentIfPresent();
             _enabled = true;
+            _speedD4 = 46410;
             ClearVar();
             _hasPendingSpeed = false;
             SyncVisualBaselineFromLogic();
@@ -335,7 +349,6 @@ namespace WemobaLan
         {
             AddDisableRefCount();
             _visualGlideActive = false;
-            _visualOverrideApplied = false;
         }
 
         public override void OnDead()
@@ -343,7 +356,6 @@ namespace WemobaLan
             _isStopped = true;
             ClearPath();
             _visualGlideActive = false;
-            _visualOverrideApplied = false;
         }
 
         public override void OnRespawn()
@@ -351,6 +363,7 @@ namespace WemobaLan
             EnsureRegistered();
             DisableNativeNavMeshAgentIfPresent();
             _enabled = true;
+            _speedD4 = 46410;
             ClearVar();
             _hasPendingSpeed = false;
             SyncVisualBaselineFromLogic();
@@ -359,7 +372,19 @@ namespace WemobaLan
         public override void SetEnable(bool bEnable)
         {
             _enabled = bEnable;
-            ClearVar();
+            if (!bEnable)
+            {
+                ClearVar();
+                return;
+            }
+            _disableRefCount = 0;
+            _isStopped = true;
+            ClearPath();
+            if (_hasPendingSpeed)
+            {
+                _hasPendingSpeed = false;
+                ApplySpeedFloat(_pendingSpeed);
+            }
         }
 
         public override void AddDisableRefCount()
@@ -371,6 +396,7 @@ namespace WemobaLan
             if (_disableRefCount == 0)
             {
                 _isStopped = true;
+                _visualGlideActive = false;
                 ClearPath();
             }
             _disableRefCount++;
@@ -526,8 +552,13 @@ namespace WemobaLan
                 MeshMapMgr meshMap = (curBattle != null) ? curBattle.mMeshMap : null;
                 if (meshMap != null && meshMap.mMapBaseY != null)
                 {
-                    srcVec.y = meshMap.mMapBaseY.GetBaseYAndAdjust(rawSrc);
-                    dstVec.y = meshMap.mMapBaseY.GetBaseYAndAdjust(rawDst);
+                    // Quantize MapBaseY via LogicVector3 D4 before NavMesh query (Audit #1 [P1-4])
+                    Vector3 adjSrc = rawSrc;
+                    Vector3 adjDst = rawDst;
+                    adjSrc.y = meshMap.mMapBaseY.GetBaseYAndAdjust(rawSrc);
+                    adjDst.y = meshMap.mMapBaseY.GetBaseYAndAdjust(rawDst);
+                    srcVec = LogicVector3.FromFloat(adjSrc).ToFloat();
+                    dstVec = LogicVector3.FromFloat(adjDst).ToFloat();
                     pathOk = NavMesh.CalculatePath(srcVec, dstVec, -1, sReusableNavPath);
                     corners = pathOk ? sReusableNavPath.corners : null;
                 }
@@ -563,15 +594,26 @@ namespace WemobaLan
 
             if (pathOk && corners != null && corners.Length >= 2)
             {
-                // If CalculatePath ended slightly short of an off-mesh spawn/waypoint (e.g. jungle monster camp edge),
-                // append exact dstLogic so RunByPath::CheckAndSetNextPoint (< 0.5m) completes cleanly instead of walking in place!
+                // Audit #1 [P1-2]: Only append exact dstLogic for non-monsters when path is PathComplete and
+                // unobstructed by NavMesh wall; for jungle monsters returning to off-mesh camp edges, allow <= 3.0m tail.
                 LogicVector3 lastCorner = LogicVector3.FromFloat(corners[corners.Length - 1]);
                 long tailDx = (long)dstLogic.x - (long)lastCorner.x;
                 long tailDz = (long)dstLogic.z - (long)lastCorner.z;
                 long tailDistSq = tailDx * tailDx + tailDz * tailDz;
                 bool isMonster = (mActor.ActorType == 2 || mActor.ActorType == 3);
-                bool appendExactDst = (tailDistSq > 100L * 100L) &&
-                                      (isMonster ? (tailDistSq <= 30000L * 30000L) : (tailDistSq <= 12000L * 12000L));
+                bool appendExactDst = false;
+                if (tailDistSq > 100L * 100L)
+                {
+                    if (isMonster)
+                    {
+                        appendExactDst = (tailDistSq <= 30000L * 30000L);
+                    }
+                    else if (tailDistSq <= 12000L * 12000L && sReusableNavPath.status == NavMeshPathStatus.PathComplete)
+                    {
+                        NavMeshHit tailWall;
+                        appendExactDst = !NavMesh.Raycast(lastCorner.ToFloat(), rawDst, out tailWall, -1);
+                    }
+                }
 
                 int totalLen = corners.Length + (appendExactDst ? 1 : 0);
                 EnsureCornerCapacity(totalLen);
@@ -589,18 +631,29 @@ namespace WemobaLan
             }
             else
             {
-                // Deterministic fallback: only clamp to Raycast hit if hit actually moves at least 0.2m forward;
-                // never trap an edge-spawned monster/hero at [srcLogic, srcLogic]!
+                // Audit #1 [P1-2 & P1-4]: Pure D4 integer distance check + distinguish wall-hugging (on-mesh)
+                // from off-mesh camp spawn so heroes never clip through walls while off-mesh monsters never freeze.
                 EnsureCornerCapacity(2);
                 _pathCorners[0] = srcLogic;
                 LogicVector3 fallbackEnd = dstLogic;
                 NavMeshHit rayHit;
                 if (NavMesh.Raycast(srcVec, dstVec, out rayHit, -1))
                 {
-                    Vector3 rd = rayHit.position - srcVec;
-                    if ((rd.x * rd.x + rd.z * rd.z) > 0.04f)
+                    LogicVector3 hitLogic = LogicVector3.FromFloat(rayHit.position);
+                    long rdx = (long)hitLogic.x - (long)srcLogic.x;
+                    long rdz = (long)hitLogic.z - (long)srcLogic.z;
+                    if ((rdx * rdx + rdz * rdz) > 2000L * 2000L)
                     {
-                        fallbackEnd = LogicVector3.FromFloat(rayHit.position);
+                        fallbackEnd = hitLogic;
+                    }
+                    else
+                    {
+                        NavMeshHit onMeshCheck;
+                        if (NavMesh.SamplePosition(srcVec, out onMeshCheck, 0.05f, -1))
+                        {
+                            // Source is truly on-mesh hugging a wall: clamp to hit position instead of walking through wall
+                            fallbackEnd = hitLogic;
+                        }
                     }
                 }
                 _pathCorners[1] = fallbackEnd;
@@ -656,24 +709,12 @@ namespace WemobaLan
 
         public override void FrameTickUpdate(int iFrame)
         {
-            if (_hasPendingTarget)
+            if (_hasPendingTarget && IsEnable())
             {
-                if (IsEnable())
+                if (TrySetTargetLogic(_pendingTargetPos, _pendingMinDistD4))
                 {
-                    if (TrySetTargetLogic(_pendingTargetPos, _pendingMinDistD4))
-                    {
-                        _hasPendingTarget = false;
-                        _pendingRetryTicks = 0;
-                    }
-                    else
-                    {
-                        _pendingRetryTicks++;
-                        if (_pendingRetryTicks > 15)
-                        {
-                            _hasPendingTarget = false;
-                            _pendingRetryTicks = 0;
-                        }
-                    }
+                    _hasPendingTarget = false;
+                    _pendingRetryTicks = 0;
                 }
                 else
                 {
@@ -693,6 +734,12 @@ namespace WemobaLan
             if (mActor.actorInfo == null || mActor.actorInfo.Transform == null)
             {
                 return;
+            }
+
+            // Audit #1 [P2-3]: Re-plan path mid-walk if dynamic obstacle version changed (e.g. tower fell / wall spawned)
+            if (_hasLastTarget && _lastDoVersion != GetGlobalDoVersion())
+            {
+                TrySetTargetLogic(_lastRequestedTarget, _minDistD4);
             }
             if (_pathCount < 2 || _pathIndex >= _pathCount)
             {
@@ -845,11 +892,19 @@ namespace WemobaLan
             float distSq = delta.sqrMagnitude;
             if (distSq > 6.25f)
             {
-                // Teleport / blink > 2.5m -> snap immediately
+                // Teleport / blink > 2.5m -> snap immediately and restore authoritative forward
                 _visualPos = targetPos;
                 _visualGlideActive = false;
                 trans.position = targetPos;
-                _visualOverrideApplied = false;
+                if (!mActor.isLockMoveDir && mActor.actorInfo.Transform != null)
+                {
+                    Vector3 fSnap = mActor.actorInfo.Transform.faceToD4.ToFloat();
+                    if (fSnap.sqrMagnitude > 0.0001f)
+                    {
+                        _visualForward = fSnap.normalized;
+                        trans.forward = _visualForward;
+                    }
+                }
                 return;
             }
 
@@ -860,7 +915,15 @@ namespace WemobaLan
                 if (_isStopped)
                 {
                     _visualGlideActive = false;
-                    _visualOverrideApplied = false;
+                    if (!mActor.isLockMoveDir && mActor.actorInfo.Transform != null)
+                    {
+                        Vector3 fStop = mActor.actorInfo.Transform.faceToD4.ToFloat();
+                        if (fStop.sqrMagnitude > 0.0001f)
+                        {
+                            _visualForward = fStop.normalized;
+                            trans.forward = _visualForward;
+                        }
+                    }
                     return;
                 }
             }
@@ -868,8 +931,13 @@ namespace WemobaLan
             {
                 float dist = Mathf.Sqrt(distSq);
                 float baseSpeed = (_speedD4 > 0) ? ((float)_speedD4 / (float)D4_SCALE) : 4.641f;
-                // Smoothly match move speed while gently closing lag gap (16Hz spring) without overshoot
-                float chaseSpeed = Mathf.Max(baseSpeed * 1.15f, dist * 16.0f);
+                int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : LOGIC_FPS;
+                float oneStepDist = baseSpeed / (float)fps;
+                // Audit #1 [P2-3]: Constant 1.0x velocity when actively walking within 1.25 logic steps to
+                // eliminate the 22ms beat-frequency micro-pause; ramp up smoothly only when lagging behind or stopping.
+                float chaseSpeed = (!_isStopped && dist <= oneStepDist * 1.25f)
+                    ? baseSpeed
+                    : Mathf.Max(baseSpeed * 1.15f, dist * 16.0f);
                 float maxStep = chaseSpeed * dt;
                 if (dist <= maxStep)
                 {
@@ -903,7 +971,6 @@ namespace WemobaLan
                     trans.forward = _visualForward;
                 }
             }
-            _visualOverrideApplied = true;
         }
 
         public override bool GetCurrentMovePath(ref Vector3[] corners, ref int count)
