@@ -92,11 +92,36 @@ namespace WemobaLan
             {
                 BattleRandMgr.Inst.mRand = new System.Random(s1);
             }
+            // Stage A [P1-1]: Refresh stale System.Random references cached inside EliteSkillMgr.EliteNode
+            // from previous matches so warm-second-match clients match cold-start clients identically.
+            try
+            {
+                EliteSkillMgr eliteMgr = EliteSkillMgr.Inst;
+                if (eliteMgr != null && eliteMgr.mEliteNode != null && BattleRandMgr.Inst != null)
+                {
+                    for (int i = 0; i < eliteMgr.mEliteNode.Length; i++)
+                    {
+                        EliteSkillMgr.EliteNode en = eliteMgr.mEliteNode[i];
+                        if (en != null)
+                        {
+                            en.mRand = BattleRandMgr.Inst.mRand;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
             GetAroundPosNode.sRand = new System.Random(s2);
             RandomSummonPosNode.sRand = new System.Random(s3);
 
             _detRandomCounter = 0u;
             _visualRandomCounter = 0u;
+        }
+
+        public static uint DetRandomCounter
+        {
+            get { return _detRandomCounter; }
         }
 
         public static System.Random CreateDetRandom()

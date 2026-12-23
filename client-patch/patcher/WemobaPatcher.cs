@@ -427,7 +427,24 @@ namespace WemobaPatcher
                 "Moba.BattlePvcMobaResultEvaluator",
                 "Moba.PVCMobaBattle",
                 "Moba.BattleInfo",
-                "Moba.BattleTeamType"
+                "Moba.BattleTeamType",
+                "Moba.Move.ActorMoveAgent",
+                "Moba.Move.MoveCtrl",
+                "Moba.Move.RunBehavior",
+                "Moba.Move.ObstructInterface",
+                "Moba.MeshMap.MeshMapMgr",
+                "Moba.MeshMap.MapBaseY",
+                "Moba.MeshMap.GlobalDOInterface",
+                "Moba.Skill.LockMoveDir",
+                "Moba.Skill.ActorIsOwner",
+                "Moba.Skill.NodeOutPoint",
+                "Moba.Skill.SkillNodeConnection",
+                "Moba.Skill.SkillNode",
+                "Moba.Skill.EliteSkillMgr",
+                "Moba.Skill.EliteSkillMgr/EliteNode",
+                "MAMI_Logic.HideController",
+                "GamePlay",
+                "EnemyListCtrl"
             };
 
             foreach (string typeName in fullTypePromotions)
@@ -571,6 +588,7 @@ namespace WemobaPatcher
 
                 // 15. Package 1 Online Lockstep Desync Root Elimination (ROOT-1..7), Target/Tower Switch & Settlement Null-Safety
                 ApplyOnlineLockstepDesyncAndTargetFixes(mod, hooksType);
+                ApplyStageAZeroDesyncRootFixes(mod, hooksType);
 
                 // Verify AssemblyNameReferences never pulled .NET 4.x
                 foreach (AssemblyNameReference aref in mod.AssemblyReferences)
@@ -3496,6 +3514,199 @@ namespace WemobaPatcher
             );
 
             Console.WriteLine("[WemobaPatcher] Applied Package 1 Online Lockstep Desync Root Elimination (ROOT-1..7), Target/Tower Switch Fixes & Blank Settlement Null-Safety Guards.");
+        }
+
+        private static int ReplaceTimeGetTimeCalls(MethodDefinition md, MethodReference detTimeHook)
+        {
+            ExpandShortBranches(md.Body);
+            int replaced = 0;
+            var ins = md.Body.Instructions;
+            for (int i = 0; i < ins.Count; i++)
+            {
+                if (ins[i].OpCode == OpCodes.Call)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (mr != null &&
+                        mr.Name == "get_time" &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.FullName == "UnityEngine.Time")
+                    {
+                        ins[i].Operand = detTimeHook;
+                        replaced++;
+                    }
+                }
+            }
+            return replaced;
+        }
+
+        private static void ApplyStageAZeroDesyncRootFixes(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            // 1. P0-1: Replace Unity C++ NavMeshAgent (AMAgentByMesh) with WemobaLanDeterministicMoveAgent in online matches
+            MethodDefinition agentCreateMd = RequireMethod(RequireType(mod, "Moba.Move.ActorMoveAgent"), "Create", 1);
+            ExpandShortBranches(agentCreateMd.Body);
+            {
+                MethodReference tryCreateHook = ImportHook(mod, hooksType, "TryCreateOnlineDeterministicMoveAgent", 1);
+                ILProcessor il = agentCreateMd.Body.GetILProcessor();
+                Instruction origFirst = agentCreateMd.Body.Instructions[0];
+                VariableDefinition customVar = new VariableDefinition(agentCreateMd.ReturnType);
+                agentCreateMd.Body.Variables.Add(customVar);
+                agentCreateMd.Body.InitLocals = true;
+
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Call, tryCreateHook));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Stloc, customVar));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, customVar));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Brfalse, origFirst));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, customVar));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
+            }
+
+            // Never allow ActorMovement::EnableNavAgent() to re-enable C++ NavMeshAgent in online matches
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "ActorMovement"), "EnableNavAgent", 0),
+                ImportHook(mod, hooksType, "ShouldBlockOnlineNavMeshAgentEnable", 0)
+            );
+
+            // BattleActor::GetActorPosition() reads deterministic LogicTransform.position in online matches
+            MethodDefinition getActorPosMd = RequireMethod(RequireType(mod, "Moba.BattleActor"), "GetActorPosition", 0);
+            MethodReference getPosHook = ImportHook(mod, hooksType, "GetBattleActorPosition", 1);
+            getActorPosMd.Body.Variables.Clear();
+            getActorPosMd.Body.ExceptionHandlers.Clear();
+            getActorPosMd.Body.InitLocals = false;
+            getActorPosMd.Body.Instructions.Clear();
+            {
+                ILProcessor il = getActorPosMd.Body.GetILProcessor();
+                il.Append(il.Create(OpCodes.Ldarg_0));
+                il.Append(il.Create(OpCodes.Call, getPosHook));
+                il.Append(il.Create(OpCodes.Ret));
+            }
+
+            // 2. P0-4: Remove NavMeshAgent + Time.deltaTime from Moba.Skill.LockMoveDir::OnFrameUpdate(long)
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.Skill.LockMoveDir"), "OnFrameUpdate", 1),
+                ImportHook(mod, hooksType, "InterceptOnlineLockMoveDirFrameUpdate", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+
+            // 3. P0-2: Route general heal skill 99901 (SkillJiaXue) through lockstep ExtCmdId.CAST_JIAXUE
+            MethodDefinition onCastSkillMd = RequireMethod(RequireType(mod, "Moba.SkillManager"), "OnCastSkill", 1);
+            ExpandShortBranches(onCastSkillMd.Body);
+            {
+                MethodReference dispatchHealHook = ImportHook(mod, hooksType, "DispatchSkillJiaXue", 1);
+                int healReplaced = 0;
+                var ins = onCastSkillMd.Body.Instructions;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    if (ins[i].OpCode == OpCodes.Callvirt || ins[i].OpCode == OpCodes.Call)
+                    {
+                        MethodReference mr = ins[i].Operand as MethodReference;
+                        if (mr != null &&
+                            mr.Name == "SkillJiaXue" &&
+                            mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName == "MAMI_Logic.ActorBehavior")
+                        {
+                            ins[i].OpCode = OpCodes.Call;
+                            ins[i].Operand = dispatchHealHook;
+                            healReplaced++;
+                        }
+                    }
+                }
+                if (healReplaced != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 ActorBehavior::SkillJiaXue call in SkillManager::OnCastSkill, replaced " + healReplaced);
+                }
+            }
+
+            // 4. P0-3: Replace wall-clock Time.time with deterministic logic seconds in kill/assist attribution
+            MethodReference detTimeHook = ImportHook(mod, hooksType, "GetOnlineDeterministicBattleTimeSeconds", 0);
+            int hitTimeReplaced = ReplaceTimeGetTimeCalls(
+                RequireMethod(RequireType(mod, "Moba.BattleRecordSystem"), "OnActorHit", 3),
+                detTimeHook
+            );
+            int dieTimeReplaced = ReplaceTimeGetTimeCalls(
+                RequireMethod(RequireType(mod, "Moba.BattlePvcMobaRecordSystem"), "OnActorDie", 3),
+                detTimeHook
+            );
+            if (hitTimeReplaced != 1 || dieTimeReplaced != 1)
+            {
+                throw new InvalidOperationException(
+                    "Expected 1 Time::get_time in OnActorHit and 1 in OnActorDie, got " + hitTimeReplaced + " / " + dieTimeReplaced
+                );
+            }
+
+            // 5. P0-5a: Symmetric ActorIsOwner::DoIsOwner() evaluation for gameplay skill-flow branches
+            MethodDefinition doIsOwnerMd = RequireMethod(RequireType(mod, "Moba.Skill.ActorIsOwner"), "DoIsOwner", 0);
+            ExpandShortBranches(doIsOwnerMd.Body);
+            {
+                MethodReference evalOwnerHook = ImportHook(mod, hooksType, "EvaluateActorIsOwnerSymmetrically", 1);
+                var ins = doIsOwnerMd.Body.Instructions;
+                ILProcessor il = doIsOwnerMd.Body.GetILProcessor();
+                int ownerReplaced = 0;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    if (ins[i].OpCode == OpCodes.Call)
+                    {
+                        MethodReference mr = ins[i].Operand as MethodReference;
+                        if (mr != null &&
+                            mr.Name == "isPlayer" &&
+                            mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName == "Moba.BattleUitls")
+                        {
+                            Instruction targetIns = ins[i];
+                            il.InsertBefore(targetIns, il.Create(OpCodes.Pop));
+                            il.InsertBefore(targetIns, il.Create(OpCodes.Ldarg_0));
+                            targetIns.Operand = evalOwnerHook;
+                            ownerReplaced++;
+                            i += 2;
+                        }
+                    }
+                }
+                if (ownerReplaced != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 BattleUitls::isPlayer in ActorIsOwner::DoIsOwner, replaced " + ownerReplaced);
+                }
+            }
+
+            // 6. P0-5b: Symmetric HideController::FrameTick(int) grass/stealth UpdateVision for all heroes
+            MethodDefinition hideTickMd = RequireMethod(RequireType(mod, "MAMI_Logic.HideController"), "FrameTick", 1);
+            ExpandShortBranches(hideTickMd.Body);
+            {
+                MethodReference hideHook = ImportHook(mod, hooksType, "HandleOnlineHideControllerSendAI", 1);
+                ILProcessor il = hideTickMd.Body.GetILProcessor();
+                Instruction first = hideTickMd.Body.Instructions[0];
+                il.InsertBefore(first, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(first, il.Create(OpCodes.Call, hideHook));
+            }
+
+            // 7. Fountain enemy target HUD / halo isolation: remote players update logic curAim only
+            MethodDefinition setTargetMd = RequireMethod(RequireType(mod, "Moba.BattleActorPicker"), "SetTarget", 3);
+            PrependBoolInterceptVoid(
+                setTargetMd,
+                ImportHook(mod, hooksType, "InterceptOnlineRemoteSetTarget", 3),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1),
+                Instruction.Create(OpCodes.Ldarg_2)
+            );
+
+            MethodReference ignoreSelectTarget = ImportHook(mod, hooksType, "ShouldIgnoreNonLocalSelectTarget", 1);
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "GamePlay"), "SelectTarget", 2),
+                ignoreSelectTarget,
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "EnemyListCtrl"), "SelectTarget", 2),
+                ignoreSelectTarget,
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "MAMI.MobaGamePlayData"), "SelectTarget", 2),
+                ignoreSelectTarget,
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+
+            Console.WriteLine("[WemobaPatcher] Applied Stage A Zero-Desync Root Fixes (P0-1..P0-5, DeterministicMoveAgent, LockMoveDir, 99901 JiaXue, LogicTime Record, Symmetric ActorIsOwner/HideController, Target HUD Isolation).");
         }
     }
 }

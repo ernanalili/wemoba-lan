@@ -48,6 +48,7 @@ namespace WemobaLan
         public const int UPGRADE_SKILL = 19;
         public const int MINIMAP_SIGNAL = 20;
         public const int SET_AUTO_AI = 21;
+        public const int CAST_JIAXUE = 22;
     }
 
     public sealed class RawWirePacket

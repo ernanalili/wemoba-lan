@@ -4637,5 +4637,329 @@ namespace WemobaLan
             {
             }
         }
+
+        // =========================================================================
+        // Stage A [P0-1 .. P0-5 + Fountain Target HUD Isolation]
+        // =========================================================================
+
+        public static Moba.Move.ActorMoveAgent TryCreateOnlineDeterministicMoveAgent(BattleActor actor)
+        {
+            if (!WemobaLanSession.IsOnlineGame || actor == null)
+            {
+                return null;
+            }
+            try
+            {
+                if (Moba.Move.MoveCtrl.Inst != null && Moba.Move.MoveCtrl.Inst.IsActorNeedNavMesh(actor))
+                {
+                    return new WemobaLanDeterministicMoveAgent(actor);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] TryCreateOnlineDeterministicMoveAgent error: " + ex.Message);
+            }
+            return null;
+        }
+
+        public static bool ShouldBlockOnlineNavMeshAgentEnable()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static Vector3 GetBattleActorPosition(BattleActor actor)
+        {
+            if (actor == null || actor.actorInfo == null)
+            {
+                return Vector3.zero;
+            }
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                LogicTransform lt = actor.actorInfo.Transform;
+                if (lt != null)
+                {
+                    return lt.position.ToFloat();
+                }
+            }
+            if (actor.actorInfo.behavior != null && actor.actorInfo.behavior.actorMovement != null)
+            {
+                Transform t = actor.actorInfo.behavior.actorMovement.GetTrans();
+                if (t != null)
+                {
+                    return t.position;
+                }
+            }
+            return actor.actorInfo.Position.ToFloat();
+        }
+
+        private static long ISqrt64Hooks(long n)
+        {
+            if (n <= 0L) return 0L;
+            long res = 0L;
+            long bit = 1L << 62;
+            while (bit > n)
+            {
+                bit >>= 2;
+            }
+            while (bit != 0L)
+            {
+                if (n >= res + bit)
+                {
+                    n -= res + bit;
+                    res = (res >> 1) + bit;
+                }
+                else
+                {
+                    res >>= 1;
+                }
+                bit >>= 2;
+            }
+            return res;
+        }
+
+        public static bool InterceptOnlineLockMoveDirFrameUpdate(Moba.Skill.LockMoveDir node, long lLogicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame || node == null)
+            {
+                return false;
+            }
+            node.passTime += lLogicDeltaTime;
+            if (node.passTime > (long)node.mTime)
+            {
+                node.SetFinished();
+                return true;
+            }
+            if (!node.handle.IsVaild() || !node.target.IsVaild())
+            {
+                return true;
+            }
+            BattleActor actor = node.handle.battleActor;
+            BattleActor targetActor = node.target.battleActor;
+            if (actor == null || targetActor == null ||
+                actor.actorInfo == null || targetActor.actorInfo == null ||
+                actor.actorInfo.Transform == null || targetActor.actorInfo.Transform == null)
+            {
+                return true;
+            }
+            LogicVector3 p0 = actor.actorInfo.Transform.position;
+            LogicVector3 p1 = targetActor.actorInfo.Transform.position;
+            long dx = (long)p1.x - (long)p0.x;
+            long dz = (long)p1.z - (long)p0.z;
+            if (dx != 0L || dz != 0L)
+            {
+                long len = ISqrt64Hooks(dx * dx + dz * dz);
+                if (len > 0L)
+                {
+                    LogicVector3 face = new LogicVector3(
+                        (int)((dx * 10000L) / len),
+                        0,
+                        (int)((dz * 10000L) / len)
+                    );
+                    actor.actorInfo.Transform.faceToD4 = face;
+                    if (actor.actorInfo.behavior != null && actor.actorInfo.behavior.actorMovement != null)
+                    {
+                        Transform tr = actor.actorInfo.behavior.actorMovement.GetTrans();
+                        if (tr != null)
+                        {
+                            Vector3 fwd = face.ToFloat();
+                            if (fwd.sqrMagnitude > 0.0001f)
+                            {
+                                tr.forward = fwd;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        public static void DispatchSkillJiaXue(ActorBehavior behavior)
+        {
+            if (behavior == null)
+            {
+                return;
+            }
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                behavior.SkillJiaXue();
+                return;
+            }
+            Moba.Skill.MobaSkill healSkill = behavior.FindMobaSkillById(99901);
+            if (healSkill == null || healSkill.iRestCoolDownFrames > 0)
+            {
+                return;
+            }
+            WemobaLanSession.QueueExtCommand(ExtCmdId.CAST_JIAXUE, 99901, 0, 0);
+        }
+
+        public static float GetOnlineDeterministicBattleTimeSeconds()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return Time.time;
+            }
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            return (float)WemobaLanLockstepDriver.ExecutedAuthoritativeFrames / (float)fps;
+        }
+
+        private static bool IsSkillNodeVisualOnly(Moba.Skill.SkillNode n)
+        {
+            if (n == null) return true;
+            string tname = n.GetType().Name;
+            if (string.IsNullOrEmpty(tname)) return false;
+            return (tname.IndexOf("Camera", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (tname.IndexOf("Shake", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (tname.IndexOf("Sound", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (tname.IndexOf("Audio", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (tname.IndexOf("Voice", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (tname.IndexOf("Tip", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (tname.IndexOf("UI", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (tname.IndexOf("Screen", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                   (tname.IndexOf("Effect", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static bool IsNodeOutPointVisualOnly(Moba.Skill.NodeOutPoint outPt)
+        {
+            if (outPt == null || outPt.outConnections == null || outPt.outConnections.Count == 0)
+            {
+                return true;
+            }
+            for (int i = 0; i < outPt.outConnections.Count; i++)
+            {
+                Moba.Skill.SkillNodeConnection conn = outPt.outConnections[i];
+                if (conn != null && conn.nextNodeTemplate != null && !IsSkillNodeVisualOnly(conn.nextNodeTemplate))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public static bool EvaluateActorIsOwnerSymmetrically(Moba.Skill.ActorIsOwner node)
+        {
+            if (node == null || node.mActor == null)
+            {
+                return false;
+            }
+            BattleActor actor = node.mActor.battleActor;
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return BattleUitls.isPlayer(actor);
+            }
+            // If both outgoing branches only trigger local presentation (camera shake/audio/UI), preserve local identity.
+            // Otherwise evaluate symmetrically across all clients so gameplay skill-flow logic can never diverge!
+            if (IsNodeOutPointVisualOnly(node.mOnYesOut) && IsNodeOutPointVisualOnly(node.mOnNoOut))
+            {
+                return BattleUitls.isPlayer(actor);
+            }
+            return IsHumanControlledOperationActor(actor);
+        }
+
+        public static void HandleOnlineHideControllerSendAI(HideController hc)
+        {
+            if (!WemobaLanSession.IsOnlineGame || hc == null || !hc.sendAI)
+            {
+                return;
+            }
+            hc.sendAI = false;
+            Battle battle = BattleUitls.CurrentBattle;
+            if (battle == null)
+            {
+                return;
+            }
+            RefreshTeamHeroVisionsDeterministically(battle.BlueTeam);
+            RefreshTeamHeroVisionsDeterministically(battle.RedTeam);
+        }
+
+        private static void RefreshTeamHeroVisionsDeterministically(BattleTeam team)
+        {
+            if (team == null || team.Members == null)
+            {
+                return;
+            }
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor a = members[i];
+                if (a != null && !a.IsInvalid && a.ActorType == 0 && a.AIActorAIVisual != null)
+                {
+                    a.AIActorAIVisual.UpdateVision();
+                }
+            }
+        }
+
+        public static bool InterceptOnlineRemoteSetTarget(BattleActor controlActor, ActorInfo targetActor, bool bLock)
+        {
+            if (!WemobaLanSession.IsOnlineGame || controlActor == null)
+            {
+                return false;
+            }
+            if (BattleUitls.isPlayer(controlActor))
+            {
+                // Local controlled hero runs full native SetTarget (halo + highlight + top target HUD)
+                return false;
+            }
+
+            // Remote human or bot: update ONLY deterministic logic fields (curAim / LastSelAim / LockTarget),
+            // without polluting local static ClickSelectedActor, ground red ring halo, highlight, or SelectTarget HUD!
+            if (targetActor != null && BattleUitls.IsArenaMode())
+            {
+                return true;
+            }
+            if (targetActor != null && targetActor.battleActor == null)
+            {
+                return true;
+            }
+            if (controlActor.actorInfo != null && controlActor.actorInfo.IsDead() && targetActor != null)
+            {
+                return true;
+            }
+            if (targetActor != null)
+            {
+                if (ShouldRejectSetTarget(controlActor, targetActor))
+                {
+                    return true;
+                }
+                BattleActor targetBa = targetActor.battleActor;
+                if (targetBa == null || !targetBa.CanBeSelect(controlActor))
+                {
+                    return true;
+                }
+                if (targetBa.BuffCtrl != null && targetBa.BuffCtrl.IsInStory())
+                {
+                    return true;
+                }
+                if (bLock && controlActor.AIActorAIVisual != null)
+                {
+                    controlActor.AIActorAIVisual.LockTarget(targetBa, (AILockTargetType)3, (AITargetInputType)1);
+                    BattleActor locked = controlActor.AIActorAIVisual.GetTarget();
+                    if (locked != null)
+                    {
+                        targetActor = locked.actorInfo;
+                    }
+                }
+            }
+
+            BattleActor nextAim = (targetActor != null) ? targetActor.battleActor : null;
+            if (controlActor.curAim != nextAim)
+            {
+                controlActor.curAim = nextAim;
+                controlActor.LastSelAim = nextAim;
+            }
+            return true;
+        }
+
+        public static bool ShouldIgnoreNonLocalSelectTarget(ActorInfo controlActorInfo)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (controlActorInfo == null || controlActorInfo.battleActor == null)
+            {
+                return true;
+            }
+            return !BattleUitls.isPlayer(controlActorInfo.battleActor);
+        }
     }
 }

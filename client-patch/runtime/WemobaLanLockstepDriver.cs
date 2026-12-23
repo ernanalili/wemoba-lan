@@ -120,6 +120,7 @@ namespace WemobaLan
 
             LanHooks.ResetOnlineBattleHooksState();
             LanHooks.ResetBattleCameraToSelf(null);
+            WemobaLanDeterministicMoveAgent.ClearRegistry();
             WemobaLanDetRandom.ResetBattleState();
 
             base.OnDeInit();
@@ -928,6 +929,7 @@ namespace WemobaLan
             //   > 45           -> max 20 frames per tick (fast resume after backgrounding/reconnect)
             long backlog = (long)WemobaLanSession.HighestReceivedFrame - _currFrame;
             int maxSteps = (backlog > 45L) ? 20 : ((backlog >= 10L) ? 8 : ((backlog >= 3L) ? 2 : 1));
+            bool isCatchingUp = (backlog > 2L);
 
             int stepped = 0;
             while (stepped < maxSteps && !m_bWillEndBattle && !m_bBattleIsFinished)
@@ -943,7 +945,7 @@ namespace WemobaLan
                     break;
                 }
 
-                ExecuteSingleAuthoritativeFrame(fb);
+                ExecuteSingleAuthoritativeFrame(fb, isCatchingUp);
                 stepped++;
 
                 if (CheckAndFinishBattleIfNeeded())
@@ -1099,6 +1101,11 @@ namespace WemobaLan
 
         private void ExecuteSingleAuthoritativeFrame(ServerFrameBroadcast fb)
         {
+            ExecuteSingleAuthoritativeFrame(fb, false);
+        }
+
+        private void ExecuteSingleAuthoritativeFrame(ServerFrameBroadcast fb, bool isCatchingUp)
+        {
             long prevFrame = _currFrame;
             _currFrame = (long)fb.FrameNo;
             ExecutedAuthoritativeFrames = (int)_currFrame;
@@ -1163,7 +1170,7 @@ namespace WemobaLan
                             mLastInputCollection.Append(bi);
                         }
                     }
-                    else if (cs.cmd_id >= 16 && cs.cmd_id <= 21)
+                    else if (cs.cmd_id >= 16 && cs.cmd_id <= 22)
                     {
                         ExecuteExtendedFrameCommand((int)sc.PlayerSlot, cs);
                     }
@@ -1178,10 +1185,12 @@ namespace WemobaLan
             mCurrentInputCollection = _dummyLogicInputCollection;
             try
             {
+                WemobaLanDeterministicMoveAgent.SnapAllVisualsToLogicBeforeTick();
                 _syncCmd.mSyncCmd.BeforeLogicUpdate();
                 CurrentBattle.OnFixedUpdate((int)_currFrameInterval, 1, mLastInputCollection);
                 _syncCmd.mSyncCmd.AfterLogicUpdate();
                 EnforceHumanHeroesNoAutoAI();
+                WemobaLanDeterministicMoveAgent.CommitLogicPositionsAfterTick(isCatchingUp);
             }
             finally
             {
@@ -1322,6 +1331,18 @@ namespace WemobaLan
                             actor.m_AISystem.SetAIAutoHostMode((Bev_AIAutoHostMode)0);
                         }
                         LanHooks.SyncSingleActorArmAI(CurrentBattle.GetBattleEquipSystem(), actor.ActorId, enable);
+                        break;
+                    }
+                    case ExtCmdId.CAST_JIAXUE:
+                    {
+                        if (aInfo != null && !aInfo.IsDead() && aInfo.behavior != null)
+                        {
+                            Moba.Skill.MobaSkill healSkill = aInfo.behavior.FindMobaSkillById(99901);
+                            if (healSkill != null && healSkill.iRestCoolDownFrames <= 0)
+                            {
+                                aInfo.behavior.SkillJiaXue();
+                            }
+                        }
                         break;
                     }
                 }
