@@ -82,6 +82,7 @@ fi
 mkdir -p "${WORK_DIR}/base" "${WORK_DIR}/v54" "${WORK_DIR}/staging" "${WORK_DIR}/monopath" "${OUT_DIR}"
 
 unzip -q "${BASE_APK}" \
+  "AndroidManifest.xml" \
   "assets/bin/Data/Managed/*.dll" \
   "assets/bin/Data/mainData" \
   -d "${WORK_DIR}/base"
@@ -147,6 +148,10 @@ MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${WORK_DIR}/staging/WemobaPatcher.exe" \
 "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/patch_maindata.py" \
   "${WORK_DIR}/base/assets/bin/Data/mainData" \
   "${WORK_DIR}/staging/mainData"
+
+"${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/patch_manifest.py" \
+  "${WORK_DIR}/base/AndroidManifest.xml" \
+  "${WORK_DIR}/staging/AndroidManifest.xml"
 
 echo "=================================================================="
 echo "[5/7] Running Static Gates 1a/1b/1c & Gate 2 (NotSerialized + AssemblyRef + MethodSpec + Full monodis)"
@@ -248,6 +253,7 @@ echo "=================================================================="
 "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/repack_apk.py" \
   "${BASE_APK}" \
   "${UNSIGNED_APK}" \
+  "AndroidManifest.xml=${WORK_DIR}/staging/AndroidManifest.xml" \
   "assets/bin/Data/Managed/Assembly-CSharp.dll=${WORK_DIR}/staging/Assembly-CSharp.dll" \
   "assets/bin/Data/Managed/WemobaLanRuntime.dll=${WORK_DIR}/staging/WemobaLanRuntime.dll" \
   "assets/bin/Data/mainData=${WORK_DIR}/staging/mainData" \
@@ -280,6 +286,7 @@ fi
 
 mkdir -p "${WORK_DIR}/apk_verify"
 unzip -q "${SIGNED_APK}" \
+  "AndroidManifest.xml" \
   "META-INF/MANIFEST.MF" \
   "META-INF/CERT.SF" \
   "META-INF/CERT.RSA" \
@@ -290,6 +297,29 @@ unzip -q "${SIGNED_APK}" \
   "assets/bin/Data/Managed/WemobaLanRuntime.dll" \
   "assets/bin/Data/mainData" \
   -d "${WORK_DIR}/apk_verify"
+
+"${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/patch_manifest.py" --verify \
+  "${WORK_DIR}/apk_verify/AndroidManifest.xml"
+
+# Verify resources.arsc is ZIP_STORED (compress_type == 0) and 4-byte payload aligned
+"${PYTHON_BIN}" - "${SIGNED_APK}" << 'PY'
+import struct, sys, zipfile
+apk_path = sys.argv[1]
+with zipfile.ZipFile(apk_path, "r") as zf:
+    info = zf.getinfo("resources.arsc")
+    if info.compress_type != zipfile.ZIP_STORED:
+        raise SystemExit(f"[GATE 3 FAILED] resources.arsc compress_type={info.compress_type}, expected 0 (ZIP_STORED)")
+with open(apk_path, "rb") as f:
+    f.seek(info.header_offset)
+    hdr = f.read(30)
+    sig, _, _, _, _, _, _, _, _, fname_len, extra_len = struct.unpack("<IHHHHHIIIHH", hdr)
+    if sig != 0x04034B50:
+        raise SystemExit(f"[GATE 3 FAILED] Bad local file header signature for resources.arsc: {hex(sig)}")
+    data_off = info.header_offset + 30 + fname_len + extra_len
+    if data_off % 4 != 0:
+        raise SystemExit(f"[GATE 3 FAILED] resources.arsc payload offset {data_off} is NOT 4-byte aligned (mod 4 = {data_off % 4})")
+    print(f"  [GATE 3] resources.arsc: ZIP_STORED, data_offset={data_off} (4-byte aligned OK), extra_len={extra_len}")
+PY
 
 # Verify APK Signature Scheme v2 block magic ("APK Sig Block 42") in signed APK
 "${PYTHON_BIN}" - "${SIGNED_APK}" << 'PY'
