@@ -456,7 +456,11 @@ namespace WemobaPatcher
                 "Moba.Skill.MobaSkillData/SkillPhase",
                 "Moba.Skill.MobaSkillData/SkillEffect",
                 "Moba.Skill.MobaSkillData/DamageType",
-                "ActorDisplayCtrl"
+                "ActorDisplayCtrl",
+                "MAMI_Logic.PullBuffEffect",
+                "Moba.PullMove.BaseMoveNode",
+                "Moba.Skill.HeroTrackMove",
+                "Moba.EnemyItem"
             };
 
             foreach (string typeName in fullTypePromotions)
@@ -3602,6 +3606,32 @@ namespace WemobaPatcher
                 Instruction.Create(OpCodes.Ldarg_1)
             );
 
+            // 2b. Live-Probe Desync Fix: Move PullBuffEffect (knockback/pull/push/dash) & HeroTrackMove
+            //     from render Update(Time.deltaTime) into authoritative logic FrameTick / OnFrameUpdate!
+            TypeDefinition pullBuffType = RequireType(mod, "MAMI_Logic.PullBuffEffect");
+            PrependBoolInterceptVoid(
+                RequireMethod(pullBuffType, "Update", 1),
+                ImportHook(mod, hooksType, "InterceptOnlinePullBuffUpdate", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(pullBuffType, "FrameTick", 1),
+                ImportHook(mod, hooksType, "OnOnlinePullBuffFrameTick", 2),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
+            );
+
+            TypeDefinition heroTrackType = RequireType(mod, "Moba.Skill.HeroTrackMove");
+            PrependBoolInterceptVoid(
+                RequireMethod(heroTrackType, "OnGraphicUpate", 1),
+                ImportHook(mod, hooksType, "InterceptOnlineHeroTrackMoveGraphicUpdate", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(heroTrackType, "OnFrameUpdate", 1),
+                ImportHook(mod, hooksType, "OnOnlineHeroTrackMoveFrameUpdate", 2),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
+            );
+
             // 3. P0-2: Route general heal skill 99901 (SkillJiaXue) through lockstep ExtCmdId.CAST_JIAXUE
             MethodDefinition onCastSkillMd = RequireMethod(RequireType(mod, "Moba.SkillManager"), "OnCastSkill", 1);
             ExpandShortBranches(onCastSkillMd.Body);
@@ -3717,6 +3747,11 @@ namespace WemobaPatcher
                 RequireMethod(RequireType(mod, "MAMI.MobaGamePlayData"), "SelectTarget", 2),
                 ignoreSelectTarget,
                 Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.EnemyItem"), "SelectActor", 0),
+                ImportHook(mod, hooksType, "InterceptOnlineEnemyItemSelect", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
             );
 
             Console.WriteLine("[WemobaPatcher] Applied Stage A Zero-Desync Root Fixes (P0-1..P0-5, DeterministicMoveAgent, LockMoveDir, 99901 JiaXue, LogicTime Record, Symmetric ActorIsOwner/HideController, Target HUD Isolation).");

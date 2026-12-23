@@ -632,6 +632,7 @@ namespace WemobaLan
                 try
                 {
                     int count = mCurrentInputCollection.GetCount();
+                    bool batchHasExplicitPick = false;
                     for (int i = 0; i < count; i++)
                     {
                         BattleInput bi = mCurrentInputCollection.GetAt(i);
@@ -688,12 +689,16 @@ namespace WemobaLan
                                         continue;
                                     }
                                     _lastSyncedAimActorId = encoded.t1;
+                                    batchHasExplicitPick = true;
                                 }
                                 else if (encoded.cmd_id == 4)
                                 {
-                                    // ROOT-1 double insurance: whenever myActor.curAim is a valid alive selectable enemy,
-                                    // explicitly prepend Pick(cmd_id=7) before PlaySkill so all clients lock the exact target!
-                                    TryAppendUnsyncedLocalAimPick(myActor, myPid, now, true);
+                                    // Only prepend stale myActor.curAim Pick when this batch does NOT already
+                                    // carry an explicit Pick(cmd_id=7) (otherwise it would overwrite target switching!).
+                                    if (!batchHasExplicitPick)
+                                    {
+                                        TryAppendUnsyncedLocalAimPick(myActor, myPid, now, true);
+                                    }
                                 }
                                 _outgoingBatch.Add(encoded);
                             }

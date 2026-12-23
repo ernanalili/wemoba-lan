@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: wemoba-lan-server
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: 512m
     read_only: true
     security_opt:
       - "no-new-privileges:true"
@@ -16,7 +16,7 @@ services:
       TCP_ADDR: "0.0.0.0:19100"
       HTTP_ADDR: "0.0.0.0:19101"
       TICK_MS: "66"
-      LOAD_TIMEOUT_MS: "40000"
+      LOAD_TIMEOUT_MS: "105000"
       HEARTBEAT_TIMEOUT_MS: "75000"
       AUTO_AI_GRACE_MS: "2000"
       ABANDONED_MATCH_TTL_MS: "60000"

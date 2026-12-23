@@ -2023,6 +2023,21 @@ namespace WemobaLan
                     }
                 }
 
+                if (battle.WhiteTeam != null && battle.WhiteTeam.Members != null)
+                {
+                    List<BattleActor> wm = battle.WhiteTeam.Members;
+                    for (int i = 0; i < wm.Count; i++)
+                    {
+                        BattleActor cand = wm[i];
+                        if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
+                        if (GetEdgeDistanceD4(myActor, cand) > whiteLimit) continue;
+                        if (IsMinionOrMonsterType(cand.ActorType))
+                        {
+                            AddUniqueCandidate(_lockMinionScratch, cand);
+                        }
+                    }
+                }
+
                 SortCandidatesByRangeHpDist(_lockMinionScratch, myActor, atkRange);
                 SortCandidatesByRangeHpDist(_lockBuildingScratch, myActor, atkRange);
 
@@ -2088,6 +2103,17 @@ namespace WemobaLan
                         else if (IsTowerOrBaseType(cand.ActorType)) AddUniqueCandidate(_lockBuildingScratch, cand);
                         else if (IsMinionOrMonsterType(cand.ActorType)) AddUniqueCandidate(_lockMinionScratch, cand);
                     }
+                    if (battle.WhiteTeam != null && battle.WhiteTeam.Members != null)
+                    {
+                        List<BattleActor> wm = battle.WhiteTeam.Members;
+                        for (int i = 0; i < wm.Count; i++)
+                        {
+                            BattleActor cand = wm[i];
+                            if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
+                            if (GetEdgeDistanceD4(myActor, cand) > whiteLimit) continue;
+                            if (IsMinionOrMonsterType(cand.ActorType)) AddUniqueCandidate(_lockMinionScratch, cand);
+                        }
+                    }
                     SortCandidatesByRangeHpDist(_lockCandidateScratch, myActor, atkRange);
                     SortCandidatesByRangeHpDist(_lockMinionScratch, myActor, atkRange);
                     SortCandidatesByRangeHpDist(_lockBuildingScratch, myActor, atkRange);
@@ -2132,18 +2158,25 @@ namespace WemobaLan
                 return true;
             }
 
-            int normalSkillId = (myActor.behavior != null) ? myActor.behavior.GetNormalSkillID() : 0;
-            if (normalSkillId > 0)
+            // Match official BattleInputHander::HandleLock:
+            //   - LockAny (0)     : main Attack button -> casts Normal Attack
+            //   - LockHero (1)    : '切英雄' button -> switches/locks target ONLY (no forced auto-attack swing)
+            //   - LockDogFace (2) : '切小兵/推塔' button -> switches/locks target ONLY (no forced auto-attack swing)
+            if (lt == 0)
             {
-                BattleInput skillInput = mediator.CreateSkillInput(
-                    normalSkillId,
-                    false,
-                    LogicVector3.Zero(),
-                    LogicVector3.Zero(),
-                    curFrame);
-                if (skillInput != null)
+                int normalSkillId = (myActor.behavior != null) ? myActor.behavior.GetNormalSkillID() : 0;
+                if (normalSkillId > 0)
                 {
-                    drv.CurrentInputCollection.Append(skillInput);
+                    BattleInput skillInput = mediator.CreateSkillInput(
+                        normalSkillId,
+                        false,
+                        LogicVector3.Zero(),
+                        LogicVector3.Zero(),
+                        curFrame);
+                    if (skillInput != null)
+                    {
+                        drv.CurrentInputCollection.Append(skillInput);
+                    }
                 }
             }
 
@@ -5347,6 +5380,86 @@ namespace WemobaLan
         public static void OnPostLoadSkillDataPhases(Moba.Skill.MobaSkillData data)
         {
             WemobaHeroFixes.ApplySkillDataHotfixes(data);
+        }
+
+        // =========================================================================
+        // Stage A Live-Probe Fix (Frame 915 pos/hp desync):
+        // Move PullBuffEffect (all 6 PullMove knockback/pull/push/dash nodes) and
+        // HeroTrackMove from render Update(Time.deltaTime) into logic FrameTick!
+        // =========================================================================
+
+        public static bool InterceptOnlinePullBuffUpdate(PullBuffEffect effect)
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static void OnOnlinePullBuffFrameTick(PullBuffEffect effect, int iFrame)
+        {
+            if (!WemobaLanSession.IsOnlineGame || effect == null || effect.mMoveNode == null)
+            {
+                return;
+            }
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            float dt = (float)iFrame / (float)fps;
+            if (dt > 0f)
+            {
+                effect.mMoveNode.Update(dt);
+            }
+        }
+
+        public static bool InterceptOnlineHeroTrackMoveGraphicUpdate(Moba.Skill.HeroTrackMove node)
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static void OnOnlineHeroTrackMoveFrameUpdate(Moba.Skill.HeroTrackMove node, long lLogicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame || node == null)
+            {
+                return;
+            }
+            float dt = (float)lLogicDeltaTime / 10000.0f;
+            if (dt <= 0f)
+            {
+                int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+                dt = 1.0f / (float)fps;
+            }
+            if (node.CheckTargetLive())
+            {
+                node.DoMoveUpdate(dt);
+                node.DoSyncPosition(dt);
+            }
+            else
+            {
+                node.OnTargetDead();
+            }
+        }
+
+        public static bool InterceptOnlineEnemyItemSelect(Moba.EnemyItem item)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (item == null || item.blood == null || item.actorInfo == null || item.actorInfo.battleActor == null)
+            {
+                return true;
+            }
+            BattleActor target = item.actorInfo.battleActor;
+            if (target.IsInvalid || !item.CanbeSelect())
+            {
+                return true;
+            }
+            BattleActor myActor = BattleUitls.GetOwnerControlledActor();
+            if (myActor == null || myActor.IsInvalid || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, target))
+            {
+                return true;
+            }
+            if (V.M != null)
+            {
+                V.M.CreatePickInput(target.ActorId);
+            }
+            return true;
         }
     }
 }
