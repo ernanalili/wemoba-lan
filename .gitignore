@@ -1,0 +1,23 @@
+# macOS & Python cache
+.DS_Store
+__pycache__/
+*.pyc
+
+# Secrets & signing keys (NEVER commit)
+.env
+.env.*
+*.pem
+*.key
+*.jks
+*.keystore
+
+# Build artifacts & large binaries
+*.apk
+client-patch/out/
+*.exe
+*.dll
+hd-map/etc2_hd/
+
+# Node.js server
+server/node_modules/
+server/dist/

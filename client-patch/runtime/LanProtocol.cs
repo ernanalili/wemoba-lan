@@ -1,0 +1,593 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Text;
+using LitJson;
+using Moba;
+
+namespace WemobaLan
+{
+    public static class MsgType
+    {
+        public const byte PING = 0x01;
+        public const byte PONG = 0x02;
+        public const byte ERROR = 0x0F;
+
+        public const byte CREATE_ROOM_REQ = 0x10;
+        public const byte CREATE_ROOM_RESP = 0x11;
+        public const byte JOIN_ROOM_REQ = 0x12;
+        public const byte JOIN_ROOM_RESP = 0x13;
+        public const byte LEAVE_ROOM_REQ = 0x14;
+        public const byte LEAVE_ROOM_RESP = 0x15;
+        public const byte SWITCH_TEAM_REQ = 0x16;
+        public const byte SELECT_HERO_REQ = 0x18;
+        public const byte ROOM_CHAT_REQ = 0x19;
+        public const byte ROOM_STATE = 0x1A;
+        public const byte ROOM_CHAT_BROADCAST = 0x1B;
+
+        public const byte START_MATCH_REQ = 0x20;
+        public const byte MATCH_INIT = 0x21;
+        public const byte BATTLE_LOADED = 0x22;
+        public const byte BATTLE_START = 0x23;
+        public const byte RECONNECT_REQ = 0x24;
+        public const byte RECONNECT_RESP = 0x25;
+        public const byte END_MATCH_REQ = 0x26;
+        public const byte MATCH_ENDED = 0x27;
+
+        public const byte FRAME_INPUT = 0x30;
+        public const byte FRAME_BROADCAST = 0x31;
+        public const byte REPLAY_REQ = 0x32;
+        public const byte REPLAY_RESP = 0x33;
+    }
+
+    public static class ExtCmdId
+    {
+        public const int BUY_ARM = 16;
+        public const int SELL_ARM = 17;
+        public const int BUY_ATTR_ARM = 18;
+        public const int UPGRADE_SKILL = 19;
+        public const int MINIMAP_SIGNAL = 20;
+        public const int SET_AUTO_AI = 21;
+    }
+
+    public sealed class RawWirePacket
+    {
+        public byte MsgType;
+        public byte[] Payload;
+
+        public RawWirePacket(byte msgType, byte[] payload)
+        {
+            MsgType = msgType;
+            Payload = payload ?? new byte[0];
+        }
+    }
+
+    public sealed class RoomPlayerView
+    {
+        public int Slot;
+        public int Team; // 1 = Blue, 2 = Red
+        public string PlayerId = "";
+        public string Nickname = "";
+        public bool IsAi;
+        public int AiDifficulty;
+        public int HeroId;
+        public int SkinId;
+        public int SummonerSkillId = 1;
+        public int SummonerSkill2 = 0;
+        public bool Ready;
+        public bool Loaded;
+        public bool Connected;
+        public int RttMs;
+    }
+
+    public sealed class RoomSnapshotData
+    {
+        public string RoomCode = "";
+        public string Mode = "5v5";
+        public string State = "LOBBY";
+        public string HostPlayerId = "";
+        public int MaxPlayers = 10;
+        public int TeamSize = 5;
+        public int MapId = 1902;
+        public int TickMs = 66;
+        public string MatchId = "";
+        public uint CurrentFrame;
+        public List<RoomPlayerView> Players = new List<RoomPlayerView>();
+    }
+
+    public sealed class MatchRosterSlot
+    {
+        public int Slot;
+        public int Team; // 1 = Blue, 2 = Red
+        public string PlayerId = "";
+        public string Nickname = "";
+        public bool IsAi;
+        public int AiDifficulty;
+        public int HeroId;
+        public int SkinId;
+        public int SummonerSkillId = 1;
+
+        // Resolved valid in-game client IDs (deterministic across all machines)
+        public int ResolvedHeroId;
+        public int ResolvedSkinId;
+        public bool AutoAiEnabled;
+    }
+
+    public sealed class MatchInitData
+    {
+        public string RoomCode = "";
+        public string MatchId = "";
+        public string Mode = "5v5";
+        public int MapId = 1902;
+        public uint RandomSeed = 1;
+        public int TickMs = 66;
+        public int LoadTimeoutMs = 20000;
+        public List<MatchRosterSlot> Roster = new List<MatchRosterSlot>();
+    }
+
+    public struct SlotSyncCommand
+    {
+        public byte PlayerSlot; // 0..9
+        public comm_sync_struct Cmd;
+        public bool HasValidStruct;
+    }
+
+    public sealed class ServerFrameBroadcast
+    {
+        public uint FrameNo;
+        public SlotSyncCommand[] Commands;
+    }
+
+    public sealed class RoomChatBroadcastData
+    {
+        public string RoomCode = "";
+        public string SenderId = "";
+        public string SenderName = "";
+        public int Slot;
+        public int Team = 1;
+        public string Text = "";
+        public long ServerTs;
+        public string Scope = "room";
+        public int QuickId = 0;
+        public int HeroId = 0;
+    }
+
+    public static class LanProtocol
+    {
+        public const int MAX_PACKET_LENGTH = 1024 * 1024;
+        public const int COMM_SYNC_BYTES = 40;
+
+        private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        public static long NowUnixMs()
+        {
+            return (long)(DateTime.UtcNow - UnixEpoch).TotalMilliseconds;
+        }
+
+        // ---------------- Big-Endian Wire Primitives ----------------
+
+        public static void WriteUInt32BE(byte[] buf, int offset, uint val)
+        {
+            buf[offset] = (byte)((val >> 24) & 0xFF);
+            buf[offset + 1] = (byte)((val >> 16) & 0xFF);
+            buf[offset + 2] = (byte)((val >> 8) & 0xFF);
+            buf[offset + 3] = (byte)(val & 0xFF);
+        }
+
+        public static void WriteUInt16BE(byte[] buf, int offset, ushort val)
+        {
+            buf[offset] = (byte)((val >> 8) & 0xFF);
+            buf[offset + 1] = (byte)(val & 0xFF);
+        }
+
+        public static uint ReadUInt32BE(byte[] buf, int offset)
+        {
+            return ((uint)buf[offset] << 24) |
+                   ((uint)buf[offset + 1] << 16) |
+                   ((uint)buf[offset + 2] << 8) |
+                   (uint)buf[offset + 3];
+        }
+
+        public static ushort ReadUInt16BE(byte[] buf, int offset)
+        {
+            return (ushort)(((int)buf[offset] << 8) | (int)buf[offset + 1]);
+        }
+
+        // ---------------- Little-Endian 40B comm_sync_struct ----------------
+
+        public static void WriteInt32LE(byte[] buf, int offset, int val)
+        {
+            buf[offset] = (byte)(val & 0xFF);
+            buf[offset + 1] = (byte)((val >> 8) & 0xFF);
+            buf[offset + 2] = (byte)((val >> 16) & 0xFF);
+            buf[offset + 3] = (byte)((val >> 24) & 0xFF);
+        }
+
+        public static int ReadInt32LE(byte[] buf, int offset)
+        {
+            return (int)buf[offset] |
+                   ((int)buf[offset + 1] << 8) |
+                   ((int)buf[offset + 2] << 16) |
+                   ((int)buf[offset + 3] << 24);
+        }
+
+        public static byte[] EncodeCommSyncStructLE(comm_sync_struct s)
+        {
+            byte[] b = new byte[COMM_SYNC_BYTES];
+            WriteInt32LE(b, 0, s.cmd_id);
+            WriteInt32LE(b, 4, s.player_id);
+            WriteInt32LE(b, 8, s.frame_cnt);
+            WriteInt32LE(b, 12, s.t1);
+            WriteInt32LE(b, 16, s.t2);
+            WriteInt32LE(b, 20, s.t3);
+            WriteInt32LE(b, 24, s.t4);
+            WriteInt32LE(b, 28, s.t5);
+            WriteInt32LE(b, 32, s.t6);
+            WriteInt32LE(b, 36, s.t7);
+            return b;
+        }
+
+        public static bool TryDecodeCommSyncStructLE(byte[] buf, int offset, int len, out comm_sync_struct s)
+        {
+            s = new comm_sync_struct();
+            if (buf == null || len < COMM_SYNC_BYTES || offset + COMM_SYNC_BYTES > buf.Length)
+            {
+                return false;
+            }
+            s.cmd_id = ReadInt32LE(buf, offset + 0);
+            s.player_id = ReadInt32LE(buf, offset + 4);
+            s.frame_cnt = ReadInt32LE(buf, offset + 8);
+            s.t1 = ReadInt32LE(buf, offset + 12);
+            s.t2 = ReadInt32LE(buf, offset + 16);
+            s.t3 = ReadInt32LE(buf, offset + 20);
+            s.t4 = ReadInt32LE(buf, offset + 24);
+            s.t5 = ReadInt32LE(buf, offset + 28);
+            s.t6 = ReadInt32LE(buf, offset + 32);
+            s.t7 = ReadInt32LE(buf, offset + 36);
+            return true;
+        }
+
+        // ---------------- Outer Frame Packet Framing ----------------
+        // [4B uint32 BE Length N][1B MsgType][N-1B Payload], where N = 1 + payloadLen
+
+        public static byte[] EncodeWireFrame(byte msgType, byte[] payload)
+        {
+            int payloadLen = (payload != null) ? payload.Length : 0;
+            if (payloadLen < 0 || payloadLen >= MAX_PACKET_LENGTH)
+            {
+                throw new InvalidOperationException("Frame length out of range: " + payloadLen);
+            }
+            uint n = (uint)(1 + payloadLen);
+            byte[] frame = new byte[4 + (int)n];
+            WriteUInt32BE(frame, 0, n);
+            frame[4] = msgType;
+            if (payloadLen > 0)
+            {
+                Buffer.BlockCopy(payload, 0, frame, 5, payloadLen);
+            }
+            return frame;
+        }
+
+        public static byte[] EncodeJsonWireFrame(byte msgType, JsonData data)
+        {
+            string json = (data != null) ? data.ToJson() : "{}";
+            byte[] utf8 = Encoding.UTF8.GetBytes(json);
+            return EncodeWireFrame(msgType, utf8);
+        }
+
+        // 0x30 MSG_FRAME_INPUT: [4B uint32 BE client_frame_hint][40B raw_cmd_bytes]
+        public static byte[] EncodeFrameInputWireFrame(uint clientFrameHint, comm_sync_struct cmd)
+        {
+            byte[] payload = new byte[4 + COMM_SYNC_BYTES];
+            WriteUInt32BE(payload, 0, clientFrameHint);
+            WriteInt32LE(payload, 4, cmd.cmd_id);
+            WriteInt32LE(payload, 8, cmd.player_id);
+            WriteInt32LE(payload, 12, cmd.frame_cnt);
+            WriteInt32LE(payload, 16, cmd.t1);
+            WriteInt32LE(payload, 20, cmd.t2);
+            WriteInt32LE(payload, 24, cmd.t3);
+            WriteInt32LE(payload, 28, cmd.t4);
+            WriteInt32LE(payload, 32, cmd.t5);
+            WriteInt32LE(payload, 36, cmd.t6);
+            WriteInt32LE(payload, 40, cmd.t7);
+            return EncodeWireFrame(MsgType.FRAME_INPUT, payload);
+        }
+
+        // 0x32 MSG_REPLAY_REQ: [4B uint32 BE from_frame][4B uint32 BE to_frame]
+        public static byte[] EncodeReplayReqWireFrame(uint fromFrame, uint toFrame)
+        {
+            byte[] payload = new byte[8];
+            WriteUInt32BE(payload, 0, fromFrame);
+            WriteUInt32BE(payload, 4, toFrame);
+            return EncodeWireFrame(MsgType.REPLAY_REQ, payload);
+        }
+
+        // 0x31 MSG_FRAME_BROADCAST Payload Decoder
+        public static ServerFrameBroadcast DecodeFrameBroadcastPayload(byte[] buf, int startOffset, out int bytesRead)
+        {
+            bytesRead = 0;
+            if (buf == null || buf.Length - startOffset < 6)
+            {
+                return null;
+            }
+            uint frameNo = ReadUInt32BE(buf, startOffset);
+            ushort cmdCount = ReadUInt16BE(buf, startOffset + 4);
+            int cursor = startOffset + 6;
+
+            SlotSyncCommand[] cmds = new SlotSyncCommand[cmdCount];
+            for (int i = 0; i < cmdCount; i++)
+            {
+                if (buf.Length - cursor < 3)
+                {
+                    return null;
+                }
+                byte slot = buf[cursor];
+                ushort cmdLen = ReadUInt16BE(buf, cursor + 1);
+                cursor += 3;
+                if (buf.Length - cursor < cmdLen)
+                {
+                    return null;
+                }
+                comm_sync_struct decoded;
+                bool ok = TryDecodeCommSyncStructLE(buf, cursor, cmdLen, out decoded);
+                if (ok)
+                {
+                    decoded.player_id = (int)slot + 1;
+                    decoded.frame_cnt = (int)frameNo;
+                }
+                cmds[i].PlayerSlot = slot;
+                cmds[i].Cmd = decoded;
+                cmds[i].HasValidStruct = ok;
+                cursor += cmdLen;
+            }
+
+            bytesRead = cursor - startOffset;
+            ServerFrameBroadcast fb = new ServerFrameBroadcast();
+            fb.FrameNo = frameNo;
+            fb.Commands = cmds;
+            return fb;
+        }
+
+        // 0x33 MSG_REPLAY_RESP Payload Decoder
+        public static List<ServerFrameBroadcast> DecodeReplayRespPayload(byte[] buf, out uint latestServerFrame, out bool hasMore)
+        {
+            latestServerFrame = 0;
+            hasMore = false;
+            List<ServerFrameBroadcast> list = new List<ServerFrameBroadcast>();
+            if (buf == null || buf.Length < 11)
+            {
+                return list;
+            }
+            latestServerFrame = ReadUInt32BE(buf, 4);
+            ushort frameCount = ReadUInt16BE(buf, 8);
+            hasMore = buf[10] != 0;
+
+            int cursor = 11;
+            for (int i = 0; i < frameCount; i++)
+            {
+                int consumed;
+                ServerFrameBroadcast fb = DecodeFrameBroadcastPayload(buf, cursor, out consumed);
+                if (fb == null || consumed <= 0)
+                {
+                    break;
+                }
+                cursor += consumed;
+                list.Add(fb);
+            }
+            return list;
+        }
+
+        // ---------------- LitJson Safe Helpers ----------------
+
+        public static JsonData ParseJson(byte[] payload)
+        {
+            JsonData empty = new JsonData();
+            empty.SetJsonType(JsonType.Object);
+            if (payload == null || payload.Length == 0)
+            {
+                return empty;
+            }
+            try
+            {
+                string text = Encoding.UTF8.GetString(payload);
+                JsonData parsed = JsonMapper.ToObject(text);
+                if (parsed == null || !parsed.IsObject)
+                {
+                    return empty;
+                }
+                return parsed;
+            }
+            catch
+            {
+                return empty;
+            }
+        }
+
+        public static bool HasKey(JsonData obj, string key)
+        {
+            if (obj == null || !obj.IsObject) return false;
+            IDictionary dict = obj as IDictionary;
+            return dict != null && dict.Contains(key) && obj[key] != null;
+        }
+
+        public static string GetString(JsonData obj, string key, string fallback)
+        {
+            if (!HasKey(obj, key)) return fallback;
+            JsonData v = obj[key];
+            if (v == null) return fallback;
+            if (v.IsString) return (string)v;
+            return v.ToString();
+        }
+
+        public static int GetInt(JsonData obj, string key, int fallback)
+        {
+            if (!HasKey(obj, key)) return fallback;
+            JsonData v = obj[key];
+            if (v == null) return fallback;
+            if (v.IsInt) return (int)v;
+            if (v.IsLong)
+            {
+                long lv = (long)v;
+                if (lv < (long)int.MinValue || lv > (long)int.MaxValue) return fallback;
+                return (int)lv;
+            }
+            if (v.IsDouble)
+            {
+                double dv = (double)v;
+                if (double.IsNaN(dv) || double.IsInfinity(dv) || dv < (double)int.MinValue || dv > (double)int.MaxValue) return fallback;
+                return (int)dv;
+            }
+            int parsed;
+            if (int.TryParse(v.ToString(), out parsed)) return parsed;
+            return fallback;
+        }
+
+        public static long GetLong(JsonData obj, string key, long fallback)
+        {
+            if (!HasKey(obj, key)) return fallback;
+            JsonData v = obj[key];
+            if (v == null) return fallback;
+            if (v.IsLong) return (long)v;
+            if (v.IsInt) return (long)(int)v;
+            if (v.IsDouble)
+            {
+                double dv = (double)v;
+                if (double.IsNaN(dv) || double.IsInfinity(dv) || dv < -9223372036854775000.0 || dv > 9223372036854775000.0) return fallback;
+                return (long)dv;
+            }
+            long parsed;
+            if (long.TryParse(v.ToString(), out parsed)) return parsed;
+            return fallback;
+        }
+
+        public static uint GetUInt(JsonData obj, string key, uint fallback)
+        {
+            long val = GetLong(obj, key, (long)fallback);
+            if (val < 0 || val > 0xFFFFFFFFL) return fallback;
+            return (uint)val;
+        }
+
+        public static bool GetBool(JsonData obj, string key, bool fallback)
+        {
+            if (!HasKey(obj, key)) return fallback;
+            JsonData v = obj[key];
+            if (v == null) return fallback;
+            if (v.IsBoolean) return (bool)v;
+            if (v.IsInt) return ((int)v) != 0;
+            if (v.IsLong) return ((long)v) != 0L;
+            if (v.IsString)
+            {
+                string s = ((string)v).Trim().ToLowerInvariant();
+                if (s == "true" || s == "1") return true;
+                if (s == "false" || s == "0") return false;
+            }
+            return fallback;
+        }
+
+        public static RoomSnapshotData ParseRoomSnapshot(JsonData roomObj)
+        {
+            if (roomObj == null || !roomObj.IsObject) return null;
+            RoomSnapshotData snap = new RoomSnapshotData();
+            snap.RoomCode = GetString(roomObj, "room_code", "");
+            snap.Mode = GetString(roomObj, "mode", "5v5");
+            snap.State = GetString(roomObj, "state", "LOBBY");
+            snap.HostPlayerId = GetString(roomObj, "host_player_id", "");
+            snap.MaxPlayers = GetInt(roomObj, "max_players", 10);
+            snap.TeamSize = GetInt(roomObj, "team_size", 5);
+            snap.MapId = GetInt(roomObj, "map_id", 1902);
+            snap.TickMs = GetInt(roomObj, "tick_ms", 66);
+            snap.MatchId = GetString(roomObj, "match_id", "");
+            snap.CurrentFrame = GetUInt(roomObj, "current_frame", 0);
+
+            if (HasKey(roomObj, "players"))
+            {
+                JsonData arr = roomObj["players"];
+                if (arr != null && arr.IsArray)
+                {
+                    for (int i = 0; i < arr.Count; i++)
+                    {
+                        JsonData p = arr[i];
+                        if (p == null || !p.IsObject) continue;
+                        RoomPlayerView pv = new RoomPlayerView();
+                        pv.Slot = GetInt(p, "slot", i);
+                        pv.Team = GetInt(p, "team", pv.Slot < snap.TeamSize ? 1 : 2);
+                        pv.PlayerId = GetString(p, "player_id", "");
+                        pv.Nickname = GetString(p, "nickname", "Player");
+                        pv.IsAi = GetBool(p, "is_ai", false);
+                        pv.AiDifficulty = GetInt(p, "ai_difficulty", 0);
+                        pv.HeroId = GetInt(p, "hero_id", 0);
+                        pv.SkinId = GetInt(p, "skin_id", 0);
+                        pv.SummonerSkillId = GetInt(p, "summoner_skill_id", 1);
+                        pv.SummonerSkill2 = GetInt(p, "summoner_skill_2", 0);
+                        pv.Ready = GetBool(p, "ready", false);
+                        pv.Loaded = GetBool(p, "loaded", false);
+                        pv.Connected = GetBool(p, "connected", true);
+                        pv.RttMs = GetInt(p, "rtt_ms", 0);
+                        snap.Players.Add(pv);
+                    }
+                }
+            }
+            return snap;
+        }
+
+        public static MatchInitData ParseMatchInit(JsonData obj)
+        {
+            if (obj == null || !obj.IsObject) return null;
+            MatchInitData init = new MatchInitData();
+            init.RoomCode = GetString(obj, "room_code", "");
+            init.MatchId = GetString(obj, "match_id", "");
+            init.Mode = GetString(obj, "mode", "5v5");
+            init.MapId = GetInt(obj, "map_id", 1902);
+            init.RandomSeed = GetUInt(obj, "random_seed", 123456789u);
+            if (init.RandomSeed == 0) init.RandomSeed = 1u;
+            init.TickMs = GetInt(obj, "tick_ms", 66);
+            init.LoadTimeoutMs = GetInt(obj, "load_timeout_ms", 20000);
+
+            if (HasKey(obj, "roster"))
+            {
+                JsonData arr = obj["roster"];
+                if (arr != null && arr.IsArray)
+                {
+                    for (int i = 0; i < arr.Count; i++)
+                    {
+                        JsonData r = arr[i];
+                        if (r == null || !r.IsObject) continue;
+                        MatchRosterSlot s = new MatchRosterSlot();
+                        s.Slot = GetInt(r, "slot", i);
+                        s.Team = GetInt(r, "team", 1);
+                        s.PlayerId = GetString(r, "player_id", "");
+                        s.Nickname = GetString(r, "nickname", "Player");
+                        s.IsAi = GetBool(r, "is_ai", false);
+                        s.AiDifficulty = GetInt(r, "ai_difficulty", 0);
+                        s.HeroId = GetInt(r, "hero_id", 0);
+                        s.SkinId = GetInt(r, "skin_id", 0);
+                        s.SummonerSkillId = GetInt(r, "summoner_skill_id", 1);
+                        s.AutoAiEnabled = s.IsAi;
+                        init.Roster.Add(s);
+                    }
+                }
+            }
+            return init;
+        }
+
+        public static RoomChatBroadcastData ParseRoomChatBroadcast(JsonData obj)
+        {
+            if (obj == null || !obj.IsObject) return null;
+            RoomChatBroadcastData chat = new RoomChatBroadcastData();
+            chat.RoomCode = GetString(obj, "room_code", "");
+            chat.SenderId = GetString(obj, "sender_id", "");
+            chat.SenderName = GetString(obj, "sender_name", "");
+            chat.Slot = GetInt(obj, "slot", 0);
+            chat.Team = GetInt(obj, "team", 1);
+            chat.Text = GetString(obj, "text", "");
+            chat.ServerTs = GetLong(obj, "server_ts", 0L);
+            string rawScope = GetString(obj, "scope", "room");
+            chat.Scope = (rawScope == "battle_team" || rawScope == "battle_all" || rawScope == "room")
+                ? rawScope
+                : "room";
+            chat.QuickId = GetInt(obj, "quick_id", 0);
+            chat.HeroId = GetInt(obj, "hero_id", 0);
+            return chat;
+        }
+    }
+}

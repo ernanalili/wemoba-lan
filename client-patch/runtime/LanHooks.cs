@@ -1,0 +1,3570 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using MAMI;
+using MAMI_Logic;
+using Moba;
+using MOBAProtocol;
+using MobaResDBMeta;
+using UnityEngine;
+
+namespace WemobaLan
+{
+    /// <summary>
+    /// Non-generic static trampoline entry points called by Assembly-CSharp.dll (v55-merged chassis).
+    /// STRICT ARCHITECTURE RULE: Keep every method public, static, and NON-GENERIC so Mono.Cecil
+    /// and mcs emit zero cross-module generic MethodSpec tokens.
+    /// </summary>
+    public static class LanHooks
+    {
+        private static bool _vsyncProbed = false;
+        private static MethodInfo _setVSyncCountMethod = null;
+
+        private static bool _broadcastScanned = false;
+        private static MethodInfo _broadcastGen1 = null;
+        private static readonly Dictionary<Type, MethodInfo> _closedBroadcast1Cache = new Dictionary<Type, MethodInfo>();
+
+        // ---------------- Zero-MethodSpec Reflection Broadcast Helper ----------------
+
+        public static void BroadcastTyped1(string eventName, object arg1)
+        {
+            if (string.IsNullOrEmpty(eventName) || arg1 == null) return;
+            try
+            {
+                if (!_broadcastScanned)
+                {
+                    _broadcastScanned = true;
+                    MethodInfo[] methods = typeof(Messenger).GetMethods(BindingFlags.Public | BindingFlags.Static);
+                    for (int i = 0; i < methods.Length; i++)
+                    {
+                        MethodInfo mi = methods[i];
+                        if (mi.Name == "Broadcast" && mi.IsGenericMethodDefinition &&
+                            mi.GetGenericArguments().Length == 1 && mi.GetParameters().Length == 2)
+                        {
+                            _broadcastGen1 = mi;
+                            break;
+                        }
+                    }
+                }
+                if (_broadcastGen1 == null) return;
+                Type t = arg1.GetType();
+                MethodInfo closed;
+                if (!_closedBroadcast1Cache.TryGetValue(t, out closed))
+                {
+                    closed = _broadcastGen1.MakeGenericMethod(new Type[] { t });
+                    _closedBroadcast1Cache[t] = closed;
+                }
+                if (closed != null)
+                {
+                    closed.Invoke(null, new object[] { eventName, arg1 });
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] BroadcastTyped1(" + eventName + ") failed: " + ex.Message);
+            }
+        }
+
+        // ---------------- Bootstrap, 60fps/vSync=0 & Native Room UI Entry ----------------
+
+        public static void ApplyFrameRateAndVSync()
+        {
+            try
+            {
+                Application.targetFrameRate = 60;
+                if (!_vsyncProbed)
+                {
+                    _vsyncProbed = true;
+                    PropertyInfo prop = typeof(QualitySettings).GetProperty("vSyncCount", BindingFlags.Public | BindingFlags.Static);
+                    if (prop != null)
+                    {
+                        _setVSyncCountMethod = prop.GetSetMethod(true);
+                    }
+                    else
+                    {
+                        _setVSyncCountMethod = typeof(QualitySettings).GetMethod("set_vSyncCount", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                    }
+                }
+                if (_setVSyncCountMethod != null)
+                {
+                    _setVSyncCountMethod.Invoke(null, new object[] { 0 });
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool _aiDefaultHardInitialized = false;
+
+        public static void EnsureBootstrap()
+        {
+            try
+            {
+                ApplyFrameRateAndVSync();
+                if (!_aiDefaultHardInitialized)
+                {
+                    _aiDefaultHardInitialized = true;
+                    AIBattleSetting.SetBevAI_LVL(BevAI_LVL.BevAI_MODE_LVL2);
+                }
+                SanitizeLegacyHero38MagicSkinPref();
+                EnsureNoviceGuidePlayerPrefsSealed();
+                WemobaLanRoomOverlay.EnsureCreated();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] EnsureBootstrap failed: " + ex);
+            }
+        }
+
+                private static void EnsureNoviceGuidePlayerPrefsSealed()
+                {
+                    try
+                    {
+                        bool dirty = false;
+                        if (!PlayerPrefs.HasKey("BattleChatGuidePopup"))
+                        {
+                            PlayerPrefs.SetInt("BattleChatGuidePopup", 1);
+                            dirty = true;
+                        }
+                        if (!PlayerPrefs.HasKey("DeathReplayGuidePopup"))
+                        {
+                            PlayerPrefs.SetInt("DeathReplayGuidePopup", 1);
+                            dirty = true;
+                        }
+                        if (dirty)
+                        {
+                            PlayerPrefs.Save();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+        private static void SanitizeLegacyHero38MagicSkinPref()
+        {
+            try
+            {
+                if (PlayerPrefs.GetInt("qmcs.offline.skin.38", 0) == 65500)
+                {
+                    PlayerPrefs.DeleteKey("qmcs.offline.skin.38");
+                    PlayerPrefs.Save();
+                }
+                MBHeroData hd38 = HeroCache.GetHeroDataByID(38, false);
+                if (hd38 != null && hd38.heroSeverData != null && hd38.heroSeverData.dwUsingSkin == 65500u)
+                {
+                    hd38.heroSeverData.dwUsingSkin = 0u;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void EnsureOfflineModeClean()
+        {
+            try
+            {
+                if (WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
+                {
+                    WemobaLanSession.RequestLeaveRoom();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static bool OnClickCreateRoom1v1()
+        {
+            EnsureBootstrap();
+            WemobaLanNativeRoomUI.StartCreateRoomFlow("1v1", 1);
+            return true;
+        }
+
+        public static bool OnClickCreateRoom3v3()
+        {
+            EnsureBootstrap();
+            int map3 = WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 3);
+            WemobaLanNativeRoomUI.StartCreateRoomFlow("3v3", map3);
+            return true;
+        }
+
+        public static bool OnClickCreateRoom5v5Small()
+        {
+            EnsureBootstrap();
+            WemobaLanNativeRoomUI.StartCreateRoomFlow("5v5", 1901);
+            return true;
+        }
+
+        public static bool OnClickCreateRoom5v5Big()
+        {
+            EnsureBootstrap();
+            WemobaLanNativeRoomUI.StartCreateRoomFlow("5v5", 1902);
+            return true;
+        }
+
+        public static bool OnClickCreateRoomDld()
+        {
+            EnsureBootstrap();
+            WemobaLanNativeRoomUI.StartCreateRoomFlow("5v5", 1908);
+            return true;
+        }
+
+        public static bool OnClickCreateRoomClone()
+        {
+            EnsureBootstrap();
+            WemobaLanNativeRoomUI.StartCreateRoomFlow("5v5", 1914);
+            return true;
+        }
+
+        public static bool OnClickCreateRoomUnlimt()
+        {
+            EnsureBootstrap();
+            WemobaLanNativeRoomUI.StartCreateRoomFlow("5v5", 1913);
+            return true;
+        }
+
+        public static bool OnClickJoinRoom()
+        {
+            EnsureBootstrap();
+            WemobaLanNativeRoomUI.OpenNativeJoinRoomDialog();
+            return true;
+        }
+
+                // ---------------- Native Room & In-Battle Chat (FChatMgr + BattleChatChannel + FastChat) ----------------
+
+                public static void OnGamePlayAwake(GamePlay gp)
+                {
+                    if (!WemobaLanSession.IsOnlineGame || gp == null)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        if (gp.chatBtn != null && gp.chatBtn.gameObject != null)
+                        {
+                            gp.chatBtn.gameObject.SetActive(true);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                public static void OnBattleChatPanelAwake(BattleChatPanel panel)
+                {
+                    if ((!WemobaLanSession.IsOnlineGame && !WemobaLanSession.IsOnlineRoom) || panel == null)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        if (panel.gameObject != null && !panel.gameObject.activeSelf)
+                        {
+                            panel.gameObject.SetActive(true);
+                        }
+                        if (panel.chatSender != null && panel.chatSender.characterLimit < 60)
+                        {
+                            panel.chatSender.characterLimit = 60;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                public static void OnBattleChatSetMask(BattleChatMaskItemCtrl item, bool isMasked)
+                {
+                    if (item == null || item.m_playerRoleID == 0UL)
+                    {
+                        return;
+                    }
+                    WemobaLanSession.OnlineChatMaskedRoleIds[item.m_playerRoleID] = isMasked;
+                }
+
+                public static void OnBattleChatPanelShow(BattleChatPanel panel)
+                {
+                    if ((!WemobaLanSession.IsOnlineGame && !WemobaLanSession.IsOnlineRoom) || panel == null)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        if (panel.chatSender != null && panel.chatSender.characterLimit < 60)
+                        {
+                            panel.chatSender.characterLimit = 60;
+                        }
+                        if (WemobaLanSession.IsOnlineGame &&
+                            panel.leftGrid != null && panel.rightGrid != null &&
+                            panel.leftGrid.transform != null && panel.rightGrid.transform != null &&
+                            panel.leftGrid.transform.childCount == 0 && panel.rightGrid.transform.childCount == 0)
+                        {
+                            panel.InitMaskInfo();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                public static int OverrideShowFastChat()
+                {
+                    if (WemobaLanSession.IsOnlineGame)
+                    {
+                        return 1;
+                    }
+                    return -1;
+                }
+
+                public static bool InterceptOnlineDldUIModeChanged(GamePlayDLD dld)
+                {
+                    if (!WemobaLanSession.IsOnlineGame || dld == null)
+                    {
+                        return false;
+                    }
+                    try
+                    {
+                        FastChat[] ctrls = dld.fastChatCtrls;
+                        if (ctrls != null)
+                        {
+                            for (int i = 0; i < ctrls.Length; i++)
+                            {
+                                if (ctrls[i] != null)
+                                {
+                                    ctrls[i].Hide();
+                                }
+                            }
+                            SystemSetingsData sys = SystemSetingsDataCache.GetSystemSetingsData();
+                            int uiMode = (sys != null) ? (int)sys.UIMode : 0;
+                            if (uiMode == 0 && ctrls.Length > 0 && ctrls[0] != null)
+                            {
+                                ctrls[0].Show();
+                            }
+                            else if (uiMode == 1 && ctrls.Length > 1 && ctrls[1] != null)
+                            {
+                                ctrls[1].Show();
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    return true;
+                }
+
+                public static void EnsureOnlineFastChatBubbleInitialized(UnitHeadInfo head)
+                {
+                    if (!WemobaLanSession.IsOnlineGame || head == null || head.fastChatBubble != null || head.fastChatPrefab == null)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        if (head.attachedActor == null || head.attachedActor.battleActor == null || !head.attachedActor.battleActor.IsHero())
+                        {
+                            return;
+                        }
+                        if (head.fastChatChild == null)
+                        {
+                            GameObject dialogRoot = HUDRoot.GetwordDialogRoot();
+                            if (dialogRoot == null)
+                            {
+                                return;
+                            }
+                            head.fastChatChild = NGUITools.AddChild(dialogRoot, head.fastChatPrefab);
+                        }
+                        if (head.fastChatChild != null)
+                        {
+                            head.fastChatBubble = head.fastChatChild.GetComponent(typeof(FastChatBubble)) as FastChatBubble;
+                            if (head.fastChatBubble != null)
+                            {
+                                head.fastChatBubble.Init();
+                                head.fastChatTrans = head.fastChatBubble.transform;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                public static int OverrideUseMatchName(ulong roleId)
+                {
+                    if (!WemobaLanSession.IsOnlineGame)
+                    {
+                        return -1;
+                    }
+                    if (roleId != 0UL &&
+                        BattleServerLogicCtrl.matchNameDict != null &&
+                        BattleServerLogicCtrl.matchNameDict.ContainsKey(roleId))
+                    {
+                        return 1;
+                    }
+                    return 0;
+                }
+
+                public static void OnPlayerDataRefreshNickName(PlayerData pd)
+                {
+                    if (!WemobaLanSession.IsOnlineGame || pd == null || pd.playerRoleID == 0UL)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        if (BattleServerLogicCtrl.matchNameDict != null)
+                        {
+                            string nick;
+                            if (BattleServerLogicCtrl.matchNameDict.TryGetValue(pd.playerRoleID, out nick) &&
+                                !string.IsNullOrEmpty(nick))
+                            {
+                                pd.NickName = nick;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                public static bool InterceptSendChatReq(FChatMgr mgr, EChatChn chn, string content)
+                {
+                    if (!WemobaLanSession.IsOnlineRoom)
+                    {
+                        return false;
+                    }
+                    string trimmed = (content ?? string.Empty).Trim();
+                    if (trimmed.Length == 0)
+                    {
+                        WemobaLanNativeRoomUI.ShowToast("聊天内容不能为空");
+                        return true;
+                    }
+                    if (!WemobaLanSession.Socket.IsConnected)
+                    {
+                        WemobaLanNativeRoomUI.ShowToast("与服务器连接已断开，消息暂未发送");
+                        return true;
+                    }
+                    WemobaLanSession.RequestSendRoomChat(trimmed, "room", 0, WemobaLanSession.SelectedHeroId);
+                    try
+                    {
+                        if (mgr != null)
+                        {
+                            mgr.LAST_CHAT_CONTENT = trimmed;
+                            mgr.CUR_INPUT_CONTENT = string.Empty;
+                        }
+                        BroadcastTyped1("UI_CHAT_SET_CONTENT", string.Empty);
+                    }
+                    catch
+                    {
+                    }
+                    return true;
+                }
+
+                public static bool InterceptBattleSendChatReq(BattleChatChannel channel, EChatChn chn, string content)
+                {
+                    if (!WemobaLanSession.IsOnlineGame && !WemobaLanSession.IsOnlineRoom)
+                    {
+                        return false;
+                    }
+                    string trimmed = (content ?? string.Empty).Trim();
+                    if (trimmed.Length == 0)
+                    {
+                        WemobaLanNativeRoomUI.ShowToast("聊天内容不能为空");
+                        return true;
+                    }
+                    if (!WemobaLanSession.Socket.IsConnected)
+                    {
+                        WemobaLanNativeRoomUI.ShowToast("网络重连中，消息暂未发送");
+                        return true;
+                    }
+
+                    string scope;
+                    int heroId;
+                    if (WemobaLanSession.IsOnlineGame)
+                    {
+                        scope = (chn == EChatChn.BattleAll) ? "battle_all" : "battle_team";
+                        heroId = WemobaLanSession.ResolveLocalBattleHeroId();
+                    }
+                    else
+                    {
+                        scope = "room";
+                        heroId = WemobaLanSession.SelectedHeroId;
+                    }
+
+                    WemobaLanSession.RequestSendRoomChat(trimmed, scope, 0, heroId);
+                    try
+                    {
+                        if (channel != null)
+                        {
+                            channel.LAST_CHAT_CONTENT = trimmed;
+                            channel.CUR_INPUT_CONTENT = string.Empty;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    return true;
+                }
+
+                private static void ShowFastChatCooldownTip()
+                {
+                    try
+                    {
+                        string cdTip = (CoreEntry.dataMgr != null) ? CoreEntry.dataMgr.GetString("1032") : null;
+                        if (string.IsNullOrEmpty(cdTip))
+                        {
+                            cdTip = "发言过于频繁，请稍后再试";
+                        }
+                        TipsMgr.ShowTransParentTips(
+                            cdTip,
+                            new Color(0.9960784f, 0.9960784f, 0.9960784f),
+                            new Vector3(0f, -180f, 0f),
+                            1f,
+                            string.Empty);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                public static bool InterceptFastChatSendSignal(int id)
+                {
+                    if (!WemobaLanSession.IsOnlineGame && !WemobaLanSession.IsOnlineRoom)
+                    {
+                        return false;
+                    }
+
+                    if (WemobaLanSession.IsOnlineGame && BattleUitls.CurrentBattle != null)
+                    {
+                        if (FastChatSender.InBattleFastChatCD())
+                        {
+                            ShowFastChatCooldownTip();
+                            return true;
+                        }
+                        if (!WemobaLanSession.Socket.IsConnected)
+                        {
+                            WemobaLanNativeRoomUI.ShowToast("网络重连中，快捷短语暂未发送");
+                            return true;
+                        }
+                        FastChatSender.ResetBattleSendTime();
+
+                        int oldId = 0;
+                        int canonicalId = FastChatCommand.GetOldVersionID(id, ref oldId) ? oldId : id;
+                        string phrase = FastChatSignalTable.QuerySignalString(canonicalId);
+                        if (string.IsNullOrEmpty(phrase))
+                        {
+                            phrase = FastChatSignalTable.QuerySignalString(id);
+                        }
+                        if (string.IsNullOrEmpty(phrase))
+                        {
+                            phrase = FastChatCommand.GetName(id);
+                        }
+                        if (string.IsNullOrEmpty(phrase))
+                        {
+                            phrase = FastChatCommand.GetName(canonicalId);
+                        }
+                        if (string.IsNullOrEmpty(phrase))
+                        {
+                            return true;
+                        }
+
+                        int heroId = WemobaLanSession.ResolveLocalBattleHeroId();
+                        WemobaLanSession.RequestSendRoomChat(phrase, "battle_team", canonicalId, heroId);
+                        return true;
+                    }
+
+                    if (FastChatSender.InRoomFastChatCD())
+                    {
+                        ShowFastChatCooldownTip();
+                        return true;
+                    }
+                    if (!WemobaLanSession.Socket.IsConnected)
+                    {
+                        WemobaLanNativeRoomUI.ShowToast("与服务器连接已断开，快捷短语暂未发送");
+                        return true;
+                    }
+                    FastChatSender.ResetRoomSendTime();
+                    int roomSigId = (id >= 101) ? id : ((id - 1) + 101);
+                    string roomPhrase = FastChatSignalTable.QueryRoomSignalString(roomSigId);
+                    if (string.IsNullOrEmpty(roomPhrase))
+                    {
+                        roomPhrase = FastChatCommand.GetName(id);
+                    }
+                    if (!string.IsNullOrEmpty(roomPhrase))
+                    {
+                        WemobaLanSession.RequestSendRoomChat(roomPhrase, "room", roomSigId, WemobaLanSession.SelectedHeroId);
+                    }
+                    return true;
+                }
+
+                private static BattleActor FindBattleActorForChatSlot(int slotIndex, ulong senderRoleId)
+                {
+                    BattleActor actor = BattleUitls.GetBattleActorByRoleID(senderRoleId);
+                    if (actor != null && !actor.IsInvalid)
+                    {
+                        return actor;
+                    }
+                    Battle battle = BattleUitls.CurrentBattle;
+                    if (battle == null || WemobaLanSession.CurrentMatchInit == null)
+                    {
+                        return null;
+                    }
+                    int teamSize = (WemobaLanSession.CurrentMatchInit.Mode == "1v1") ? 1 :
+                                   ((WemobaLanSession.CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+                    if (slotIndex >= 0 && slotIndex < teamSize)
+                    {
+                        if (battle.BlueTeam != null && battle.BlueTeam.Members != null && slotIndex < battle.BlueTeam.Members.Count)
+                        {
+                            return battle.BlueTeam.Members[slotIndex];
+                        }
+                    }
+                    else if (slotIndex >= teamSize && slotIndex < teamSize * 2)
+                    {
+                        int redIdx = slotIndex - teamSize;
+                        if (battle.RedTeam != null && battle.RedTeam.Members != null && redIdx < battle.RedTeam.Members.Count)
+                        {
+                            return battle.RedTeam.Members[redIdx];
+                        }
+                    }
+                    return null;
+                }
+
+                public static void OnRoomChatBroadcast(RoomChatBroadcastData chat)
+                {
+                    if (chat == null || (!WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame) || string.IsNullOrEmpty(chat.Text))
+                    {
+                        return;
+                    }
+
+                    bool isBattleScope = (chat.Scope == "battle_team" || chat.Scope == "battle_all");
+                    bool inActiveBattle = WemobaLanSession.IsOnlineGame && BattleUitls.CurrentBattle != null;
+
+                    if (inActiveBattle || isBattleScope)
+                    {
+                        if (chat.Scope == "battle_team" && chat.Team != WemobaLanSession.MyTeam)
+                        {
+                            return;
+                        }
+                        if (!WemobaLanSession.IsOnlineGame)
+                        {
+                            return;
+                        }
+
+                        try
+                        {
+                            ulong senderRoleId = WemobaLanSession.GetOnlineSlotRoleId(chat.Slot);
+                            bool isMasked;
+                            if (WemobaLanSession.OnlineChatMaskedRoleIds.TryGetValue(senderRoleId, out isMasked) && isMasked)
+                            {
+                                return;
+                            }
+
+                            string senderName = chat.SenderName;
+                            int resolvedHeroId = chat.HeroId;
+                            if (WemobaLanSession.CurrentMatchInit != null)
+                            {
+                                int ts = (WemobaLanSession.CurrentMatchInit.Mode == "1v1") ? 1 :
+                                         ((WemobaLanSession.CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+                                MatchRosterSlot rs = WemobaLanSession.FindRosterSlot(WemobaLanSession.CurrentMatchInit, chat.Slot, ts);
+                                if (rs != null)
+                                {
+                                    if (string.IsNullOrEmpty(senderName))
+                                    {
+                                        senderName = rs.Nickname;
+                                    }
+                                    if (resolvedHeroId <= 0)
+                                    {
+                                        resolvedHeroId = rs.ResolvedHeroId;
+                                    }
+                                }
+                            }
+                            if (string.IsNullOrEmpty(senderName))
+                            {
+                                senderName = "玩家#" + (chat.Slot + 1);
+                            }
+
+                            if (BattleServerLogicCtrl.matchNameDict != null)
+                            {
+                                BattleServerLogicCtrl.matchNameDict[senderRoleId] = senderName;
+                            }
+
+                            BattleActor senderActor = FindBattleActorForChatSlot(chat.Slot, senderRoleId);
+                            if (senderActor != null && !senderActor.IsInvalid)
+                            {
+                                if (senderActor.playerRoleID != senderRoleId)
+                                {
+                                    senderActor.playerRoleID = senderRoleId;
+                                }
+                                if (senderActor.roleID > 0)
+                                {
+                                    resolvedHeroId = senderActor.roleID;
+                                }
+                            }
+
+                            string heroRoleName = (resolvedHeroId > 0)
+                                ? (ActorDataBase.GetRoleName(resolvedHeroId) ?? string.Empty)
+                                : string.Empty;
+
+                            BattleChatChannel bcc = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.BattleChatChannel : null;
+                            if (bcc != null)
+                            {
+                                bcc.Init();
+                                BattleChatInfo bInfo = new BattleChatInfo();
+                                bInfo.chn = (chat.Scope == "battle_all") ? EChatChn.BattleAll : EChatChn.BattleAlly;
+                                bInfo.sender.id = senderRoleId;
+                                bInfo.sender.name = senderName;
+                                bInfo.sender.roleName = heroRoleName;
+                                bInfo.text = chat.Text;
+                                bcc.addChatInfo(bInfo, false);
+                            }
+
+                            if (chat.QuickId > 0 &&
+                                chat.Team == WemobaLanSession.MyTeam &&
+                                senderActor != null &&
+                                !senderActor.IsInvalid &&
+                                senderActor.actorInfo != null)
+                            {
+                                EnsureOnlineFastChatBubbleInitialized(senderActor.actorInfo.headInfo);
+                                if (HUDRoot.inst != null)
+                                {
+                                    HUDRoot.inst.AddPlayerSignal(senderActor.actorInfo, chat.QuickId);
+                                }
+                                else if (senderActor.actorInfo.headInfo != null)
+                                {
+                                    senderActor.actorInfo.headInfo.ShowFastChatBubble(chat.QuickId);
+                                }
+
+                                MobaMiniMap miniMap = UnityEngine.Object.FindObjectOfType(typeof(MobaMiniMap)) as MobaMiniMap;
+                                if (miniMap != null)
+                                {
+                                    miniMap.AddPlayerSignal(senderActor.actorInfo, chat.QuickId);
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Debug.LogWarning("[WemobaLan] OnRoomChatBroadcast (battle) warning: " + ex.Message);
+                        }
+                        return;
+                    }
+
+                    // Pre-battle Room Lobby & 3D Hero Select Chat
+                    try
+                    {
+                        FChatMgr mgr = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.chatMgr : null;
+                        if (mgr == null) return;
+
+                        ulong myUid = (mgr.myPlayerId != 0UL) ? mgr.myPlayerId : WemobaLanNativeRoomUI.GetLocalRoleId();
+                        bool isMe = (!string.IsNullOrEmpty(chat.SenderId) && chat.SenderId == WemobaLanSession.PlayerId);
+                        ulong senderUid = isMe ? myUid : (910000UL + (ulong)(chat.Slot + 1));
+                        if (!isMe && senderUid == myUid)
+                        {
+                            senderUid += 100UL;
+                        }
+                        string senderName = string.IsNullOrEmpty(chat.SenderName)
+                            ? ("玩家#" + (chat.Slot + 1))
+                            : chat.SenderName;
+
+                        FChatInfo info = new FChatInfo();
+                        info.chn = EChatChn.Team;
+                        info.sender = new FChatPlayer(senderUid, senderName);
+                        info.text = chat.Text;
+
+                        if (mgr.dicChatPlayer != null)
+                        {
+                            mgr.dicChatPlayer[senderUid] = senderName;
+                        }
+                        mgr.addChatInfo(info, false);
+
+                        if (WemobaLanSession.PickingHeroViaNativeUI)
+                        {
+                            BattleChatChannel bcc = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.BattleChatChannel : null;
+                            if (bcc != null)
+                            {
+                                bcc.Init();
+                                BattleChatInfo roomBInfo = new BattleChatInfo();
+                                roomBInfo.chn = EChatChn.BattleAlly;
+                                roomBInfo.sender.id = senderUid;
+                                roomBInfo.sender.name = senderName;
+                                roomBInfo.text = chat.Text;
+                                bcc.addChatInfo(roomBInfo, false);
+                            }
+                            if (chat.QuickId >= 101 && chat.QuickId <= 109 && FmodMgr.Instance != null)
+                            {
+                                string snd = FastChatSignalTable.QueryRoomSignalSoundPath(chat.QuickId);
+                                if (!string.IsNullOrEmpty(snd))
+                                {
+                                    FmodMgr.Instance.PlayOneShot(snd);
+                                }
+                            }
+                            if (!isMe)
+                            {
+                                WemobaLanNativeRoomUI.ShowToast("[" + senderName + "]: " + chat.Text, 2.2f);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning("[WemobaLan] OnRoomChatBroadcast warning: " + ex.Message);
+                    }
+                }
+
+        // ---------------- Native Join Room Dialog (PVPRoomTipsCtrl) ----------------
+
+        public static void OnRoomTipsShow(PVPRoomTipsCtrl ctrl)
+        {
+            EnsureBootstrap();
+            WemobaLanNativeRoomUI.ConfigureRoomTipsDialog(ctrl);
+        }
+
+        public static void OnRoomTipsHide()
+        {
+            WemobaLanNativeRoomUI.WaitingForCreateSecret = false;
+        }
+
+        public static bool OnRoomTipsConfirm(PVPRoomTipsCtrl ctrl)
+        {
+            EnsureBootstrap();
+            return WemobaLanNativeRoomUI.HandleRoomTipsConfirm(ctrl);
+        }
+
+        // ---------------- Native Custom Room Panel (PVPTeamPanelCtrl) ----------------
+
+        public static void OnTeamPanelRefresh(PVPTeamPanelCtrl ctrl)
+        {
+            WemobaLanNativeRoomUI.ApplyTeamPanelLayoutAndTypography(ctrl);
+            if (!WemobaLanSession.IsOnlineRoom) return;
+            WemobaLanNativeRoomUI.RefreshTeamPanel(ctrl);
+        }
+
+        public static bool OnTeamPanelStartMatch(PVPTeamPanelCtrl ctrl)
+        {
+            if (!WemobaLanSession.IsOnlineRoom) return false;
+            return WemobaLanNativeRoomUI.HandleTeamPanelStartMatch(ctrl);
+        }
+
+        public static bool OnTeamPanelAuxBtn()
+        {
+            if (!WemobaLanSession.IsOnlineRoom) return false;
+            return WemobaLanNativeRoomUI.HandleTeamPanelAuxiliaryBtn();
+        }
+
+        public static int IsLeaderOverride()
+        {
+            if (!WemobaLanSession.IsOnlineRoom)
+            {
+                return -1;
+            }
+            return WemobaLanSession.IsHost() ? 1 : 0;
+        }
+
+        public static bool InterceptSendTeamQuit()
+        {
+            if (!WemobaLanSession.IsOnlineRoom)
+            {
+                return false;
+            }
+            WemobaLanSession.RequestLeaveRoom();
+            WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
+            return true;
+        }
+
+        public static bool InterceptSendTeamChgPos(byte newPos1)
+        {
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
+            {
+                return false;
+            }
+            int teamSize = (WemobaLanSession.CurrentRoom.Mode == "1v1") ? 1
+                : ((WemobaLanSession.CurrentRoom.Mode == "3v3") ? 3 : 5);
+            int targetTeam;
+            int targetSlot;
+            WemobaLanNativeRoomUI.UiPositionToServerTarget((int)newPos1, teamSize, out targetTeam, out targetSlot);
+            WemobaLanSession.RequestSwitchSlot(targetTeam, targetSlot);
+            return true;
+        }
+
+        // ---------------- Native 3D Hero Select (PVPHeroSelectCtrl) ----------------
+
+        public static void OnHeroSelectShow(PVPHeroSelectCtrl ctrl)
+        {
+            WemobaLanNativeRoomUI.OnHeroSelectShown(ctrl);
+        }
+
+        public static void OnHeroSelectHide(PVPHeroSelectCtrl ctrl)
+        {
+            WemobaLanNativeRoomUI.OnHeroSelectHidden(ctrl);
+        }
+
+        public static bool OnHeroSelectConfirm(PVPHeroSelectCtrl ctrl)
+        {
+            return WemobaLanNativeRoomUI.HandleHeroSelectConfirm(ctrl);
+        }
+
+        public static bool OnHeroSkinItemUse(HeroSkinItem item)
+        {
+            return WemobaLanNativeRoomUI.HandleHeroSkinItemUse(item);
+        }
+
+        // ---------------- Red-Team HUD Source Fix (red-team-hud-spec Section 4) ----------------
+
+        public static BattleTeamType ResolveLocalBattleTeamType(BattleTeamType fallback)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return (WemobaLanSession.MyTeam == 1)
+                    ? BattleTeamType.TeamType_Blue
+                    : BattleTeamType.TeamType_Red;
+            }
+            return fallback;
+        }
+
+        // ---------------- Battle Driver, Creation & Symmetric Wall Mesh Adjust ----------------
+
+        public static BattleDriver CreateBattleDriver()
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return new WemobaLanLockstepDriver();
+            }
+            return new LocalBattleDriver();
+        }
+
+        public static bool ShouldApplyMoveMeshAdjust(BattleActor actor)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return BattleUitls.isPlayer(actor);
+            }
+            return actor != null && actor.ActorType == 0 && !WemobaLanSession.ShouldActorUseAutoAI(actor);
+        }
+
+        public static void OnPvpBattleTestInitParams(PvpBattleTest test)
+        {
+            if (!WemobaLanSession.IsOnlineGame || test == null || CoreEntry.gameContext == null)
+            {
+                return;
+            }
+            test.bcparams = CoreEntry.gameContext.bcparams;
+        }
+
+        public static bool IsOnlineMatch()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static void OnBattleInit(Battle battle)
+        {
+            _hasSavedCameraMoveMode = false;
+            _allyToggledOffThisPress = false;
+            _allyPressStartTime = 0f;
+            _savedCameraMoveMode = BattleCamera.eCameraMoveMode.StapMoveMode;
+
+            if (WemobaLanSession.IsOnlineGame && battle != null && WemobaLanSession.CurrentMatchInit != null)
+            {
+                uint seed = WemobaLanSession.CurrentMatchInit.RandomSeed;
+                if (seed == 0u) seed = 1u;
+                if (battle.m_BattleRand != null)
+                {
+                    battle.m_BattleRand.BeginRandom((long)seed);
+                }
+                WemobaLanDetRandom.SeedAll(seed);
+            }
+        }
+
+        public static bool OnSendCmdMoveEnd(Battle battle)
+        {
+            if (!WemobaLanSession.IsOnlineGame || battle == null)
+            {
+                return false;
+            }
+            BattleDriver drv = BattleDriver.Instance;
+            if (drv == null || drv.CurrentInputCollection == null)
+            {
+                return true;
+            }
+            int myPid = WemobaLanSession.MySlot + 1;
+            BattleInputArgs_MoveEnd args = new BattleInputArgs_MoveEnd();
+            BattleInput input = new BattleInput();
+            input.Init(3, drv.GetCurrentFrame(), myPid, args);
+            drv.CurrentInputCollection.Append(input);
+            return true;
+        }
+
+        public static int IsLocalHeroOverride(int teamTypeInt, BattleHero hero, int position)
+        {
+            if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.CurrentMatchInit == null)
+            {
+                return -1;
+            }
+            if (hero == null || hero.IsInvalid)
+            {
+                return 0;
+            }
+            int expectedTeamType = (WemobaLanSession.MyTeam == 1) ? 1 : 0;
+            int teamSize = (WemobaLanSession.CurrentMatchInit.Mode == "1v1") ? 1 :
+                           ((WemobaLanSession.CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+            int expectedPos = (WemobaLanSession.MyTeam == 1)
+                ? WemobaLanSession.MySlot
+                : (WemobaLanSession.MySlot - teamSize);
+
+            if (teamTypeInt == expectedTeamType && position == expectedPos)
+            {
+                if (CoreEntry.gameContext != null)
+                {
+                    CoreEntry.gameContext.OwnerPlayerObjID = hero.ActorId;
+                    CoreEntry.gameContext.battleTeamType = (WemobaLanSession.MyTeam == 1)
+                        ? BattleTeamType.TeamType_Blue
+                        : BattleTeamType.TeamType_Red;
+                }
+                return 1;
+            }
+            return 0;
+        }
+
+        // ---------------- Defense Tower AI Safeguard & Anti-Spam Tower Tip Filter ----------------
+
+        public static void EnsureTowerAiReady(BattleTower tower)
+        {
+            if (tower == null || tower.IsInvalid)
+            {
+                return;
+            }
+            try
+            {
+                if (tower.m_InitAIID <= 0)
+                {
+                    tower.m_InitAIID = 3001;
+                }
+                if (tower.m_AISystem == null)
+                {
+                    tower.m_AISystem = new AISystem(tower);
+                    tower.m_AISystem.OnInit();
+                }
+                if (tower.m_AISystem.m_BevRootNode == null)
+                {
+                    tower.m_AISystem.CreateAIByID(tower.m_InitAIID);
+                }
+                tower.m_AISystem.m_bEnableAI = true;
+                tower.m_AISystem.m_bGuideEnableAI = true;
+                tower.m_AISystem.m_bOpenVisual = true;
+                tower.EnableAI(true);
+                tower.EnableAutoAI(true);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] EnsureTowerAiReady warning: " + ex.Message);
+            }
+        }
+
+                public static bool ShouldBlockNoviceGuideInterface(string uiName)
+                {
+                    if (string.IsNullOrEmpty(uiName))
+                    {
+                        return false;
+                    }
+                    switch (uiName)
+                    {
+                        case "WelcomeNewPlayer":
+                        case "XiaoShiMeiGuide":
+                        case "SysBattleChatGuide":
+                        case "BattleGuide":
+                        case "Guid_graduation":
+                        case "Guid_pve_award":
+                        case "Chapter36GuidePanel":
+                        case "PVP5v5MaxOpenTips":
+                        case "PVPQualifyingOpentips":
+                        case "NewTaskTips":
+                        case "PVPUnlockTalentSkillTips":
+                        case "SysPVPRepeaterGuider":
+                        case "SysPVPRepeaterGuiderStep2":
+                        case "SysPVPRepeaterGuiderStatics":
+                        case "SysPVPHeroGuideStep1":
+                        case "SysPVPHeroGuideStep2":
+                        case "SysPVEGuiderStep1":
+                        case "SysPVEGuiderStep2":
+                        case "SysPVEGuiderStep3":
+                        case "SysHeroListGuider":
+                        case "SysHeroInfoGuider":
+                        case "SysEquipmentGuider":
+                        case "SysHeroCallGuider":
+                        case "SysPVPSchoolGuiderStep1":
+                        case "SysPVPSchoolGuiderStep2":
+                        case "SysSettingGuider":
+                        case "SysPVPForceGuiderStep1":
+                        case "SysPVPForceGuiderStep2":
+                        case "SysPVPForceGuiderStep3":
+                        case "SysTalentSkillGuideStep1":
+                        case "SysTalentSkillGuideStep2":
+                        case "SysTaskGuideStep1":
+                        case "SysTaskGuideStep2":
+                        case "SysPVPAdwanceGuiderStep1":
+                        case "SysPVPAdwanceGuiderStep2":
+                        case "SysPVPAdwanceGuiderStep3":
+                        case "SysAsynArenaGuideStep1":
+                        case "SysAsynArenaGuideStep2":
+                        case "SysPVPStoneGuideStep1":
+                        case "SysPVPStoneGuideStep2":
+                        case "SysPVPStoneGuideStep3":
+                        case "SysPVPStoneGuideStep4":
+                            return true;
+                        default:
+                            return false;
+                    }
+                }
+
+                public static bool ShouldBlockTowerTipText(string txt)
+                {
+                    if (string.IsNullOrEmpty(txt))
+                    {
+                        return false;
+                    }
+                    // Strictly preserve open-source anti-resale notice, tower/base-destroyed, dragon, kill & multi-kill, surrender & AFK notices
+                    if (txt.IndexOf("开源免费") >= 0 ||
+                        txt.IndexOf("倒卖") >= 0 ||
+                        txt.IndexOf("摧毁") >= 0 ||
+                        txt.IndexOf("攻破") >= 0 ||
+                        txt.IndexOf("击破") >= 0 ||
+                        txt.IndexOf("击毁") >= 0 ||
+                        txt.IndexOf("黑天魔王") >= 0 ||
+                        txt.IndexOf("加入战场") >= 0 ||
+                        txt.IndexOf("大龙") >= 0 ||
+                        txt.IndexOf("小龙") >= 0 ||
+                        txt.IndexOf("巨龙") >= 0 ||
+                        txt.IndexOf("击败") >= 0 ||
+                        txt.IndexOf("击杀") >= 0 ||
+                        txt.IndexOf("第一滴血") >= 0 ||
+                        txt.IndexOf("双杀") >= 0 ||
+                        txt.IndexOf("三杀") >= 0 ||
+                        txt.IndexOf("四杀") >= 0 ||
+                        txt.IndexOf("五杀") >= 0 ||
+                        txt.IndexOf("超神") >= 0 ||
+                        txt.IndexOf("团灭") >= 0 ||
+                        txt.IndexOf("投降") >= 0 ||
+                        txt.IndexOf("托管") >= 0)
+                    {
+                        return false;
+                    }
+                    bool hasBuildingSubject =
+                        txt.IndexOf("防御塔") >= 0 ||
+                        txt.IndexOf("水晶") >= 0 ||
+                        txt.IndexOf("基地") >= 0 ||
+                        txt.IndexOf("大本营") >= 0;
+                    if (hasBuildingSubject)
+                    {
+                        if (txt.IndexOf("正在被攻击") >= 0 ||
+                            txt.IndexOf("正在攻击") >= 0 ||
+                            txt.IndexOf("受到攻击") >= 0 ||
+                            txt.IndexOf("遭受攻击") >= 0 ||
+                            txt.IndexOf("承受伤害") >= 0 ||
+                            txt.IndexOf("小兵") >= 0 ||
+                            txt.IndexOf("攻击提示") >= 0 ||
+                            txt.IndexOf("提示") >= 0 ||
+                            txt.IndexOf("提升") >= 0 ||
+                            txt.IndexOf("小心") >= 0 ||
+                            txt.IndexOf("离开") >= 0 ||
+                            txt.IndexOf("撤离") >= 0 ||
+                            txt.IndexOf("锁定") >= 0 ||
+                            txt.IndexOf("攻击范围") >= 0 ||
+                            txt.IndexOf("警戒") >= 0 ||
+                            txt.IndexOf("伤害递增") >= 0 ||
+                            txt.IndexOf("连续攻击") >= 0 ||
+                            txt.IndexOf("保护") >= 0)
+                        {
+                            return true;
+                        }
+                    }
+                    if (txt.IndexOf("推荐装备") >= 0 ||
+                        txt.IndexOf("购买装备") >= 0 ||
+                        txt.IndexOf("点击购买") >= 0 ||
+                        txt.IndexOf("快捷购买") >= 0 ||
+                        txt.IndexOf("点击加点") >= 0 ||
+                        txt.IndexOf("升级技能") >= 0 ||
+                        txt.IndexOf("学习技能") >= 0 ||
+                        txt.IndexOf("技能加点") >= 0 ||
+                        txt.IndexOf("生命值过低") >= 0 ||
+                        txt.IndexOf("血量过低") >= 0 ||
+                        txt.IndexOf("点击回城") >= 0 ||
+                        txt.IndexOf("回城恢复") >= 0 ||
+                        txt.IndexOf("新手引导") >= 0 ||
+                        txt.IndexOf("新手教学") >= 0)
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+
+                public static bool ShouldBlockGuideTowerDialog(string content, string title)
+                {
+                    return true;
+                }
+
+                public static bool ShouldBlockGuideTowerDialogParam(BattleGuideUI.ShowDialogParam param)
+                {
+                    return true;
+                }
+
+        public static bool ShouldIgnoreJoystickMoveEnd(EasyJoyStickHandle handle)
+        {
+            BattleDriver drv = BattleDriver.Instance;
+            Battle battle = (drv != null) ? drv.CurrentBattle : null;
+            bool invalid = (drv == null ||
+                            battle == null ||
+                            battle.PlayerManager == null ||
+                            drv.CurrentInputCollection == null ||
+                            V.M == null ||
+                            drv.m_bBattleIsFinished ||
+                            drv.m_bWillEndBattle ||
+                            WemobaLanSession.MatchEndReported ||
+                            battle.CheckRunningComplete());
+            if (invalid)
+            {
+                if (handle != null)
+                {
+                    handle.isMoving = false;
+                }
+                try
+                {
+                    BattleActorPicker.IsJoystickInUse = false;
+                }
+                catch
+                {
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // ---------------- Left Teammate Avatar Tap-to-Switch & Hold-to-Peek Camera (Offline & Online) ----------------
+
+        private static float _allyPressStartTime = 0f;
+        private static bool _allyToggledOffThisPress = false;
+        private static bool _hasSavedCameraMoveMode = false;
+        private static BattleCamera.eCameraMoveMode _savedCameraMoveMode = BattleCamera.eCameraMoveMode.StapMoveMode;
+
+        public static void ResetBattleCameraToSelf(BattleCamera cam)
+        {
+            if (cam == null)
+            {
+                cam = BattleCamera.Instance;
+            }
+            if (cam == null)
+            {
+                return;
+            }
+            try
+            {
+                cam.LookTarget(null);
+                if (_hasSavedCameraMoveMode)
+                {
+                    cam.cameraMoveMode = _savedCameraMoveMode;
+                    _hasSavedCameraMoveMode = false;
+                }
+                cam.Reset();
+            }
+            catch
+            {
+            }
+        }
+
+        public static bool InterceptAllyHeroOnPress(AllyHeroInfo info, bool pressed)
+        {
+            AllyHeroInfo.CanPressFollow = true;
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            if (owner == null || owner.IsInvalid || owner.OwnerBattle == null || owner.OwnerBattle.CheckRunningComplete())
+            {
+                return true;
+            }
+            BattleCamera cam = BattleCamera.Instance;
+            if (cam == null)
+            {
+                return true;
+            }
+
+            if (pressed)
+            {
+                _allyPressStartTime = Time.realtimeSinceStartup;
+                _allyToggledOffThisPress = false;
+
+                BattleActor ally = null;
+                if (info != null && info.actorInfoRef != null && info.actorInfoRef.IsAlive)
+                {
+                    ActorInfo ai = info.actorInfoRef.Target as ActorInfo;
+                    if (ai != null && ai.battleActor != null && !ai.battleActor.IsInvalid)
+                    {
+                        ally = ai.battleActor;
+                    }
+                }
+
+                if (ally == null)
+                {
+                    return true;
+                }
+
+                // Tapping the same ally avatar again switches camera right back to self
+                if (cam._targetActor != null && cam._targetActor == ally)
+                {
+                    _allyToggledOffThisPress = true;
+                    ResetBattleCameraToSelf(cam);
+                    return true;
+                }
+
+                if (!_hasSavedCameraMoveMode)
+                {
+                    _savedCameraMoveMode = cam.cameraMoveMode;
+                    _hasSavedCameraMoveMode = true;
+                }
+
+                // Write backing field cameraMoveMode directly so set_CameraMoveMode never hits lockCameraMode or calls Reset()!
+                cam.LookTarget(ally);
+                cam.cameraMoveMode = BattleCamera.eCameraMoveMode.EasyJoysticMoveMode;
+                cam.lastOffset = Vector3.zero;
+                cam.transToTarget = false;
+                cam.isFrozen = false;
+
+                if (ally.actorInfo != null && ally.actorInfo.sceneObj != null)
+                {
+                    Vector3 pos = ally.GetActorGroundPosition();
+                    cam.m_bufferedPosition = pos;
+                    cam.SetRealPosition(pos);
+                }
+            }
+            else
+            {
+                if (_allyPressStartTime <= 0f)
+                {
+                    return true;
+                }
+                float held = Time.realtimeSinceStartup - _allyPressStartTime;
+                _allyPressStartTime = 0f;
+                // Hold >= 0.30s acts as peek-and-release; tap < 0.30s stays locked on the ally!
+                if (!_allyToggledOffThisPress && held >= 0.30f)
+                {
+                    ResetBattleCameraToSelf(cam);
+                }
+                _allyToggledOffThisPress = false;
+            }
+            return true;
+        }
+
+        public static void SnapCameraToSelfOnLocalMove()
+        {
+            BattleCamera cam = BattleCamera.Instance;
+            if (cam != null && cam._targetActor != null)
+            {
+                ResetBattleCameraToSelf(cam);
+            }
+        }
+
+        public static void OnBattleCameraPreLateUpdate(BattleCamera cam)
+        {
+            if (cam == null || cam._targetActor == null)
+            {
+                return;
+            }
+            if (BattleUitls.CurrentBattle == null || BattleUitls.CurrentBattle.CheckRunningComplete() || cam._targetActor.IsInvalid)
+            {
+                ResetBattleCameraToSelf(cam);
+                return;
+            }
+            if (!_hasSavedCameraMoveMode)
+            {
+                _savedCameraMoveMode = cam.cameraMoveMode;
+                _hasSavedCameraMoveMode = true;
+            }
+            cam.cameraMoveMode = BattleCamera.eCameraMoveMode.EasyJoysticMoveMode;
+            cam.isFrozen = false;
+            cam.transToTarget = false;
+        }
+
+        // ---------------- Online Overhead Nickname & Loading Cards ----------------
+
+        public static void OnUnitHeadUpdateName(UnitHeadInfo head)
+        {
+            if (!WemobaLanSession.IsOnlineGame || head == null || head.levelInfo == null || head.attachedActor == null)
+            {
+                return;
+            }
+            BattleActor actor = head.attachedActor.battleActor;
+            if (actor == null) return;
+            if (actor.ActorType != 0)
+            {
+                actor = actor.GetStatisticsActor();
+                if (actor == null) return;
+            }
+            MatchRosterSlot rs = WemobaLanSession.GetSlotForActor(actor);
+            if (rs != null && !string.IsNullOrEmpty(rs.Nickname))
+            {
+                head.levelInfo.SetPlayerName(rs.Nickname);
+                if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null && CoreEntry.gameContext.battleInfo.showPlayerName)
+                {
+                    head.levelInfo.EnablePlayerName();
+                }
+                else
+                {
+                    head.levelInfo.DisablePlayerName();
+                }
+            }
+        }
+
+        public static void OnPvcLoadingInit(PVCLoadingCtrl ctrl)
+        {
+            if (!WemobaLanSession.IsOnlineGame || ctrl == null || WemobaLanSession.CurrentMatchInit == null)
+            {
+                return;
+            }
+            try
+            {
+                MatchInitData init = WemobaLanSession.CurrentMatchInit;
+                int teamSize = (init.Mode == "1v1") ? 1 : ((init.Mode == "3v3") ? 3 : 5);
+
+                ApplyOnlineLoadingSide(ctrl.myTeam, init, 0, teamSize);
+                ApplyOnlineLoadingSide(ctrl.enemyTeam, init, teamSize, teamSize);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void ApplyOnlineLoadingSide(List<PVCPlayerItem> items, MatchInitData init, int slotBase, int teamSize)
+        {
+            if (items == null) return;
+            for (int i = 0; i < items.Count && i < teamSize; i++)
+            {
+                PVCPlayerItem card = items[i];
+                if (card == null) continue;
+                int slot = slotBase + i;
+                MatchRosterSlot rs = WemobaLanSession.FindRosterSlot(init, slot, teamSize);
+                if (rs == null) continue;
+
+                if (card.playerNameTxt != null && !string.IsNullOrEmpty(rs.Nickname))
+                {
+                    card.playerNameTxt.text = (slot == WemobaLanSession.MySlot)
+                        ? ("[ffcc33]" + rs.Nickname + "[-]")
+                        : rs.Nickname;
+                }
+                if (rs.ResolvedSkinId > 0)
+                {
+                    if (card.heroNameTxt != null)
+                    {
+                        HeroSkinDesc desc = HeroSkinMgr.GetSkinDesc(rs.ResolvedSkinId);
+                        if (desc != null && desc.szName != null)
+                        {
+                            string rawName = GameDataMgr.GetDBString(desc.szName);
+                            if (!string.IsNullOrEmpty(rawName))
+                            {
+                                card.heroNameTxt.text = HeroSkinMgr.GetSkinHorizonName(rawName);
+                            }
+                        }
+                    }
+                    card.ShowSkinLogo(rs.ResolvedSkinId);
+                    string midTex = HeroSkinMgr.GetSkinMiddleTextureName(rs.ResolvedHeroId, rs.ResolvedSkinId.ToString());
+                    LoadingArtwork.ApplyPvc(card, rs.ResolvedHeroId, rs.ResolvedSkinId, midTex, card.OnLoadFinish);
+                }
+            }
+        }
+
+        // ---------------- Symmetric AI & Respawn Protection ----------------
+
+        public static bool OnReadyPhaseLeave(Battle battle)
+        {
+            if (!WemobaLanSession.IsOnlineGame || battle == null)
+            {
+                return false;
+            }
+            if (battle.RedTeam != null)
+            {
+                battle.RedTeam.EnableAllHeroAI(true);
+                ApplyTeamAutoAIFlags(battle.RedTeam);
+            }
+            if (battle.BlueTeam != null)
+            {
+                battle.BlueTeam.EnableAllHeroAI(true);
+                ApplyTeamAutoAIFlags(battle.BlueTeam);
+            }
+            return true;
+        }
+
+        private static void ApplyTeamAutoAIFlags(BattleTeam team)
+        {
+            if (team == null || team.Members == null) return;
+            for (int i = 0; i < team.Members.Count; i++)
+            {
+                BattleActor actor = team.Members[i];
+                if (actor != null)
+                {
+                    actor.EnableAutoAI(WemobaLanSession.ShouldActorUseAutoAI(actor));
+                }
+            }
+        }
+
+        public static bool OnRunningTimeOpenAI(PvcMobaPhase_Running phase, Battle battle)
+        {
+            if (!WemobaLanSession.IsOnlineGame || phase == null)
+            {
+                return false;
+            }
+            phase.m_bAIOpenFinish = true;
+            return true;
+        }
+
+        public static void OnActorRespawnAI(BattleActor actor)
+        {
+            if (!WemobaLanSession.IsOnlineGame || actor == null)
+            {
+                return;
+            }
+            if (actor.ActorType == 0)
+            {
+                actor.EnableAI(true);
+                actor.EnableAutoAI(WemobaLanSession.ShouldActorUseAutoAI(actor));
+            }
+        }
+
+        public static void OnBattleComplete(Battle battle)
+        {
+            _hasSavedCameraMoveMode = false;
+            _allyToggledOffThisPress = false;
+            _allyPressStartTime = 0f;
+            _savedCameraMoveMode = BattleCamera.eCameraMoveMode.StapMoveMode;
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return;
+            }
+            int winTeam = 0;
+            try
+            {
+                if (battle != null)
+                {
+                    BattleResult res = battle.GetBattleResult();
+                    if (res != null)
+                    {
+                        int rt = (int)res.ResultType;
+                        if (rt == 1)
+                        {
+                            winTeam = WemobaLanSession.MyTeam;
+                        }
+                        else if (rt == 2)
+                        {
+                            winTeam = (WemobaLanSession.MyTeam == 1) ? 2 : 1;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            WemobaLanSession.ReportEndMatch(winTeam, "BASE_DESTROYED");
+        }
+
+        public static bool GuardShowBattleResultFrame(BattleResultEfx efx)
+        {
+            if (efx == null) return false;
+            if (efx.m_bResultFrameShow) return true;
+            efx.m_bResultFrameShow = true;
+            try
+            {
+                if (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.ResultData != null)
+                {
+                    ResultData rd = CoreEntry.uiMgr.DataRoot.ResultData;
+                    if (rd.RedTeamStatisticSortedList != null) rd.RedTeamStatisticSortedList.Clear();
+                    if (rd.BlueTeamStatisticSortedList != null) rd.BlueTeamStatisticSortedList.Clear();
+                    if (rd.teamLineIndices != null) rd.teamLineIndices.Clear();
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        public static bool GuardResultClickContinue(ResultFrameCtrl ctrl)
+        {
+            return ctrl != null && ctrl.m_bReadyExit;
+        }
+
+        // ---------------- Auto-Buy & Auto-Skill-Point Filtering ----------------
+
+        public static void FilterEquipArmAI(BattleEquipSystem equipSys)
+        {
+            if (!WemobaLanSession.IsOnlineGame || equipSys == null || equipSys.aiArmShopServerDict == null)
+            {
+                return;
+            }
+            Battle battle = BattleUitls.CurrentBattle;
+            if (battle == null) return;
+
+            DisableHumanArmAIOnTeam(equipSys, battle.BlueTeam);
+            DisableHumanArmAIOnTeam(equipSys, battle.RedTeam);
+        }
+
+        private static void DisableHumanArmAIOnTeam(BattleEquipSystem equipSys, BattleTeam team)
+        {
+            if (team == null || team.Members == null) return;
+            for (int i = 0; i < team.Members.Count; i++)
+            {
+                BattleActor actor = team.Members[i];
+                if (actor != null && !WemobaLanSession.ShouldActorUseAutoAI(actor))
+                {
+                    AIPVPArm armAi;
+                    if (equipSys.aiArmShopServerDict.TryGetValue(actor.ActorId, out armAi) && armAi != null)
+                    {
+                        armAi.Disable();
+                    }
+                }
+            }
+        }
+
+        public static void SyncSingleActorArmAI(BattleEquipSystem equipSys, int actorId, bool enable)
+        {
+            if (equipSys == null || equipSys.aiArmShopServerDict == null) return;
+            AIPVPArm armAi;
+            if (equipSys.aiArmShopServerDict.TryGetValue(actorId, out armAi) && armAi != null)
+            {
+                if (enable) armAi.Enable(0u);
+                else armAi.Disable();
+            }
+        }
+
+        public static bool ShouldBlockAISkillPoint(ActorInfo actorInfo)
+        {
+            if (!WemobaLanSession.IsOnlineGame || actorInfo == null || actorInfo.battleActor == null)
+            {
+                return false;
+            }
+            return !WemobaLanSession.ShouldActorUseAutoAI(actorInfo.battleActor);
+        }
+
+                // ---------------- Side-Channel Lockstep Interceptors (16..21) ----------------
+
+                private static void ShowShopSysTipByKey(string key, string fallbackText)
+                {
+                    try
+                    {
+                        string msg = (CoreEntry.dataMgr != null) ? CoreEntry.dataMgr.GetString(key) : null;
+                        if (string.IsNullOrEmpty(msg))
+                        {
+                            msg = fallbackText;
+                        }
+                        if (!string.IsNullOrEmpty(msg))
+                        {
+                            TipsMgr.ShowSysTips(msg, null, string.Empty, 1.5f);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                private static void ShowShopCenterBlockedTip(string key, string fallbackText)
+                {
+                    try
+                    {
+                        string msg = (CoreEntry.dataMgr != null) ? CoreEntry.dataMgr.GetString(key) : null;
+                        if (string.IsNullOrEmpty(msg))
+                        {
+                            msg = fallbackText;
+                        }
+                        if (!string.IsNullOrEmpty(msg))
+                        {
+                            TipsMgr.ShowTransParentTips(
+                                msg,
+                                new Color(0.99607843f, 0.99607843f, 0.99607843f),
+                                new Vector3(0f, -180f, 0f),
+                                1.0f,
+                                string.Empty
+                            );
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                private static bool CanTradeInCurrentOnlineBattle()
+                {
+                    if (BattleUitls.IsRANDOMPVP())
+                    {
+                        return CoreEntry.gameContext != null &&
+                               CoreEntry.gameContext.battleInfo != null &&
+                               CoreEntry.gameContext.battleInfo.m_bPVPCanBuyWare;
+                    }
+                    return true;
+                }
+
+                public static bool InterceptClearSelArmItem(GameShopingPanelCtrl.ShopingSelectItemHandler handler)
+                {
+                    if (handler == null)
+                    {
+                        return true;
+                    }
+                    try
+                    {
+                        if (handler.lstSelArmItem != null)
+                        {
+                            handler.lstSelArmItem.OnDeSel();
+                            if (handler.deselArmItemFunc != null)
+                            {
+                                handler.deselArmItemFunc(handler.lstSelArmItem);
+                            }
+                            handler.lstSelArmItem = null;
+                        }
+                        handler.selArmItem = null;
+                        handler.selectArmItemPos = -1;
+                    }
+                    catch
+                    {
+                    }
+                    return true;
+                }
+
+                public static void ClearShopSelectionAndDetail(GameShopingPanelCtrl shop)
+                {
+                    if (shop == null)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        if (shop.selHandler != null)
+                        {
+                            shop.selHandler.ClearAllSelItem();
+                        }
+                        shop.opType = (GameShopingPanelCtrl.OpType)0;
+                        shop.ClearArmDetail();
+                        shop.DisableLines();
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                public static void OnPreDoubleClickShopItem(GameShopingPanelCtrl shop, ShopingItem item)
+                {
+                    if (shop == null || shop.selHandler == null || item == null)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        shop.selHandler.SelectShopingPos(item.Pos, item);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                public static bool InterceptQuickBuyArm(uint armId)
+                {
+                    if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+                    {
+                        return false;
+                    }
+                    if (armId == 0u) return true;
+                    if (!CanTradeInCurrentOnlineBattle())
+                    {
+                        ShowShopCenterBlockedTip("1612", "当前状态无法购买装备");
+                        return true;
+                    }
+                    BattleActor owner = BattleUitls.GetOwnerControlledActor();
+                    BattleInfo bInfo = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
+                    if (owner == null || owner.actorInfo == null || bInfo == null)
+                    {
+                        return true;
+                    }
+                    int objId = (owner.actorInfo.behavior != null) ? owner.actorInfo.behavior.objID : owner.ActorId;
+                    if (objId == 0) return true;
+                    uint money = (uint)Math.Max(0, owner.actorInfo.Money);
+                    uint realPrice = bInfo.GetItemRealPrice(objId, armId);
+                    if (realPrice > money)
+                    {
+                        return true;
+                    }
+                    if (!bInfo.HasAnyMaterial(objId, armId) && bInfo.GetAllArmCount(objId) >= 6)
+                    {
+                        return true;
+                    }
+                    WemobaLanSession.QueueExtCommand(ExtCmdId.BUY_ARM, (int)armId, 0, 0);
+                    return true;
+                }
+
+                public static bool InterceptShopBuy(GameShopingPanelCtrl shop)
+                {
+                    if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+                    {
+                        return false;
+                    }
+                    if (shop == null || shop.selHandler == null) return true;
+                    if (!shop.CanBuyWare())
+                    {
+                        ShowShopCenterBlockedTip("1612", "当前状态无法购买装备");
+                        return true;
+                    }
+                    uint armId = shop.selHandler.GetSelShopItemId();
+                    if (armId == 0u) return true;
+
+                    int playerObjId = shop.getPlayerObjID();
+                    BattleInfo bInfo = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
+                    if (playerObjId == 0 || bInfo == null)
+                    {
+                        return true;
+                    }
+                    uint realPrice = bInfo.GetItemRealPrice(playerObjId, armId);
+                    uint money = shop.getPlayerMoney();
+                    if (realPrice > money)
+                    {
+                        ShowShopSysTipByKey("1091", "金币不足");
+                        return true;
+                    }
+                    if (!bInfo.HasAnyMaterial(playerObjId, armId) && bInfo.GetAllArmCount(playerObjId) >= 6)
+                    {
+                        TipsMgr.ShowSysTips("装备栏已满", null, string.Empty, 1.5f);
+                        return true;
+                    }
+                    WemobaLanSession.QueueExtCommand(ExtCmdId.BUY_ARM, (int)armId, 0, 0);
+                    return true;
+                }
+
+                public static bool InterceptShopSell(GameShopingPanelCtrl shop)
+                {
+                    if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+                    {
+                        return false;
+                    }
+                    if (shop == null || shop.selHandler == null) return true;
+                    if (!shop.CanBuyWare())
+                    {
+                        ShowShopCenterBlockedTip("1617", "当前状态无法出售装备");
+                        return true;
+                    }
+                    uint armId = shop.selHandler.GetSelArmItemId();
+                    if (armId == 0u) return true;
+                    WemobaLanSession.QueueExtCommand(ExtCmdId.SELL_ARM, (int)armId, 0, 0);
+                    ClearShopSelectionAndDetail(shop);
+                    return true;
+                }
+
+                public static bool InterceptShopBuyAttr(GameShopingPanelCtrl shop)
+                {
+                    if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+                    {
+                        return false;
+                    }
+                    if (shop == null || shop.selHandler == null) return true;
+                    if (!shop.CanBuyWare())
+                    {
+                        ShowShopCenterBlockedTip("1612", "当前状态无法购买属性");
+                        return true;
+                    }
+                    int pos = shop.selHandler.GetSelectShopingPos();
+                    if (shop.attrList == null || pos < 0 || pos >= shop.attrList.Length || shop.attrList[pos] == null)
+                    {
+                        return true;
+                    }
+                    int playerObjId = shop.getPlayerObjID();
+                    BattleInfo bInfo = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
+                    if (playerObjId == 0 || bInfo == null)
+                    {
+                        return true;
+                    }
+                    AttrType attrType = shop.attrList[pos].Type;
+                    uint nextAttrId = bInfo.GetNextAttrArmID(playerObjId, attrType);
+                    if (nextAttrId == 0u)
+                    {
+                        return true;
+                    }
+                    uint nextPrice = bInfo.GetNextAttrArmPrice(playerObjId, attrType);
+                    if (nextPrice > shop.getPlayerMoney())
+                    {
+                        ShowShopSysTipByKey("1091", "金币不足");
+                        return true;
+                    }
+                    WemobaLanSession.QueueExtCommand(ExtCmdId.BUY_ATTR_ARM, (int)nextAttrId, 0, 0);
+                    return true;
+                }
+
+        public static bool InterceptSkillUpgrade(PlaySkill playSkill)
+        {
+            if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+            {
+                return false;
+            }
+            if (playSkill == null || playSkill.m_SkillParam == null) return true;
+            int skillId = playSkill.m_SkillParam.iSkillId;
+            if (skillId <= 0) return true;
+            WemobaLanSession.QueueExtCommand(ExtCmdId.UPGRADE_SKILL, skillId, 1, 0);
+            return true;
+        }
+
+        public static bool InterceptMiniMapSignal(int signalType, int xD4, int zD4)
+        {
+            if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+            {
+                return false;
+            }
+            WemobaLanSession.QueueExtCommand(ExtCmdId.MINIMAP_SIGNAL, signalType, xD4, zD4);
+            return true;
+        }
+
+        // ---------------- Deterministic Random Trampolines ----------------
+
+        public static System.Random CreateDetRandom()
+        {
+            return WemobaLanDetRandom.CreateDetRandom();
+        }
+
+        public static int DetRangeInt(int min, int max)
+        {
+            return WemobaLanDetRandom.DetRangeInt(min, max);
+        }
+
+        // ---------------- Global Non-Battle 21:9 Widescreen Adaptation + In-Battle 1.8% Right Limit (Red Line Preserved) ----------------
+
+        private static readonly Dictionary<int, Vector3> _origUiLocalPositions = new Dictionary<int, Vector3>();
+        private static readonly Dictionary<int, Vector2> _origUiStretchRelSizes = new Dictionary<int, Vector2>();
+
+        public static float OverrideGetSafeInsetRatio()
+        {
+            int w = Screen.width;
+            int h = Screen.height;
+            if (h <= 0 || w <= 0)
+            {
+                return 0f;
+            }
+            float aspect = (float)w / (float)h;
+            if (aspect <= 1.85f)
+            {
+                return 0f;
+            }
+            // ABSOLUTE RED LINE: In-battle HUD keeps exact 0.04f baseline (with 1.8% right skill-button inset & 0px center shift)
+            if (Moba.BattleUitls.CurrentBattle != null)
+            {
+                return 0.04f;
+            }
+            // Non-battle pages use symmetric 2.4% per-side safe margin for rounded corners / punch-holes
+            return 0.024f;
+        }
+
+        private static Vector3 GetOrCacheOrigLocalPosition(Transform tr)
+        {
+            int id = tr.GetInstanceID();
+            Vector3 orig;
+            if (!_origUiLocalPositions.TryGetValue(id, out orig))
+            {
+                orig = tr.localPosition;
+                _origUiLocalPositions[id] = orig;
+            }
+            return orig;
+        }
+
+        private static void ApplyLocalPositionOffsetX(Transform tr, float deltaX)
+        {
+            if (tr == null) return;
+            Vector3 orig = GetOrCacheOrigLocalPosition(tr);
+            Vector3 cur = tr.localPosition;
+            float targetX = orig.x + deltaX;
+            if (Mathf.Abs(cur.x - targetX) > 0.01f)
+            {
+                tr.localPosition = new Vector3(targetX, cur.y, orig.z);
+            }
+        }
+
+        private static float ComputeNonBattleEdgeDelta(Transform tr)
+        {
+            if (Moba.BattleUitls.CurrentBattle != null || Screen.height <= 0 || Screen.width <= 0)
+            {
+                return 0f;
+            }
+            float aspect = (float)Screen.width / (float)Screen.height;
+            float inset = WidescreenSafe55.GetSafeInsetRatio();
+            if (aspect <= 1.85f || inset <= 0f)
+            {
+                return 0f;
+            }
+            UIRoot root = FindParentUIRoot(tr);
+            int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+            float fullW = (float)activeH * aspect;
+            float halfSafeW = fullW * (0.5f - inset);
+            float baseHalfW = (float)activeH * (568f / 640f);
+            float delta = halfSafeW - baseHalfW;
+            return (delta > 4f) ? delta : 0f;
+        }
+
+        private static bool HasMoneyBarAncestor(Transform tr)
+        {
+            Transform cur = (tr != null) ? tr.parent : null;
+            while (cur != null)
+            {
+                if (cur.GetComponent(typeof(MoneyBarCtrl)) != null)
+                {
+                    return true;
+                }
+                cur = cur.parent;
+            }
+            return false;
+        }
+
+        private static bool HasLightspeedLogoAncestor(Transform tr)
+        {
+            Transform cur = tr;
+            while (cur != null)
+            {
+                string n = cur.name;
+                if (!string.IsNullOrEmpty(n) &&
+                    (n.IndexOf("lightspeed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     n.IndexOf("LogoUI", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    return true;
+                }
+                cur = cur.parent;
+            }
+            return false;
+        }
+
+        private static bool IsFullScreenBgOrMaskName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.IndexOf("bg", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("back", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("mask", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("black", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("blur", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("shadow", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static void AdaptNonBattleFullScreenWidget(UIWidget widget)
+        {
+            if (widget == null || Moba.BattleUitls.CurrentBattle != null)
+            {
+                return;
+            }
+            if (Screen.height <= 0 || Screen.width <= 0)
+            {
+                return;
+            }
+            float aspect = (float)Screen.width / (float)Screen.height;
+            if (aspect <= 1.85f)
+            {
+                return;
+            }
+            try
+            {
+                UITexture tex = widget as UITexture;
+                UISprite sp = (tex == null) ? (widget as UISprite) : null;
+                if (tex == null && sp == null)
+                {
+                    return;
+                }
+
+                int w = widget.width;
+                int h = widget.height;
+                if (tex != null)
+                {
+                    if (w < 1000 || w > 1600 || h < 576 || h > 1300)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    if (w < 1120 || w > 1600 || h < 620 || h > 1100)
+                    {
+                        return;
+                    }
+                }
+
+                GameObject go = widget.gameObject;
+                Transform tr = widget.transform;
+                if (go == null || tr == null)
+                {
+                    return;
+                }
+                if (go.GetComponent(typeof(UIStretch)) != null || IsInsideScrollOrLayoutContainer(tr))
+                {
+                    return;
+                }
+                if (sp != null)
+                {
+                    if (HasLightspeedLogoAncestor(tr))
+                    {
+                        return;
+                    }
+                    if (widget.depth > 2 && !IsFullScreenBgOrMaskName(go.name))
+                    {
+                        return;
+                    }
+                }
+
+                UIRoot root = widget.root;
+                if (root == null)
+                {
+                    root = FindParentUIRoot(tr);
+                }
+                int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+                if (root != null && root.transform != null)
+                {
+                    Vector3 ls = tr.localScale;
+                    if (ls.x > 1.15f && (float)w * ls.x >= (float)activeH * aspect)
+                    {
+                        return;
+                    }
+                    Vector3 rootPos = root.transform.InverseTransformPoint(tr.position);
+                    Vector2 piv = widget.pivotOffset;
+                    float centerX = rootPos.x + (0.5f - piv.x) * (float)w;
+                    float centerY = rootPos.y + (0.5f - piv.y) * (float)h;
+                    if (Mathf.Abs(centerX) > 80f || Mathf.Abs(centerY) > 120f)
+                    {
+                        return;
+                    }
+                }
+
+                int targetW = Mathf.CeilToInt((float)activeH * aspect) + 8;
+                int targetH = activeH + 8;
+                if (w >= targetW && h >= targetH)
+                {
+                    return;
+                }
+
+                if (tex != null)
+                {
+                    int newW = Mathf.Max(w, targetW);
+                    int scaledH = Mathf.CeilToInt((float)h * ((float)newW / (float)w));
+                    int newH = Mathf.Max(h, Mathf.Max(targetH, scaledH));
+                    widget.width = newW;
+                    widget.height = newH;
+                }
+                else
+                {
+                    widget.width = Mathf.Max(w, targetW);
+                    if (h < targetH)
+                    {
+                        widget.height = targetH;
+                    }
+                }
+
+                // Do NOT expand BoxCollider on non-battle background/mask/blur widgets:
+                // keeping visual 21:9 full-bleed scaling without enlarging passive colliders prevents
+                // swallowing clicks on home screen buttons (matches 10:07 working behavior).
+            }
+            catch
+            {
+            }
+        }
+
+        public static void AdaptNonBattleUIStretch(UIStretch stretch)
+        {
+            if (stretch == null)
+            {
+                return;
+            }
+            try
+            {
+                int id = stretch.GetInstanceID();
+                Vector2 origRel;
+                bool hadCached = _origUiStretchRelSizes.TryGetValue(id, out origRel);
+
+                if (Moba.BattleUitls.CurrentBattle != null || Screen.height <= 0 || Screen.width <= 0)
+                {
+                    if (hadCached && Mathf.Abs(stretch.relativeSize.x - origRel.x) > 0.001f)
+                    {
+                        stretch.relativeSize = origRel;
+                    }
+                    return;
+                }
+
+                if (stretch.style != UIStretch.Style.BasedOnHeight)
+                {
+                    return;
+                }
+
+                if (!hadCached)
+                {
+                    if (stretch.relativeSize.x < 1.70f || stretch.relativeSize.y < 0.95f)
+                    {
+                        return;
+                    }
+                    origRel = stretch.relativeSize;
+                    _origUiStretchRelSizes[id] = origRel;
+                }
+
+                float aspect = (float)Screen.width / (float)Screen.height;
+                float wantX = (aspect > 1.85f) ? Mathf.Max(origRel.x, aspect + 0.04f) : origRel.x;
+                if (Mathf.Abs(stretch.relativeSize.x - wantX) > 0.001f)
+                {
+                    stretch.relativeSize = new Vector2(wantX, origRel.y);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void AdaptRankDrawer21x9(RankMainUICtrl rank)
+        {
+            if (rank == null || rank.transform == null || Moba.BattleUitls.CurrentBattle != null)
+            {
+                return;
+            }
+            try
+            {
+                float edgeDelta = ComputeNonBattleEdgeDelta(rank.transform);
+                ApplyLocalPositionOffsetX(rank.transform, -edgeDelta);
+            }
+            catch
+            {
+            }
+        }
+
+        public static void AdaptMainMenuTopBar21x9(MainMenuCtrl menu)
+        {
+            if (menu == null || menu.gameObject == null || menu.RoleHead == null || menu.transform == null || Moba.BattleUitls.CurrentBattle != null)
+            {
+                return;
+            }
+            if (HasMoneyBarAncestor(menu.transform))
+            {
+                return;
+            }
+            try
+            {
+                Component[] widgets = menu.gameObject.GetComponentsInChildren(typeof(UIWidget), true);
+                if (widgets != null)
+                {
+                    for (int i = 0; i < widgets.Length; i++)
+                    {
+                        UIWidget w = widgets[i] as UIWidget;
+                        if (w != null && w.transform != null)
+                        {
+                            Vector3 rel = menu.transform.InverseTransformPoint(w.transform.position);
+                            if (rel.y < -100f)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+                float edgeDelta = ComputeNonBattleEdgeDelta(menu.transform);
+                ApplyLocalPositionOffsetX(menu.transform, -edgeDelta);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void AdaptMoneyBar21x9(MoneyBarCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.transform == null || Moba.BattleUitls.CurrentBattle != null)
+            {
+                return;
+            }
+            try
+            {
+                float edgeDelta = ComputeNonBattleEdgeDelta(ctrl.transform);
+                if (ctrl.Back != null)
+                {
+                    ApplyLocalPositionOffsetX(ctrl.Back.transform, -edgeDelta);
+                }
+                if (ctrl.LabelTitle != null)
+                {
+                    ApplyLocalPositionOffsetX(ctrl.LabelTitle.transform, -edgeDelta);
+                }
+                if (ctrl.RoleHeadCtrl != null)
+                {
+                    ApplyLocalPositionOffsetX(ctrl.RoleHeadCtrl.transform, -edgeDelta);
+                }
+
+                if (ctrl.Main != null && ctrl.Main.transform != null)
+                {
+                    Transform mainTr = ctrl.Main.transform;
+                    Transform titleTr = (ctrl.LabelTitle != null) ? ctrl.LabelTitle.transform : null;
+                    Transform headTr = (ctrl.RoleHeadCtrl != null) ? ctrl.RoleHeadCtrl.transform : null;
+                    int childCount = mainTr.childCount;
+                    for (int i = 0; i < childCount; i++)
+                    {
+                        Transform child = mainTr.GetChild(i);
+                        if (child == null || child == titleTr || child == headTr)
+                        {
+                            continue;
+                        }
+                        ApplyLocalPositionOffsetX(child, edgeDelta);
+                    }
+                }
+
+                if (ctrl.Bg != null && ctrl.Bg.transform != null && ctrl.ChangeLenth > ctrl.InitLenth)
+                {
+                    GetOrCacheOrigLocalPosition(ctrl.Bg.transform);
+                    if (ctrl.Bg.width >= ctrl.ChangeLenth)
+                    {
+                        int extraW = Mathf.RoundToInt(2f * edgeDelta);
+                        int targetW = ctrl.ChangeLenth + extraW;
+                        if (ctrl.Bg.width != targetW)
+                        {
+                            ctrl.Bg.width = targetW;
+                        }
+                        float px = ctrl.Bg.pivotOffset.x;
+                        ApplyLocalPositionOffsetX(ctrl.Bg.transform, -(1f - px) * (float)extraW);
+                    }
+                    else
+                    {
+                        ApplyLocalPositionOffsetX(ctrl.Bg.transform, 0f);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // ---------------- In-Battle Skill & Attack Button 1.8% Right Limit (Zero Center HUD Shift) ----------------
+
+        public static float AdjustBattleRightViewport(Camera cam, float origRight)
+        {
+            if (cam == null || !cam.orthographic) return origRight;
+            if (Moba.BattleUitls.CurrentBattle != null && WidescreenSafe55.GetSafeInsetRatio() > 0f)
+            {
+                return 0.982f; // 局内右边缘留 1.8% (~57px)，比原版右移 ~70px 且不贴死右边缘
+            }
+            return origRight;
+        }
+
+        public static void AdjustBattleAnchorUnclippedPanel(UIAnchor anchor, float halfScale)
+        {
+            if (anchor == null || Moba.BattleUitls.CurrentBattle == null || WidescreenSafe55.GetSafeInsetRatio() <= 0f)
+            {
+                return;
+            }
+            if (anchor.side == UIAnchor.Side.Right ||
+                anchor.side == UIAnchor.Side.TopRight ||
+                anchor.side == UIAnchor.Side.BottomRight)
+            {
+                // Centered local rect: (1 - 2 * 0.018) * Screen.width * halfScale = 0.964f * Screen.width * halfScale
+                anchor.mRect.xMax = (float)Screen.width * 0.964f * halfScale;
+            }
+        }
+
+        public static void AdjustBattleAnchorCameraPixelRect(UIAnchor anchor)
+        {
+            if (anchor == null || anchor.uiCamera == null || Moba.BattleUitls.CurrentBattle == null || WidescreenSafe55.GetSafeInsetRatio() <= 0f)
+            {
+                return;
+            }
+            if (anchor.side == UIAnchor.Side.Right ||
+                anchor.side == UIAnchor.Side.TopRight ||
+                anchor.side == UIAnchor.Side.BottomRight)
+            {
+                Rect raw = anchor.uiCamera.pixelRect;
+                anchor.mRect.xMax = raw.xMax - raw.width * 0.018f;
+            }
+        }
+
+        // ---------------- Top MoneyBar 21:9 Edge Expansion & Gold / Diamond / Stamina Overflow Shrink Guard ----------------
+
+        public static void FixMoneyBarOverflow(MoneyBarCtrl ctrl)
+        {
+            if (ctrl == null) return;
+            AdaptMoneyBar21x9(ctrl);
+            ConfigureTopBarCurrencyLabel(ctrl.mGoldTxtLb, ctrl.goldAddBtn);
+            ConfigureTopBarCurrencyLabel(ctrl.mDiamondTxtLb, ctrl.diamondAddBtn);
+            ConfigureTopBarCurrencyLabel(ctrl.OtherMoneyNum, ctrl.OtherAddBtn);
+            if (ctrl.energyClip != null)
+            {
+                try
+                {
+                    Component[] ecs = ctrl.energyClip.GetComponentsInChildren(typeof(EnergyCtrl), true);
+                    if (ecs != null)
+                    {
+                        for (int i = 0; i < ecs.Length; i++)
+                        {
+                            EnergyCtrl ec = ecs[i] as EnergyCtrl;
+                            if (ec != null)
+                            {
+                                FixEnergyCtrlOverflow(ec);
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        public static void FixEnergyCtrlOverflow(EnergyCtrl ec)
+        {
+            if (ec == null) return;
+            ConfigureTopBarCurrencyLabel(ec.EnergyNumLb, ec.mEnergyAddObj);
+        }
+
+        private static void ConfigureTopBarCurrencyLabel(UILabel lb, GameObject addBtn)
+        {
+            if (lb == null) return;
+            try
+            {
+                int maxW = 96;
+                float px = lb.pivotOffset.x;
+                if (addBtn != null && lb.transform != null && addBtn.transform != null && px < 0.9f)
+                {
+                    Vector3 addLocal = lb.transform.InverseTransformPoint(addBtn.transform.position);
+                    float btnHalf = 22f;
+                    UIWidget btnWidget = addBtn.GetComponent(typeof(UIWidget)) as UIWidget;
+                    if (btnWidget != null && btnWidget.width > 0)
+                    {
+                        btnHalf = btnWidget.width * 0.5f + 4f;
+                    }
+                    float availRight = addLocal.x - btnHalf;
+                    if (availRight > 28f)
+                    {
+                        int computed = Mathf.FloorToInt(availRight / Mathf.Max(0.25f, 1f - px));
+                        maxW = Mathf.Clamp(computed, 64, 124);
+                    }
+                }
+
+                bool changed = false;
+                if (lb.maxLineCount != 1)
+                {
+                    lb.maxLineCount = 1;
+                    changed = true;
+                }
+                if (lb.overflowMethod != UILabel.Overflow.ShrinkContent)
+                {
+                    lb.overflowMethod = UILabel.Overflow.ShrinkContent;
+                    lb.width = maxW;
+                    changed = true;
+                }
+                else if (lb.width > maxW || lb.width < 56)
+                {
+                    lb.width = maxW;
+                    changed = true;
+                }
+                if (changed)
+                {
+                    lb.MarkAsChanged();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // ---------------- Arena Attacking Player Self-Chosen Skin & Defending Bot Non-Default Skin ----------------
+
+        public static int PickArenaBotSkin(int heroId)
+        {
+            return WemobaLanDetRandom.PickRandomNonDefaultBotSkin(heroId);
+        }
+
+        public static int ResolveArenaLineupSkin(int heroId, bool usePlayerSkins)
+        {
+            if (usePlayerSkins)
+            {
+                return HeroSkinMgr.GetUseSkinId(heroId);
+            }
+            return PickArenaBotSkin(heroId);
+        }
+
+        public static MBHeroData CloneArenaHeroDataWithSkin(MBHeroData baseHero, HeroDataCS req)
+        {
+            if (req == null) return baseHero;
+            try
+            {
+                if (baseHero == null)
+                {
+                    baseHero = HeroCache.GetHeroDataByID((int)req.wID, true);
+                    baseHero = LoadingArtwork.GetAdventureHeroData(baseHero);
+                }
+                HeroDataCS copy = new HeroDataCS();
+                if (baseHero != null && baseHero.heroSeverData != null)
+                {
+                    HeroDataCS src = baseHero.heroSeverData;
+                    HeroCache.CopyHeroDataOne(ref src, ref copy);
+                }
+                else
+                {
+                    copy.wID = req.wID;
+                    if (copy.stAttrData != null)
+                    {
+                        copy.stAttrData.wLevel = 1;
+                        HeroDescCompress cfg = HeroCache.GetHeroConfigByID((int)req.wID);
+                        if (cfg != null)
+                        {
+                            copy.stAttrData.bStar = cfg.bDefaultStar;
+                        }
+                    }
+                }
+                copy.wID = req.wID;
+                copy.dwUsingSkin = req.dwUsingSkin;
+                return MBHeroData.CreateHeroDataBySeverData(copy);
+            }
+            catch
+            {
+                return baseHero;
+            }
+        }
+
+        // ---------------- Official Winter Festival Home Theme & 21:9 Full-Bleed Adaptation ----------------
+
+        public static string ResolveSavedHomeBgKey(string fallbackKey)
+        {
+            return WemobaHomeBgSwitcher.ResolveSavedBgKey(fallbackKey);
+        }
+
+        private static UIRoot FindParentUIRoot(Transform tr)
+        {
+            while (tr != null)
+            {
+                UIRoot r = tr.GetComponent(typeof(UIRoot)) as UIRoot;
+                if (r != null)
+                {
+                    return r;
+                }
+                tr = tr.parent;
+            }
+            return null;
+        }
+
+        private static void EnsureFullBleed21x9Texture(UITexture tex, int activeHeight)
+        {
+            if (tex == null || tex.transform == null || tex.width <= 0 || tex.height <= 0)
+            {
+                return;
+            }
+            if (Screen.height <= 0 || Screen.width <= 0 || activeHeight <= 0)
+            {
+                return;
+            }
+            float fullW = (float)activeHeight * ((float)Screen.width / (float)Screen.height) + 8f;
+            float fullH = (float)activeHeight + 8f;
+            float cover = Mathf.Clamp(Mathf.Max(fullW / (float)tex.width, fullH / (float)tex.height), 1.0f, 1.85f);
+            Vector3 ls = tex.transform.localScale;
+            if (Mathf.Abs(ls.x - cover) > 0.005f || Mathf.Abs(ls.y - cover) > 0.005f)
+            {
+                tex.transform.localScale = new Vector3(cover, cover, 1.0f);
+            }
+        }
+
+        // ---------------- Clean Built-In Loading Artwork (Replace 7-Day Promo Ad) ----------------
+
+        private static readonly string[] CleanLoadingBgPaths = new string[]
+        {
+            "UITexture/LoadingTexture001",
+            "UITexture/LoadingTexture002",
+            "UITexture/LoadingTexture003",
+            "UITexture/LoadingTexture004",
+            "UITexture/UpdateLoadingTexture001"
+        };
+
+        private static Texture _cachedDefaultLoadingBg = null;
+        private static int _lastLoadingBgIndex = -1;
+
+        public static void OnLoadingCtrlAwake(LoadingCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.m_bgTex == null)
+            {
+                return;
+            }
+            try
+            {
+                if (_cachedDefaultLoadingBg == null && ctrl.m_bgTex.mainTexture != null)
+                {
+                    _cachedDefaultLoadingBg = ctrl.m_bgTex.mainTexture;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void OnLoadingCtrlOnShow(LoadingCtrl ctrl)
+        {
+            if (ctrl == null)
+            {
+                return;
+            }
+            try
+            {
+                // Disable the offline 7-day new-account promo ad timer & xinshou_loading02->03 swap chain
+                ctrl.m_xinShouBgTimer = 0f;
+                ctrl.m_xinShouBgTextureName = string.Empty;
+
+                if (ctrl.m_bgTex == null)
+                {
+                    return;
+                }
+
+                bool hasDefault = (_cachedDefaultLoadingBg != null);
+                int poolCount = CleanLoadingBgPaths.Length + (hasDefault ? 1 : 0);
+                int idx = 0;
+                if (poolCount > 1)
+                {
+                    int picked = UnityEngine.Random.Range(0, poolCount);
+                    if (picked == _lastLoadingBgIndex)
+                    {
+                        picked = (picked + 1) % poolCount;
+                    }
+                    idx = picked;
+                }
+                _lastLoadingBgIndex = idx;
+
+                Texture chosen = null;
+                if (hasDefault && idx == CleanLoadingBgPaths.Length)
+                {
+                    chosen = _cachedDefaultLoadingBg;
+                }
+                else
+                {
+                    chosen = Resources.Load(CleanLoadingBgPaths[idx % CleanLoadingBgPaths.Length]) as Texture;
+                }
+                if (chosen == null)
+                {
+                    chosen = Resources.Load(CleanLoadingBgPaths[0]) as Texture;
+                }
+                if (chosen != null)
+                {
+                    ctrl.m_bgTex.mainTexture = chosen;
+                }
+
+                UIRoot root = FindParentUIRoot(ctrl.transform);
+                int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+                EnsureFullBleed21x9Texture(ctrl.m_bgTex, activeH);
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsInsideScrollOrLayoutContainer(Transform tr)
+        {
+            while (tr != null)
+            {
+                if (tr.GetComponent(typeof(UIScrollView)) != null ||
+                    tr.GetComponent(typeof(UIGrid)) != null ||
+                    tr.GetComponent(typeof(UITable)) != null)
+                {
+                    return true;
+                }
+                tr = tr.parent;
+            }
+            return false;
+        }
+
+        public static void EnsureFullBleedLoadingChildren(Component ctrl)
+        {
+            if (ctrl == null || ctrl.transform == null)
+            {
+                return;
+            }
+            try
+            {
+                UIRoot root = FindParentUIRoot(ctrl.transform);
+                int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+                Component[] comps = ctrl.gameObject.GetComponentsInChildren(typeof(UITexture), true);
+                if (comps == null)
+                {
+                    return;
+                }
+                for (int i = 0; i < comps.Length; i++)
+                {
+                    UITexture tex = comps[i] as UITexture;
+                    if (tex == null || tex.transform == null)
+                    {
+                        continue;
+                    }
+                    if (tex.width < 960 || tex.width > 2048 || tex.height < 480 || tex.height > 1200)
+                    {
+                        continue;
+                    }
+                    if (IsInsideScrollOrLayoutContainer(tex.transform))
+                    {
+                        continue;
+                    }
+                    EnsureFullBleed21x9Texture(tex, activeH);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void EnsureHomeFestivalFullScreen(MainEntryCtrl ctrl)
+        {
+            if (ctrl == null)
+            {
+                return;
+            }
+            try
+            {
+                if (ctrl.festivalObj != null && !ctrl.festivalObj.activeSelf)
+                {
+                    ctrl.festivalObj.SetActive(true);
+                }
+                if (ctrl.effectObjs != null)
+                {
+                    for (int i = 0; i < ctrl.effectObjs.Length; i++)
+                    {
+                        if (ctrl.effectObjs[i] != null && !ctrl.effectObjs[i].activeSelf)
+                        {
+                            ctrl.effectObjs[i].SetActive(true);
+                        }
+                    }
+                }
+
+                if (ctrl.activityObj != null && Screen.height > 0 && Screen.width > 0)
+                {
+                    float aspect = (float)Screen.width / (float)Screen.height;
+                    if (aspect > 1.79f)
+                    {
+                        UIRoot root = FindParentUIRoot(ctrl.transform);
+                        int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+                        float fullW = (float)activeH * aspect + 8f;
+
+                        int maxBaseW = 0;
+                        Component[] widgets = ctrl.activityObj.GetComponentsInChildren(typeof(UIWidget), true);
+                        if (widgets != null)
+                        {
+                            for (int i = 0; i < widgets.Length; i++)
+                            {
+                                UIWidget w = widgets[i] as UIWidget;
+                                if (w != null && w.width > maxBaseW && w.width <= 2048)
+                                {
+                                    maxBaseW = w.width;
+                                }
+                            }
+                        }
+                        if (maxBaseW < 960)
+                        {
+                            maxBaseW = 1136;
+                        }
+                        float cover = (fullW > (float)maxBaseW)
+                            ? Mathf.Clamp(fullW / (float)maxBaseW, 1.0f, 1.85f)
+                            : 1.0f;
+                        Vector3 als = ctrl.activityObj.transform.localScale;
+                        if (Mathf.Abs(als.x - cover) > 0.01f || Mathf.Abs(als.y - cover) > 0.01f)
+                        {
+                            ctrl.activityObj.transform.localScale = new Vector3(cover, cover, 1.0f);
+                        }
+                    }
+                    else if (Mathf.Abs(ctrl.activityObj.transform.localScale.x - 1.0f) > 0.01f || Mathf.Abs(ctrl.activityObj.transform.localScale.y - 1.0f) > 0.01f)
+                    {
+                        ctrl.activityObj.transform.localScale = Vector3.one;
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // ---------------- Gem System Precision Fix (Offline 9-Lv Bot Gems + Online 5-Lv Fair PVP Gems) ----------------
+
+        public static PreciousStoneDesc FindVersusStone(uint id)
+        {
+            if (id < 2011u || id > 2109u)
+            {
+                return null;
+            }
+            uint rem = id % 10u;
+            if (rem == 0u || rem > 9u)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (WemobaLanSession.IsOnlineGame)
+                {
+                    uint onlineId = (id / 10u) * 10u + 5u;
+                    PreciousStoneDesc onlineDesc = PVPStoneCache.GetPStoneDesc(onlineId);
+                    if (onlineDesc != null && onlineDesc.bLevel >= 1 && onlineDesc.bLevel <= 5)
+                    {
+                        return onlineDesc;
+                    }
+                    return null;
+                }
+
+                PreciousStoneDesc offlineDesc = PVPStoneCache.GetPStoneDesc(id);
+                if (offlineDesc != null && offlineDesc.bLevel >= 1 && offlineDesc.bLevel <= 9)
+                {
+                    return offlineDesc;
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        public static StoneScheme ReadVersusStoneScheme(byte page, int heroId, string[] presets)
+        {
+            try
+            {
+                if (!WemobaLanSession.IsOnlineGame && page != 255)
+                {
+                    return PVPStoneCache.GetStoneScheme(page);
+                }
+
+                int heroType = HeroCache.GetHeroType(heroId);
+                int idx = (heroType >= 1 && heroType <= 4) ? (heroType - 1) : 4;
+                if (presets == null || idx < 0 || idx >= presets.Length || string.IsNullOrEmpty(presets[idx]))
+                {
+                    return null;
+                }
+
+                StoneScheme scheme = new StoneScheme();
+                if (scheme.StoneSlotList == null)
+                {
+                    return scheme;
+                }
+
+                string[] tokens = presets[idx].Split(new char[] { ' ' });
+                for (int i = 0; i < tokens.Length && scheme.bStoneSlotNum < scheme.StoneSlotList.Length; i++)
+                {
+                    int rawId;
+                    if (!int.TryParse(tokens[i], out rawId) || rawId <= 0)
+                    {
+                        continue;
+                    }
+
+                    int targetId = rawId;
+                    if (WemobaLanSession.IsOnlineGame && rawId >= 2011 && rawId <= 2109 && (rawId % 10) != 0)
+                    {
+                        targetId = (rawId / 10) * 10 + 5;
+                    }
+
+                    PreciousStoneDesc desc = FindVersusStone((uint)targetId);
+                    if (desc != null)
+                    {
+                        byte slotIdx = scheme.bStoneSlotNum;
+                        scheme.bStoneSlotNum = (byte)(slotIdx + 1);
+                        scheme.StoneSlotList[slotIdx] = targetId;
+                    }
+                }
+                return scheme;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // ---------------- Offline Arena Full Growth Restoration (P0-2) & Online Summoner Skills (P1-2) ----------------
+
+        public static void OnPrepareOfflineArena()
+        {
+            try
+            {
+                Growth35.Prepare();
+            }
+            catch
+            {
+            }
+        }
+
+        public static void ApplyArenaTeamFullGrowth(BattleTeam team, Battle battle)
+        {
+            if (WemobaLanSession.IsOnlineGame || team == null || team.Members == null)
+            {
+                return;
+            }
+            try
+            {
+                Growth35.Prepare();
+                for (int i = 0; i < team.Members.Count; i++)
+                {
+                    BattleActor actor = team.Members[i];
+                    if (actor == null || actor.ActorType != 0 || actor.actorInfo == null || actor.actorInfo.RoleData == null)
+                    {
+                        continue;
+                    }
+
+                    uint savedSkin = 0u;
+                    if (actor.actorInfo.RoleData.myHeroDataCS != null)
+                    {
+                        savedSkin = actor.actorInfo.RoleData.myHeroDataCS.dwUsingSkin;
+                    }
+
+                    Growth35.Apply(actor);
+
+                    if (savedSkin > 0u && actor.actorInfo.RoleData.myHeroDataCS != null)
+                    {
+                        actor.actorInfo.RoleData.myHeroDataCS.dwUsingSkin = savedSkin;
+                    }
+
+                    if (battle != null)
+                    {
+                        LocalArena18.FullSkills(battle, actor);
+                    }
+
+                    if (actor.actorInfo.headInfo != null)
+                    {
+                        actor.actorInfo.headInfo.InitBloodDisp();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] ApplyArenaTeamFullGrowth warning: " + ex.Message);
+            }
+        }
+
+        public static void OnArenaCreatedRefresh(Battle battle)
+        {
+            if (WemobaLanSession.IsOnlineGame || battle == null)
+            {
+                return;
+            }
+            try
+            {
+                RefreshTeamHeadBlood(battle.BlueTeam);
+                RefreshTeamHeadBlood(battle.RedTeam);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void RefreshTeamHeadBlood(BattleTeam team)
+        {
+            if (team == null || team.Members == null) return;
+            for (int i = 0; i < team.Members.Count; i++)
+            {
+                BattleActor actor = team.Members[i];
+                if (actor != null && actor.ActorType == 0 && actor.actorInfo != null && actor.actorInfo.headInfo != null)
+                {
+                    actor.actorInfo.headInfo.InitBloodDisp();
+                }
+            }
+        }
+
+        public static int OverrideIsOpenTalentSkillSystem()
+        {
+            if (!WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame)
+            {
+                return -1;
+            }
+            if (BattleUitls.IsLeagueMode() || BattleUitls.Is1V1Mode() || BattleUitls.Is3V3Mode())
+            {
+                return 0;
+            }
+            return 1;
+        }
+
+        // ---------------- Official Smart Hard AI & Zero Online AI Desync (Strictly Scoped to Hero ActorType == 0) ----------------
+
+        public static void OnRankedStartBattle()
+        {
+            if (GodxRankedLocal.ranked)
+            {
+                AIBattleSetting.SetBevAI_LVL(BevAI_LVL.BevAI_MODE_LVL3);
+            }
+        }
+
+        public static void FixHiddenToggleAiDifficulty(PVPHeroSelectCtrl ctrl)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                AIBattleSetting.SetBevAI_LVL(BevAI_LVL.BevAI_MODE_LVL3);
+                return;
+            }
+            if (GodxRankedLocal.ranked)
+            {
+                AIBattleSetting.SetBevAI_LVL(BevAI_LVL.BevAI_MODE_LVL3);
+                return;
+            }
+            if (ctrl != null && ctrl.ToggleNormal != null && ctrl.ToggleNormal.gameObject != null && !ctrl.ToggleNormal.gameObject.activeInHierarchy)
+            {
+                AIBattleSetting.SetBevAI_LVL(BevAI_LVL.BevAI_MODE_LVL3);
+            }
+        }
+
+        public static int OverrideGetAIMode(BattleActor actor, int modeInt)
+        {
+            // STRICT GUARD: Only apply Smart Hero AI (#24) to Hero actors (ActorType == 0)!
+            // Never alter Defense Towers (ActorType == 5), Bases (ActorType == 6), Creeps, or Monsters!
+            if (actor == null || actor.ActorType != 0)
+            {
+                return -1;
+            }
+            if (modeInt < 0 || modeInt >= 9)
+            {
+                return -1;
+            }
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return 24;
+            }
+            if ((int)AIBattleSetting.GetBevAI_LVL() != 0 &&
+                !BattleUitls.IsPlayer(actor) &&
+                BattleUitls.IsPlayerTeam(actor))
+            {
+                return 24;
+            }
+            return -1;
+        }
+
+        public static int OverrideOnlineAiStatRatio(int origRatio)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return 10000;
+            }
+            return origRatio;
+        }
+
+        public static bool InterceptOnlineInitModifyAttribute(BattlePvcMobaRecordSystem sys, BattleActor actor)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            // Let non-hero actors (Defense Towers ActorType == 5, Bases ActorType == 6, Creeps, Monsters)
+            // execute original symmetric InitModifyAttribute undisturbed!
+            if (actor == null || actor.ActorType != 0)
+            {
+                return false;
+            }
+            try
+            {
+                if (actor.actorInfo != null)
+                {
+                    actor.actorInfo.AILVLRatio = 10000;
+                    if (actor.actorInfo.attrib != null)
+                    {
+                        actor.actorInfo.attrib.SetAttrBase((AttrType)0x44, 10000);
+                        actor.actorInfo.attrib.SetAttrBase((AttrType)0x45, 10000);
+                    }
+                }
+                AIBattleConfig cfg = actor.GetAIBattleConfig();
+                if (cfg != null)
+                {
+                    cfg.LoadAiConfig(24);
+                }
+            }
+            catch
+            {
+            }
+            return true;
+        }
+
+        public static int OverrideAIVisualSeekMode(ActorAIVisual visual)
+        {
+            // STRICT GUARD: Only override seek mode to BEV_VISSEEKTARGET_HP (1) for Hero actors (ActorType == 0)!
+            // Defense Towers (ActorType == 5) MUST keep their native tower target priority (minions / tower-aggro rules)!
+            if (visual == null || visual.m_Owner == null || visual.m_Owner.ActorType != 0)
+            {
+                return -1;
+            }
+            if (WemobaLanSession.IsOnlineGame || (int)AIBattleSetting.GetBevAI_LVL() != 0)
+            {
+                return 1; // BEV_VISSEEKTARGET_HP (focus low-HP targets in teamfights)
+            }
+            return -1;
+        }
+
+        public static int OverrideOnlineAutoBigSkillToggle()
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return 0; // false across all clients -> Auto-AI uses hero skills normally with 0 Desync
+            }
+            return -1;
+        }
+
+        public static int TuneGrindBloodMpMin(int origMpMin)
+        {
+            if (WemobaLanSession.IsOnlineGame || (int)AIBattleSetting.GetBevAI_LVL() != 0)
+            {
+                return (origMpMin > 3500) ? 3500 : origMpMin;
+            }
+            return origMpMin;
+        }
+
+        public static int TuneGankDurationMs(int origDura)
+        {
+            if (WemobaLanSession.IsOnlineGame || (int)AIBattleSetting.GetBevAI_LVL() != 0)
+            {
+                return (origDura < 9000) ? 9000 : origDura;
+            }
+            return origDura;
+        }
+
+        // ---------------- Native Open-Source & Anti-Resale / Anti-Traffic-Diversion Notice ----------------
+
+        private const string FullOpenSourceNoticeText =
+            "【开源免费 · 倒卖死妈 · 引流死妈】\n" +
+            "本版本完全开源免费，仅供玩家怀旧交流与技术学习，绝不收取任何费用，也无需任何关注、进群、扫码或转发引流！\n" +
+            "凡是在闲鱼、拼多多、淘宝、抖音、B站、公众号、QQ/微信群等渠道倒卖收费、变相引流割韭菜的，倒卖死妈，引流死妈！\n" +
+            "花钱买的请立刻举报退款，遇到强制关注/付费进群请直接拉黑举报！";
+
+        private const string ShortOpenSourceNoticeText =
+            "【开源免费声明】本版本完全免费开源，不收费不引流，倒卖死妈、引流死妈！花钱买的请立刻举报退款！";
+
+        private static bool _noticeScheduledThisLaunch = false;
+        private static bool _noticeShownThisLaunch = false;
+        private static float _pendingColdStartNoticeTime = 0f;
+        private static int _nudgedLoginVersionLabelId = 0;
+
+        public static void ApplyLoginVersionNotice(LoginCtrl ctrl)
+        {
+            if (ctrl == null)
+            {
+                return;
+            }
+            try
+            {
+                UIRoot root = FindParentUIRoot(ctrl.transform);
+                int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+                EnsureFullBleed21x9Texture(ctrl.m_FestivalBg, activeH);
+                EnsureFullBleed21x9Texture(ctrl.m_DefaultBg, activeH);
+            }
+            catch
+            {
+            }
+
+            if (ctrl.m_version == null)
+            {
+                return;
+            }
+            try
+            {
+                UILabel lb = ctrl.m_version;
+                string cur = lb.text ?? string.Empty;
+
+                UIRoot root = FindParentUIRoot(lb.transform);
+
+                float aspect = (Screen.height > 0 && Screen.width > 0)
+                    ? ((float)Screen.width / (float)Screen.height)
+                    : (16f / 9f);
+                int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+                float halfW = (float)activeH * aspect * 0.5f;
+                const float safeMargin = 20f;
+
+                float availW = 540f;
+                if (root != null && lb.transform != null)
+                {
+                    Vector3 rootPt = root.transform.InverseTransformPoint(lb.transform.position);
+                    float px = lb.pivotOffset.x;
+                    float py = lb.pivotOffset.y;
+
+                    if (rootPt.x > 80f)
+                    {
+                        // Right-side version label (e.g. top-right 1.21.1.0): ALWAYS force right pivot & right alignment
+                        // so multi-line notice expands leftward instead of clipping past the right edge of 16:9 / 21:9 screens!
+                        if (px < 0.75f)
+                        {
+                            lb.pivot = (py > 0.75f)
+                                ? UIWidget.Pivot.TopRight
+                                : ((py < 0.25f) ? UIWidget.Pivot.BottomRight : UIWidget.Pivot.Right);
+                        }
+                        lb.alignment = NGUIText.Alignment.Right;
+
+                        // Keep right edge strictly inside screen bounds with safe margin
+                        float maxRightX = halfW - safeMargin;
+                        if (rootPt.x > maxRightX && lb.transform.parent != null)
+                        {
+                            Vector3 targetWorld = root.transform.TransformPoint(new Vector3(maxRightX, rootPt.y, rootPt.z));
+                            lb.transform.localPosition = lb.transform.parent.InverseTransformPoint(targetWorld);
+                            rootPt = root.transform.InverseTransformPoint(lb.transform.position);
+                        }
+
+                        // Leave room from the right anchor inward while capping width so it never overlaps top-center Logo/buttons
+                        availW = Mathf.Min(620f, Mathf.Max(320f, (rootPt.x + halfW) - safeMargin * 2f));
+                    }
+                    else if (px < 0.25f)
+                    {
+                        availW = Mathf.Max(320f, (halfW - rootPt.x) - safeMargin);
+                    }
+                    else if (px > 0.75f)
+                    {
+                        availW = Mathf.Max(320f, (halfW + rootPt.x) - safeMargin);
+                    }
+                    else
+                    {
+                        availW = Mathf.Max(320f, 2f * (Mathf.Min(halfW - rootPt.x, halfW + rootPt.x) - safeMargin));
+                    }
+
+                    int lbId = lb.GetInstanceID();
+                    if (_nudgedLoginVersionLabelId != lbId && rootPt.y < -305f && lb.pivotOffset.y >= 0.4f)
+                    {
+                        _nudgedLoginVersionLabelId = lbId;
+                        Vector3 lp = lb.transform.localPosition;
+                        lp.y += 16f;
+                        lb.transform.localPosition = lp;
+                    }
+                }
+
+                int targetW = Mathf.Clamp(Mathf.FloorToInt(availW), 320, 620);
+                lb.maxLineCount = 0;
+                lb.overflowMethod = UILabel.Overflow.ShrinkContent;
+                lb.width = targetW;
+                if (lb.height < 72)
+                {
+                    lb.height = 72;
+                }
+
+                if (cur.IndexOf("开源免费声明") < 0)
+                {
+                    string trimmed = cur.Trim();
+                    lb.text = (trimmed.Length == 0)
+                        ? ShortOpenSourceNoticeText
+                        : (trimmed + "\n" + ShortOpenSourceNoticeText);
+                }
+                lb.MarkAsChanged();
+            }
+            catch
+            {
+            }
+        }
+
+                private const string OpenSourceNoticeKeyword = "开源免费声明";
+                private const string LegacyOfficialWelcomeKeyword = "召唤师联盟温馨提示";
+                private const string ColoredLobbyChatNoticeText = "[ffcc33]" + ShortOpenSourceNoticeText + "[-]";
+                private const ulong FakeWorldBotUidMin = 700000000UL;
+                private const ulong FakeWorldBotUidMax = 710000000UL;
+
+                private static float _nextLobbyChatGuardCheckTime = 0f;
+                private static FChatInfo _cachedCanonicalOpenSourceChatInfo = null;
+
+                private static uint GetCurrentUnixSecondsUtc()
+                {
+                    try
+                    {
+                        DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                        double sec = (DateTime.UtcNow - epoch).TotalSeconds;
+                        if (sec > 0.0 && sec < 4102444800.0)
+                        {
+                            return (uint)sec;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    return 0u;
+                }
+
+                private static bool IsLocalHumanWorldSender(FChatMgr mgr, FChatPlayer sender)
+                {
+                    if (sender == null)
+                    {
+                        return false;
+                    }
+                    if (sender.id >= FakeWorldBotUidMin && sender.id < FakeWorldBotUidMax)
+                    {
+                        return false;
+                    }
+                    ulong myUid = 0UL;
+                    try
+                    {
+                        if (mgr != null)
+                        {
+                            myUid = mgr.myPlayerId;
+                        }
+                        if (myUid == 0UL)
+                        {
+                            myUid = RoleInfoCache.playerID;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    if (myUid != 0UL)
+                    {
+                        return sender.id == myUid;
+                    }
+                    try
+                    {
+                        RoleBaseCS pb = RoleInfoCache.playerBase;
+                        if (pb != null && pb.szName != null)
+                        {
+                            string myName = GameDataMgr.GetDBString(pb.szName);
+                            if (!string.IsNullOrEmpty(myName) && string.Equals(sender.name, myName, StringComparison.Ordinal))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                    return false;
+                }
+
+                public static bool ShouldBlockLobbyWorldBotChat(FChatMgr mgr, FChatInfo info)
+                {
+                    if (info == null)
+                    {
+                        return true;
+                    }
+                    // Strictly preserve online room chat (EChatChn.Team == 2), private, system, league, and battle channels
+                    if (info.chn != EChatChn.World && info.chn != EChatChn.All)
+                    {
+                        return false;
+                    }
+                    return !IsLocalHumanWorldSender(mgr, info.sender);
+                }
+
+                private static FChatInfo CreateCanonicalOpenSourceChatInfo()
+                {
+                    FChatInfo notice = new FChatInfo();
+                    notice.chn = EChatChn.System;
+                    notice.text = ColoredLobbyChatNoticeText;
+                    notice.sender = new FChatPlayer(ulong.MaxValue, "系统消息");
+                    notice.time = GetCurrentUnixSecondsUtc();
+                    return notice;
+                }
+
+                private static bool SanitizeAndPinNoticeInRecord(FChatMgr mgr, FChatRecord rec, FChatInfo sharedNotice)
+                {
+                    if (rec == null || rec.chats == null)
+                    {
+                        return false;
+                    }
+                    bool changed = false;
+                    int keptNoticeIdx = -1;
+
+                    for (int i = 0; i < rec.chats.Count; i++)
+                    {
+                        FChatInfo item = rec.chats[i];
+                        if (item == null)
+                        {
+                            rec.chats.RemoveAt(i--);
+                            changed = true;
+                            continue;
+                        }
+
+                        string txt = item.text ?? string.Empty;
+                        if (item.chn == EChatChn.System && txt.IndexOf(OpenSourceNoticeKeyword, StringComparison.Ordinal) >= 0)
+                        {
+                            if (keptNoticeIdx < 0)
+                            {
+                                keptNoticeIdx = i;
+                            }
+                            else
+                            {
+                                rec.chats.RemoveAt(i--);
+                                changed = true;
+                            }
+                            continue;
+                        }
+
+                        if (item.chn == EChatChn.System && txt.IndexOf(LegacyOfficialWelcomeKeyword, StringComparison.Ordinal) >= 0)
+                        {
+                            rec.chats.RemoveAt(i--);
+                            changed = true;
+                            continue;
+                        }
+
+                        if ((item.chn == EChatChn.World || item.chn == EChatChn.All) && !IsLocalHumanWorldSender(mgr, item.sender))
+                        {
+                            rec.chats.RemoveAt(i--);
+                            changed = true;
+                            continue;
+                        }
+                    }
+
+                    if (rec.max < 60)
+                    {
+                        rec.max = 60;
+                    }
+
+                    if (keptNoticeIdx < 0)
+                    {
+                        FChatInfo toInsert = (sharedNotice != null) ? sharedNotice : CreateCanonicalOpenSourceChatInfo();
+                        rec.chats.Insert(0, toInsert);
+                        changed = true;
+                    }
+                    else if (keptNoticeIdx > 0)
+                    {
+                        FChatInfo existing = rec.chats[keptNoticeIdx];
+                        rec.chats.RemoveAt(keptNoticeIdx);
+                        rec.chats.Insert(0, existing);
+                        changed = true;
+                    }
+
+                    if (changed)
+                    {
+                        rec.overCnt = 0;
+                        rec.unreadCnt = 0;
+                        rec.countWhenBind = rec.chats.Count;
+                    }
+                    return changed;
+                }
+
+                public static void EnsureCleanLobbyWorldChatNotice(FChatMgr mgr)
+                {
+                    try
+                    {
+                        if (mgr == null)
+                        {
+                            mgr = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.chatMgr : null;
+                        }
+                        if (mgr == null || mgr.dicChatRecord == null)
+                        {
+                            return;
+                        }
+
+                        if (!WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame && !mgr.isOpenChatPanel && mgr.curShowChn == EChatChn.Team)
+                        {
+                            mgr.curShowChn = EChatChn.All;
+                        }
+                        if (_cachedCanonicalOpenSourceChatInfo == null)
+                        {
+                            _cachedCanonicalOpenSourceChatInfo = CreateCanonicalOpenSourceChatInfo();
+                        }
+                        FChatInfo sharedNotice = _cachedCanonicalOpenSourceChatInfo;
+                        bool changedAll = SanitizeAndPinNoticeInRecord(mgr, mgr.getOrCreateChatRecord(EChatChn.All), sharedNotice);
+                        bool changedWorld = SanitizeAndPinNoticeInRecord(mgr, mgr.getOrCreateChatRecord(EChatChn.World), sharedNotice);
+                        bool changedSys = SanitizeAndPinNoticeInRecord(mgr, mgr.getOrCreateChatRecord(EChatChn.System), sharedNotice);
+
+                        if (changedAll || changedWorld || changedSys)
+                        {
+                            BroadcastTyped1("UI_CHAT_RECEIV_NEW_CHAT", EChatChn.System);
+                            if (changedWorld)
+                            {
+                                BroadcastTyped1("UI_CHAT_RECEIV_NEW_CHAT", EChatChn.World);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                public static void OnChatMiniPanelEnable(FChatMiniPanel miniPanel)
+                {
+                    EnsureCleanLobbyWorldChatNotice(null);
+                }
+
+                public static void OnChatPanelShowPre(FChatPanel panel)
+                {
+                    EnsureCleanLobbyWorldChatNotice(null);
+                }
+
+                public static void ShowColdStartOpenSourceNotice()
+                {
+                    EnsureBootstrap();
+                    EnsureCleanLobbyWorldChatNotice(null);
+                    if (_noticeShownThisLaunch || _noticeScheduledThisLaunch)
+                    {
+                        return;
+                    }
+                    if (WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
+                    {
+                        return;
+                    }
+                    _noticeScheduledThisLaunch = true;
+                    _pendingColdStartNoticeTime = Time.realtimeSinceStartup + 1.2f;
+                }
+
+                public static void TickPendingColdStartNotice()
+                {
+                    float now = Time.realtimeSinceStartup;
+                    if (BattleUitls.CurrentBattle == null && now >= _nextLobbyChatGuardCheckTime)
+                    {
+                        _nextLobbyChatGuardCheckTime = now + 5.0f;
+                        EnsureCleanLobbyWorldChatNotice(null);
+                    }
+
+                    if (_noticeShownThisLaunch || _pendingColdStartNoticeTime <= 0f)
+                    {
+                        return;
+                    }
+                    if (now < _pendingColdStartNoticeTime)
+                    {
+                        return;
+                    }
+                    if (WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame || BattleUitls.CurrentBattle != null)
+                    {
+                        return;
+                    }
+
+                    _noticeShownThisLaunch = true;
+                    _pendingColdStartNoticeTime = 0f;
+
+                    try
+                    {
+                        if (UICamera.ProhibitUI)
+                        {
+                            UICamera.ProhibitUI = false;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning("[WemobaLan] Reset UICamera.ProhibitUI failed: " + ex.Message);
+                    }
+
+                    try
+                    {
+                        if (UIManager.Instance != null && UIManager.Instance._interface != null)
+                        {
+                            UIInterface mbIf;
+                            if (UIManager.Instance._interface.TryGetValue("MessageBox", out mbIf) && mbIf != null)
+                            {
+                                mbIf.Destroyed = false;
+                                if (mbIf.go == null)
+                                {
+                                    mbIf.bIsLoadWaiting = false;
+                                }
+                            }
+                        }
+                        MessageBox.Clear();
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning("[WemobaLan] MessageBox reset/clear failed: " + ex.Message);
+                    }
+
+                    try
+                    {
+                        MessageBox.Show(
+                            FullOpenSourceNoticeText,
+                            0,
+                            null,
+                            null,
+                            MESSAGEBOXTYPE.Single,
+                            "确定",
+                            string.Empty,
+                            null,
+                            "开源免费声明",
+                            false,
+                            true);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning("[WemobaLan] MessageBox.Show open-source notice failed: " + ex.Message);
+                    }
+
+                    EnsureCleanLobbyWorldChatNotice(null);
+                }
+
+        public static void EnsureOpenSourceNoticeMessageBoxLayout(MessageBox box)
+        {
+            if (box == null || box.plainTextLb == null)
+            {
+                return;
+            }
+            try
+            {
+                string txt = box.plainTextLb.text;
+                if (string.IsNullOrEmpty(txt) || txt.IndexOf("倒卖死妈") < 0)
+                {
+                    return;
+                }
+                if (box.plainTextLb.maxLineCount != 0)
+                {
+                    box.plainTextLb.maxLineCount = 0;
+                }
+                if (box.plainTextLb.overflowMethod == UILabel.Overflow.ClampContent)
+                {
+                    box.plainTextLb.overflowMethod = UILabel.Overflow.ShrinkContent;
+                }
+                box.plainTextLb.MarkAsChanged();
+            }
+            catch
+            {
+            }
+        }
+    }
+}

@@ -1,0 +1,134 @@
+import process from 'node:process';
+
+export interface ListenEndpoint {
+  host: string;
+  port: number;
+}
+
+export interface ServerConfig {
+  tcpAddr: ListenEndpoint;
+  httpAddr: ListenEndpoint;
+  tickMs: number;
+  loadTimeoutMs: number;
+  heartbeatTimeoutMs: number;
+  heartbeatSweepMs: number;
+  abandonedMatchTtlMs: number;
+  autoAiGraceMs: number;
+  maxPacketBytes: number;
+  createRoomSecret: string;
+  maxConnsPerIp: number;
+  maxRooms: number;
+  authFailWindowMs: number;
+  authFailLimit: number;
+  maxFramesPerMatch: number;
+  maxCmdsPerPlayerPerTick: number;
+  maxReplayChunkBytes: number;
+}
+
+const FORBIDDEN_HOST_PORTS = new Set<number>([80, 443]);
+
+export function parseListenAddr(
+  raw: string | undefined,
+  defaultHost: string,
+  defaultPort: number,
+  envName: string,
+): ListenEndpoint {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) {
+    return { host: defaultHost, port: defaultPort };
+  }
+
+  let host = defaultHost;
+  let portStr = trimmed;
+
+  if (trimmed.includes(':')) {
+    const lastColon = trimmed.lastIndexOf(':');
+    const hostPart = trimmed.slice(0, lastColon).trim();
+    portStr = trimmed.slice(lastColon + 1).trim();
+    if (hostPart.length > 0) {
+      host = hostPart.replace(/^\[|\]$/g, '');
+    }
+  }
+
+  const port = Number.parseInt(portStr, 10);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid port in ${envName}="${trimmed}"`);
+  }
+  if (FORBIDDEN_HOST_PORTS.has(port)) {
+    throw new Error(
+      `Port ${port} in ${envName} is forbidden (must never occupy host ports 80 / 443)`,
+    );
+  }
+
+  return { host, port };
+}
+
+function parseIntInRange(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (!raw || raw.trim().length === 0) {
+    return fallback;
+  }
+  const val = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(val) || val < min || val > max) {
+    return fallback;
+  }
+  return val;
+}
+
+export function loadConfigFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): ServerConfig {
+  return {
+    tcpAddr: parseListenAddr(env.TCP_ADDR, '0.0.0.0', 19100, 'TCP_ADDR'),
+    httpAddr: parseListenAddr(env.HTTP_ADDR, '0.0.0.0', 19101, 'HTTP_ADDR'),
+    tickMs: parseIntInRange(env.TICK_MS, 66, 10, 1000),
+    loadTimeoutMs: parseIntInRange(env.LOAD_TIMEOUT_MS, 40000, 500, 180000),
+    heartbeatTimeoutMs: parseIntInRange(
+      env.HEARTBEAT_TIMEOUT_MS,
+      75000,
+      2000,
+      300000,
+    ),
+    heartbeatSweepMs: parseIntInRange(
+      env.HEARTBEAT_SWEEP_MS,
+      5000,
+      500,
+      60000,
+    ),
+    abandonedMatchTtlMs: parseIntInRange(
+      env.ABANDONED_MATCH_TTL_MS,
+      60000,
+      1000,
+      600000,
+    ),
+    autoAiGraceMs: parseIntInRange(env.AUTO_AI_GRACE_MS, 2000, 0, 60000),
+    maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
+    createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
+    maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 10, 1, 1000),
+    maxRooms: parseIntInRange(env.MAX_ROOMS, 30, 1, 5000),
+    authFailWindowMs: parseIntInRange(
+      env.AUTH_FAIL_WINDOW_MS,
+      60000,
+      1000,
+      3600000,
+    ),
+    authFailLimit: parseIntInRange(env.AUTH_FAIL_LIMIT, 10, 1, 1000),
+    maxFramesPerMatch: parseIntInRange(
+      env.MAX_FRAMES_PER_MATCH,
+      54000,
+      100,
+      200000,
+    ),
+    maxCmdsPerPlayerPerTick: parseIntInRange(
+      env.MAX_CMDS_PER_PLAYER_PER_TICK,
+      64,
+      1,
+      512,
+    ),
+    maxReplayChunkBytes: 512 * 1024, // 512 KB chunk cap (< 1 MB outer frame cap)
+  };
+}

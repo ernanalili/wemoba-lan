@@ -1,0 +1,480 @@
+import type { Buffer } from 'node:buffer';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import net from 'node:net';
+import process from 'node:process';
+import type { ListenEndpoint, ServerConfig } from './config.ts';
+import { formatOpcode, logger } from './logger.ts';
+import {
+  encodeJsonPacket,
+  FrameDecoder,
+  MsgType,
+  ProtocolError,
+} from './protocol.ts';
+import {
+  ClientSession,
+  normalizeClientIp,
+  RoomManager,
+  type TransportStream,
+} from './room_manager.ts';
+
+export interface BoundEndpoints {
+  tcp: ListenEndpoint;
+  http: ListenEndpoint;
+}
+
+export interface HttpQueryResult {
+  status: number;
+  body: unknown;
+}
+
+export class WeMobaLanServer {
+  readonly config: ServerConfig;
+  readonly roomManager: RoomManager;
+
+  private readonly tcpServer: net.Server;
+  private readonly httpServer: http.Server;
+  private readonly startedAtMs = Date.now();
+  private readonly ipConnCounts = new Map<string, number>();
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private boundTcp: ListenEndpoint | null = null;
+  private boundHttp: ListenEndpoint | null = null;
+  private stopping = false;
+
+  constructor(config: ServerConfig) {
+    this.config = config;
+    this.roomManager = new RoomManager(config);
+
+    this.tcpServer = net.createServer((socket) => {
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, 15000);
+      this.attachTransportStream(socket);
+    });
+    this.tcpServer.on('error', (err: Error) => {
+      if (this.boundTcp !== null && !this.stopping) {
+        const errno = err as NodeJS.ErrnoException;
+        logger.error('SERVER', 'tcp_server_runtime_error', {
+          code: errno.code ?? 'TCP_SERVER_ERROR',
+          reason: errno.message,
+        });
+      }
+    });
+
+    this.httpServer = http.createServer((req, res) => {
+      this.handleHttpRequest(req, res);
+    });
+    this.httpServer.on('error', (err: Error) => {
+      if (this.boundHttp !== null && !this.stopping) {
+        const errno = err as NodeJS.ErrnoException;
+        logger.error('SERVER', 'http_server_runtime_error', {
+          code: errno.code ?? 'HTTP_SERVER_ERROR',
+          reason: errno.message,
+        });
+      }
+    });
+    this.httpServer.on('clientError', (_err: Error, socket) => {
+      try {
+        if (socket.writable && !socket.destroyed) {
+          socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        } else if (!socket.destroyed) {
+          socket.destroy();
+        }
+      } catch {
+        // Ignore malformed HTTP client socket teardown errors
+      }
+    });
+  }
+
+  async start(): Promise<BoundEndpoints> {
+    const tcp = await this.listenTcp(this.config.tcpAddr);
+    let httpEp: ListenEndpoint;
+    try {
+      httpEp = await this.listenHttp(this.config.httpAddr);
+    } catch (err) {
+      await new Promise<void>((resolve) => this.tcpServer.close(() => resolve()));
+      throw err;
+    }
+    this.boundTcp = tcp;
+    this.boundHttp = httpEp;
+
+    this.startHeartbeatSweep();
+    return { tcp, http: httpEp };
+  }
+
+  startHeartbeatSweep(): void {
+    if (this.heartbeatTimer !== null) {
+      return;
+    }
+    this.heartbeatTimer = setInterval(() => {
+      this.roomManager.sweepDeadSessions();
+    }, this.config.heartbeatSweepMs);
+    this.heartbeatTimer.unref();
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopping) {
+      return;
+    }
+    this.stopping = true;
+
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+
+    this.roomManager.shutdownAll();
+
+    await Promise.all([
+      new Promise<void>((resolve) => {
+        if (this.tcpServer.listening) {
+          this.tcpServer.close(() => resolve());
+        } else {
+          resolve();
+        }
+      }),
+      new Promise<void>((resolve) => {
+        if (this.httpServer.listening) {
+          this.httpServer.close(() => resolve());
+        } else {
+          resolve();
+        }
+      }),
+    ]);
+    this.ipConnCounts.clear();
+  }
+
+  getIpConnectionCount(rawIp: string): number {
+    return this.ipConnCounts.get(normalizeClientIp(rawIp)) ?? 0;
+  }
+
+  getTrackedIpConnBucketCount(): number {
+    return this.ipConnCounts.size;
+  }
+
+  attachTransportStream(
+    stream: TransportStream,
+    clientIpOverride?: string,
+  ): void {
+    let lastSocketErrCode: string | undefined;
+    let lastSocketErrMsg: string | undefined;
+
+    // Attach an immediate error listener before any early return so ECONNRESET/EPIPE
+    // on a rejected or shutting-down socket can never emit an uncaught 'error' event.
+    stream.on('error', (err: Error) => {
+      const errno = err as NodeJS.ErrnoException;
+      lastSocketErrCode = errno.code ?? 'SOCKET_ERROR';
+      lastSocketErrMsg = errno.message;
+    });
+
+    if (this.stopping || stream.destroyed) {
+      try {
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+      } catch {
+        // Ignore destroy errors
+      }
+      return;
+    }
+
+    const maybeNet = stream as Partial<net.Socket>;
+    const clientIp = normalizeClientIp(
+      clientIpOverride ?? maybeNet.remoteAddress,
+    );
+    const remoteAddr = `${clientIp}:${maybeNet.remotePort ?? 0}`;
+    const currentConns = this.ipConnCounts.get(clientIp) ?? 0;
+    if (currentConns >= this.config.maxConnsPerIp) {
+      logger.warn('CONN', 'tcp_rejected_ip_limit', {
+        remoteAddr,
+        ip: clientIp,
+        ipConns: currentConns,
+        maxConnsPerIp: this.config.maxConnsPerIp,
+        totalConns: this.roomManager.getConnectedSessionCount(),
+      });
+      const destroyRejected = (): void => {
+        try {
+          if (!stream.destroyed) {
+            stream.destroy();
+          }
+        } catch {
+          // Ignore destroy errors
+        }
+      };
+      stream.once('finish', destroyRejected);
+      try {
+        if (!stream.destroyed && stream.writable) {
+          const errPkt = encodeJsonPacket(
+            MsgType.ERROR,
+            {
+              code: 'RATE_LIMITED',
+              message: '同一 IP 连接数已达上限，请稍后再试',
+            },
+            this.config.maxPacketBytes,
+          );
+          stream.end(errPkt);
+        } else {
+          destroyRejected();
+        }
+      } catch {
+        destroyRejected();
+      }
+      const fallbackDestroy = setTimeout(destroyRejected, 80);
+      fallbackDestroy.unref();
+      return;
+    }
+
+    this.ipConnCounts.set(clientIp, currentConns + 1);
+
+    const sessionId = `s_${crypto.randomBytes(6).toString('hex')}`;
+    const session = new ClientSession(
+      sessionId,
+      stream,
+      this.config.maxPacketBytes,
+      clientIp,
+    );
+    const decoder = new FrameDecoder(this.config.maxPacketBytes);
+
+    let cleanedUp = false;
+    const cleanup = (
+      triggerReason: string,
+      errCode?: string,
+      errMsg?: string,
+    ): void => {
+      if (cleanedUp) {
+        return;
+      }
+      cleanedUp = true;
+
+      const boundRoom = session.roomCode;
+      const boundPlayer = session.playerId;
+      const rttMs = session.rttMs;
+      const effectiveReason =
+        session.closeReason ??
+        (this.stopping ? 'server_shutdown' : triggerReason);
+      const effectiveErrCode = errCode ?? lastSocketErrCode;
+      const effectiveErrMsg = errMsg ?? lastSocketErrMsg;
+
+      const prev = this.ipConnCounts.get(clientIp) ?? 0;
+      const remainingIpConns = Math.max(0, prev - 1);
+      if (prev <= 1) {
+        this.ipConnCounts.delete(clientIp);
+      } else {
+        this.ipConnCounts.set(clientIp, remainingIpConns);
+      }
+
+      decoder.reset();
+      session.close(effectiveReason);
+      this.roomManager.handleDisconnect(session, effectiveReason);
+
+      const isAbnormal =
+        effectiveReason === 'socket_error' ||
+        effectiveReason === 'protocol_error' ||
+        effectiveReason === 'heartbeat_timeout';
+      const logFn = isAbnormal ? logger.warn : logger.info;
+      logFn('CONN', 'tcp_disconnected', {
+        sessionId: session.sessionId,
+        remoteAddr: session.remoteAddr,
+        ip: clientIp,
+        reason: effectiveReason,
+        errCode: effectiveErrCode,
+        errMsg: effectiveErrMsg,
+        roomCode: boundRoom,
+        playerId: boundPlayer,
+        rttMs,
+        aliveSec: Number(((Date.now() - session.connectedAtMs) / 1000).toFixed(1)),
+        ipConns: remainingIpConns,
+        totalConns: this.roomManager.getConnectedSessionCount(),
+      });
+    };
+
+    stream.on('error', (err: Error) => {
+      const errno = err as NodeJS.ErrnoException;
+      cleanup('socket_error', errno.code ?? 'SOCKET_ERROR', errno.message);
+    });
+
+    stream.on('end', () => {
+      cleanup('client_eof');
+    });
+
+    stream.on('close', (hadError?: boolean) => {
+      cleanup(hadError ? 'socket_error' : 'socket_close');
+    });
+
+    this.roomManager.registerSession(session);
+    logger.info('CONN', 'tcp_connected', {
+      sessionId: session.sessionId,
+      remoteAddr: session.remoteAddr,
+      ip: clientIp,
+      ipConns: currentConns + 1,
+      totalConns: this.roomManager.getConnectedSessionCount(),
+    });
+
+    stream.on('data', (chunk: Buffer) => {
+      try {
+        const packets = decoder.push(chunk);
+        for (const pkt of packets) {
+          if (cleanedUp || session.closed) {
+            break;
+          }
+          this.roomManager.handlePacket(session, pkt.msgType, pkt.payload);
+        }
+      } catch (err) {
+        const protoCode =
+          err instanceof ProtocolError ? err.code : 'FRAME_DECODE_ERROR';
+        const reason = (err as Error).message || 'Frame decode failed';
+        const declaredLen =
+          chunk.length >= 4 ? chunk.readUInt32BE(0) : undefined;
+        const peekOpcode =
+          chunk.length >= 5 ? formatOpcode(chunk.readUInt8(4)) : undefined;
+
+        logger.warn('PROTO', 'frame_decode_error', {
+          sessionId: session.sessionId,
+          remoteAddr: session.remoteAddr,
+          chunkBytes: chunk.length,
+          declaredLen,
+          peekOpcode,
+          code: protoCode,
+          reason,
+          roomCode: session.roomCode,
+          playerId: session.playerId,
+        });
+
+        if (err instanceof ProtocolError) {
+          session.sendError(err.code, err.message);
+        }
+        cleanup('protocol_error', protoCode, reason);
+      }
+    });
+  }
+
+  queryHttpEndpoint(method: string, rawUrl: string): HttpQueryResult {
+    const pathname = rawUrl.split('?')[0] ?? '/';
+    if (method !== 'GET' && method !== 'HEAD') {
+      return {
+        status: 405,
+        body: { error: 'Method Not Allowed (read-only endpoint)' },
+      };
+    }
+
+    if (pathname === '/healthz') {
+      const mem = process.memoryUsage();
+      return {
+        status: 200,
+        body: {
+          status: 'ok',
+          service: 'wemoba-lan-server',
+          uptime_sec: Number(((Date.now() - this.startedAtMs) / 1000).toFixed(2)),
+          tcp_addr: this.formatEndpoint(this.boundTcp ?? this.config.tcpAddr),
+          http_addr: this.formatEndpoint(this.boundHttp ?? this.config.httpAddr),
+          tick_ms: this.config.tickMs,
+          active_rooms: this.roomManager.getRoomCount(),
+          connected_clients: this.roomManager.getConnectedSessionCount(),
+          memory_rss_mb: Number((mem.rss / (1024 * 1024)).toFixed(2)),
+          memory_heap_used_mb: Number((mem.heapUsed / (1024 * 1024)).toFixed(2)),
+          timestamp: Date.now(),
+        },
+      };
+    }
+
+    if (pathname === '/rooms') {
+      const rooms = this.roomManager.getRoomsSummary();
+      return {
+        status: 200,
+        body: {
+          status: 'ok',
+          count: rooms.length,
+          room_count: rooms.length,
+          rooms,
+          timestamp: Date.now(),
+        },
+      };
+    }
+
+    return {
+      status: 404,
+      body: {
+        error: 'Not Found',
+        endpoints: ['GET /healthz', 'GET /rooms'],
+      },
+    };
+  }
+
+  private handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): void {
+    const method = req.method ?? 'GET';
+    const rawUrl = req.url ?? '/';
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (rawUrl.length > 2048) {
+      res.statusCode = 414;
+      res.end(
+        method === 'HEAD'
+          ? undefined
+          : JSON.stringify({ error: 'URI Too Long' }),
+      );
+      return;
+    }
+
+    try {
+      const result = this.queryHttpEndpoint(method, rawUrl);
+      res.statusCode = result.status;
+      res.end(method === 'HEAD' ? undefined : JSON.stringify(result.body));
+    } catch (err) {
+      logger.error('SERVER', 'http_handler_error', {
+        method,
+        reason: (err as Error).message || 'Unexpected HTTP error',
+      });
+      res.statusCode = 500;
+      res.end(
+        method === 'HEAD'
+          ? undefined
+          : JSON.stringify({ error: 'Internal Server Error' }),
+      );
+    }
+  }
+
+  private formatEndpoint(ep: ListenEndpoint): string {
+    return `${ep.host}:${ep.port}`;
+  }
+
+  private listenTcp(ep: ListenEndpoint): Promise<ListenEndpoint> {
+    return new Promise((resolve, reject) => {
+      const onError = (err: Error): void => {
+        this.tcpServer.off('error', onError);
+        reject(err);
+      };
+      this.tcpServer.once('error', onError);
+      this.tcpServer.listen(ep.port, ep.host, () => {
+        this.tcpServer.off('error', onError);
+        const addr = this.tcpServer.address();
+        if (addr && typeof addr === 'object') {
+          resolve({ host: addr.address, port: addr.port });
+        } else {
+          resolve(ep);
+        }
+      });
+    });
+  }
+
+  private listenHttp(ep: ListenEndpoint): Promise<ListenEndpoint> {
+    return new Promise((resolve, reject) => {
+      const onError = (err: Error): void => {
+        this.httpServer.off('error', onError);
+        reject(err);
+      };
+      this.httpServer.once('error', onError);
+      this.httpServer.listen(ep.port, ep.host, () => {
+        this.httpServer.off('error', onError);
+        const addr = this.httpServer.address();
+        if (addr && typeof addr === 'object') {
+          resolve({ host: addr.address, port: addr.port });
+        } else {
+          resolve(ep);
+        }
+      });
+    });
+  }
+}

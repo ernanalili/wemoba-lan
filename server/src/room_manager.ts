@@ -1,0 +1,3090 @@
+import { Buffer } from 'node:buffer';
+import crypto from 'node:crypto';
+import type net from 'node:net';
+import { performance } from 'node:perf_hooks';
+import type { Duplex } from 'node:stream';
+import type { ServerConfig } from './config.ts';
+import {
+  REAL_BOT_HERO_ROSTER,
+  type VerifiedBotHeroEntry,
+} from './hero_roster.ts';
+import { formatOpcode, type LogFields, logger, sanitizeLogString } from './logger.ts';
+import {
+  type BattleLoadedReq,
+  type BattleStartPayload,
+  type ChatScope,
+  type CreateRoomReq,
+  type CreateRoomResp,
+  decodeFrameInputPayload,
+  decodeReplayReqPayload,
+  encodeCommSyncAutoAiCmd,
+  encodeFrameBroadcastPayload,
+  encodeJsonPacket,
+  encodePacket,
+  encodeReplayRespPayload,
+  type EndMatchReq,
+  isValidMatchMode,
+  type JoinRoomReq,
+  type JoinRoomResp,
+  type LeaveRoomResp,
+  MODE_SPECS,
+  type MatchEndedPayload,
+  type MatchInitPayload,
+  type MatchMode,
+  type MatchRosterEntry,
+  MsgType,
+  normalizeStoneIds,
+  type PingPayload,
+  type PlayerPublicView,
+  type PongPayload,
+  ProtocolError,
+  type ReconnectReq,
+  type ReconnectResp,
+  type RoomChatBroadcastPayload,
+  type RoomChatReq,
+  type RoomPhase,
+  type RoomSnapshot,
+  type SelectHeroReq,
+  type SlotCommand,
+  type StartMatchReq,
+  type SwitchTeamReq,
+  type TeamId,
+  parseJsonPayload,
+} from './protocol.ts';
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return (): number => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function sanitizeBoundedSingleLine(
+  raw: unknown,
+  maxChars: number,
+  maxUtf8Bytes: number,
+  fallback: string,
+): string {
+  if (typeof raw !== 'string') {
+    return fallback;
+  }
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+      '',
+    )
+    .trim();
+  if (cleaned.length === 0) {
+    return fallback;
+  }
+  let out = '';
+  let chars = 0;
+  let bytes = 0;
+  for (const ch of cleaned) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (chars + 1 > maxChars || bytes + chBytes > maxUtf8Bytes) {
+      break;
+    }
+    out += ch;
+    chars += 1;
+    bytes += chBytes;
+  }
+  const trimmed = out.trim();
+  return trimmed.length > 0 ? trimmed : fallback;
+}
+
+function sanitizeNickname(raw: unknown, fallback: string): string {
+  return sanitizeBoundedSingleLine(raw, 32, 96, fallback);
+}
+
+const MAX_CHAT_CHARS = 120;
+const MAX_CHAT_UTF8_BYTES = 360;
+const CHAT_RATE_WINDOW_MS = 5000;
+const CHAT_RATE_LIMIT = 5;
+
+const LOBBY_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes max idle for zombie LOBBY rooms
+const FRAME_INPUT_LOG_THROTTLE_MS = 5000;
+const HERO_BROWSE_LOG_THROTTLE_MS = 1000;
+
+function sanitizeChatText(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  // Replace newlines, tabs, ASCII control characters, and lone UTF-16 surrogates cleanly
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+      '',
+    )
+    .trim();
+  if (cleaned.length === 0) {
+    return '';
+  }
+  let out = '';
+  let chars = 0;
+  let bytes = 0;
+  for (const ch of cleaned) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (chars + 1 > MAX_CHAT_CHARS || bytes + chBytes > MAX_CHAT_UTF8_BYTES) {
+      break;
+    }
+    out += ch;
+    chars += 1;
+    bytes += chBytes;
+  }
+  return out.trim();
+}
+
+function sanitizeNonNegInt(
+  raw: unknown,
+  fallback: number,
+  max = 0x7fffffff,
+): number {
+  if (
+    typeof raw !== 'number' ||
+    !Number.isInteger(raw) ||
+    raw < 0 ||
+    raw > max
+  ) {
+    return fallback;
+  }
+  return raw;
+}
+
+function sanitizePositiveInt(
+  raw: unknown,
+  fallback: number,
+  max = 0x7fffffff,
+): number {
+  if (
+    typeof raw !== 'number' ||
+    !Number.isInteger(raw) ||
+    raw <= 0 ||
+    raw > max
+  ) {
+    return fallback;
+  }
+  return raw;
+}
+
+export type TransportStream = net.Socket | Duplex;
+
+export function normalizeClientIp(rawAddr: string | undefined): string {
+  const trimmed = (rawAddr ?? '').trim();
+  if (!trimmed) {
+    return 'local';
+  }
+  if (trimmed.toLowerCase().startsWith('::ffff:')) {
+    const v4 = trimmed.slice(7);
+    if (v4.length > 0) {
+      return v4;
+    }
+  }
+  return trimmed;
+}
+
+function verifyCreateSecret(
+  expectedSecret: string,
+  providedRaw: unknown,
+): boolean {
+  if (typeof providedRaw !== 'string') {
+    return false;
+  }
+  const provided = providedRaw.trim();
+  const expectedDigest = crypto
+    .createHash('sha256')
+    .update(expectedSecret, 'utf8')
+    .digest();
+  const providedDigest = crypto
+    .createHash('sha256')
+    .update(provided, 'utf8')
+    .digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+const MAX_TRACKED_AUTH_FAIL_IPS = 4096;
+const MAX_FRAME_HISTORY_BYTES = 6 * 1024 * 1024; // 6 MiB per room (~180 MiB max for 30 rooms)
+
+export class ClientSession {
+  readonly sessionId: string;
+  readonly socket: TransportStream;
+  readonly clientIp: string;
+  readonly remoteAddr: string;
+  readonly connectedAtMs: number;
+  private readonly maxPacketBytes: number;
+
+  lastSeenMs: number;
+  rttMs = 0;
+  roomCode: string | null = null;
+  playerId: string | null = null;
+  chatTimestampsMs: number[] = [];
+  closeReason: string | null = null;
+  closed = false;
+
+  // Log-throttling state so malformed bursts or 3D hero browsing never flood disk
+  frameRateLimitDrops = 0;
+  lastFrameRateLimitLogMs = 0;
+  lastHeroSelectLogMs = 0;
+
+  constructor(
+    sessionId: string,
+    socket: TransportStream,
+    maxPacketBytes: number,
+    clientIpOverride?: string,
+  ) {
+    this.sessionId = sessionId;
+    this.socket = socket;
+    const maybeNet = socket as Partial<net.Socket>;
+    this.clientIp = normalizeClientIp(
+      clientIpOverride ?? maybeNet.remoteAddress,
+    );
+    this.remoteAddr = `${this.clientIp}:${maybeNet.remotePort ?? 0}`;
+    this.maxPacketBytes = maxPacketBytes;
+    const now = Date.now();
+    this.connectedAtMs = now;
+    this.lastSeenMs = now;
+  }
+
+  touch(): void {
+    this.lastSeenMs = Date.now();
+  }
+
+  sendRaw(packet: Buffer): void {
+    if (this.closed || this.socket.destroyed || !this.socket.writable) {
+      return;
+    }
+    try {
+      this.socket.write(packet);
+    } catch {
+      this.close('write_error');
+    }
+  }
+
+  sendJson(msgType: number, data: unknown): void {
+    if (this.closed || this.socket.destroyed || !this.socket.writable) {
+      return;
+    }
+    try {
+      const pkt = encodeJsonPacket(msgType, data, this.maxPacketBytes);
+      this.socket.write(pkt);
+    } catch {
+      this.close('write_error');
+    }
+  }
+
+  sendError(code: string, message: string, reqMsgType?: number): void {
+    this.sendJson(MsgType.ERROR, {
+      code,
+      message,
+      ...(reqMsgType !== undefined ? { req_msg_type: reqMsgType } : {}),
+    });
+  }
+
+  close(reason?: string): void {
+    if (reason && this.closeReason === null) {
+      this.closeReason = reason;
+    }
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    try {
+      this.socket.destroy();
+    } catch {
+      // Ignore socket destroy errors
+    }
+  }
+}
+
+interface RoomPlayer {
+  slot: number;
+  team: TeamId;
+  playerId: string;
+  nickname: string;
+  isAi: boolean;
+  aiDifficulty: number;
+  heroId: number;
+  skinId: number;
+  summonerSkillId: number;
+  summonerSkill2: number;
+  stoneIds: number[];
+  ready: boolean;
+  loaded: boolean;
+  connected: boolean;
+  leftExplicitly: boolean;
+  joinedOrder: number;
+  disconnectedAtMs: number | null;
+  autoAiHosted: boolean;
+  pendingAutoAiRestore: boolean;
+  session: ClientSession | null;
+}
+
+interface PendingInputItem {
+  slot: number;
+  seq: number;
+  rawCmd: Buffer;
+}
+
+interface Room {
+  readonly roomCode: string;
+  readonly mode: MatchMode;
+  readonly teamSize: number;
+  readonly maxPlayers: number;
+  readonly createdAtMs: number;
+
+  lastActivityAtMs: number;
+  state: RoomPhase;
+  hostPlayerId: string;
+  mapId: number;
+  mainlandPlayType: number;
+  joinSeqCounter: number;
+  slots: Map<number, RoomPlayer>;
+
+  // Active match fields
+  matchId: string | null;
+  randomSeed: number;
+  matchInit: MatchInitPayload | null;
+  loadingStartedAtMs: number | null;
+  currentFrame: number;
+  nextInputSeq: number;
+  pendingInputs: PendingInputItem[];
+  pendingCmdCountBySlot: Map<number, number>;
+  frameHistory: Buffer[];
+  frameHistoryBytes: number;
+  earliestBufferedFrame: number;
+  battleStartedAtMs: number | null;
+
+  // Timers
+  loadTimeoutTimer: NodeJS.Timeout | null;
+  tickTimer: NodeJS.Timeout | null;
+  nextTickDeadlinePerf: number;
+  abandonTimer: NodeJS.Timeout | null;
+}
+
+export interface RoomObservabilitySummary {
+  mode: MatchMode;
+  state: RoomPhase;
+  map_id: number;
+  mainland_play_type: number;
+  frame: number;
+  buffered_frames: number;
+  buffered_bytes: number;
+  earliest_buffered_frame: number;
+  human_count: number;
+  online_human_count: number;
+  ai_count: number;
+  created_at: number;
+}
+
+export class RoomManager {
+  private readonly config: ServerConfig;
+  private readonly rooms = new Map<string, Room>();
+  private readonly sessions = new Set<ClientSession>();
+  // Strictly tracks INVALID_CREATE_SECRET attempts so room-code typos or reconnects to expired rooms
+  // never lock out CREATE_ROOM_REQ across a shared home/campus WiFi NAT IP.
+  private readonly authFailuresByIp = new Map<string, number[]>();
+  // Separate bucket solely for JOIN_ROOM_REQ ROOM_NOT_FOUND brute-force protection.
+  private readonly joinLookupFailuresByIp = new Map<string, number[]>();
+  private shuttingDown = false;
+
+  constructor(config: ServerConfig) {
+    this.config = config;
+  }
+
+  registerSession(session: ClientSession): void {
+    if (this.shuttingDown) {
+      session.close('server_shutdown');
+      return;
+    }
+    this.sessions.add(session);
+  }
+
+  getConnectedSessionCount(): number {
+    return this.sessions.size;
+  }
+
+  getRoomCount(): number {
+    return this.rooms.size;
+  }
+
+  getTrackedAuthFailureIpCount(): number {
+    return this.authFailuresByIp.size;
+  }
+
+  getRoomsSummary(): RoomObservabilitySummary[] {
+    const out: RoomObservabilitySummary[] = [];
+    for (const room of this.rooms.values()) {
+      let humanCount = 0;
+      let onlineHumanCount = 0;
+      let aiCount = 0;
+      for (const p of room.slots.values()) {
+        if (p.isAi) {
+          aiCount += 1;
+        } else {
+          humanCount += 1;
+          if (p.connected) {
+            onlineHumanCount += 1;
+          }
+        }
+      }
+      // Redact room_code, host_player_id, match_id, and player identities from HTTP observability
+      out.push({
+        mode: room.mode,
+        state: room.state,
+        map_id: room.mapId,
+        mainland_play_type: room.mainlandPlayType,
+        frame: room.currentFrame,
+        buffered_frames: room.frameHistory.length,
+        buffered_bytes: room.frameHistoryBytes,
+        earliest_buffered_frame: room.earliestBufferedFrame,
+        human_count: humanCount,
+        online_human_count: onlineHumanCount,
+        ai_count: aiCount,
+        created_at: room.createdAtMs,
+      });
+    }
+    return out;
+  }
+
+  sweepExpiredAuthFailures(nowMs: number = Date.now()): number {
+    let removedIps = 0;
+    for (const ip of Array.from(this.authFailuresByIp.keys())) {
+      const remaining = this.pruneFailureBucket(
+        this.authFailuresByIp,
+        ip,
+        nowMs,
+      );
+      if (remaining.length === 0) {
+        removedIps += 1;
+      }
+    }
+    for (const ip of Array.from(this.joinLookupFailuresByIp.keys())) {
+      this.pruneFailureBucket(this.joinLookupFailuresByIp, ip, nowMs);
+    }
+    return removedIps;
+  }
+
+  sweepDeadSessions(nowMs: number = Date.now()): number {
+    this.sweepExpiredAuthFailures(nowMs);
+    let evicted = 0;
+    for (const session of Array.from(this.sessions)) {
+      const idleMs = nowMs - session.lastSeenMs;
+      if (idleMs > this.config.heartbeatTimeoutMs) {
+        evicted += 1;
+        logger.warn('CONN', 'player_evicted_heartbeat', {
+          sessionId: session.sessionId,
+          remoteAddr: session.remoteAddr,
+          idleMs,
+          timeoutMs: this.config.heartbeatTimeoutMs,
+          roomCode: session.roomCode,
+          playerId: session.playerId,
+        });
+        session.close('heartbeat_timeout');
+        this.handleDisconnect(session, 'heartbeat_timeout');
+      }
+    }
+
+    // Reclaim zombie LOBBY rooms that have had zero room interaction for > 30 minutes
+    // (e.g. post-match clients sitting on offline home menu while socket keeps sending PING).
+    for (const room of Array.from(this.rooms.values())) {
+      if (
+        room.state === 'LOBBY' &&
+        nowMs - room.lastActivityAtMs > LOBBY_IDLE_TTL_MS
+      ) {
+        for (const p of room.slots.values()) {
+          if (!p.isAi && p.session) {
+            const s = p.session;
+            s.roomCode = null;
+            s.playerId = null;
+            const leaveNotice: LeaveRoomResp = {
+              ok: true,
+              room_code: room.roomCode,
+            };
+            s.sendJson(MsgType.LEAVE_ROOM_RESP, leaveNotice);
+          }
+        }
+        this.destroyRoom(room, 'idle_lobby_ttl_expired');
+      }
+    }
+
+    return evicted;
+  }
+
+  shutdownAll(): void {
+    this.shuttingDown = true;
+    for (const room of Array.from(this.rooms.values())) {
+      this.destroyRoom(room, 'server_shutdown');
+    }
+    this.rooms.clear();
+    for (const session of Array.from(this.sessions)) {
+      session.close('server_shutdown');
+    }
+    this.sessions.clear();
+    this.authFailuresByIp.clear();
+    this.joinLookupFailuresByIp.clear();
+  }
+
+  handlePacket(session: ClientSession, msgType: number, payload: Buffer): void {
+    session.touch();
+
+    try {
+      switch (msgType) {
+        case MsgType.PING:
+          this.handlePing(session, payload);
+          return;
+        case MsgType.CREATE_ROOM_REQ:
+          this.handleCreateRoom(session, payload);
+          return;
+        case MsgType.JOIN_ROOM_REQ:
+          this.handleJoinRoom(session, payload);
+          return;
+        case MsgType.LEAVE_ROOM_REQ:
+          this.handleLeaveRoom(session, payload.length);
+          return;
+        case MsgType.SWITCH_TEAM_REQ:
+          this.handleSwitchTeam(session, payload);
+          return;
+        case MsgType.SELECT_HERO_REQ:
+          this.handleSelectHero(session, payload);
+          return;
+        case MsgType.ROOM_CHAT_REQ:
+          this.handleRoomChat(session, payload);
+          return;
+        case MsgType.START_MATCH_REQ:
+          this.handleStartMatch(session, payload);
+          return;
+        case MsgType.BATTLE_LOADED:
+          this.handleBattleLoaded(session, payload);
+          return;
+        case MsgType.RECONNECT_REQ:
+          this.handleReconnect(session, payload);
+          return;
+        case MsgType.END_MATCH_REQ:
+          this.handleEndMatch(session, payload);
+          return;
+        case MsgType.FRAME_INPUT:
+          this.handleFrameInput(session, payload);
+          return;
+        case MsgType.REPLAY_REQ:
+          this.handleReplayReq(session, payload);
+          return;
+        default: {
+          const msg = `Unsupported MsgType 0x${msgType.toString(16).padStart(2, '0')}`;
+          logger.warn('PROTO', 'unknown_opcode', {
+            sessionId: session.sessionId,
+            remoteAddr: session.remoteAddr,
+            opcode: formatOpcode(msgType),
+            payloadBytes: payload.length,
+            roomCode: session.roomCode,
+            playerId: session.playerId,
+          });
+          session.sendError('UNKNOWN_MSG_TYPE', msg, msgType);
+        }
+      }
+    } catch (err) {
+      if (err instanceof ProtocolError) {
+        logger.warn('PROTO', 'packet_parse_error', {
+          sessionId: session.sessionId,
+          remoteAddr: session.remoteAddr,
+          opcode: formatOpcode(msgType),
+          payloadBytes: payload.length,
+          code: err.code,
+          reason: err.message,
+          roomCode: session.roomCode,
+          playerId: session.playerId,
+        });
+        session.sendError(err.code, err.message, msgType);
+      } else {
+        const errMsg = (err as Error).message || 'Unexpected server error';
+        logger.error('PROTO', 'packet_internal_error', {
+          sessionId: session.sessionId,
+          remoteAddr: session.remoteAddr,
+          opcode: formatOpcode(msgType),
+          payloadBytes: payload.length,
+          reason: errMsg,
+          roomCode: session.roomCode,
+          playerId: session.playerId,
+        });
+        session.sendError('INTERNAL_ERROR', errMsg, msgType);
+      }
+    }
+  }
+
+  handleDisconnect(
+    session: ClientSession,
+    reason = 'socket_close',
+  ): void {
+    this.sessions.delete(session);
+    const roomCode = session.roomCode;
+    const playerId = session.playerId;
+    session.roomCode = null;
+    session.playerId = null;
+
+    if (!roomCode || !playerId) {
+      return;
+    }
+    const room = this.rooms.get(roomCode);
+    if (!room) {
+      return;
+    }
+    const player = this.findHumanById(room, playerId);
+    if (!player) {
+      return;
+    }
+
+    // Concurrency guard: ignore if player already rebound to a newer TCP connection
+    if (player.session !== session) {
+      return;
+    }
+
+    if (room.state === 'LOBBY') {
+      room.slots.delete(player.slot);
+      room.lastActivityAtMs = Date.now();
+      const remainingHumans = this.countHumans(room);
+      logger.info('ROOM', 'room_left', {
+        roomCode: room.roomCode,
+        state: room.state,
+        playerId: player.playerId,
+        nickname: player.nickname,
+        slot: player.slot,
+        team: player.team,
+        reason: `disconnect_lobby(${reason})`,
+        remainingHumans,
+      });
+      if (remainingHumans === 0) {
+        this.destroyRoom(room, 'last_human_disconnected_lobby');
+        return;
+      }
+      if (room.hostPlayerId === player.playerId) {
+        this.electNewHost(room, 'host_disconnected_lobby');
+      }
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    // Active LOADING or IN_BATTLE: preserve slot for reconnect, replay & auto-AI takeover
+    player.connected = false;
+    player.session = null;
+    player.disconnectedAtMs = Date.now();
+    player.pendingAutoAiRestore = false;
+
+    const connectedHumans = this.countConnectedHumans(room);
+    logger.warn('MATCH', 'player_disconnected_in_match', {
+      roomCode: room.roomCode,
+      matchId: room.matchId,
+      state: room.state,
+      frame: room.currentFrame,
+      playerId: player.playerId,
+      nickname: player.nickname,
+      slot: player.slot,
+      team: player.team,
+      reason,
+      loaded: player.loaded,
+      connectedHumans,
+      autoAiGraceMs: this.config.autoAiGraceMs,
+    });
+
+    if (room.hostPlayerId === player.playerId) {
+      this.electNewHost(room, 'host_disconnected_in_match');
+    }
+
+    this.broadcastRoomState(room);
+
+    if (connectedHumans === 0) {
+      this.armAbandonTimer(room);
+    }
+  }
+
+  // ---------------- Handlers ----------------
+
+  private rejectWithLog(
+    session: ClientSession,
+    msgType: number,
+    payloadBytes: number,
+    code: string,
+    message: string,
+    extra?: LogFields,
+  ): void {
+    logger.warn('PROTO', 'request_rejected', {
+      sessionId: session.sessionId,
+      remoteAddr: session.remoteAddr,
+      opcode: formatOpcode(msgType),
+      payloadBytes,
+      code,
+      reason: message,
+      roomCode: session.roomCode,
+      playerId: session.playerId,
+      ...extra,
+    });
+    session.sendError(code, message, msgType);
+  }
+
+  private handlePing(session: ClientSession, payload: Buffer): void {
+    const req = parseJsonPayload<PingPayload>(payload);
+    const clientTs =
+      typeof req.client_ts === 'number' && Number.isFinite(req.client_ts)
+        ? Math.trunc(req.client_ts)
+        : 0;
+    const validSeq =
+      typeof req.seq === 'number' && Number.isFinite(req.seq)
+        ? Math.trunc(req.seq)
+        : undefined;
+    if (
+      typeof req.last_rtt_ms === 'number' &&
+      Number.isFinite(req.last_rtt_ms) &&
+      req.last_rtt_ms >= 0 &&
+      req.last_rtt_ms < 60000
+    ) {
+      session.rttMs = Math.round(req.last_rtt_ms);
+    }
+    const resp: PongPayload = {
+      client_ts: clientTs,
+      server_ts: Date.now(),
+      ...(validSeq !== undefined ? { seq: validSeq } : {}),
+      recorded_rtt_ms: session.rttMs,
+    };
+    session.sendJson(MsgType.PONG, resp);
+  }
+
+  private pruneFailureBucket(
+    bucketMap: Map<string, number[]>,
+    ip: string,
+    nowMs: number,
+  ): number[] {
+    const existing = bucketMap.get(ip);
+    if (!existing || existing.length === 0) {
+      bucketMap.delete(ip);
+      return [];
+    }
+    const windowMs = this.config.authFailWindowMs;
+    const active = existing.filter((ts) => nowMs - ts < windowMs);
+    if (active.length === 0) {
+      bucketMap.delete(ip);
+      return [];
+    }
+    if (active.length !== existing.length) {
+      bucketMap.set(ip, active);
+    }
+    return active;
+  }
+
+  private isCreateAuthRateLimited(
+    ip: string,
+    nowMs: number = Date.now(),
+  ): boolean {
+    const active = this.pruneFailureBucket(this.authFailuresByIp, ip, nowMs);
+    return active.length >= this.config.authFailLimit;
+  }
+
+  private isJoinLookupRateLimited(
+    ip: string,
+    nowMs: number = Date.now(),
+  ): boolean {
+    const active = this.pruneFailureBucket(
+      this.joinLookupFailuresByIp,
+      ip,
+      nowMs,
+    );
+    const joinLimit = Math.max(30, this.config.authFailLimit * 3);
+    return active.length >= joinLimit;
+  }
+
+  private recordFailureInBucket(
+    bucketMap: Map<string, number[]>,
+    ip: string,
+    nowMs: number = Date.now(),
+  ): number {
+    const active = this.pruneFailureBucket(bucketMap, ip, nowMs);
+    if (
+      !bucketMap.has(ip) &&
+      bucketMap.size >= MAX_TRACKED_AUTH_FAIL_IPS
+    ) {
+      this.sweepExpiredAuthFailures(nowMs);
+      if (bucketMap.size >= MAX_TRACKED_AUTH_FAIL_IPS) {
+        const oldestIp = bucketMap.keys().next().value;
+        if (oldestIp !== undefined) {
+          bucketMap.delete(oldestIp);
+        }
+      }
+    }
+    active.push(nowMs);
+    bucketMap.set(ip, active);
+    return active.length;
+  }
+
+  /**
+   * Reclaims stale ghost LOBBY slots left behind by the exact same device (same persistent playerId + same IP)
+   * on an older half-open or idle post-match TCP connection so rooms never leak when a player creates/joins a new room.
+   */
+  private reclaimStaleSameIpLobbyGhosts(
+    playerId: string,
+    clientIp: string,
+    currentSession: ClientSession,
+    excludeRoomCode?: string,
+  ): void {
+    for (const otherRoom of Array.from(this.rooms.values())) {
+      if (otherRoom.roomCode === excludeRoomCode || otherRoom.state !== 'LOBBY') {
+        continue;
+      }
+      const stale = this.findHumanById(otherRoom, playerId);
+      if (!stale || stale.session === currentSession) {
+        continue;
+      }
+      if (stale.session !== null && stale.session.clientIp !== clientIp) {
+        continue;
+      }
+
+      if (stale.session) {
+        const ghostSession = stale.session;
+        ghostSession.roomCode = null;
+        ghostSession.playerId = null;
+        this.sessions.delete(ghostSession);
+        ghostSession.close('ghost_lobby_slot_reclaimed');
+      }
+      otherRoom.slots.delete(stale.slot);
+      otherRoom.lastActivityAtMs = Date.now();
+
+      logger.info('ROOM', 'ghost_lobby_slot_reclaimed', {
+        roomCode: otherRoom.roomCode,
+        playerId: stale.playerId,
+        nickname: stale.nickname,
+        slot: stale.slot,
+        ip: clientIp,
+      });
+
+      if (this.countHumans(otherRoom) === 0) {
+        this.destroyRoom(otherRoom, 'ghost_player_moved_to_new_room');
+      } else {
+        if (otherRoom.hostPlayerId === stale.playerId) {
+          this.electNewHost(otherRoom, 'ghost_host_moved_to_new_room');
+        }
+        this.broadcastRoomState(otherRoom);
+      }
+    }
+  }
+
+  private handleCreateRoom(session: ClientSession, payload: Buffer): void {
+    const nowMs = Date.now();
+    if (this.isCreateAuthRateLimited(session.clientIp, nowMs)) {
+      this.rejectWithLog(
+        session,
+        MsgType.CREATE_ROOM_REQ,
+        payload.length,
+        'RATE_LIMITED',
+        '操作过于频繁，请 1 分钟后再试',
+        { ip: session.clientIp },
+      );
+      return;
+    }
+
+    const req = parseJsonPayload<CreateRoomReq>(payload);
+
+    if (this.config.createRoomSecret.length > 0) {
+      if (
+        !verifyCreateSecret(this.config.createRoomSecret, req.create_secret)
+      ) {
+        const failCount = this.recordFailureInBucket(
+          this.authFailuresByIp,
+          session.clientIp,
+          nowMs,
+        );
+        // Strictly never log req.create_secret plaintext or length
+        this.rejectWithLog(
+          session,
+          MsgType.CREATE_ROOM_REQ,
+          payload.length,
+          'INVALID_CREATE_SECRET',
+          '需要正确的开房口令',
+          {
+            ip: session.clientIp,
+            hasSecretField:
+              typeof req.create_secret === 'string' &&
+              req.create_secret.trim().length > 0,
+            authFailCount: failCount,
+            authFailLimit: this.config.authFailLimit,
+          },
+        );
+        return;
+      }
+    }
+
+    const mode: MatchMode = req.mode === undefined ? '5v5' : req.mode;
+    if (!isValidMatchMode(mode)) {
+      this.rejectWithLog(
+        session,
+        MsgType.CREATE_ROOM_REQ,
+        payload.length,
+        'INVALID_MODE',
+        `Unsupported mode "${String(req.mode)}" (expected 1v1 | 3v3 | 5v5)`,
+      );
+      return;
+    }
+
+    if (session.roomCode) {
+      this.detachSessionExplicitly(session, 'switch_to_create_room');
+    }
+
+    const playerId = this.resolvePlayerId(req.player_id);
+    this.reclaimStaleSameIpLobbyGhosts(playerId, session.clientIp, session);
+
+    if (this.rooms.size >= this.config.maxRooms) {
+      this.rejectWithLog(
+        session,
+        MsgType.CREATE_ROOM_REQ,
+        payload.length,
+        'SERVER_FULL',
+        `Maximum active rooms (${this.config.maxRooms}) reached`,
+        { activeRooms: this.rooms.size, maxRooms: this.config.maxRooms },
+      );
+      return;
+    }
+
+    const spec = MODE_SPECS[mode];
+    const roomCode = this.generateUniqueRoomCode();
+    const nickname = sanitizeNickname(
+      req.nickname,
+      `Player-${playerId.slice(-4)}`,
+    );
+
+    const hostPlayer: RoomPlayer = {
+      slot: 0,
+      team: 1,
+      playerId,
+      nickname,
+      isAi: false,
+      aiDifficulty: 0,
+      heroId: sanitizeNonNegInt(req.hero_id, 0),
+      skinId: sanitizeNonNegInt(req.skin_id, 0),
+      summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 1),
+      summonerSkill2: sanitizeNonNegInt(req.summoner_skill_2, 0),
+      stoneIds: normalizeStoneIds(req.stone_ids),
+      ready: true,
+      loaded: false,
+      connected: true,
+      leftExplicitly: false,
+      joinedOrder: 1,
+      disconnectedAtMs: null,
+      autoAiHosted: false,
+      pendingAutoAiRestore: false,
+      session,
+    };
+
+    const room: Room = {
+      roomCode,
+      mode,
+      teamSize: spec.teamSize,
+      maxPlayers: spec.maxPlayers,
+      createdAtMs: nowMs,
+      lastActivityAtMs: nowMs,
+      state: 'LOBBY',
+      hostPlayerId: playerId,
+      mapId: sanitizePositiveInt(req.map_id, spec.defaultMapId),
+      mainlandPlayType: sanitizePositiveInt(
+        req.mainland_play_type,
+        spec.defaultMainlandPlayType,
+        255,
+      ),
+      joinSeqCounter: 1,
+      slots: new Map<number, RoomPlayer>([[0, hostPlayer]]),
+      matchId: null,
+      randomSeed: 0,
+      matchInit: null,
+      loadingStartedAtMs: null,
+      currentFrame: 0,
+      nextInputSeq: 0,
+      pendingInputs: [],
+      pendingCmdCountBySlot: new Map<number, number>(),
+      frameHistory: [],
+      frameHistoryBytes: 0,
+      earliestBufferedFrame: 1,
+      battleStartedAtMs: null,
+      loadTimeoutTimer: null,
+      tickTimer: null,
+      nextTickDeadlinePerf: 0,
+      abandonTimer: null,
+    };
+
+    this.rooms.set(roomCode, room);
+    session.roomCode = roomCode;
+    session.playerId = playerId;
+
+    logger.info('ROOM', 'room_created', {
+      roomCode,
+      mode,
+      mapId: room.mapId,
+      playType: room.mainlandPlayType,
+      hostId: playerId,
+      hostName: nickname,
+      heroId: hostPlayer.heroId,
+      skinId: hostPlayer.skinId,
+      sessionId: session.sessionId,
+      ip: session.clientIp,
+      activeRooms: this.rooms.size,
+    });
+
+    const resp: CreateRoomResp = {
+      ok: true,
+      room_code: roomCode,
+      player_id: playerId,
+      slot: hostPlayer.slot,
+      player_num_id: hostPlayer.slot + 1,
+      team: hostPlayer.team,
+      room: this.buildRoomSnapshot(room),
+    };
+    session.sendJson(MsgType.CREATE_ROOM_RESP, resp);
+  }
+
+  private handleJoinRoom(session: ClientSession, payload: Buffer): void {
+    const nowMs = Date.now();
+    if (this.isJoinLookupRateLimited(session.clientIp, nowMs)) {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'RATE_LIMITED',
+        '操作过于频繁，请 1 分钟后再试',
+        { ip: session.clientIp },
+      );
+      return;
+    }
+
+    // Never check create_secret here: friends join zero-friction with 6-digit room_code only
+    const req = parseJsonPayload<JoinRoomReq>(payload);
+    const roomCode =
+      typeof req.room_code === 'string' ? req.room_code.trim() : '';
+    if (!/^\d{6}$/.test(roomCode)) {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'INVALID_ROOM_CODE',
+        'room_code must be a 6-digit numeric string',
+        { requestedCode: sanitizeLogString(roomCode, 16) },
+      );
+      return;
+    }
+
+    const room = this.rooms.get(roomCode);
+    if (!room) {
+      const missCount = this.recordFailureInBucket(
+        this.joinLookupFailuresByIp,
+        session.clientIp,
+        nowMs,
+      );
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'ROOM_NOT_FOUND',
+        `Room ${roomCode} does not exist`,
+        {
+          requestedRoom: roomCode,
+          ip: session.clientIp,
+          lookupMissCount: missCount,
+        },
+      );
+      return;
+    }
+
+    if (typeof req.player_id === 'string' && req.player_id.trim().length > 0) {
+      const existing = this.findHumanById(room, req.player_id.trim());
+      if (existing) {
+        if (session.roomCode && session.roomCode !== roomCode) {
+          this.detachSessionExplicitly(session, 'switch_to_rejoin_room');
+        }
+        this.bindSessionToExistingPlayer(room, existing, session);
+        room.lastActivityAtMs = nowMs;
+
+        logger.info('ROOM', 'room_rejoined', {
+          roomCode: room.roomCode,
+          mode: room.mode,
+          mapId: room.mapId,
+          state: room.state,
+          playerId: existing.playerId,
+          nickname: existing.nickname,
+          slot: existing.slot,
+          team: existing.team,
+          humans: this.countHumans(room),
+          maxPlayers: room.maxPlayers,
+          sessionId: session.sessionId,
+          ip: session.clientIp,
+        });
+
+        const resp: JoinRoomResp = {
+          ok: true,
+          room_code: room.roomCode,
+          player_id: existing.playerId,
+          slot: existing.slot,
+          player_num_id: existing.slot + 1,
+          team: existing.team,
+          reconnected: true,
+          room: this.buildRoomSnapshot(room),
+        };
+        session.sendJson(MsgType.JOIN_ROOM_RESP, resp);
+        this.broadcastRoomState(room);
+        return;
+      }
+    }
+
+    if (room.state !== 'LOBBY') {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'MATCH_ALREADY_STARTED',
+        `Room ${roomCode} is currently in ${room.state} phase`,
+        { targetRoom: roomCode, roomState: room.state },
+      );
+      return;
+    }
+
+    if (session.roomCode) {
+      this.detachSessionExplicitly(session, 'switch_to_join_room');
+    }
+
+    const freeSlot = this.allocateBalancedSlot(room);
+    if (freeSlot === null) {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'ROOM_FULL',
+        `Room ${roomCode} (${room.mode}) is full`,
+        { targetRoom: roomCode, mode: room.mode, maxPlayers: room.maxPlayers },
+      );
+      return;
+    }
+
+    const playerId = this.resolveUniquePlayerIdForRoom(room, req.player_id);
+    this.reclaimStaleSameIpLobbyGhosts(
+      playerId,
+      session.clientIp,
+      session,
+      room.roomCode,
+    );
+
+    const team: TeamId = freeSlot < room.teamSize ? 1 : 2;
+    const nickname = sanitizeNickname(
+      req.nickname,
+      `Player-${playerId.slice(-4)}`,
+    );
+
+    room.joinSeqCounter += 1;
+    room.lastActivityAtMs = nowMs;
+    const player: RoomPlayer = {
+      slot: freeSlot,
+      team,
+      playerId,
+      nickname,
+      isAi: false,
+      aiDifficulty: 0,
+      heroId: sanitizeNonNegInt(req.hero_id, 0),
+      skinId: sanitizeNonNegInt(req.skin_id, 0),
+      summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 1),
+      summonerSkill2: sanitizeNonNegInt(req.summoner_skill_2, 0),
+      stoneIds: normalizeStoneIds(req.stone_ids),
+      ready: false,
+      loaded: false,
+      connected: true,
+      leftExplicitly: false,
+      joinedOrder: room.joinSeqCounter,
+      disconnectedAtMs: null,
+      autoAiHosted: false,
+      pendingAutoAiRestore: false,
+      session,
+    };
+
+    room.slots.set(freeSlot, player);
+    session.roomCode = room.roomCode;
+    session.playerId = playerId;
+
+    logger.info('ROOM', 'room_joined', {
+      roomCode: room.roomCode,
+      mode: room.mode,
+      mapId: room.mapId,
+      playerId,
+      nickname,
+      slot: freeSlot,
+      team,
+      humans: this.countHumans(room),
+      maxPlayers: room.maxPlayers,
+      sessionId: session.sessionId,
+      ip: session.clientIp,
+    });
+
+    const resp: JoinRoomResp = {
+      ok: true,
+      room_code: room.roomCode,
+      player_id: playerId,
+      slot: freeSlot,
+      player_num_id: freeSlot + 1,
+      team,
+      reconnected: false,
+      room: this.buildRoomSnapshot(room),
+    };
+    session.sendJson(MsgType.JOIN_ROOM_RESP, resp);
+    this.broadcastRoomState(room);
+  }
+
+  private handleLeaveRoom(session: ClientSession, payloadBytes: number): void {
+    const prevRoomCode = session.roomCode;
+    if (!prevRoomCode) {
+      this.rejectWithLog(
+        session,
+        MsgType.LEAVE_ROOM_REQ,
+        payloadBytes,
+        'NOT_IN_ROOM',
+        'Current session is not in any room',
+      );
+      return;
+    }
+    this.detachSessionExplicitly(session, 'explicit_leave');
+    const resp: LeaveRoomResp = { ok: true, room_code: prevRoomCode };
+    session.sendJson(MsgType.LEAVE_ROOM_RESP, resp);
+  }
+
+  private handleSwitchTeam(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.SWITCH_TEAM_REQ,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+    if (room.state !== 'LOBBY') {
+      this.rejectWithLog(
+        session,
+        MsgType.SWITCH_TEAM_REQ,
+        payload.length,
+        'INVALID_ROOM_STATE',
+        'Cannot switch team after match has started',
+        { roomState: room.state },
+      );
+      return;
+    }
+
+    const req = parseJsonPayload<SwitchTeamReq>(payload);
+
+    let targetSlot: number | null = null;
+    if (req.target_slot !== undefined) {
+      if (
+        !Number.isInteger(req.target_slot) ||
+        req.target_slot < 0 ||
+        req.target_slot >= room.maxPlayers
+      ) {
+        this.rejectWithLog(
+          session,
+          MsgType.SWITCH_TEAM_REQ,
+          payload.length,
+          'INVALID_SLOT',
+          `Slot must be between 0 and ${room.maxPlayers - 1}`,
+          { targetSlot: String(req.target_slot) },
+        );
+        return;
+      }
+      if (req.target_slot === player.slot) {
+        this.broadcastRoomState(room);
+        return;
+      }
+      if (room.slots.has(req.target_slot)) {
+        this.rejectWithLog(
+          session,
+          MsgType.SWITCH_TEAM_REQ,
+          payload.length,
+          'SLOT_OCCUPIED',
+          `Slot ${req.target_slot} is already occupied`,
+          { targetSlot: req.target_slot },
+        );
+        return;
+      }
+      targetSlot = req.target_slot;
+    } else {
+      const desiredTeam: TeamId =
+        req.target_team === 1 || req.target_team === 2
+          ? req.target_team
+          : player.team === 1
+            ? 2
+            : 1;
+      targetSlot = this.findFirstFreeSlotInTeam(room, desiredTeam);
+      if (targetSlot === null) {
+        this.rejectWithLog(
+          session,
+          MsgType.SWITCH_TEAM_REQ,
+          payload.length,
+          'TEAM_FULL',
+          `Team ${desiredTeam} has no free slots`,
+          { desiredTeam },
+        );
+        return;
+      }
+    }
+
+    const fromSlot = player.slot;
+    const fromTeam = player.team;
+
+    room.slots.delete(player.slot);
+    player.slot = targetSlot;
+    player.team = targetSlot < room.teamSize ? 1 : 2;
+    room.slots.set(targetSlot, player);
+    room.lastActivityAtMs = Date.now();
+
+    logger.info('ROOM', 'team_switched', {
+      roomCode: room.roomCode,
+      playerId: player.playerId,
+      nickname: player.nickname,
+      fromSlot,
+      toSlot: player.slot,
+      fromTeam,
+      toTeam: player.team,
+    });
+
+    this.broadcastRoomState(room);
+  }
+
+  private handleSelectHero(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.SELECT_HERO_REQ,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+    if (room.state !== 'LOBBY') {
+      this.rejectWithLog(
+        session,
+        MsgType.SELECT_HERO_REQ,
+        payload.length,
+        'INVALID_ROOM_STATE',
+        'Cannot modify hero selection after match start',
+        { roomState: room.state },
+      );
+      return;
+    }
+
+    const prevHero = player.heroId;
+    const prevSkin = player.skinId;
+    const prevSum1 = player.summonerSkillId;
+    const prevSum2 = player.summonerSkill2;
+    const prevReady = player.ready;
+
+    const req = parseJsonPayload<SelectHeroReq>(payload);
+    if (req.hero_id !== undefined) {
+      player.heroId = sanitizeNonNegInt(req.hero_id, player.heroId);
+    }
+    if (req.skin_id !== undefined) {
+      player.skinId = sanitizeNonNegInt(req.skin_id, player.skinId);
+    }
+    if (req.summoner_skill_id !== undefined) {
+      player.summonerSkillId = sanitizeNonNegInt(
+        req.summoner_skill_id,
+        player.summonerSkillId,
+      );
+    }
+    if (req.summoner_skill_2 !== undefined) {
+      player.summonerSkill2 = sanitizeNonNegInt(
+        req.summoner_skill_2,
+        player.summonerSkill2,
+      );
+    }
+    if (req.stone_ids !== undefined) {
+      player.stoneIds = normalizeStoneIds(req.stone_ids, player.stoneIds);
+    }
+    if (req.nickname !== undefined) {
+      player.nickname = sanitizeNickname(req.nickname, player.nickname);
+    }
+    if (typeof req.ready === 'boolean') {
+      player.ready = req.ready;
+    }
+
+    const nowMs = Date.now();
+    room.lastActivityAtMs = nowMs;
+
+    const readyChanged = player.ready !== prevReady;
+    const stageSignalChanged = player.summonerSkill2 !== prevSum2;
+    const selectionChanged =
+      player.heroId !== prevHero ||
+      player.skinId !== prevSkin ||
+      player.summonerSkillId !== prevSum1;
+
+    if (
+      readyChanged ||
+      stageSignalChanged ||
+      (selectionChanged &&
+        nowMs - session.lastHeroSelectLogMs >= HERO_BROWSE_LOG_THROTTLE_MS)
+    ) {
+      session.lastHeroSelectLogMs = nowMs;
+      let readyHumans = 0;
+      let connectedHumans = 0;
+      for (const p of room.slots.values()) {
+        if (!p.isAi && p.connected) {
+          connectedHumans += 1;
+          if (p.ready) {
+            readyHumans += 1;
+          }
+        }
+      }
+      const eventName = readyChanged
+        ? player.ready
+          ? 'hero_locked'
+          : 'hero_unlocked'
+        : stageSignalChanged
+          ? 'hero_select_stage'
+          : 'hero_selected';
+      logger.info('ROOM', eventName, {
+        roomCode: room.roomCode,
+        playerId: player.playerId,
+        nickname: player.nickname,
+        slot: player.slot,
+        team: player.team,
+        heroId: player.heroId,
+        skinId: player.skinId,
+        sumSkill1: player.summonerSkillId,
+        stageSignal: player.summonerSkill2,
+        ready: player.ready,
+        readyProgress: `${readyHumans}/${connectedHumans}`,
+      });
+    }
+
+    this.broadcastRoomState(room);
+  }
+
+  private handleRoomChat(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.ROOM_CHAT_REQ,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+
+    const req = parseJsonPayload<RoomChatReq>(payload);
+    const rawLen = typeof req.text === 'string' ? req.text.trim().length : 0;
+    const text = sanitizeChatText(req.text);
+    if (text.length === 0) {
+      this.rejectWithLog(
+        session,
+        MsgType.ROOM_CHAT_REQ,
+        payload.length,
+        'EMPTY_CHAT',
+        'Chat message cannot be empty',
+      );
+      return;
+    }
+
+    const scope: ChatScope =
+      req.scope === 'battle_team' ||
+      req.scope === 'battle_all' ||
+      req.scope === 'room'
+        ? req.scope
+        : 'room';
+    const quickId = sanitizePositiveInt(req.quick_id, 0, 9999);
+    const fallbackHeroId =
+      player.heroId > 0 && player.heroId <= 9999 ? player.heroId : 0;
+    const resolvedHeroId = sanitizePositiveInt(
+      req.hero_id,
+      fallbackHeroId,
+      9999,
+    );
+
+    const nowMs = Date.now();
+    const recent = session.chatTimestampsMs.filter(
+      (ts) => nowMs - ts < CHAT_RATE_WINDOW_MS,
+    );
+    if (recent.length >= CHAT_RATE_LIMIT) {
+      session.chatTimestampsMs = recent;
+      this.rejectWithLog(
+        session,
+        MsgType.ROOM_CHAT_REQ,
+        payload.length,
+        'CHAT_RATE_LIMITED',
+        'Too many chat messages; please wait a moment',
+        { recentCount: recent.length, windowMs: CHAT_RATE_WINDOW_MS, scope },
+      );
+      return;
+    }
+    recent.push(nowMs);
+    session.chatTimestampsMs = recent;
+    room.lastActivityAtMs = nowMs;
+
+    const charCount = Array.from(text).length;
+    const utf8Bytes = Buffer.byteLength(text, 'utf8');
+    // Strictly log sender & size metadata only — NEVER log chat message plaintext
+    logger.info('ROOM', 'room_chat', {
+      roomCode: room.roomCode,
+      state: room.state,
+      scope,
+      quickId,
+      heroId: resolvedHeroId,
+      senderId: player.playerId,
+      senderName: player.nickname,
+      slot: player.slot,
+      team: player.team,
+      chars: charCount,
+      bytes: utf8Bytes,
+      truncated: rawLen > text.length,
+    });
+
+    const broadcast: RoomChatBroadcastPayload = {
+      room_code: room.roomCode,
+      sender_id: player.playerId,
+      sender_name: player.nickname,
+      slot: player.slot,
+      team: player.team,
+      text,
+      server_ts: nowMs,
+      scope,
+      ...(quickId > 0 ? { quick_id: quickId } : {}),
+      ...(resolvedHeroId > 0 ? { hero_id: resolvedHeroId } : {}),
+    };
+
+    if (scope === 'battle_team') {
+      this.broadcastJsonToTeam(
+        room,
+        player.team,
+        MsgType.ROOM_CHAT_BROADCAST,
+        broadcast,
+      );
+    } else {
+      this.broadcastJsonToRoom(room, MsgType.ROOM_CHAT_BROADCAST, broadcast);
+    }
+  }
+
+  private handleStartMatch(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.START_MATCH_REQ,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+    if (room.state !== 'LOBBY') {
+      this.rejectWithLog(
+        session,
+        MsgType.START_MATCH_REQ,
+        payload.length,
+        'INVALID_ROOM_STATE',
+        `Room is already in ${room.state}`,
+        { roomState: room.state },
+      );
+      return;
+    }
+    if (room.hostPlayerId !== player.playerId) {
+      this.rejectWithLog(
+        session,
+        MsgType.START_MATCH_REQ,
+        payload.length,
+        'NOT_HOST',
+        'Only the room host can start the match',
+        { hostPlayerId: room.hostPlayerId },
+      );
+      return;
+    }
+
+    const req = parseJsonPayload<StartMatchReq>(payload);
+    if (req.map_id !== undefined) {
+      room.mapId = sanitizePositiveInt(req.map_id, room.mapId);
+    }
+    if (req.mainland_play_type !== undefined) {
+      room.mainlandPlayType = sanitizePositiveInt(
+        req.mainland_play_type,
+        room.mainlandPlayType,
+        255,
+      );
+    }
+
+    const fillAi = req.fill_ai !== false; // Default true per specification
+    const randomSeed =
+      typeof req.random_seed === 'number' &&
+      Number.isInteger(req.random_seed) &&
+      req.random_seed > 0 &&
+      req.random_seed <= 0xffffffff
+        ? req.random_seed >>> 0
+        : crypto.randomInt(1, 0x100000000);
+
+    const nowMs = Date.now();
+    room.lastActivityAtMs = nowMs;
+    const matchId = `m_${nowMs}_${room.roomCode}_${crypto.randomBytes(4).toString('hex')}`;
+    const rng = mulberry32(randomSeed);
+
+    // Track used heroes globally across the entire match AND per team so AI bots avoid duplicates globally first
+    const globalUsedHeroes = new Set<number>();
+    const teamUsedHeroes: Record<TeamId, Set<number>> = {
+      1: new Set<number>(),
+      2: new Set<number>(),
+    };
+
+    for (const p of room.slots.values()) {
+      p.loaded = false;
+      p.leftExplicitly = false;
+      p.autoAiHosted = false;
+      p.pendingAutoAiRestore = false;
+      if (p.heroId > 0) {
+        globalUsedHeroes.add(p.heroId);
+        teamUsedHeroes[p.team].add(p.heroId);
+      }
+    }
+
+    const pickDeterministicBotHeroAndSkin = (
+      team: TeamId,
+    ): { heroId: number; skinId: number } => {
+      let candidates: readonly VerifiedBotHeroEntry[] =
+        REAL_BOT_HERO_ROSTER.filter((h) => !globalUsedHeroes.has(h.heroId));
+      if (candidates.length === 0) {
+        candidates = REAL_BOT_HERO_ROSTER.filter(
+          (h) => !teamUsedHeroes[team].has(h.heroId),
+        );
+      }
+      if (candidates.length === 0) {
+        candidates = REAL_BOT_HERO_ROSTER;
+      }
+
+      const heroIdx = Math.floor(rng() * candidates.length);
+      const chosenHero = candidates[heroIdx] ?? REAL_BOT_HERO_ROSTER[0]!;
+      globalUsedHeroes.add(chosenHero.heroId);
+      teamUsedHeroes[team].add(chosenHero.heroId);
+
+      const skinPool = chosenHero.nonDefaultSkins;
+      const skinIdx = Math.floor(rng() * skinPool.length);
+      const chosenSkinId = skinPool[skinIdx] ?? chosenHero.defaultSkinId;
+
+      return { heroId: chosenHero.heroId, skinId: chosenSkinId };
+    };
+
+    // Preserve human selections (hero_id, skin_id, stone_ids) verbatim.
+    // For 1908 大乱斗 (ARAM), preserve heroId === 0 so client WemobaLanDetRandom rolls across
+    // the full ResDB playable hero catalog deterministically instead of only the 56-hero bot subset.
+    for (let slot = 0; slot < room.maxPlayers; slot++) {
+      const existing = room.slots.get(slot);
+      if (existing && !existing.isAi) {
+        existing.stoneIds = normalizeStoneIds(existing.stoneIds);
+        if (existing.heroId === 0 && room.mapId !== 1908) {
+          const autoPicked = pickDeterministicBotHeroAndSkin(existing.team);
+          existing.heroId = autoPicked.heroId;
+          if (existing.skinId === 0) {
+            existing.skinId = autoPicked.skinId;
+          }
+        }
+      }
+    }
+
+    // Deterministically populate all remaining empty slots with real V55 AI bots
+    if (fillAi) {
+      for (let slot = 0; slot < room.maxPlayers; slot++) {
+        if (!room.slots.has(slot)) {
+          const team: TeamId = slot < room.teamSize ? 1 : 2;
+          const picked =
+            room.mapId === 1908
+              ? { heroId: 0, skinId: 0 }
+              : pickDeterministicBotHeroAndSkin(team);
+          const aiPlayer: RoomPlayer = {
+            slot,
+            team,
+            playerId: `ai_slot_${slot}`,
+            nickname: `超神人机${slot + 1}号`,
+            isAi: true,
+            aiDifficulty: 2,
+            heroId: picked.heroId,
+            skinId: picked.skinId,
+            summonerSkillId: 1 + Math.floor(rng() * 3),
+            summonerSkill2: 0,
+            stoneIds: [0, 0, 0, 0, 0, 0],
+            ready: true,
+            loaded: true,
+            connected: true,
+            leftExplicitly: false,
+            joinedOrder: 1000 + slot,
+            disconnectedAtMs: null,
+            autoAiHosted: false,
+            pendingAutoAiRestore: false,
+            session: null,
+          };
+          room.slots.set(slot, aiPlayer);
+        }
+      }
+    }
+
+    // For 1914 克隆模式 (Clone Mode), align all AI bots on each team to that team's lead clone hero
+    // so server roster & logs match client WemobaLanDetRandom clone resolution 1:1.
+    if (room.mapId === 1914) {
+      const resolveTeamCloneHero = (team: TeamId, leadSlot: number): number => {
+        const lead = room.slots.get(leadSlot);
+        if (lead && lead.heroId > 0) {
+          return lead.heroId;
+        }
+        for (let s = 0; s < room.maxPlayers; s++) {
+          const p = room.slots.get(s);
+          if (p && p.team === team && p.heroId > 0) {
+            return p.heroId;
+          }
+        }
+        return 0;
+      };
+      const team1Clone = resolveTeamCloneHero(1, 0);
+      const team2Clone = resolveTeamCloneHero(2, room.teamSize);
+      for (const p of room.slots.values()) {
+        const cloneHero = p.team === 1 ? team1Clone : team2Clone;
+        if (cloneHero > 0 && p.isAi && p.heroId !== cloneHero) {
+          p.heroId = cloneHero;
+          p.skinId = 0; // Client ResolveDeterministicSlotSkin picks varied per-slot non-default skin
+        }
+      }
+    }
+
+    const roster: MatchRosterEntry[] = [];
+    const humanSummaries: string[] = [];
+    let humanCount = 0;
+    let aiCount = 0;
+    for (let slot = 0; slot < room.maxPlayers; slot++) {
+      const p = room.slots.get(slot);
+      if (p) {
+        if (p.isAi) {
+          aiCount += 1;
+        } else {
+          humanCount += 1;
+          humanSummaries.push(
+            `s${p.slot}:${p.playerId}(${sanitizeLogString(p.nickname, 18)},h${p.heroId}/sk${p.skinId})`,
+          );
+        }
+        roster.push({
+          slot: p.slot,
+          player_num_id: p.slot + 1,
+          team: p.team,
+          player_id: p.playerId,
+          nickname: p.nickname,
+          is_ai: p.isAi,
+          ai_difficulty: p.aiDifficulty,
+          hero_id: p.heroId,
+          skin_id: p.skinId,
+          summoner_skill_id: p.summonerSkillId,
+          summoner_skill_2: p.summonerSkill2,
+          stone_ids: Array.from(p.stoneIds),
+        });
+      }
+    }
+
+    room.state = 'LOADING';
+    room.matchId = matchId;
+    room.randomSeed = randomSeed;
+    room.loadingStartedAtMs = nowMs;
+    room.currentFrame = 0;
+    room.nextInputSeq = 0;
+    room.pendingInputs = [];
+    room.pendingCmdCountBySlot.clear();
+    room.frameHistory = [];
+    room.frameHistoryBytes = 0;
+    room.earliestBufferedFrame = 1;
+    room.battleStartedAtMs = null;
+
+    const matchInit: MatchInitPayload = {
+      room_code: room.roomCode,
+      match_id: matchId,
+      mode: room.mode,
+      map_id: room.mapId,
+      mainland_play_type: room.mainlandPlayType,
+      random_seed: randomSeed,
+      tick_ms: this.config.tickMs,
+      load_timeout_ms: this.config.loadTimeoutMs,
+      roster,
+    };
+    room.matchInit = matchInit;
+
+    logger.info('MATCH', 'match_starting', {
+      roomCode: room.roomCode,
+      matchId,
+      mode: room.mode,
+      mapId: room.mapId,
+      playType: room.mainlandPlayType,
+      fillAi,
+      randomSeed,
+      humans: humanCount,
+      ais: aiCount,
+      totalRoster: roster.length,
+      loadTimeoutMs: this.config.loadTimeoutMs,
+      humanPlayers: humanSummaries.join('; '),
+    });
+
+    this.broadcastJsonToRoom(room, MsgType.MATCH_INIT, matchInit);
+
+    this.clearLoadTimer(room);
+    room.loadTimeoutTimer = setTimeout(() => {
+      room.loadTimeoutTimer = null;
+      if (this.shuttingDown || room.state !== 'LOADING') {
+        return;
+      }
+      if (this.countNonLeftHumans(room) === 0) {
+        this.destroyRoom(room, 'all_humans_left_during_loading');
+        return;
+      }
+      const unloadedDetails: string[] = [];
+      let loadedHumans = 0;
+      let activeHumans = 0;
+      for (const p of room.slots.values()) {
+        if (!p.isAi && !p.leftExplicitly) {
+          activeHumans += 1;
+          if (p.loaded) {
+            loadedHumans += 1;
+          } else {
+            const rtt = p.session ? `${p.session.rttMs}ms` : 'n/a';
+            unloadedDetails.push(
+              `slot${p.slot}:${p.playerId}(${sanitizeLogString(p.nickname, 24)},conn=${p.connected},rtt=${rtt})`,
+            );
+          }
+        }
+      }
+      logger.warn('MATCH', 'battle_load_timeout', {
+        roomCode: room.roomCode,
+        matchId: room.matchId,
+        mode: room.mode,
+        mapId: room.mapId,
+        timeoutMs: this.config.loadTimeoutMs,
+        loaded: `${loadedHumans}/${activeHumans}`,
+        unloadedCount: unloadedDetails.length,
+        unloadedPlayers: unloadedDetails.join('; ') || 'none',
+      });
+      this.beginBattle(room, true);
+      if (this.countConnectedHumans(room) === 0) {
+        this.armAbandonTimer(room);
+      }
+    }, this.config.loadTimeoutMs);
+  }
+
+  private handleBattleLoaded(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.BATTLE_LOADED,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+
+    const req = parseJsonPayload<BattleLoadedReq>(payload);
+    if (
+      req.match_id !== undefined &&
+      (typeof req.match_id !== 'string' ||
+        req.match_id.trim().length === 0 ||
+        (room.matchId !== null && req.match_id.trim() !== room.matchId))
+    ) {
+      this.rejectWithLog(
+        session,
+        MsgType.BATTLE_LOADED,
+        payload.length,
+        'MATCH_ID_MISMATCH',
+        'match_id does not match current active match',
+        {
+          expectedMatchId: room.matchId,
+          gotMatchId:
+            typeof req.match_id === 'string'
+              ? sanitizeLogString(req.match_id, 64)
+              : String(typeof req.match_id),
+        },
+      );
+      return;
+    }
+
+    if (room.state === 'IN_BATTLE') {
+      if (!player.loaded) {
+        player.loaded = true;
+        room.lastActivityAtMs = Date.now();
+        const lateMs =
+          room.battleStartedAtMs !== null
+            ? Date.now() - room.battleStartedAtMs
+            : 0;
+        logger.info('MATCH', 'battle_loaded_late', {
+          roomCode: room.roomCode,
+          matchId: room.matchId,
+          playerId: player.playerId,
+          nickname: player.nickname,
+          slot: player.slot,
+          lateAfterStartMs: lateMs,
+          currentFrame: room.currentFrame,
+        });
+        this.broadcastRoomState(room);
+      }
+      return;
+    }
+
+    if (room.state !== 'LOADING') {
+      this.rejectWithLog(
+        session,
+        MsgType.BATTLE_LOADED,
+        payload.length,
+        'INVALID_ROOM_STATE',
+        `Cannot report BattleLoaded while room is in ${room.state}`,
+        { roomState: room.state },
+      );
+      return;
+    }
+
+    player.loaded = true;
+    room.lastActivityAtMs = Date.now();
+
+    let loadedHumans = 0;
+    let activeHumans = 0;
+    const pendingList: string[] = [];
+    for (const p of room.slots.values()) {
+      if (!p.isAi && !p.leftExplicitly) {
+        activeHumans += 1;
+        if (p.loaded) {
+          loadedHumans += 1;
+        } else {
+          pendingList.push(`slot${p.slot}:${p.playerId}`);
+        }
+      }
+    }
+
+    logger.info('MATCH', 'battle_loaded_progress', {
+      roomCode: room.roomCode,
+      matchId: room.matchId,
+      playerId: player.playerId,
+      nickname: player.nickname,
+      slot: player.slot,
+      loadElapsedMs:
+        room.loadingStartedAtMs !== null
+          ? Date.now() - room.loadingStartedAtMs
+          : 0,
+      loaded: `${loadedHumans}/${activeHumans}`,
+      pendingPlayers: pendingList.length > 0 ? pendingList.join(',') : 'none',
+    });
+
+    this.broadcastRoomState(room);
+
+    if (this.areAllActiveHumansLoaded(room)) {
+      this.beginBattle(room, false);
+    }
+  }
+
+  private handleReconnect(session: ClientSession, payload: Buffer): void {
+    const req = parseJsonPayload<ReconnectReq>(payload);
+    const roomCode =
+      typeof req.room_code === 'string' ? req.room_code.trim() : '';
+    const playerId =
+      typeof req.player_id === 'string' ? req.player_id.trim() : '';
+
+    if (!roomCode || !playerId) {
+      this.rejectWithLog(
+        session,
+        MsgType.RECONNECT_REQ,
+        payload.length,
+        'BAD_RECONNECT_ARGS',
+        'room_code and player_id are required',
+      );
+      return;
+    }
+    if (!/^\d{6}$/.test(roomCode) || !/^[A-Za-z0-9_-]{3,64}$/.test(playerId)) {
+      this.rejectWithLog(
+        session,
+        MsgType.RECONNECT_REQ,
+        payload.length,
+        'BAD_RECONNECT_ARGS',
+        'Invalid room_code (expected 6 digits) or player_id format',
+      );
+      return;
+    }
+
+    const room = this.rooms.get(roomCode);
+    if (!room) {
+      // Do NOT record into authFailuresByIp: reconnecting to an already-ended/expired room
+      // must never trigger an IP-wide CREATE_ROOM / JOIN_ROOM lockout.
+      this.rejectWithLog(
+        session,
+        MsgType.RECONNECT_REQ,
+        payload.length,
+        'ROOM_NOT_FOUND',
+        `Room ${roomCode} does not exist or has expired`,
+        { requestedRoom: roomCode, requestedPlayer: playerId },
+      );
+      return;
+    }
+
+    const player = this.findHumanById(room, playerId);
+    if (!player) {
+      this.rejectWithLog(
+        session,
+        MsgType.RECONNECT_REQ,
+        payload.length,
+        'PLAYER_NOT_FOUND',
+        `Player ${playerId} is not registered in room ${roomCode}`,
+        { requestedRoom: roomCode, requestedPlayer: playerId },
+      );
+      return;
+    }
+
+    if (session.roomCode && session.roomCode !== roomCode) {
+      this.detachSessionExplicitly(session, 'switch_to_reconnect_room');
+    }
+
+    const wasAutoAi = player.autoAiHosted;
+    const offlineMs =
+      player.disconnectedAtMs !== null
+        ? Date.now() - player.disconnectedAtMs
+        : 0;
+    const clientLastFrame = sanitizeNonNegInt(req.last_synced_frame, 0);
+
+    this.bindSessionToExistingPlayer(room, player, session);
+    room.lastActivityAtMs = Date.now();
+
+    logger.info('MATCH', 'player_reconnected', {
+      roomCode: room.roomCode,
+      matchId: room.matchId,
+      state: room.state,
+      playerId: player.playerId,
+      nickname: player.nickname,
+      slot: player.slot,
+      team: player.team,
+      clientLastFrame,
+      serverFrame: room.currentFrame,
+      frameGap: Math.max(0, room.currentFrame - clientLastFrame),
+      offlineMs,
+      wasAutoAi,
+      sessionId: session.sessionId,
+      ip: session.clientIp,
+    });
+
+    const resp: ReconnectResp = {
+      ok: true,
+      room_code: room.roomCode,
+      player_id: player.playerId,
+      slot: player.slot,
+      player_num_id: player.slot + 1,
+      team: player.team,
+      state: room.state,
+      current_frame: room.currentFrame,
+      match_init: room.matchInit,
+      room: this.buildRoomSnapshot(room),
+    };
+    session.sendJson(MsgType.RECONNECT_RESP, resp);
+    this.broadcastRoomState(room);
+  }
+
+  private handleFrameInput(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.FRAME_INPUT,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+    if (room.state !== 'IN_BATTLE') {
+      return;
+    }
+
+    const slotCount = room.pendingCmdCountBySlot.get(player.slot) ?? 0;
+    if (slotCount >= this.config.maxCmdsPerPlayerPerTick) {
+      session.frameRateLimitDrops += 1;
+      const nowMs = Date.now();
+      if (
+        nowMs - session.lastFrameRateLimitLogMs >=
+        FRAME_INPUT_LOG_THROTTLE_MS
+      ) {
+        logger.warn('PROTO', 'frame_input_rate_limited', {
+          sessionId: session.sessionId,
+          remoteAddr: session.remoteAddr,
+          roomCode: room.roomCode,
+          matchId: room.matchId,
+          playerId: player.playerId,
+          slot: player.slot,
+          frame: room.currentFrame,
+          maxCmdsPerTick: this.config.maxCmdsPerPlayerPerTick,
+          droppedInWindow: session.frameRateLimitDrops,
+        });
+        session.lastFrameRateLimitLogMs = nowMs;
+        session.frameRateLimitDrops = 0;
+      }
+      session.sendError(
+        'RATE_LIMITED',
+        `Exceeded ${this.config.maxCmdsPerPlayerPerTick} commands per tick`,
+        MsgType.FRAME_INPUT,
+      );
+      return;
+    }
+
+    const decoded = decodeFrameInputPayload(payload);
+    if (decoded.rawCmd.length === 0) {
+      this.rejectWithLog(
+        session,
+        MsgType.FRAME_INPUT,
+        payload.length,
+        'BAD_FRAME_INPUT',
+        'MSG_FRAME_INPUT command bytes cannot be empty',
+      );
+      return;
+    }
+    room.pendingCmdCountBySlot.set(player.slot, slotCount + 1);
+    room.pendingInputs.push({
+      slot: player.slot,
+      seq: room.nextInputSeq++,
+      rawCmd: decoded.rawCmd,
+    });
+  }
+
+  private handleReplayReq(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.REPLAY_REQ,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+    if (room.state === 'LOBBY') {
+      this.rejectWithLog(
+        session,
+        MsgType.REPLAY_REQ,
+        payload.length,
+        'INVALID_ROOM_STATE',
+        'Cannot request frame replay while room is in LOBBY',
+      );
+      return;
+    }
+    const { fromFrame, toFrame } = decodeReplayReqPayload(payload);
+    if (toFrame > 0 && fromFrame > toFrame) {
+      this.rejectWithLog(
+        session,
+        MsgType.REPLAY_REQ,
+        payload.length,
+        'BAD_REPLAY_REQ',
+        `Invalid replay range: fromFrame (${fromFrame}) > toFrame (${toFrame})`,
+      );
+      return;
+    }
+
+    const latest = room.currentFrame;
+    const earliest = room.earliestBufferedFrame;
+    const start = Math.max(earliest, fromFrame);
+    const end = toFrame === 0 ? latest : Math.min(toFrame, latest);
+    const historyClipped = fromFrame > 0 && fromFrame < earliest;
+
+    const slice =
+      latest > 0 && room.frameHistory.length > 0 && start <= end
+        ? room.frameHistory.slice(start - earliest, end - earliest + 1)
+        : [];
+
+    const encoded = encodeReplayRespPayload(
+      start,
+      latest,
+      this.config.maxReplayChunkBytes,
+      slice,
+    );
+    const pkt = encodePacket(
+      MsgType.REPLAY_RESP,
+      encoded.payload,
+      this.config.maxPacketBytes,
+    );
+
+    const logFn = historyClipped ? logger.warn : logger.info;
+    logFn('MATCH', 'replay_frames_sent', {
+      roomCode: room.roomCode,
+      matchId: room.matchId,
+      playerId: player.playerId,
+      slot: player.slot,
+      reqFrom: fromFrame,
+      reqTo: toFrame,
+      sentFrom: start,
+      packedFrames: encoded.packedCount,
+      latestFrame: latest,
+      earliestBuffered: earliest,
+      historyClipped,
+      hasMore: encoded.hasMore,
+      respBytes: encoded.payload.length,
+    });
+
+    session.sendRaw(pkt);
+  }
+
+  private handleEndMatch(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.END_MATCH_REQ,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+    if (room.state !== 'IN_BATTLE' && room.state !== 'LOADING') {
+      this.rejectWithLog(
+        session,
+        MsgType.END_MATCH_REQ,
+        payload.length,
+        'INVALID_ROOM_STATE',
+        'No active match in this room',
+        { roomState: room.state },
+      );
+      return;
+    }
+    if (room.state === 'LOADING' && room.hostPlayerId !== player.playerId) {
+      this.rejectWithLog(
+        session,
+        MsgType.END_MATCH_REQ,
+        payload.length,
+        'NOT_HOST',
+        'Only the room host can abort a loading match',
+        { hostPlayerId: room.hostPlayerId },
+      );
+      return;
+    }
+    if (
+      room.state === 'IN_BATTLE' &&
+      (player.isAi ||
+        player.leftExplicitly ||
+        !player.connected ||
+        player.session !== session)
+    ) {
+      this.rejectWithLog(
+        session,
+        MsgType.END_MATCH_REQ,
+        payload.length,
+        'FORBIDDEN',
+        'Only active human players in this match can report settlement',
+      );
+      return;
+    }
+
+    const req = parseJsonPayload<EndMatchReq>(payload);
+    if (
+      req.match_id !== undefined &&
+      (typeof req.match_id !== 'string' ||
+        req.match_id.trim().length === 0 ||
+        (room.matchId !== null && req.match_id.trim() !== room.matchId))
+    ) {
+      this.rejectWithLog(
+        session,
+        MsgType.END_MATCH_REQ,
+        payload.length,
+        'MATCH_ID_MISMATCH',
+        'match_id does not match active match',
+        {
+          expectedMatchId: room.matchId,
+          gotMatchId:
+            typeof req.match_id === 'string'
+              ? sanitizeLogString(req.match_id, 64)
+              : String(typeof req.match_id),
+        },
+      );
+      return;
+    }
+
+    const winningTeam = sanitizeNonNegInt(req.winning_team, 0, 2);
+    const reason = sanitizeBoundedSingleLine(
+      req.reason,
+      64,
+      192,
+      'MATCH_SETTLED',
+    );
+
+    this.finishMatchAndResetToLobby(
+      room,
+      winningTeam,
+      reason,
+      `${player.playerId}(slot${player.slot})`,
+    );
+  }
+
+  // ---------------- Lockstep Engine ----------------
+
+  private beginBattle(room: Room, forcedByTimeout: boolean): void {
+    if (room.state !== 'LOADING' || !room.matchId) {
+      return;
+    }
+    this.clearLoadTimer(room);
+
+    const nowMs = Date.now();
+    const loadDurationMs =
+      room.loadingStartedAtMs !== null ? nowMs - room.loadingStartedAtMs : 0;
+
+    room.state = 'IN_BATTLE';
+    room.battleStartedAtMs = nowMs;
+    room.lastActivityAtMs = nowMs;
+    room.currentFrame = 0;
+    room.pendingInputs = [];
+    room.pendingCmdCountBySlot.clear();
+    room.frameHistory = [];
+    room.frameHistoryBytes = 0;
+    room.earliestBufferedFrame = 1;
+
+    logger.info('MATCH', 'battle_started', {
+      roomCode: room.roomCode,
+      matchId: room.matchId,
+      mode: room.mode,
+      mapId: room.mapId,
+      forcedByTimeout,
+      loadDurationMs,
+      tickMs: this.config.tickMs,
+      connectedHumans: this.countConnectedHumans(room),
+      totalHumans: this.countHumans(room),
+    });
+
+    const startMsg: BattleStartPayload = {
+      room_code: room.roomCode,
+      match_id: room.matchId,
+      tick_ms: this.config.tickMs,
+      start_server_ts: room.battleStartedAtMs,
+      forced_by_timeout: forcedByTimeout,
+    };
+    this.broadcastJsonToRoom(room, MsgType.BATTLE_START, startMsg);
+
+    room.nextTickDeadlinePerf = performance.now() + this.config.tickMs;
+    this.scheduleNextTick(room);
+  }
+
+  private scheduleNextTick(room: Room): void {
+    this.clearTickTimer(room);
+    if (this.shuttingDown || room.state !== 'IN_BATTLE') {
+      return;
+    }
+    const nowPerf = performance.now();
+    const delayMs = Math.max(
+      1,
+      Math.round(room.nextTickDeadlinePerf - nowPerf),
+    );
+    room.tickTimer = setTimeout(() => {
+      room.tickTimer = null;
+      this.stepLockstepTick(room);
+    }, delayMs);
+  }
+
+  private stepLockstepTick(room: Room): void {
+    if (this.shuttingDown || room.state !== 'IN_BATTLE') {
+      return;
+    }
+
+    room.currentFrame += 1;
+    const nowMs = Date.now();
+
+    const drained = room.pendingInputs;
+    room.pendingInputs = [];
+    room.pendingCmdCountBySlot.clear();
+
+    // Check human slots for disconnect Auto-AI takeover (t1=1 after autoAiGraceMs)
+    // and reconnect manual control restoration (t1=0 on next tick after reconnect)
+    for (const p of room.slots.values()) {
+      if (p.isAi) {
+        continue;
+      }
+      if (
+        !p.connected &&
+        !p.autoAiHosted &&
+        p.disconnectedAtMs !== null &&
+        nowMs - p.disconnectedAtMs >= this.config.autoAiGraceMs
+      ) {
+        p.autoAiHosted = true;
+        p.pendingAutoAiRestore = false;
+        drained.push({
+          slot: p.slot,
+          seq: room.nextInputSeq++,
+          rawCmd: encodeCommSyncAutoAiCmd(p.slot + 1, room.currentFrame, true),
+        });
+        logger.warn('MATCH', 'auto_ai_takeover', {
+          roomCode: room.roomCode,
+          matchId: room.matchId,
+          frame: room.currentFrame,
+          playerId: p.playerId,
+          nickname: p.nickname,
+          slot: p.slot,
+          offlineMs: nowMs - p.disconnectedAtMs,
+        });
+      } else if (p.connected && p.pendingAutoAiRestore) {
+        p.pendingAutoAiRestore = false;
+        drained.push({
+          slot: p.slot,
+          // seq = -1 guarantees manual restore (t1=0) precedes any fresh player input in the same tick
+          seq: -1,
+          rawCmd: encodeCommSyncAutoAiCmd(p.slot + 1, room.currentFrame, false),
+        });
+        logger.info('MATCH', 'auto_ai_restored', {
+          roomCode: room.roomCode,
+          matchId: room.matchId,
+          frame: room.currentFrame,
+          playerId: p.playerId,
+          nickname: p.nickname,
+          slot: p.slot,
+        });
+      }
+    }
+
+    let orderedCommands: SlotCommand[] = [];
+    if (drained.length > 0) {
+      drained.sort((a, b) =>
+        a.slot !== b.slot ? a.slot - b.slot : a.seq - b.seq,
+      );
+      orderedCommands = drained.map((item) => ({
+        slot: item.slot,
+        rawCmd: item.rawCmd,
+      }));
+    }
+
+    const broadcastPayload = encodeFrameBroadcastPayload(
+      room.currentFrame,
+      orderedCommands,
+    );
+    room.frameHistory.push(broadcastPayload);
+    room.frameHistoryBytes += broadcastPayload.length;
+    while (
+      room.frameHistoryBytes > MAX_FRAME_HISTORY_BYTES &&
+      room.frameHistory.length > 0
+    ) {
+      const evicted = room.frameHistory.shift()!;
+      room.frameHistoryBytes -= evicted.length;
+      room.earliestBufferedFrame += 1;
+    }
+
+    const wirePacket = encodePacket(
+      MsgType.FRAME_BROADCAST,
+      broadcastPayload,
+      this.config.maxPacketBytes,
+    );
+    this.broadcastRawToRoom(room, wirePacket);
+
+    // Log ONLY frame #1 launch (strictly zero per-66ms high-frequency logs!)
+    if (room.currentFrame === 1) {
+      logger.info('MATCH', 'lockstep_first_frame_sent', {
+        roomCode: room.roomCode,
+        matchId: room.matchId,
+        frame: 1,
+        initialCmdCount: orderedCommands.length,
+        connectedHumans: this.countConnectedHumans(room),
+      });
+    }
+
+    if (room.currentFrame >= this.config.maxFramesPerMatch) {
+      this.finishMatchAndResetToLobby(
+        room,
+        0,
+        'MAX_FRAMES_REACHED',
+        'server_max_frames',
+      );
+      return;
+    }
+
+    const nowPerf = performance.now();
+    room.nextTickDeadlinePerf += this.config.tickMs;
+    if (nowPerf - room.nextTickDeadlinePerf > this.config.tickMs * 2) {
+      room.nextTickDeadlinePerf = nowPerf + this.config.tickMs;
+    }
+    this.scheduleNextTick(room);
+  }
+
+  private finishMatchAndResetToLobby(
+    room: Room,
+    winningTeam: number,
+    reason: string,
+    reportedBy = 'unknown',
+  ): void {
+    const endedMatchId = room.matchId ?? 'unknown';
+    const finalFrame = room.currentFrame;
+    const nowMs = Date.now();
+    const durationSec =
+      room.battleStartedAtMs !== null
+        ? Number(((nowMs - room.battleStartedAtMs) / 1000).toFixed(1))
+        : 0;
+
+    this.clearRoomTimers(room);
+
+    for (const [slot, p] of Array.from(room.slots.entries())) {
+      if (p.isAi || !p.connected || p.leftExplicitly) {
+        room.slots.delete(slot);
+      } else {
+        p.ready = p.playerId === room.hostPlayerId;
+        p.loaded = false;
+        p.autoAiHosted = false;
+        p.pendingAutoAiRestore = false;
+      }
+    }
+
+    const remainingConnected = this.countConnectedHumans(room);
+    logger.info('MATCH', 'match_ended', {
+      roomCode: room.roomCode,
+      matchId: endedMatchId,
+      mode: room.mode,
+      mapId: room.mapId,
+      winningTeam,
+      reason,
+      reportedBy,
+      finalFrame,
+      durationSec,
+      remainingConnectedHumans: remainingConnected,
+    });
+
+    room.state = 'LOBBY';
+    room.lastActivityAtMs = nowMs;
+    room.matchId = null;
+    room.randomSeed = 0;
+    room.matchInit = null;
+    room.loadingStartedAtMs = null;
+    room.currentFrame = 0;
+    room.nextInputSeq = 0;
+    room.pendingInputs = [];
+    room.pendingCmdCountBySlot.clear();
+    room.frameHistory = [];
+    room.frameHistoryBytes = 0;
+    room.earliestBufferedFrame = 1;
+    room.battleStartedAtMs = null;
+
+    if (remainingConnected === 0) {
+      this.destroyRoom(room, 'no_connected_humans_post_match');
+      return;
+    }
+
+    if (!this.findHumanById(room, room.hostPlayerId)) {
+      this.electNewHost(room, 'post_match_host_missing');
+    }
+    const host = this.findHumanById(room, room.hostPlayerId);
+    if (host) {
+      host.ready = true;
+    }
+
+    const endedMsg: MatchEndedPayload = {
+      room_code: room.roomCode,
+      match_id: endedMatchId,
+      winning_team: winningTeam,
+      reason,
+      final_frame: finalFrame,
+      room: this.buildRoomSnapshot(room),
+    };
+    this.broadcastJsonToRoom(room, MsgType.MATCH_ENDED, endedMsg);
+  }
+
+  // ---------------- Helpers ----------------
+
+  private bindSessionToExistingPlayer(
+    room: Room,
+    player: RoomPlayer,
+    newSession: ClientSession,
+  ): void {
+    if (player.session && player.session !== newSession) {
+      const oldSession = player.session;
+      oldSession.roomCode = null;
+      oldSession.playerId = null;
+      this.sessions.delete(oldSession);
+      oldSession.close('session_replaced');
+    }
+
+    const wasAutoAiHosted = player.autoAiHosted;
+    player.session = newSession;
+    player.connected = true;
+    player.leftExplicitly = false;
+    player.disconnectedAtMs = null;
+    if (room.state === 'IN_BATTLE' && wasAutoAiHosted) {
+      player.autoAiHosted = false;
+      player.pendingAutoAiRestore = true;
+    } else {
+      player.autoAiHosted = false;
+      player.pendingAutoAiRestore = false;
+    }
+
+    newSession.roomCode = room.roomCode;
+    newSession.playerId = player.playerId;
+
+    this.clearAbandonTimer(room);
+
+    const currentHost = this.findHumanById(room, room.hostPlayerId);
+    if (!currentHost || !currentHost.connected) {
+      const oldHostId = room.hostPlayerId;
+      room.hostPlayerId = player.playerId;
+      if (oldHostId !== player.playerId) {
+        logger.info('ROOM', 'host_transferred', {
+          roomCode: room.roomCode,
+          state: room.state,
+          oldHostId,
+          newHostId: player.playerId,
+          newHostName: player.nickname,
+          newHostSlot: player.slot,
+          reason: 'reconnect_claimed_offline_host',
+        });
+      }
+    }
+  }
+
+  private detachSessionExplicitly(
+    session: ClientSession,
+    reason = 'explicit_leave',
+  ): void {
+    const roomCode = session.roomCode;
+    const playerId = session.playerId;
+    session.roomCode = null;
+    session.playerId = null;
+
+    if (!roomCode || !playerId) {
+      return;
+    }
+    const room = this.rooms.get(roomCode);
+    if (!room) {
+      return;
+    }
+    const player = this.findHumanById(room, playerId);
+    if (!player) {
+      return;
+    }
+
+    room.lastActivityAtMs = Date.now();
+
+    if (room.state === 'LOBBY') {
+      room.slots.delete(player.slot);
+      const remainingHumans = this.countHumans(room);
+      logger.info('ROOM', 'room_left', {
+        roomCode: room.roomCode,
+        state: room.state,
+        playerId: player.playerId,
+        nickname: player.nickname,
+        slot: player.slot,
+        team: player.team,
+        reason,
+        remainingHumans,
+      });
+      if (remainingHumans === 0) {
+        this.destroyRoom(room, 'last_human_left_lobby');
+        return;
+      }
+      if (room.hostPlayerId === player.playerId) {
+        this.electNewHost(room, 'host_left_lobby');
+      }
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    player.connected = false;
+    player.leftExplicitly = true;
+    player.session = null;
+    player.disconnectedAtMs = Date.now();
+    player.pendingAutoAiRestore = false;
+
+    const nonLeftHumans = this.countNonLeftHumans(room);
+    const connectedHumans = this.countConnectedHumans(room);
+    logger.info('ROOM', 'room_left', {
+      roomCode: room.roomCode,
+      state: room.state,
+      matchId: room.matchId,
+      frame: room.currentFrame,
+      playerId: player.playerId,
+      nickname: player.nickname,
+      slot: player.slot,
+      team: player.team,
+      reason,
+      nonLeftHumans,
+      connectedHumans,
+    });
+
+    if (nonLeftHumans === 0 || connectedHumans === 0) {
+      if (nonLeftHumans === 0) {
+        this.destroyRoom(room, 'all_humans_left_match');
+        return;
+      }
+      this.armAbandonTimer(room);
+    }
+
+    if (room.hostPlayerId === player.playerId) {
+      this.electNewHost(room, 'host_left_match');
+    }
+    this.broadcastRoomState(room);
+
+    if (
+      room.state === 'LOADING' &&
+      this.countConnectedHumans(room) > 0 &&
+      this.areAllActiveHumansLoaded(room)
+    ) {
+      this.beginBattle(room, false);
+    }
+  }
+
+  private requireBoundPlayer(
+    session: ClientSession,
+    reqMsgType: number,
+    payloadBytes: number,
+  ): { room: Room; player: RoomPlayer } | null {
+    if (!session.roomCode || !session.playerId) {
+      this.rejectWithLog(
+        session,
+        reqMsgType,
+        payloadBytes,
+        'NOT_IN_ROOM',
+        'Session has not joined a room yet',
+      );
+      return null;
+    }
+    const room = this.rooms.get(session.roomCode);
+    if (!room) {
+      const staleRoom = session.roomCode;
+      session.roomCode = null;
+      session.playerId = null;
+      this.rejectWithLog(
+        session,
+        reqMsgType,
+        payloadBytes,
+        'ROOM_NOT_FOUND',
+        'Bound room no longer exists',
+        { staleRoom },
+      );
+      return null;
+    }
+    const player = this.findHumanById(room, session.playerId);
+    if (!player) {
+      const stalePlayer = session.playerId;
+      session.roomCode = null;
+      session.playerId = null;
+      this.rejectWithLog(
+        session,
+        reqMsgType,
+        payloadBytes,
+        'PLAYER_NOT_FOUND',
+        'Player not found in room',
+        { roomCode: room.roomCode, stalePlayer },
+      );
+      return null;
+    }
+    if (player.session !== session || !player.connected) {
+      session.roomCode = null;
+      session.playerId = null;
+      this.rejectWithLog(
+        session,
+        reqMsgType,
+        payloadBytes,
+        'SESSION_SUPERSEDED',
+        'Session is no longer bound to this player slot',
+        { roomCode: room.roomCode, playerId: player.playerId },
+      );
+      return null;
+    }
+    return { room, player };
+  }
+
+  private areAllActiveHumansLoaded(room: Room): boolean {
+    let activeHumans = 0;
+    for (const p of room.slots.values()) {
+      if (!p.isAi && !p.leftExplicitly) {
+        activeHumans += 1;
+        if (!p.loaded) {
+          return false;
+        }
+      }
+    }
+    return activeHumans > 0;
+  }
+
+  private findHumanById(room: Room, playerId: string): RoomPlayer | undefined {
+    for (const p of room.slots.values()) {
+      if (!p.isAi && p.playerId === playerId) {
+        return p;
+      }
+    }
+    return undefined;
+  }
+
+  private countHumans(room: Room): number {
+    let count = 0;
+    for (const p of room.slots.values()) {
+      if (!p.isAi) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private countNonLeftHumans(room: Room): number {
+    let count = 0;
+    for (const p of room.slots.values()) {
+      if (!p.isAi && !p.leftExplicitly) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private countConnectedHumans(room: Room): number {
+    let count = 0;
+    for (const p of room.slots.values()) {
+      if (!p.isAi && p.connected && p.session !== null) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private electNewHost(room: Room, reason: string): void {
+    const candidates: RoomPlayer[] = [];
+    for (const p of room.slots.values()) {
+      if (!p.isAi && !p.leftExplicitly) {
+        candidates.push(p);
+      }
+    }
+    if (candidates.length === 0) {
+      return;
+    }
+    candidates.sort((a, b) => {
+      if (a.connected !== b.connected) {
+        return a.connected ? -1 : 1;
+      }
+      if (a.joinedOrder !== b.joinedOrder) {
+        return a.joinedOrder - b.joinedOrder;
+      }
+      return a.slot - b.slot;
+    });
+    const nextHost = candidates[0]!;
+    const oldHostId = room.hostPlayerId;
+    room.hostPlayerId = nextHost.playerId;
+    if (room.state === 'LOBBY') {
+      nextHost.ready = true;
+    }
+    if (oldHostId !== nextHost.playerId) {
+      logger.info('ROOM', 'host_transferred', {
+        roomCode: room.roomCode,
+        state: room.state,
+        oldHostId,
+        newHostId: nextHost.playerId,
+        newHostName: nextHost.nickname,
+        newHostSlot: nextHost.slot,
+        newHostConnected: nextHost.connected,
+        reason,
+      });
+    }
+  }
+
+  private allocateBalancedSlot(room: Room): number | null {
+    let team1Count = 0;
+    let team2Count = 0;
+    for (const p of room.slots.values()) {
+      if (p.team === 1) {
+        team1Count += 1;
+      } else {
+        team2Count += 1;
+      }
+    }
+
+    const preferredOrder: TeamId[] = team1Count <= team2Count ? [1, 2] : [2, 1];
+    for (const team of preferredOrder) {
+      const slot = this.findFirstFreeSlotInTeam(room, team);
+      if (slot !== null) {
+        return slot;
+      }
+    }
+    return null;
+  }
+
+  private findFirstFreeSlotInTeam(room: Room, team: TeamId): number | null {
+    const start = team === 1 ? 0 : room.teamSize;
+    const end = team === 1 ? room.teamSize : room.maxPlayers;
+    for (let slot = start; slot < end; slot++) {
+      if (!room.slots.has(slot)) {
+        return slot;
+      }
+    }
+    return null;
+  }
+
+  private generateUniqueRoomCode(): string {
+    for (let attempt = 0; attempt < 1000; attempt++) {
+      const num = crypto.randomInt(100000, 1000000);
+      const code = String(num);
+      if (!this.rooms.has(code)) {
+        return code;
+      }
+    }
+    throw new Error('Unable to allocate unique 6-digit room code');
+  }
+
+  private resolvePlayerId(requested: unknown): string {
+    if (typeof requested === 'string') {
+      const cleaned = requested.trim().slice(0, 64);
+      if (/^[A-Za-z0-9_-]{3,64}$/.test(cleaned)) {
+        return cleaned;
+      }
+    }
+    return `p_${crypto.randomBytes(6).toString('hex')}`;
+  }
+
+  private resolveUniquePlayerIdForRoom(room: Room, requested: unknown): string {
+    const candidate = this.resolvePlayerId(requested);
+    if (!this.findHumanById(room, candidate)) {
+      return candidate;
+    }
+    return `p_${crypto.randomBytes(6).toString('hex')}`;
+  }
+
+  private buildOrderedPlayerViews(room: Room): PlayerPublicView[] {
+    const orderedSlots = Array.from(room.slots.keys()).sort((a, b) => a - b);
+    return orderedSlots.map((slot) => {
+      const p = room.slots.get(slot)!;
+      return {
+        slot: p.slot,
+        player_num_id: p.slot + 1,
+        team: p.team,
+        player_id: p.playerId,
+        nickname: p.nickname,
+        is_ai: p.isAi,
+        ai_difficulty: p.aiDifficulty,
+        hero_id: p.heroId,
+        skin_id: p.skinId,
+        summoner_skill_id: p.summonerSkillId,
+        summoner_skill_2: p.summonerSkill2,
+        stone_ids: Array.from(p.stoneIds),
+        ready: p.ready,
+        loaded: p.loaded,
+        connected: p.connected,
+        rtt_ms: p.session ? p.session.rttMs : 0,
+      };
+    });
+  }
+
+  private buildRoomSnapshot(room: Room): RoomSnapshot {
+    return {
+      room_code: room.roomCode,
+      mode: room.mode,
+      state: room.state,
+      host_player_id: room.hostPlayerId,
+      max_players: room.maxPlayers,
+      team_size: room.teamSize,
+      map_id: room.mapId,
+      mainland_play_type: room.mainlandPlayType,
+      tick_ms: this.config.tickMs,
+      match_id: room.matchId,
+      current_frame: room.currentFrame,
+      players: this.buildOrderedPlayerViews(room),
+    };
+  }
+
+  private broadcastRoomState(room: Room): void {
+    this.broadcastJsonToRoom(
+      room,
+      MsgType.ROOM_STATE,
+      this.buildRoomSnapshot(room),
+    );
+  }
+
+  private broadcastJsonToRoom(
+    room: Room,
+    msgType: number,
+    payloadObj: unknown,
+  ): void {
+    const pkt = encodeJsonPacket(
+      msgType,
+      payloadObj,
+      this.config.maxPacketBytes,
+    );
+    this.broadcastRawToRoom(room, pkt);
+  }
+
+  private broadcastJsonToTeam(
+    room: Room,
+    team: TeamId,
+    msgType: number,
+    payloadObj: unknown,
+  ): void {
+    const pkt = encodeJsonPacket(
+      msgType,
+      payloadObj,
+      this.config.maxPacketBytes,
+    );
+    for (const p of room.slots.values()) {
+      if (
+        !p.isAi &&
+        p.connected &&
+        p.session !== null &&
+        p.team === team
+      ) {
+        p.session.sendRaw(pkt);
+      }
+    }
+  }
+
+  private broadcastRawToRoom(room: Room, wirePacket: Buffer): void {
+    for (const p of room.slots.values()) {
+      if (!p.isAi && p.connected && p.session !== null) {
+        p.session.sendRaw(wirePacket);
+      }
+    }
+  }
+
+  private armAbandonTimer(room: Room): void {
+    if (room.abandonTimer !== null) {
+      return;
+    }
+    logger.warn('ROOM', 'room_abandon_timer_armed', {
+      roomCode: room.roomCode,
+      state: room.state,
+      matchId: room.matchId,
+      frame: room.currentFrame,
+      ttlMs: this.config.abandonedMatchTtlMs,
+    });
+    room.abandonTimer = setTimeout(() => {
+      room.abandonTimer = null;
+      if (this.countConnectedHumans(room) === 0) {
+        this.destroyRoom(room, 'abandon_ttl_expired');
+      }
+    }, this.config.abandonedMatchTtlMs);
+  }
+
+  private clearAbandonTimer(room: Room): void {
+    if (room.abandonTimer !== null) {
+      clearTimeout(room.abandonTimer);
+      room.abandonTimer = null;
+      logger.info('ROOM', 'room_abandon_timer_cleared', {
+        roomCode: room.roomCode,
+        state: room.state,
+        matchId: room.matchId,
+      });
+    }
+  }
+
+  private clearLoadTimer(room: Room): void {
+    if (room.loadTimeoutTimer !== null) {
+      clearTimeout(room.loadTimeoutTimer);
+      room.loadTimeoutTimer = null;
+    }
+  }
+
+  private clearTickTimer(room: Room): void {
+    if (room.tickTimer !== null) {
+      clearTimeout(room.tickTimer);
+      room.tickTimer = null;
+    }
+  }
+
+  private clearRoomTimers(room: Room): void {
+    this.clearLoadTimer(room);
+    this.clearTickTimer(room);
+    this.clearAbandonTimer(room);
+  }
+
+  private destroyRoom(room: Room, reason: string): void {
+    const prevState = room.state;
+    const prevMatchId = room.matchId;
+    const ageSec = Number(((Date.now() - room.createdAtMs) / 1000).toFixed(1));
+
+    this.clearRoomTimers(room);
+    room.frameHistory = [];
+    room.frameHistoryBytes = 0;
+    room.earliestBufferedFrame = 1;
+    room.pendingInputs = [];
+    room.pendingCmdCountBySlot.clear();
+    room.slots.clear();
+    this.rooms.delete(room.roomCode);
+
+    logger.info('ROOM', 'room_destroyed', {
+      roomCode: room.roomCode,
+      mode: room.mode,
+      mapId: room.mapId,
+      prevState,
+      matchId: prevMatchId,
+      reason,
+      ageSec,
+      activeRooms: this.rooms.size,
+    });
+  }
+}

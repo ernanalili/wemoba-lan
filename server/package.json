@@ -1,0 +1,22 @@
+{
+  "name": "wemoba-lan-server",
+  "version": "0.1.0",
+  "description": "WeMOBA (全民超神) LAN & Remote Co-op Lockstep Game Server (Zero Runtime Dependencies)",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "start": "node dist/src/index.js",
+    "dev": "node --experimental-strip-types src/index.ts",
+    "test:e2e": "node --experimental-strip-types test/e2e_verify.ts",
+    "test:e2e:dist": "node dist/test/e2e_verify.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2"
+  }
+}

@@ -1,0 +1,91 @@
+using UnityEngine;
+
+namespace WemobaLan
+{
+    /// <summary>
+    /// Headless background network poller &amp; lifecycle host.
+    /// Pure official native NGUI only: zero legacy immediate-mode HUD,
+    /// zero custom floating windows, zero top status bar, and zero AI toggle button.
+    /// </summary>
+    public sealed class WemobaLanRoomOverlay : MonoBehaviour
+    {
+        public static WemobaLanRoomOverlay Instance;
+
+        public static void EnsureAttached()
+        {
+            EnsureCreated();
+        }
+
+        public static void EnsureCreated()
+        {
+            if (Instance != null) return;
+            GameObject go = new GameObject("__WemobaLanRuntime__");
+            UnityEngine.Object.DontDestroyOnLoad(go);
+            Instance = (WemobaLanRoomOverlay)go.AddComponent(typeof(WemobaLanRoomOverlay));
+        }
+
+        private void Awake()
+        {
+            if (Instance != null && Instance != this)
+            {
+                UnityEngine.Object.Destroy(gameObject);
+                return;
+            }
+            Instance = this;
+            UnityEngine.Object.DontDestroyOnLoad(gameObject);
+            WemobaLanSession.LoadPrefsIfNeeded();
+        }
+
+        private void Update()
+        {
+            WemobaLanSession.PollNetwork();
+            WemobaLanNativeRoomUI.Tick();
+            LanHooks.TickPendingColdStartNotice();
+        }
+
+        private void OnApplicationPause(bool paused)
+        {
+            WemobaLanSession.Socket.SetBackgroundPaused(paused);
+            if (!paused)
+            {
+                HandleResumeFromBackground();
+            }
+        }
+
+        private void OnApplicationFocus(bool hasFocus)
+        {
+            if (hasFocus)
+            {
+                HandleResumeFromBackground();
+            }
+        }
+
+        private static void HandleResumeFromBackground()
+        {
+            if (!WemobaLanSession.Socket.IsConnected)
+            {
+                return;
+            }
+            if (WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
+            {
+                WemobaLanSession.Socket.OnResumeFromBackground();
+            }
+            if (WemobaLanSession.IsOnlineGame && !WemobaLanSession.MatchEndReported)
+            {
+                if (WemobaLanSession.HighestReceivedFrame > WemobaLanSession.LastExecutedFrame + 2u)
+                {
+                    WemobaLanSession.SendReplayReq(WemobaLanSession.LastExecutedFrame + 1u, 0);
+                }
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (Instance == this)
+            {
+                WemobaLanSession.Socket.Disconnect();
+                Instance = null;
+            }
+        }
+    }
+}

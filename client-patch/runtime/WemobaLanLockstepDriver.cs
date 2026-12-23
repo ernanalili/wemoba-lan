@@ -1,0 +1,1242 @@
+using System;
+using System.Collections.Generic;
+using MAMI;
+using MAMI_Logic;
+using Moba;
+using UnityEngine;
+
+namespace WemobaLan
+{
+    public sealed class WemobaLanLockstepDriver : BattleDriver
+    {
+        private static readonly SlotSyncCommand[] EmptyCommands = new SlotSyncCommand[0];
+
+        private long _currFrame = 0L;
+        private long _currFrameInterval = 666L;
+        private readonly SyncCmdProxy _syncCmd = new SyncCmdProxy();
+        private readonly List<comm_sync_struct> _outgoingBatch = new List<comm_sync_struct>(16);
+        private readonly BattleInputCollection _dummyLogicInputCollection = new BattleInputCollection();
+
+        private float _lastMoveForwardSendTime = 0f;
+        private bool _hasPendingMoveForward = false;
+        private comm_sync_struct _pendingMoveForward;
+        private int _lastSyncedAimActorId = 0;
+
+        // Local 15Hz tick accumulator used once MatchEndReported == true so PvcMobaPhase_Complete
+        // smoothly plays the crystal explosion timeline and opens the native Victory/Defeat settlement screen!
+        private bool _postMatchLocalTickInit = false;
+        private float _lastPostMatchLocalTickTime = 0f;
+        private float _postMatchUnfinishedElapsed = 0f;
+        private float _lastPostMatchWallTime = 0f;
+        private float _postMatchTotalElapsed = 0f;
+        private bool _forcedResultFrame = false;
+        private bool _forcedLobbyExit = false;
+        private bool _remoteSettlementApplied = false;
+
+        public WemobaLanLockstepDriver()
+            : base()
+        {
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            _currFrameInterval = 10000L / (long)fps;
+            m_bBattleRuning = false;
+        }
+
+        public override int GetCurrentFrame()
+        {
+            return (int)_currFrame;
+        }
+
+        public override long GetCurrFrameInterval()
+        {
+            return _currFrameInterval;
+        }
+
+        public override void OnInit(Battle battle)
+        {
+            base.OnInit(battle);
+            _syncCmd.InitSync(false);
+            ForceDisableHalveFrame();
+
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            _currFrame = 0L;
+            _currFrameInterval = 10000L / (long)fps;
+            m_bBattleRuning = false;
+
+            _lastMoveForwardSendTime = 0f;
+            _hasPendingMoveForward = false;
+            _pendingMoveForward = new comm_sync_struct();
+            _lastSyncedAimActorId = 0;
+            _outgoingBatch.Clear();
+
+            _postMatchLocalTickInit = false;
+            _lastPostMatchLocalTickTime = 0f;
+            _postMatchUnfinishedElapsed = 0f;
+            _lastPostMatchWallTime = 0f;
+            _postMatchTotalElapsed = 0f;
+            _forcedResultFrame = false;
+            _forcedLobbyExit = false;
+            _remoteSettlementApplied = false;
+
+            ClearAndRecycleInputCollection(mCurrentInputCollection);
+            ClearAndRecycleInputCollection(mLastInputCollection);
+            ClearAndRecycleInputCollection(_dummyLogicInputCollection);
+        }
+
+        public override void OnDeInit()
+        {
+            ClearAndRecycleInputCollection(mCurrentInputCollection);
+            ClearAndRecycleInputCollection(mLastInputCollection);
+            ClearAndRecycleInputCollection(_dummyLogicInputCollection);
+
+            _hasPendingMoveForward = false;
+            _pendingMoveForward = new comm_sync_struct();
+            _lastSyncedAimActorId = 0;
+            _outgoingBatch.Clear();
+            _postMatchLocalTickInit = false;
+            _lastPostMatchLocalTickTime = 0f;
+            _postMatchUnfinishedElapsed = 0f;
+            _lastPostMatchWallTime = 0f;
+            _postMatchTotalElapsed = 0f;
+            _forcedResultFrame = false;
+            _forcedLobbyExit = false;
+            _remoteSettlementApplied = false;
+
+            try
+            {
+                if (Time.timeScale < 1.0f)
+                {
+                    Time.timeScale = 1.0f;
+                }
+            }
+            catch
+            {
+            }
+
+            LanHooks.ResetBattleCameraToSelf(null);
+            WemobaLanDetRandom.ResetBattleState();
+
+            base.OnDeInit();
+            _syncCmd.CleanSync();
+
+            if (WemobaLanSession.IsOnlineGame || WemobaLanSession.MatchEndReported)
+            {
+                if (WemobaLanSession.IsOnlineRoom && WemobaLanSession.Socket.IsConnected)
+                {
+                    WemobaLanSession.RequestLeaveRoom();
+                }
+                WemobaLanSession.ResetOnlineState("OFFLINE (READY)");
+            }
+        }
+
+        // CRITICAL LOCKSTEP OVERRIDE:
+        // v55-merged's base BattleDriver::ControllerFramTick() executes local inputs immediately out-of-band,
+        // clears mCurrentInputCollection, and runs an extra local owner.FrameTick(0). Overriding it prevents
+        // local-only execution/desync and dispatches discrete inputs immediately through the lockstep wire queue.
+        public override void ControllerFramTick()
+        {
+            if (!m_bBattleRuning || m_bBattleIsFinished || WemobaLanSession.MatchEndReported)
+            {
+                if (m_bBattleIsFinished || WemobaLanSession.MatchEndReported)
+                {
+                    ClearAndRecycleInputCollection(mCurrentInputCollection);
+                    _hasPendingMoveForward = false;
+                }
+                return;
+            }
+            CaptureAndSendLocalInputs(true);
+        }
+
+        private static void ClearAndRecycleInputCollection(BattleInputCollection col)
+        {
+            if (col == null) return;
+            try
+            {
+                int count = col.GetCount();
+                if (count > 0)
+                {
+                    // BattleInputCollection::Clear() only removes and recycles items with isCopied == true!
+                    for (int i = 0; i < count; i++)
+                    {
+                        BattleInput bi = col.GetAt(i);
+                        if (bi != null)
+                        {
+                            bi.isCopied = true;
+                        }
+                    }
+                    col.Clear();
+                }
+                if (col.GetCount() > 0)
+                {
+                    col.ClearRaw();
+                }
+            }
+            catch
+            {
+                try { col.ClearRaw(); } catch { }
+            }
+        }
+
+        private static void ForceDisableHalveFrame()
+        {
+            if (CoreEntry.gameContext != null)
+            {
+                CoreEntry.gameContext._HalveFramInit = true;
+                CoreEntry.gameContext._HalveFram = false;
+            }
+        }
+
+        public override void Start()
+        {
+            MatchInitData init = WemobaLanSession.CurrentMatchInit;
+            if (mBattle == null || init == null)
+            {
+                base.Start();
+                return;
+            }
+
+            try
+            {
+                if (BattleServerLogicCtrl.matchNameDict != null)
+                {
+                    BattleServerLogicCtrl.matchNameDict.Clear();
+                }
+                if (CoreEntry.gameContext != null && CoreEntry.gameContext.BattleChatChannel != null)
+                {
+                    CoreEntry.gameContext.BattleChatChannel.Init();
+                    CoreEntry.gameContext.BattleChatChannel.Cleanup();
+                }
+                WemobaLanSession.OnlineChatMaskedRoleIds.Clear();
+            }
+            catch
+            {
+            }
+
+            int teamSize = (init.Mode == "1v1") ? 1 : ((init.Mode == "3v3") ? 3 : 5);
+            int myPlayerId = WemobaLanSession.MySlot + 1;
+            BattleActor myControlledActor = null;
+            BattlePlayer myBattlePlayer = null;
+
+            if (mBattle.BlueTeam != null && mBattle.BlueTeam.Members != null)
+            {
+                List<BattleActor> blueMembers = mBattle.BlueTeam.Members;
+                for (int i = 0; i < blueMembers.Count && i < teamSize; i++)
+                {
+                    int slot = i;
+                    int pid = slot + 1;
+                    BattleActor actor = blueMembers[i];
+                    MatchRosterSlot rs = WemobaLanSession.FindRosterSlot(init, slot, teamSize);
+                    WemobaLanSession.RegisterActorSlot(actor.ActorId, slot);
+
+                    BattlePlayer bp = mBattle.PlayerManager.CreatePlayer(pid, rs.Nickname);
+                    bp.AddBattleActor(actor.actorInfo.iRole, actor);
+                    ApplyInitialActorNameAndAI(actor, rs, slot);
+
+                    if (pid == myPlayerId)
+                    {
+                        myControlledActor = actor;
+                        myBattlePlayer = bp;
+                    }
+                }
+            }
+
+            if (mBattle.RedTeam != null && mBattle.RedTeam.Members != null)
+            {
+                List<BattleActor> redMembers = mBattle.RedTeam.Members;
+                for (int i = 0; i < redMembers.Count && i < teamSize; i++)
+                {
+                    int slot = teamSize + i;
+                    int pid = slot + 1;
+                    BattleActor actor = redMembers[i];
+                    MatchRosterSlot rs = WemobaLanSession.FindRosterSlot(init, slot, teamSize);
+                    WemobaLanSession.RegisterActorSlot(actor.ActorId, slot);
+
+                    BattlePlayer bp = mBattle.PlayerManager.CreatePlayer(pid, rs.Nickname);
+                    bp.AddBattleActor(actor.actorInfo.iRole, actor);
+                    ApplyInitialActorNameAndAI(actor, rs, slot);
+
+                    if (pid == myPlayerId)
+                    {
+                        myControlledActor = actor;
+                        myBattlePlayer = bp;
+                    }
+                }
+            }
+
+            if (myControlledActor == null && mBattle.BlueTeam != null && mBattle.BlueTeam.Members.Count > 0)
+            {
+                myControlledActor = mBattle.BlueTeam.Members[0];
+                myPlayerId = 1;
+                WemobaLanSession.MySlot = 0;
+                WemobaLanSession.MyTeam = 1;
+                myBattlePlayer = mBattle.PlayerManager.GetPlayerById(1);
+            }
+
+            if (myControlledActor != null && myBattlePlayer != null)
+            {
+                BattleTeamType myTeamType = (WemobaLanSession.MyTeam == 1)
+                    ? BattleTeamType.TeamType_Blue
+                    : BattleTeamType.TeamType_Red;
+
+                mBattle.PlayerManager.SetControlPlayerId(myPlayerId);
+                mBattle.PlayerManager.SetControlTeamType(myTeamType);
+
+                if (CoreEntry.gameContext != null)
+                {
+                    CoreEntry.gameContext.battleTeamType = myTeamType;
+                    CoreEntry.gameContext.OwnerPlayerObjID = myControlledActor.ActorId;
+                    ForceDisableHalveFrame();
+                }
+
+                LanHooks.BroadcastTyped1("PlayerPostInit", myControlledActor.actorInfo);
+
+                // Ensure local hero displays green HP bar and same-team allies display blue HP bars
+                BattleTeam myAllyTeam = (myTeamType == BattleTeamType.TeamType_Blue) ? mBattle.BlueTeam : mBattle.RedTeam;
+                if (myAllyTeam != null && myAllyTeam.Members != null)
+                {
+                    for (int i = 0; i < myAllyTeam.Members.Count; i++)
+                    {
+                        BattleActor ally = myAllyTeam.Members[i];
+                        if (ally != null && ally.actorInfo != null && ally.actorInfo.headInfo != null)
+                        {
+                            ally.actorInfo.headInfo.ChangePVCBloodDisp(ally == myControlledActor);
+                        }
+                    }
+                }
+
+                BattleEquipSystem equipSys = mBattle.GetBattleEquipSystem();
+                if (equipSys != null && myControlledActor.actorInfo != null)
+                {
+                    equipSys.InitPlayerArmShop(myControlledActor.actorInfo);
+                    LanHooks.FilterEquipArmAI(equipSys);
+                }
+
+                if (BattleCamera.Instance != null)
+                {
+                    try
+                    {
+                        BattleCamera.Instance.Reset();
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning("[WemobaLan] BattleCamera.Reset failed: " + ex);
+                    }
+                }
+            }
+
+            base.Start();
+
+            m_bBattleRuning = WemobaLanSession.IsBattleStarted;
+            WemobaLanSession.SendBattleLoaded();
+        }
+
+        private static void ApplyInitialActorNameAndAI(BattleActor actor, MatchRosterSlot rs, int slot)
+        {
+            if (actor == null || rs == null) return;
+            bool useAuto = rs.IsAi || rs.AutoAiEnabled;
+            actor.EnableAutoAI(useAuto);
+
+            if (!rs.IsAi)
+            {
+                ulong roleId = WemobaLanSession.GetOnlineSlotRoleId(slot);
+                actor.playerRoleID = roleId;
+                if (BattleServerLogicCtrl.matchNameDict != null && !string.IsNullOrEmpty(rs.Nickname))
+                {
+                    BattleServerLogicCtrl.matchNameDict[roleId] = rs.Nickname;
+                }
+            }
+            else
+            {
+                actor.playerRoleID = 0UL;
+            }
+
+            try
+            {
+                if (actor.actorInfo != null && actor.actorInfo.headInfo != null)
+                {
+                    LanHooks.EnsureOnlineFastChatBubbleInitialized(actor.actorInfo.headInfo);
+                    if (actor.actorInfo.headInfo.levelInfo != null)
+                    {
+                        actor.actorInfo.headInfo.levelInfo.SetPlayerName(rs.Nickname);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public override void OnUpdate()
+        {
+            base.OnUpdate();
+            if (CurrentBattle != null)
+            {
+                WemobaLanDetRandom.BeginVisualOnlyScope();
+                try
+                {
+                    CurrentBattle.OnUpdate(Time.deltaTime);
+                }
+                finally
+                {
+                    WemobaLanDetRandom.EndVisualOnlyScope();
+                }
+            }
+            WemobaLanSession.PollNetwork();
+
+            if ((WemobaLanSession.IsBattleStarted || WemobaLanSession.MatchEndReported) && !m_bBattleRuning && !m_bBattleIsFinished)
+            {
+                m_bBattleRuning = true;
+            }
+
+            if (m_bBattleRuning && !m_bBattleIsFinished)
+            {
+                if (!WemobaLanSession.MatchEndReported)
+                {
+                    CaptureAndSendLocalInputs(false);
+                }
+                else
+                {
+                    ClearAndRecycleInputCollection(mCurrentInputCollection);
+                    _hasPendingMoveForward = false;
+                    // Drive post-match 15Hz wall-clock tick from OnUpdate as well so settlement timeline
+                    // never stalls even if Unity FixedUpdate frequency drops or timeScale was altered.
+                    StepLockstepFrames();
+                }
+            }
+        }
+
+        public override void OnFixedUpdate()
+        {
+            base.OnFixedUpdate();
+            WemobaLanSession.PollNetwork();
+
+            if ((WemobaLanSession.IsBattleStarted || WemobaLanSession.MatchEndReported) && !m_bBattleRuning && !m_bBattleIsFinished)
+            {
+                m_bBattleRuning = true;
+            }
+
+            if (!m_bBattleRuning || m_bBattleIsFinished)
+            {
+                return;
+            }
+
+            if (!WemobaLanSession.MatchEndReported)
+            {
+                CaptureAndSendLocalInputs(false);
+            }
+            else
+            {
+                ClearAndRecycleInputCollection(mCurrentInputCollection);
+                _hasPendingMoveForward = false;
+            }
+            StepLockstepFrames();
+        }
+
+        private BattleActor GetLocalControlledActor()
+        {
+            if (CurrentBattle == null || CurrentBattle.PlayerManager == null)
+            {
+                return null;
+            }
+            int myPid = WemobaLanSession.MySlot + 1;
+            BattlePlayer bp = CurrentBattle.PlayerManager.GetPlayerById(myPid);
+            return (bp != null) ? bp.GetControlledActor() : null;
+        }
+
+        private BattleActor FindHeroActorById(int actorId)
+        {
+            if (actorId <= 0 || CurrentBattle == null) return null;
+            if (CurrentBattle.BlueTeam != null && CurrentBattle.BlueTeam.Members != null)
+            {
+                List<BattleActor> blue = CurrentBattle.BlueTeam.Members;
+                for (int i = 0; i < blue.Count; i++)
+                {
+                    BattleActor a = blue[i];
+                    if (a != null && a.ActorId == actorId) return a;
+                }
+            }
+            if (CurrentBattle.RedTeam != null && CurrentBattle.RedTeam.Members != null)
+            {
+                List<BattleActor> red = CurrentBattle.RedTeam.Members;
+                for (int i = 0; i < red.Count; i++)
+                {
+                    BattleActor a = red[i];
+                    if (a != null && a.ActorId == actorId) return a;
+                }
+            }
+            return null;
+        }
+
+        private void FlushPendingMoveForwardToBatch(float now)
+        {
+            if (!_hasPendingMoveForward) return;
+            _pendingMoveForward.frame_cnt = (int)_currFrame;
+            _outgoingBatch.Add(_pendingMoveForward);
+            _hasPendingMoveForward = false;
+            _lastMoveForwardSendTime = now;
+        }
+
+        private void TryAppendUnsyncedLocalAimPick(BattleActor myActor, int myPid, float now)
+        {
+            if (myActor == null || myActor.IsInvalid || WemobaLanSession.ShouldActorUseAutoAI(myActor))
+            {
+                return;
+            }
+            if (myActor.actorInfo != null && myActor.actorInfo.IsDead())
+            {
+                _lastSyncedAimActorId = 0;
+                return;
+            }
+            BattleActor aim = myActor.curAim;
+            if (aim == null || aim.IsInvalid || aim.ActorId <= 0 || aim.ActorId == myActor.ActorId)
+            {
+                _lastSyncedAimActorId = 0;
+                return;
+            }
+            int aimId = aim.ActorId;
+            if (aimId == _lastSyncedAimActorId)
+            {
+                return;
+            }
+
+            FlushPendingMoveForwardToBatch(now);
+            comm_sync_struct pickSync = new comm_sync_struct();
+            pickSync.cmd_id = 7;
+            pickSync.player_id = myPid;
+            pickSync.frame_cnt = (int)_currFrame;
+            pickSync.t1 = aimId;
+            _outgoingBatch.Add(pickSync);
+            _lastSyncedAimActorId = aimId;
+        }
+
+        private void CaptureAndSendLocalInputs(bool fromUiControllerTick)
+        {
+            _outgoingBatch.Clear();
+            int myPid = WemobaLanSession.MySlot + 1;
+            float now = Time.realtimeSinceStartup;
+            bool isConnected = WemobaLanSession.Socket.IsConnected;
+            BattleActor myActor = GetLocalControlledActor();
+
+            if (myActor != null && !myActor.IsInvalid)
+            {
+                if (myActor.curAim == null || myActor.curAim.IsInvalid ||
+                    (myActor.actorInfo != null && myActor.actorInfo.IsDead()))
+                {
+                    _lastSyncedAimActorId = 0;
+                }
+            }
+
+            if (mCurrentInputCollection != null)
+            {
+                try
+                {
+                    int count = mCurrentInputCollection.GetCount();
+                    for (int i = 0; i < count; i++)
+                    {
+                        BattleInput bi = mCurrentInputCollection.GetAt(i);
+                        // Guard against Battle::AddUIInput() (cmdId == 9, args == null) and any unsupported cmdId
+                        if (bi == null || bi.args == null || bi.cmdId < 1 || bi.cmdId > 7)
+                        {
+                            continue;
+                        }
+                        bi.playerID = myPid;
+                        bi.frame = (int)_currFrame;
+
+                        comm_sync_struct encoded = new comm_sync_struct();
+                        bi.EnCode(ref encoded);
+                        BattleInputArgs_MoveForward mfOut = bi.args as BattleInputArgs_MoveForward;
+                        if (mfOut != null)
+                        {
+                            encoded.t5 = mfOut.screenDir.x;
+                            encoded.t6 = mfOut.screenDir.z;
+                            encoded.t7 = mfOut.mode;
+                        }
+                        else
+                        {
+                            BattleInputArgs_PlaySkill psOut = bi.args as BattleInputArgs_PlaySkill;
+                            if (psOut != null)
+                            {
+                                encoded.t7 = psOut.dir.z;
+                                int friendActorId = (bi.mExtFriendActor != null && !bi.mExtFriendActor.IsInvalid &&
+                                                     bi.mExtFriendActor.ActorId > 0 && bi.mExtFriendActor.ActorId <= 0x3FFFFFFF)
+                                    ? bi.mExtFriendActor.ActorId
+                                    : 0;
+                                encoded.t2 = (friendActorId << 1) | (psOut.bManual ? 1 : 0);
+                            }
+                        }
+                        encoded.player_id = myPid;
+                        encoded.frame_cnt = (int)_currFrame;
+
+                        if (encoded.cmd_id == 2)
+                        {
+                            _pendingMoveForward = encoded;
+                            _hasPendingMoveForward = true;
+                        }
+                        else
+                        {
+                            if (isConnected)
+                            {
+                                FlushPendingMoveForwardToBatch(now);
+                                if (encoded.cmd_id == 7)
+                                {
+                                    _lastSyncedAimActorId = encoded.t1;
+                                }
+                                else if (encoded.cmd_id == 4)
+                                {
+                                    // Ensure minion/tower lock buttons (LockType 1/2) & local target-priority picks
+                                    // synchronize authoritative curAim across all clients right before PlaySkill!
+                                    TryAppendUnsyncedLocalAimPick(myActor, myPid, now);
+                                }
+                                _outgoingBatch.Add(encoded);
+                            }
+                            else if (encoded.cmd_id == 3)
+                            {
+                                _hasPendingMoveForward = false;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    ClearAndRecycleInputCollection(mCurrentInputCollection);
+                }
+            }
+
+            // When Mediator::CreateLockInput(LockType 1/2) updates local curAim and invokes ControllerFramTick()
+            // without appending to mCurrentInputCollection, immediately broadcast the authoritative Pick target.
+            if (fromUiControllerTick && isConnected && _outgoingBatch.Count == 0)
+            {
+                TryAppendUnsyncedLocalAimPick(myActor, myPid, now);
+            }
+
+            if (!isConnected)
+            {
+                // Preserve queued extended commands (shop buy/sell, skill upgrade, auto-AI toggle)
+                // in WemobaLanSession until auto-reconnect restores the socket.
+                return;
+            }
+
+            if (_hasPendingMoveForward && (now - _lastMoveForwardSendTime >= 0.042f))
+            {
+                FlushPendingMoveForwardToBatch(now);
+            }
+
+            WemobaLanSession.DrainPendingExtCommands(_outgoingBatch);
+
+            if (_outgoingBatch.Count > 0)
+            {
+                uint hint = (uint)_currFrame;
+                for (int i = 0; i < _outgoingBatch.Count; i++)
+                {
+                    byte[] wire = LanProtocol.EncodeFrameInputWireFrame(hint, _outgoingBatch[i]);
+                    WemobaLanSession.Socket.SendRawFrame(wire);
+                }
+            }
+        }
+
+        private void ApplyRemoteAuthoritativeSettlement(int winningTeam, bool isSurrender)
+        {
+            if (_remoteSettlementApplied || CurrentBattle == null || (winningTeam != 1 && winningTeam != 2))
+            {
+                return;
+            }
+            _remoteSettlementApplied = true;
+            WemobaLanSession.ClearCachedResultDataLists();
+
+            bool isMyWin = (winningTeam == WemobaLanSession.MyTeam);
+            try
+            {
+                string tipMsg = isSurrender
+                    ? (isMyWin ? "敌方已投降，我方获胜！" : "我方已投降，对局结束")
+                    : (isMyWin ? "对局已结束：胜利！" : "对局已结束：失败");
+                TipsMgr.ShowSysTips(tipMsg, null, string.Empty, 3.5f);
+                if (FmodMgr.Instance != null)
+                {
+                    FmodMgr.Instance.PlayOneShot(isMyWin ? "AudioEvent/General/jipo_shengli" : "AudioEvent/General/jipo_shibai");
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                // Battle::OnSurrenderResult(teamID, result=1) expects surrendering teamID:
+                //   teamID == 1 (Blue surrendered) -> ResultType = RedWin  (winning_team = 2)
+                //   teamID == 2 (Red surrendered)  -> ResultType = BlueWin (winning_team = 1)
+                int surrenderingTeamId = (winningTeam == 2) ? 1 : 2;
+                CurrentBattle.OnSurrenderResult(surrenderingTeamId, 1);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] ApplyRemoteAuthoritativeSettlement warning: " + ex.Message);
+            }
+        }
+
+        private void StepLockstepFrames()
+        {
+            if (CurrentBattle == null) return;
+            ForceDisableHalveFrame();
+
+            // Post-settlement local tick continuation:
+            // Once base crystal is destroyed (MatchEndReported == true), server has received END_MATCH_REQ and stopped
+            // sending frames. Drain all remaining buffered server frames (bridging any dropped gap frame) and step
+            // empty authoritative frames locally every 0.066s so PvcMobaPhase_Complete finishes the crystal explosion
+            // animation and opens the native Victory/Defeat settlement panel!
+            if (WemobaLanSession.MatchEndReported)
+            {
+                try
+                {
+                    if (Time.timeScale < 1.0f)
+                    {
+                        Time.timeScale = 1.0f;
+                    }
+                }
+                catch
+                {
+                }
+
+                int drainedResidual = 0;
+                uint highestBuffered = WemobaLanSession.HighestReceivedFrame;
+                while (!m_bWillEndBattle && !m_bBattleIsFinished && drainedResidual < 32 && (uint)_currFrame < highestBuffered)
+                {
+                    uint pendingNext = (uint)(_currFrame + 1L);
+                    ServerFrameBroadcast residualFb;
+                    if (!WemobaLanSession.TryConsumeServerFrame(pendingNext, out residualFb))
+                    {
+                        residualFb = new ServerFrameBroadcast();
+                        residualFb.FrameNo = pendingNext;
+                        residualFb.Commands = EmptyCommands;
+                    }
+                    ExecuteSingleAuthoritativeFrame(residualFb);
+                    drainedResidual++;
+                    if (CheckAndFinishBattleIfNeeded())
+                    {
+                        return;
+                    }
+                }
+
+                if (m_bWillEndBattle || m_bBattleIsFinished)
+                {
+                    CheckAndFinishBattleIfNeeded();
+                    return;
+                }
+
+                if ((uint)_currFrame < highestBuffered)
+                {
+                    return;
+                }
+
+                // Remote Surrender immediate native settlement:
+                // SurrenderAI runs locally on the surrendering phone without emitting lockstep commands.
+                // Once all buffered authoritative frames have drained, drive CurrentBattle.OnSurrenderResult
+                // on remote clients so the surrendering team's crystal explodes and native Victory/Defeat UI opens!
+                if (!_remoteSettlementApplied &&
+                    CurrentBattle != null &&
+                    !CurrentBattle.CheckRunningComplete() &&
+                    WemobaLanSession.LastMatchEndReason == "SURRENDER" &&
+                    (WemobaLanSession.LastMatchWinningTeam == 1 || WemobaLanSession.LastMatchWinningTeam == 2))
+                {
+                    ApplyRemoteAuthoritativeSettlement(WemobaLanSession.LastMatchWinningTeam, true);
+                }
+
+                float now = Time.realtimeSinceStartup;
+                if (!_postMatchLocalTickInit)
+                {
+                    _postMatchLocalTickInit = true;
+                    _lastPostMatchLocalTickTime = now - 0.066f;
+                    _lastPostMatchWallTime = now;
+                    _postMatchUnfinishedElapsed = 0f;
+                    _postMatchTotalElapsed = 0f;
+                }
+
+                float wallDt = now - _lastPostMatchWallTime;
+                _lastPostMatchWallTime = now;
+                if (wallDt < 0f) wallDt = 0f;
+                if (wallDt > 0.5f) wallDt = 0.5f;
+                _postMatchTotalElapsed += wallDt;
+
+                int localStepped = 0;
+                while (now - _lastPostMatchLocalTickTime >= 0.066f && localStepped < 2 && !m_bWillEndBattle && !m_bBattleIsFinished)
+                {
+                    _lastPostMatchLocalTickTime += 0.066f;
+                    if (now - _lastPostMatchLocalTickTime > 0.264f)
+                    {
+                        _lastPostMatchLocalTickTime = now;
+                    }
+
+                    ServerFrameBroadcast localFb = new ServerFrameBroadcast();
+                    localFb.FrameNo = (uint)(_currFrame + 1L);
+                    localFb.Commands = EmptyCommands;
+                    ExecuteSingleAuthoritativeFrame(localFb);
+                    localStepped++;
+
+                    if (CheckAndFinishBattleIfNeeded())
+                    {
+                        return;
+                    }
+
+                    if (CurrentBattle != null && CurrentBattle.CheckRunningComplete())
+                    {
+                        _postMatchUnfinishedElapsed = 0f;
+                    }
+                    else
+                    {
+                        _postMatchUnfinishedElapsed += 0.066f;
+                        int wt = WemobaLanSession.LastMatchWinningTeam;
+                        if (!_remoteSettlementApplied &&
+                            _postMatchUnfinishedElapsed >= 1.5f &&
+                            CurrentBattle != null &&
+                            (wt == 1 || wt == 2))
+                        {
+                            ApplyRemoteAuthoritativeSettlement(wt, false);
+                            if (CurrentBattle.CheckRunningComplete())
+                            {
+                                _postMatchUnfinishedElapsed = 0f;
+                                continue;
+                            }
+                        }
+
+                        if (_postMatchUnfinishedElapsed >= 5.0f)
+                        {
+                            ForceShowSettlementOrFallbackExit();
+                            return;
+                        }
+                    }
+                }
+
+                // Absolute wall-clock watchdog (never reset by CheckRunningComplete() == true!):
+                // guarantees crystal destruction / Time.fixedTime stalls can NEVER trap the player on the empty crystal pit.
+                if (_postMatchTotalElapsed >= 7.5f && !_forcedResultFrame && !m_bWillEndBattle && !m_bBattleIsFinished)
+                {
+                    ForceShowSettlementOrFallbackExit();
+                    return;
+                }
+                if (_postMatchTotalElapsed >= 12.0f && !_forcedLobbyExit)
+                {
+                    ForceExitBattleToLobby();
+                    return;
+                }
+                return;
+            }
+
+            // Smooth 4-tier adaptive catch-up (eliminates WiFi micro-jitter teleportation while
+            // accelerating background-resume / reconnect replay catch-up):
+            //   backlog <= 2   -> max 1 frame per tick
+            //   3..9           -> max 2 frames per tick
+            //   10..45         -> max 8 frames per tick
+            //   > 45           -> max 20 frames per tick (fast resume after backgrounding/reconnect)
+            long backlog = (long)WemobaLanSession.HighestReceivedFrame - _currFrame;
+            int maxSteps = (backlog > 45L) ? 20 : ((backlog >= 10L) ? 8 : ((backlog >= 3L) ? 2 : 1));
+
+            int stepped = 0;
+            while (stepped < maxSteps && !m_bWillEndBattle && !m_bBattleIsFinished)
+            {
+                uint nextFrameNo = (uint)(_currFrame + 1L);
+                ServerFrameBroadcast fb;
+                if (!WemobaLanSession.TryConsumeServerFrame(nextFrameNo, out fb))
+                {
+                    if (WemobaLanSession.HighestReceivedFrame > nextFrameNo)
+                    {
+                        WemobaLanSession.SendReplayReq(nextFrameNo, 0);
+                    }
+                    break;
+                }
+
+                ExecuteSingleAuthoritativeFrame(fb);
+                stepped++;
+
+                if (CheckAndFinishBattleIfNeeded())
+                {
+                    break;
+                }
+            }
+        }
+
+        private bool CheckAndFinishBattleIfNeeded()
+        {
+            if (m_bWillEndBattle && !m_bBattleIsFinished)
+            {
+                m_bBattleIsFinished = true;
+                if (CoreEntry.transActionMgr != null)
+                {
+                    CoreEntry.transActionMgr.CleanBattle();
+                }
+                return true;
+            }
+            return m_bBattleIsFinished;
+        }
+
+        private void ForceShowSettlementOrFallbackExit()
+        {
+            if (_forcedResultFrame)
+            {
+                return;
+            }
+            _forcedResultFrame = true;
+            int wt = WemobaLanSession.LastMatchWinningTeam;
+            try
+            {
+                if (CurrentBattle != null)
+                {
+                    if (!_remoteSettlementApplied && (wt == 1 || wt == 2))
+                    {
+                        ApplyRemoteAuthoritativeSettlement(wt, false);
+                    }
+                    BattleResult res = CurrentBattle.GetBattleResult();
+                    if (res != null && res.ResultType == BattleResultType.Unknown && (wt == 1 || wt == 2))
+                    {
+                        res.ResultType = (wt == 1)
+                            ? BattleResultType.BlueWin
+                            : BattleResultType.RedWin;
+                    }
+                    if (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.ResultData != null)
+                    {
+                        ResultData rd = CoreEntry.uiMgr.DataRoot.ResultData;
+                        if (rd.RedTeamStatisticSortedList != null) rd.RedTeamStatisticSortedList.Clear();
+                        if (rd.BlueTeamStatisticSortedList != null) rd.BlueTeamStatisticSortedList.Clear();
+                        if (rd.teamLineIndices != null) rd.teamLineIndices.Clear();
+                    }
+                    CurrentBattle.OnCleanBattleUI(true);
+                    if (UIManager.Instance != null)
+                    {
+                        UIManager.Instance.EnableInterface("ResultFrame", null, null, false);
+                    }
+                    DoWillFinishBattle();
+                    CheckAndFinishBattleIfNeeded();
+                    return;
+                }
+            }
+            catch
+            {
+            }
+            ForceExitBattleToLobby();
+        }
+
+        private void ForceExitBattleToLobby()
+        {
+            if (_forcedLobbyExit)
+            {
+                return;
+            }
+            _forcedLobbyExit = true;
+            int wt = WemobaLanSession.LastMatchWinningTeam;
+            try
+            {
+                string tipMsg = (wt == 1 || wt == 2)
+                    ? ((wt == WemobaLanSession.MyTeam) ? "对局已结束：胜利！" : "对局已结束：失败")
+                    : "对局已结束，正在返回大厅";
+                TipsMgr.ShowSysTips(tipMsg, null, string.Empty, 3.0f);
+            }
+            catch
+            {
+            }
+            try
+            {
+                DoWillFinishBattle();
+                CheckAndFinishBattleIfNeeded();
+            }
+            catch
+            {
+            }
+            try
+            {
+                if (CoreEntry.transActionMgr != null)
+                {
+                    CoreEntry.transActionMgr.ChangeScene(
+                        (SceneType)1,
+                        "mainmenu",
+                        false,
+                        true,
+                        (SceneUtilsType)11,
+                        null,
+                        BattleServerLogicCtrl.pvpModeTypeForJumpEntry);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void ExecuteSingleAuthoritativeFrame(ServerFrameBroadcast fb)
+        {
+            long prevFrame = _currFrame;
+            _currFrame = (long)fb.FrameNo;
+            WemobaLanSession.LastExecutedFrame = fb.FrameNo;
+
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            long prevTime100us = (prevFrame * 10000L) / (long)fps;
+            long currTime100us = (_currFrame * 10000L) / (long)fps;
+            _currFrameInterval = currTime100us - prevTime100us;
+            if (_currFrameInterval <= 0L)
+            {
+                _currFrameInterval = 10000L / (long)fps;
+            }
+
+            if (mLastInputCollection == null)
+            {
+                mLastInputCollection = new BattleInputCollection();
+            }
+            ClearAndRecycleInputCollection(mLastInputCollection);
+
+            if (fb.Commands != null && fb.Commands.Length > 0)
+            {
+                for (int i = 0; i < fb.Commands.Length; i++)
+                {
+                    SlotSyncCommand sc = fb.Commands[i];
+                    if (!sc.HasValidStruct) continue;
+
+                    comm_sync_struct cs = sc.Cmd;
+                    cs.player_id = (int)sc.PlayerSlot + 1;
+                    cs.frame_cnt = (int)fb.FrameNo;
+
+                    if (cs.cmd_id >= 1 && cs.cmd_id <= 7)
+                    {
+                        BattleInput bi = BattleInput.CreateBySyncData(ref cs);
+                        if (bi != null)
+                        {
+                            if (cs.cmd_id == 2)
+                            {
+                                BattleInputArgs_MoveForward mfIn = bi.args as BattleInputArgs_MoveForward;
+                                if (mfIn != null)
+                                {
+                                    mfIn.screenDir = new LogicVector3(cs.t5, 0, cs.t6);
+                                    mfIn.mode = (cs.t7 != 0) ? cs.t7 : 1;
+                                }
+                            }
+                            else if (cs.cmd_id == 4)
+                            {
+                                BattleInputArgs_PlaySkill psIn = bi.args as BattleInputArgs_PlaySkill;
+                                if (psIn != null)
+                                {
+                                    psIn.dir.z = cs.t7;
+                                    psIn.bManual = ((cs.t2 & 1) != 0);
+                                    int friendActorId = (int)((uint)cs.t2 >> 1);
+                                    if (friendActorId > 0)
+                                    {
+                                        bi.mExtFriendActor = FindHeroActorById(friendActorId);
+                                    }
+                                }
+                            }
+                            bi.playerID = cs.player_id;
+                            bi.frame = cs.frame_cnt;
+                            mLastInputCollection.Append(bi);
+                        }
+                    }
+                    else if (cs.cmd_id >= 16 && cs.cmd_id <= 21)
+                    {
+                        ExecuteExtendedFrameCommand((int)sc.PlayerSlot, cs);
+                    }
+                }
+            }
+
+            // Isolate mCurrentInputCollection while running authoritative OnFixedUpdate so any internal
+            // handler (e.g. BattleInputHander::HandleLock) can never inject remote derived commands into
+            // the local player's outgoing input queue.
+            BattleInputCollection savedLocalInputs = mCurrentInputCollection;
+            ClearAndRecycleInputCollection(_dummyLogicInputCollection);
+            mCurrentInputCollection = _dummyLogicInputCollection;
+            try
+            {
+                _syncCmd.mSyncCmd.BeforeLogicUpdate();
+                CurrentBattle.OnFixedUpdate((int)_currFrameInterval, 1, mLastInputCollection);
+                _syncCmd.mSyncCmd.AfterLogicUpdate();
+            }
+            finally
+            {
+                ClearAndRecycleInputCollection(_dummyLogicInputCollection);
+                mCurrentInputCollection = savedLocalInputs;
+            }
+        }
+
+        private void ExecuteExtendedFrameCommand(int slotIndex, comm_sync_struct cs)
+        {
+            if (CurrentBattle == null || CurrentBattle.PlayerManager == null) return;
+            int playerId = slotIndex + 1;
+            BattlePlayer bp = CurrentBattle.PlayerManager.GetPlayerById(playerId);
+            if (bp == null) return;
+            BattleActor actor = bp.GetControlledActor();
+            if (actor == null || actor.actorInfo == null) return;
+
+            bool isLocalSlot = (slotIndex == WemobaLanSession.MySlot);
+            ActorInfo aInfo = actor.actorInfo;
+
+            WemobaLanSession.IsExecutingFrameCmd = true;
+            try
+            {
+                switch (cs.cmd_id)
+                {
+                    case ExtCmdId.BUY_ARM:
+                    {
+                        uint armId = (uint)cs.t1;
+                        uint money = (uint)Math.Max(0, aInfo.Money);
+                        BattleInfo bInfo = CoreEntry.gameContext != null ? CoreEntry.gameContext.battleInfo : null;
+                        if (bInfo != null)
+                        {
+                            int objId = (aInfo.behavior != null) ? aInfo.behavior.objID : actor.ActorId;
+                            uint realPrice = bInfo.GetItemRealPrice(objId, armId);
+                            if (realPrice <= money)
+                            {
+                                int modMoney = 0;
+                                if (bInfo.BuyArm(armId, aInfo, money, ref modMoney))
+                                {
+                                    aInfo.ConsumeMoney += modMoney;
+                                    if (isLocalSlot)
+                                    {
+                                        RefreshLocalShopAndQuickItems(armId, true, false);
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case ExtCmdId.SELL_ARM:
+                    {
+                        uint armId = (uint)cs.t1;
+                        uint money = (uint)Math.Max(0, aInfo.Money);
+                        BattleInfo bInfo = CoreEntry.gameContext != null ? CoreEntry.gameContext.battleInfo : null;
+                        if (bInfo != null)
+                        {
+                            int modMoney = 0;
+                            if (bInfo.SellArm(armId, aInfo, money, ref modMoney))
+                            {
+                                aInfo.SellMoney += modMoney;
+                                if (isLocalSlot)
+                                {
+                                    RefreshLocalShopAndQuickItems(0u, false, false);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case ExtCmdId.BUY_ATTR_ARM:
+                    {
+                        uint attrArmId = (uint)cs.t1;
+                        uint money = (uint)Math.Max(0, aInfo.Money);
+                        BattleInfo bInfo = CoreEntry.gameContext != null ? CoreEntry.gameContext.battleInfo : null;
+                        if (bInfo != null)
+                        {
+                            int modMoney = 0;
+                            if (bInfo.BuyAttrArm(attrArmId, aInfo, money, ref modMoney))
+                            {
+                                aInfo.ConsumeMoney += modMoney;
+                                if (isLocalSlot)
+                                {
+                                    RefreshLocalShopAndQuickItems(attrArmId, true, true);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case ExtCmdId.UPGRADE_SKILL:
+                    {
+                        int spellId = cs.t1;
+                        uint pts = (uint)Math.Max(1, cs.t2);
+                        BattleSkillPtSystem spt = CurrentBattle.GetBattleSkillPtSystem();
+                        if (spt != null)
+                        {
+                            spt.UseSkillPoint(aInfo, pts, spellId, isLocalSlot);
+                            if (isLocalSlot && FmodMgr.Instance != null)
+                            {
+                                FmodMgr.Instance.PlayOneShot("AudioEvent/General/Learn");
+                            }
+                        }
+                        break;
+                    }
+                    case ExtCmdId.MINIMAP_SIGNAL:
+                    {
+                        if (!isLocalSlot && WemobaLanSession.CurrentMatchInit != null)
+                        {
+                            int ts = (WemobaLanSession.CurrentMatchInit.Mode == "1v1") ? 1 :
+                                     ((WemobaLanSession.CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+                            MatchRosterSlot senderSlot = WemobaLanSession.FindRosterSlot(WemobaLanSession.CurrentMatchInit, slotIndex, ts);
+                            if (senderSlot != null && senderSlot.Team == WemobaLanSession.MyTeam)
+                            {
+                                MobaMiniMap miniMap = UnityEngine.Object.FindObjectOfType(typeof(MobaMiniMap)) as MobaMiniMap;
+                                if (miniMap != null)
+                                {
+                                    float mapSign = (WemobaLanSession.MyTeam == 1) ? 1.0f : -1.0f;
+                                    miniMap._AddSignalPoint(cs.t1, cs.t2, cs.t3, mapSign, true);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case ExtCmdId.SET_AUTO_AI:
+                    {
+                        bool enable = (cs.t1 != 0);
+                        if (WemobaLanSession.CurrentMatchInit != null)
+                        {
+                            int ts = (WemobaLanSession.CurrentMatchInit.Mode == "1v1") ? 1 :
+                                     ((WemobaLanSession.CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+                            MatchRosterSlot rs = WemobaLanSession.FindRosterSlot(WemobaLanSession.CurrentMatchInit, slotIndex, ts);
+                            if (rs != null)
+                            {
+                                rs.AutoAiEnabled = enable;
+                            }
+                        }
+                        actor.EnableAutoAI(enable);
+                        LanHooks.SyncSingleActorArmAI(CurrentBattle.GetBattleEquipSystem(), actor.ActorId, enable);
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] ExecuteExtendedFrameCommand error: " + ex);
+            }
+            finally
+            {
+                WemobaLanSession.IsExecutingFrameCmd = false;
+            }
+        }
+
+        private static void RefreshLocalShopAndQuickItems(uint boughtArmId, bool isBuy, bool isAttrBuy)
+        {
+            try
+            {
+                if (FmodMgr.Instance != null)
+                {
+                    FmodMgr.Instance.PlayOneShot(isBuy ? "AudioEvent/General/Equipment" : "AudioEvent/General/Good");
+                }
+                if (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.gameHeroInfo != null)
+                {
+                    MobaGameHeroInfo ghi = CoreEntry.uiMgr.DataRoot.gameHeroInfo;
+                    ghi.ForceUpdateQuickItems();
+                    if (isBuy && !isAttrBuy && boughtArmId > 0u)
+                    {
+                        ghi.TriggerBuyArmEfx(boughtArmId);
+                        if (ghi.QuickBuyArmPendingList != null)
+                        {
+                            for (int i = ghi.QuickBuyArmPendingList.Count - 1; i >= 0; i--)
+                            {
+                                if (ghi.QuickBuyArmPendingList[i].quickBuyArmID == boughtArmId)
+                                {
+                                    ghi.QuickBuyArmPendingList.RemoveAt(i);
+                                }
+                            }
+                        }
+                        LanHooks.BroadcastTyped1("BuyArmSucceed", boughtArmId);
+                    }
+                }
+                GameShopingPanelCtrl shop = UnityEngine.Object.FindObjectOfType(typeof(GameShopingPanelCtrl)) as GameShopingPanelCtrl;
+                if (shop != null)
+                {
+                    shop.UpdateArmListShow();
+                    shop.UpdateShopListStatus();
+                    BattleActor owner = BattleUitls.GetOwnerControlledActor();
+                    if (owner != null && owner.actorInfo != null && shop.moneyText != null)
+                    {
+                        shop.moneyText.text = owner.actorInfo.Money.ToString();
+                    }
+                    if (!isAttrBuy)
+                    {
+                        LanHooks.ClearShopSelectionAndDetail(shop);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+}

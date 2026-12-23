@@ -1,0 +1,1727 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using LitJson;
+using MAMI;
+using MAMI_Logic;
+using Moba;
+using MOBAProtocol;
+using MobaResDBMeta;
+using UnityEngine;
+
+namespace WemobaLan
+{
+    public static class WemobaLanSession
+    {
+        public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
+        public const int DEFAULT_SERVER_PORT = 19100;
+        private const string LEGACY_SERVER_IP = "42.194.211.103";
+        private const int MAX_FRAME_BUFFER_AHEAD = 1800;
+
+        public static readonly WemobaLanSocket Socket = new WemobaLanSocket();
+
+        public static bool IsOnlineRoom = false;
+        public static bool IsOnlineGame = false;
+        public static bool IsBattleStarted = false;
+        public static bool IsExecutingFrameCmd = false;
+
+        public static string ServerHost = DEFAULT_SERVER_HOST;
+        public static int ServerPort = DEFAULT_SERVER_PORT;
+        public static string CreateRoomSecret = "";
+        public static string PlayerId = "";
+        public static string Nickname = "PLAYER";
+
+        public static string SelectedMode = "5v5";
+        public static int SelectedMapId = 1902;
+        public static bool UseBig5v5Map = true;
+        public static bool FillAiBots = true;
+        public static int SelectedHeroId = 0;
+        public static int SelectedSkinId = 0;
+        public static int SelectedSummonerSkillId = 101; // Packed [24000000, 24000001]
+        public static bool PickingHeroViaNativeUI = false;
+        public static int RoomHeroSelectSignal = 0; // 0 = Room Lobby (PVPTeamPanelCtrl), 1 = 3D Hero Select (PVPHeroSelectCtrl)
+        public static bool HostWaitingAutoStart = false;
+
+        public static string RoomCode = "";
+        public static int MySlot = 0;
+        public static int MyTeam = 1; // 1 = Blue, 2 = Red
+        public static RoomSnapshotData CurrentRoom = null;
+        public static MatchInitData CurrentMatchInit = null;
+
+        // Self-managed online slot roster (replaces base.apk.1 GodxBotRoster completely)
+        public static int OnlineTeamSize = 5;
+        public static string[] OnlineSlotNames = null;
+        public static int[] OnlineSlotHeroes = null;
+        public static int[] OnlineSlotSkins = null;
+
+        public static uint LastExecutedFrame = 0;
+        public static uint HighestReceivedFrame = 0;
+        public static bool BattleLoadedSent = false;
+        public static bool MatchEndReported = false;
+        public static int LastMatchWinningTeam = 0;
+        public static string LastMatchEndReason = "";
+        public static string StatusMessage = "OFFLINE (READY)";
+
+        private static bool _prefsLoaded = false;
+        private static readonly List<RawWirePacket> _drainScratch = new List<RawWirePacket>(64);
+        private static readonly Dictionary<uint, ServerFrameBroadcast> _frameBuffer = new Dictionary<uint, ServerFrameBroadcast>();
+        private static readonly Queue<comm_sync_struct> _pendingExtCmds = new Queue<comm_sync_struct>();
+        private static readonly Dictionary<int, int> _actorIdToSlot = new Dictionary<int, int>();
+        public static readonly Dictionary<ulong, bool> OnlineChatMaskedRoleIds = new Dictionary<ulong, bool>();
+
+        private static float _nextAutoReconnectTime = 0f;
+        private static float _lastReplayReqTime = 0f;
+
+        private static string _pendingActionAfterConnect = "";
+        private static string _pendingJoinCode = "";
+        private static string _pendingCreateMode = "5v5";
+        private static int _pendingCreateMapId = 1902;
+
+        public static string MakeDefaultAsciiNick()
+        {
+            string pid = PlayerId ?? "";
+            string suffix = pid.Length >= 4 ? pid.Substring(pid.Length - 4).ToUpperInvariant() : "0001";
+            return "P_" + suffix;
+        }
+
+        public static string ResolveInGamePlayerNickname()
+        {
+            try
+            {
+                RoleBaseCS rb = RoleInfoCache.playerBase;
+                if (rb != null && rb.szName != null)
+                {
+                    string roleName = GameDataMgr.GetDBString(rb.szName);
+                    if (!string.IsNullOrEmpty(roleName))
+                    {
+                        string trimmed = roleName.Trim();
+                        if (trimmed.Length > 0)
+                        {
+                            return trimmed;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        public static void RefreshNicknameFromRoleIfAvailable()
+        {
+            string inGameName = ResolveInGamePlayerNickname();
+            if (!string.IsNullOrEmpty(inGameName))
+            {
+                Nickname = inGameName;
+            }
+            else if (string.IsNullOrEmpty(Nickname))
+            {
+                Nickname = MakeDefaultAsciiNick();
+            }
+        }
+
+        public static void LoadPrefsIfNeeded()
+        {
+            if (_prefsLoaded) return;
+            _prefsLoaded = true;
+
+            try
+            {
+                string savedHost = PlayerPrefs.GetString("wemoba_lan_host", DEFAULT_SERVER_HOST);
+                if (string.IsNullOrEmpty(savedHost))
+                {
+                    ServerHost = DEFAULT_SERVER_HOST;
+                }
+                else
+                {
+                    string trimmedHost = savedHost.Trim();
+                    if (trimmedHost == LEGACY_SERVER_IP)
+                    {
+                        ServerHost = DEFAULT_SERVER_HOST;
+                        PlayerPrefs.SetString("wemoba_lan_host", DEFAULT_SERVER_HOST);
+                        PlayerPrefs.Save();
+                    }
+                    else
+                    {
+                        ServerHost = trimmedHost;
+                    }
+                }
+
+                int savedPort = PlayerPrefs.GetInt("wemoba_lan_port", DEFAULT_SERVER_PORT);
+                if (savedPort > 0 && savedPort <= 65535) ServerPort = savedPort;
+
+                CreateRoomSecret = PlayerPrefs.GetString("wemoba_lan_create_secret", "") ?? "";
+
+                string savedPid = PlayerPrefs.GetString("wemoba_lan_pid", "");
+                if (string.IsNullOrEmpty(savedPid) || savedPid.Length < 4)
+                {
+                    uint rnd = (uint)Environment.TickCount ^ (uint)DateTime.UtcNow.Ticks;
+                    savedPid = "p_" + rnd.ToString("x8");
+                    PlayerPrefs.SetString("wemoba_lan_pid", savedPid);
+                    PlayerPrefs.Save();
+                }
+                PlayerId = savedPid;
+
+                string savedNick = PlayerPrefs.GetString("wemoba_lan_nick", "");
+                if (!string.IsNullOrEmpty(savedNick))
+                {
+                    Nickname = savedNick;
+                }
+                else
+                {
+                    Nickname = MakeDefaultAsciiNick();
+                }
+
+                SelectedHeroId = PlayerPrefs.GetInt("wemoba_lan_hero", 0);
+                SelectedSkinId = PlayerPrefs.GetInt("wemoba_lan_skin", 0);
+                if (SelectedSkinId == 65500)
+                {
+                    SelectedSkinId = 0;
+                }
+                int savedSum = PlayerPrefs.GetInt("wemoba_lan_sum_skill", 101);
+                if (savedSum > 0)
+                {
+                    SelectedSummonerSkillId = savedSum;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void SavePrefs()
+        {
+            try
+            {
+                PlayerPrefs.SetString("wemoba_lan_host", string.IsNullOrEmpty(ServerHost) ? DEFAULT_SERVER_HOST : ServerHost);
+                PlayerPrefs.SetInt("wemoba_lan_port", ServerPort);
+                PlayerPrefs.SetString("wemoba_lan_create_secret", CreateRoomSecret ?? "");
+                PlayerPrefs.SetString("wemoba_lan_nick", string.IsNullOrEmpty(Nickname) ? MakeDefaultAsciiNick() : Nickname);
+                PlayerPrefs.SetInt("wemoba_lan_hero", SelectedHeroId);
+                PlayerPrefs.SetInt("wemoba_lan_skin", SelectedSkinId);
+                PlayerPrefs.SetInt("wemoba_lan_sum_skill", SelectedSummonerSkillId);
+                PlayerPrefs.Save();
+            }
+            catch
+            {
+            }
+        }
+
+        // ---------------- Summoner Skill Deterministic Pack/Unpack & Cold-Start HeroCache wID Guard ----------------
+
+        public static bool IsValidSummonerSkillRoleId(int roleId)
+        {
+            return roleId >= 24000000 && roleId <= 24000008;
+        }
+
+        public static int PackSummonerSkills(int s0, int s1)
+        {
+            int idx0 = IsValidSummonerSkillRoleId(s0) ? (s0 - 24000000) : 0;
+            int idx1 = IsValidSummonerSkillRoleId(s1) ? (s1 - 24000000) : 1;
+            if (idx1 == idx0)
+            {
+                idx1 = (idx0 == 0) ? 1 : 0;
+            }
+            return 100 + idx0 * 10 + idx1;
+        }
+
+        public static void UnpackSummonerSkills(int packed, out int s0, out int s1)
+        {
+            if (packed >= 100 && packed <= 199)
+            {
+                int idx0 = (packed - 100) / 10;
+                int idx1 = (packed - 100) % 10;
+                if (idx0 < 0 || idx0 > 8) idx0 = 0;
+                if (idx1 < 0 || idx1 > 8 || idx1 == idx0)
+                {
+                    idx1 = (idx0 == 0) ? 1 : 0;
+                }
+                s0 = 24000000 + idx0;
+                s1 = 24000000 + idx1;
+                return;
+            }
+            if (IsValidSummonerSkillRoleId(packed))
+            {
+                s0 = packed;
+                s1 = (packed == 24000000) ? 24000001 : 24000000;
+                return;
+            }
+            if (packed >= 1 && packed <= 9)
+            {
+                int idx0 = (packed - 1) % 9;
+                int idx1 = (idx0 == 1) ? 0 : 1;
+                s0 = 24000000 + idx0;
+                s1 = 24000000 + idx1;
+                return;
+            }
+            s0 = 24000000;
+            s1 = 24000001;
+        }
+
+        public static bool SyncLocalSummonerSkillFromTalentMgr(int heroId)
+        {
+            if (heroId <= 0) return false;
+            try
+            {
+                if (CoreEntry.gameContext != null && CoreEntry.gameContext.TalentSkillMgr != null)
+                {
+                    List<uint> list = CoreEntry.gameContext.TalentSkillMgr.GetHeroLastChooseSkill(heroId);
+                    if (list != null && list.Count >= 2)
+                    {
+                        int s0 = (int)list[0];
+                        int s1 = (int)list[1];
+                        if (IsValidSummonerSkillRoleId(s0))
+                        {
+                            int packed = PackSummonerSkills(s0, s1);
+                            if (packed != SelectedSummonerSkillId)
+                            {
+                                SelectedSummonerSkillId = packed;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        public static void EnsureHeroCacheServerIdsInitialized()
+        {
+            try
+            {
+                Growth35.Prepare();
+            }
+            catch
+            {
+            }
+            try
+            {
+                List<MBHeroData> list = HeroCache.heroList;
+                if (list != null)
+                {
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        MBHeroData hd = list[i];
+                        if (hd != null && hd.heroID > 0)
+                        {
+                            if (hd.heroSeverData == null)
+                            {
+                                hd.heroSeverData = new HeroDataCS();
+                            }
+                            hd.heroSeverData.wID = (ushort)hd.heroID;
+                        }
+                    }
+                }
+                for (int hid = 1; hid <= 150; hid++)
+                {
+                    MBHeroData hd = HeroCache.GetHeroDataByID(hid, false);
+                    if (hd != null && hd.heroID > 0 && hd.heroSeverData != null)
+                    {
+                        hd.heroSeverData.wID = (ushort)hd.heroID;
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void EnsureDefaultHeroSelected()
+        {
+            if (SelectedHeroId > 0 && WemobaLanDetRandom.IsValidPlayableHero(SelectedHeroId))
+            {
+                return;
+            }
+            List<HeroChoiceInfo> catalog = WemobaLanDetRandom.GetValidHeroCatalog();
+            if (catalog != null && catalog.Count > 0)
+            {
+                SelectedHeroId = catalog[0].HeroId;
+                SelectedSkinId = (catalog[0].Skins.Count > 1) ? catalog[0].Skins[1].SkinId : 0;
+            }
+        }
+
+        public static int GetPreferredMapIdForMode(string mode)
+        {
+            if (mode == "1v1") return 1;
+            if (mode == "3v3") return WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 3);
+            if (SelectedMapId == 1901 || SelectedMapId == 1902 || SelectedMapId == 1908 || SelectedMapId == 1913 || SelectedMapId == 1914)
+            {
+                return SelectedMapId;
+            }
+            return UseBig5v5Map ? 1902 : 1901;
+        }
+
+        public static bool IsHost()
+        {
+            if (CurrentRoom == null || string.IsNullOrEmpty(PlayerId)) return false;
+            return CurrentRoom.HostPlayerId == PlayerId;
+        }
+
+        public static bool IsLocalPlayerReadyInSnapshot()
+        {
+            if (CurrentRoom == null || CurrentRoom.Players == null) return false;
+            for (int i = 0; i < CurrentRoom.Players.Count; i++)
+            {
+                RoomPlayerView p = CurrentRoom.Players[i];
+                if (!p.IsAi && p.PlayerId == PlayerId)
+                {
+                    return p.Ready;
+                }
+            }
+            return false;
+        }
+
+        public static bool AreAllOtherConnectedHumansReady()
+        {
+            if (CurrentRoom == null || CurrentRoom.Players == null) return true;
+            for (int i = 0; i < CurrentRoom.Players.Count; i++)
+            {
+                RoomPlayerView p = CurrentRoom.Players[i];
+                if (!p.IsAi && p.Connected && p.PlayerId != PlayerId && !p.Ready)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public static bool AreAllConnectedHumansReady(RoomSnapshotData snap)
+        {
+            if (snap == null || snap.Players == null || snap.Players.Count == 0) return false;
+            int humanCount = 0;
+            for (int i = 0; i < snap.Players.Count; i++)
+            {
+                RoomPlayerView p = snap.Players[i];
+                if (!p.IsAi && p.Connected)
+                {
+                    humanCount++;
+                    if (!p.Ready) return false;
+                }
+            }
+            return humanCount > 0;
+        }
+
+        // ---------------- Cross-Match Offline Godx State Isolation ----------------
+
+        public static void ClearOfflineGodxStateForOnline()
+        {
+            try
+            {
+                GodxBotRoster.names = null;
+                GodxBotRoster.skins = null;
+                GodxBotRoster.borders = null;
+                GodxBotRoster.players = null;
+                GodxBotRoster.heroes = null;
+                GodxBotRoster.logged = null;
+                GodxBotRoster.card = 0;
+                GodxBotRoster.LocalGemHero = 0;
+                GodxRankedLocal.Clear();
+            }
+            catch
+            {
+            }
+        }
+
+        // ---------------- Network Actions (C2S) ----------------
+
+        public static void ConnectOnly()
+        {
+            LoadPrefsIfNeeded();
+            RefreshNicknameFromRoleIfAvailable();
+            SavePrefs();
+            _pendingActionAfterConnect = "";
+            StatusMessage = "CONNECTING TO SERVER...";
+            Socket.ConnectAsync(ServerHost, ServerPort);
+        }
+
+        public static void RequestCreateRoom(string mode, int mapId)
+        {
+            ClearOfflineGodxStateForOnline();
+            LoadPrefsIfNeeded();
+            RefreshNicknameFromRoleIfAvailable();
+            EnsureDefaultHeroSelected();
+
+            if (IsOnlineRoom && Socket.IsConnected)
+            {
+                JsonData leaveReq = new JsonData();
+                leaveReq.SetJsonType(JsonType.Object);
+                Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
+                ResetOnlineState("SWITCHING ROOM");
+            }
+
+            SelectedMode = string.IsNullOrEmpty(mode) ? "5v5" : mode;
+            SelectedMapId = mapId;
+            _pendingCreateMode = SelectedMode;
+            _pendingCreateMapId = mapId;
+            if (SelectedMode == "5v5")
+            {
+                UseBig5v5Map = (mapId != 1901);
+            }
+            HostWaitingAutoStart = false;
+            RoomHeroSelectSignal = 0;
+            SavePrefs();
+
+            if (!Socket.IsConnected)
+            {
+                _pendingActionAfterConnect = "CREATE";
+                StatusMessage = "CONNECTING & CREATING " + SelectedMode.ToUpperInvariant() + " ROOM...";
+                WemobaLanNativeRoomUI.ShowToast("正在连接服务器创建 " + SelectedMode.ToUpperInvariant() + " 房间...", 1.6f);
+                Socket.ConnectAsync(ServerHost, ServerPort);
+                return;
+            }
+            SendCreateRoomNow();
+        }
+
+        public static void RetryPendingCreateWithSecret(string secret)
+        {
+            LoadPrefsIfNeeded();
+            CreateRoomSecret = (secret ?? "").Trim();
+            SavePrefs();
+
+            string mode = string.IsNullOrEmpty(_pendingCreateMode) ? SelectedMode : _pendingCreateMode;
+            int mapId = (_pendingCreateMapId > 0) ? _pendingCreateMapId : GetPreferredMapIdForMode(mode);
+            RequestCreateRoom(mode, mapId);
+        }
+
+        private static void SendCreateRoomNow()
+        {
+            int targetMap = GetPreferredMapIdForMode(SelectedMode);
+            if (targetMap != 1908)
+            {
+                EnsureDefaultHeroSelected();
+            }
+            JsonData req = new JsonData();
+            req["mode"] = SelectedMode;
+            req["nickname"] = Nickname;
+            req["player_id"] = PlayerId;
+            req["hero_id"] = (targetMap == 1908) ? 0 : SelectedHeroId;
+            req["skin_id"] = (targetMap == 1908) ? 0 : SelectedSkinId;
+            req["summoner_skill_id"] = SelectedSummonerSkillId;
+            req["map_id"] = targetMap;
+            if (!string.IsNullOrEmpty(CreateRoomSecret))
+            {
+                req["create_secret"] = CreateRoomSecret.Trim();
+            }
+            Socket.SendJson(MsgType.CREATE_ROOM_REQ, req);
+            StatusMessage = "CREATING ROOM (" + SelectedMode.ToUpperInvariant() + ")...";
+        }
+
+        public static void RequestJoinRoom(string code)
+        {
+            ClearOfflineGodxStateForOnline();
+            LoadPrefsIfNeeded();
+            RefreshNicknameFromRoleIfAvailable();
+            EnsureDefaultHeroSelected();
+            string trimmed = (code ?? "").Trim();
+            if (trimmed.Length != 6)
+            {
+                StatusMessage = "ENTER 6-DIGIT ROOM CODE";
+                WemobaLanNativeRoomUI.ShowToast("请输入6位数字房间号");
+                return;
+            }
+
+            if (IsOnlineRoom && Socket.IsConnected && RoomCode != trimmed)
+            {
+                JsonData leaveReq = new JsonData();
+                leaveReq.SetJsonType(JsonType.Object);
+                Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
+                ResetOnlineState("SWITCHING ROOM");
+            }
+
+            HostWaitingAutoStart = false;
+            RoomHeroSelectSignal = 0;
+            SavePrefs();
+
+            if (!Socket.IsConnected)
+            {
+                _pendingJoinCode = trimmed;
+                _pendingActionAfterConnect = "JOIN";
+                StatusMessage = "CONNECTING & JOINING [" + trimmed + "]...";
+                WemobaLanNativeRoomUI.ShowToast("正在连接服务器并加入房间 " + trimmed + " ...", 1.6f);
+                Socket.ConnectAsync(ServerHost, ServerPort);
+                return;
+            }
+            WemobaLanNativeRoomUI.ShowToast("正在加入房间 " + trimmed + " ...", 1.4f);
+            SendJoinRoomNow(trimmed);
+        }
+
+        private static void SendJoinRoomNow(string code)
+        {
+            EnsureDefaultHeroSelected();
+            JsonData req = new JsonData();
+            req["room_code"] = code;
+            req["nickname"] = Nickname;
+            req["player_id"] = PlayerId;
+            req["hero_id"] = SelectedHeroId;
+            req["skin_id"] = SelectedSkinId;
+            req["summoner_skill_id"] = SelectedSummonerSkillId;
+            Socket.SendJson(MsgType.JOIN_ROOM_REQ, req);
+            StatusMessage = "JOINING ROOM [" + code + "]...";
+        }
+
+        public static void RequestLeaveRoom()
+        {
+            _pendingActionAfterConnect = "";
+            if (Socket.IsConnected && IsOnlineRoom)
+            {
+                JsonData req = new JsonData();
+                req.SetJsonType(JsonType.Object);
+                Socket.SendJson(MsgType.LEAVE_ROOM_REQ, req);
+            }
+            ResetOnlineState("LEFT ROOM");
+        }
+
+        public static void RequestSwitchTeam(int targetTeam)
+        {
+            RequestSwitchSlot(targetTeam, -1);
+        }
+
+        public static void RequestSwitchSlot(int targetTeam, int targetSlot)
+        {
+            if (!Socket.IsConnected || !IsOnlineRoom) return;
+            JsonData req = new JsonData();
+            req["target_team"] = targetTeam;
+            if (targetSlot >= 0)
+            {
+                req["target_slot"] = targetSlot;
+            }
+            Socket.SendJson(MsgType.SWITCH_TEAM_REQ, req);
+        }
+
+        public static void RequestSelectHero(int heroId, int skinId, bool ready, int phaseSignal = -1)
+        {
+            if (heroId > 0)
+            {
+                SelectedHeroId = heroId;
+                SelectedSkinId = skinId;
+                SyncLocalSummonerSkillFromTalentMgr(heroId);
+            }
+            if (phaseSignal >= 0)
+            {
+                RoomHeroSelectSignal = phaseSignal;
+            }
+            SavePrefs();
+
+            if (!Socket.IsConnected || !IsOnlineRoom) return;
+            JsonData req = new JsonData();
+            req["hero_id"] = heroId;
+            req["skin_id"] = skinId;
+            req["summoner_skill_id"] = SelectedSummonerSkillId;
+            req["summoner_skill_2"] = RoomHeroSelectSignal;
+            req["nickname"] = Nickname;
+            req["ready"] = ready;
+            Socket.SendJson(MsgType.SELECT_HERO_REQ, req);
+        }
+
+        public static ulong GetOnlineSlotRoleId(int slotIndex)
+        {
+            if (slotIndex < 0) slotIndex = 0;
+            return 910001UL + (ulong)slotIndex;
+        }
+
+        public static int ResolveLocalBattleHeroId()
+        {
+            try
+            {
+                BattleActor owner = BattleUitls.GetOwnerControlledActor();
+                if (owner != null && !owner.IsInvalid && owner.roleID > 0)
+                {
+                    return owner.roleID;
+                }
+                if (CurrentMatchInit != null)
+                {
+                    int ts = (CurrentMatchInit.Mode == "1v1") ? 1 : ((CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+                    MatchRosterSlot rs = FindRosterSlot(CurrentMatchInit, MySlot, ts);
+                    if (rs != null && rs.ResolvedHeroId > 0)
+                    {
+                        return rs.ResolvedHeroId;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return SelectedHeroId;
+        }
+
+        public static void RequestSendRoomChat(string text)
+        {
+            RequestSendRoomChat(text, "room", 0, 0);
+        }
+
+        public static void RequestSendRoomChat(string text, string scope, int quickId, int heroId)
+        {
+            if (!Socket.IsConnected || (!IsOnlineRoom && !IsOnlineGame) || string.IsNullOrEmpty(text)) return;
+            StringBuilder sb = new StringBuilder(text.Length);
+            bool lastWasSpace = true;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (ch < ' ' || ch == '\u007f')
+                {
+                    if (!lastWasSpace)
+                    {
+                        sb.Append(' ');
+                        lastWasSpace = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(ch);
+                    lastWasSpace = (ch == ' ');
+                }
+            }
+            string cleaned = sb.ToString().Trim();
+            if (cleaned.Length == 0) return;
+            if (cleaned.Length > 120)
+            {
+                cleaned = cleaned.Substring(0, 120);
+                if (cleaned.Length > 0 && cleaned[cleaned.Length - 1] >= '\uD800' && cleaned[cleaned.Length - 1] <= '\uDBFF')
+                {
+                    cleaned = cleaned.Substring(0, cleaned.Length - 1);
+                }
+                cleaned = cleaned.TrimEnd();
+            }
+            while (cleaned.Length > 0 && Encoding.UTF8.GetByteCount(cleaned) > 360)
+            {
+                cleaned = cleaned.Substring(0, cleaned.Length - 1);
+                if (cleaned.Length > 0 && cleaned[cleaned.Length - 1] >= '\uD800' && cleaned[cleaned.Length - 1] <= '\uDBFF')
+                {
+                    cleaned = cleaned.Substring(0, cleaned.Length - 1);
+                }
+                cleaned = cleaned.TrimEnd();
+            }
+            if (cleaned.Length == 0) return;
+
+            string normScope = (scope == "battle_team" || scope == "battle_all" || scope == "room")
+                ? scope
+                : "room";
+
+            JsonData req = new JsonData();
+            req["text"] = cleaned;
+            req["scope"] = normScope;
+            if (quickId > 0)
+            {
+                req["quick_id"] = quickId;
+            }
+            if (heroId > 0)
+            {
+                req["hero_id"] = heroId;
+            }
+            Socket.SendJson(MsgType.ROOM_CHAT_REQ, req);
+        }
+
+        public static void RequestStartMatch()
+        {
+            if (!Socket.IsConnected || !IsOnlineRoom || CurrentRoom == null) return;
+            int targetMap = WemobaLanDetRandom.ResolveCanonicalMapId(CurrentRoom.Mode, CurrentRoom.MapId > 0 ? CurrentRoom.MapId : GetPreferredMapIdForMode(CurrentRoom.Mode));
+            JsonData req = new JsonData();
+            req["fill_ai"] = FillAiBots;
+            req["map_id"] = targetMap;
+            Socket.SendJson(MsgType.START_MATCH_REQ, req);
+            StatusMessage = "STARTING MATCH (BOTS: " + (FillAiBots ? "ON" : "OFF") + ")...";
+            WemobaLanNativeRoomUI.ShowToast("全员就绪，正在同步开局加载战场...", 1.5f);
+        }
+
+        public static void SendBattleLoaded()
+        {
+            if (BattleLoadedSent || !IsOnlineGame || CurrentMatchInit == null) return;
+            if (!Socket.IsConnected) return;
+            BattleLoadedSent = true;
+            JsonData req = new JsonData();
+            req["match_id"] = CurrentMatchInit.MatchId;
+            req["progress"] = 100;
+            Socket.SendJson(MsgType.BATTLE_LOADED, req);
+            StatusMessage = "MAP LOADED - WAITING FOR ALL PLAYERS...";
+        }
+
+        public static void SendReplayReq(uint fromFrame, uint toFrame)
+        {
+            if (!Socket.IsConnected || !IsOnlineGame || MatchEndReported) return;
+            if (Time.realtimeSinceStartup - _lastReplayReqTime < 0.8f) return;
+            _lastReplayReqTime = Time.realtimeSinceStartup;
+            byte[] wire = LanProtocol.EncodeReplayReqWireFrame(fromFrame, toFrame);
+            Socket.SendRawFrame(wire);
+        }
+
+        public static void ClearCachedResultDataLists()
+        {
+            try
+            {
+                if (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.ResultData != null)
+                {
+                    ResultData rd = CoreEntry.uiMgr.DataRoot.ResultData;
+                    if (rd.RedTeamStatisticSortedList != null) rd.RedTeamStatisticSortedList.Clear();
+                    if (rd.BlueTeamStatisticSortedList != null) rd.BlueTeamStatisticSortedList.Clear();
+                    if (rd.teamLineIndices != null) rd.teamLineIndices.Clear();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsTeamBaseDestroyed(BattleTeam team)
+        {
+            if (team == null) return false;
+            try
+            {
+                if (team.mTypeMembers != null && team.mTypeMembers.Length > 6)
+                {
+                    List<BattleActor> bases = team.mTypeMembers[6];
+                    if (bases != null && bases.Count > 0)
+                    {
+                        for (int i = 0; i < bases.Count; i++)
+                        {
+                            BattleActor b = bases[i];
+                            if (b == null || b.ActorType != 6) continue;
+                            if (b.IsInvalid) return true;
+                            if (b.actorInfo != null)
+                            {
+                                if (b.actorInfo.IsDead()) return true;
+                                if (b.actorInfo.attrib != null && b.actorInfo.attrib.GetAttrValue((AttrType)1) <= 0)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static void ResolveAuthoritativeBattleOutcome(
+            int fallbackWinningTeam,
+            string fallbackReason,
+            out int resolvedWinningTeam,
+            out string resolvedReason)
+        {
+            resolvedWinningTeam = (fallbackWinningTeam == 1 || fallbackWinningTeam == 2) ? fallbackWinningTeam : 0;
+            resolvedReason = string.IsNullOrEmpty(fallbackReason) ? "MATCH_SETTLED" : fallbackReason;
+
+            try
+            {
+                Battle battle = (BattleDriver.Instance != null) ? BattleDriver.Instance.CurrentBattle : null;
+                if (battle == null)
+                {
+                    battle = BattleUitls.CurrentBattle;
+                }
+
+                BattleResult res = (battle != null) ? battle.GetBattleResult() : null;
+                if (res == null && CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
+                {
+                    res = CoreEntry.gameContext.battleInfo.BattleResult;
+                }
+
+                // Moba.BattleResultType is an absolute team outcome (NOT relative to local MyTeam):
+                //   BattleResultType.RedWin  = 1 -> Red team won  (protocol winning_team = 2)
+                //   BattleResultType.BlueWin = 2 -> Blue team won (protocol winning_team = 1)
+                bool resolvedFromResult = false;
+                if (res != null)
+                {
+                    BattleResultType rt = res.ResultType;
+                    if (rt == BattleResultType.BlueWin)
+                    {
+                        resolvedWinningTeam = 1;
+                        resolvedFromResult = true;
+                    }
+                    else if (rt == BattleResultType.RedWin)
+                    {
+                        resolvedWinningTeam = 2;
+                        resolvedFromResult = true;
+                    }
+
+                    BattleWinType wt = res.BattleWinType;
+                    if (wt == BattleWinType.SURRENDER)
+                    {
+                        resolvedReason = "SURRENDER";
+                    }
+                    else if (wt == BattleWinType.KILL_BASE)
+                    {
+                        resolvedReason = "BASE_DESTROYED";
+                    }
+                    else if (wt == BattleWinType.KILL_HEROCNT || wt == BattleWinType.FIRST_BLOOD)
+                    {
+                        resolvedReason = "KILL_HEROCNT";
+                    }
+                    else if (wt == BattleWinType.TIME_OVER ||
+                             wt == BattleWinType.TIMEOUT_BUILDING ||
+                             wt == BattleWinType.TIMEOUT_MONEY ||
+                             wt == BattleWinType.TIMEOUT_KILL_HEROCNT ||
+                             wt == BattleWinType.TIMEOUT_NONE)
+                    {
+                        resolvedReason = "TIME_OVER";
+                    }
+                }
+
+                if (!resolvedFromResult && battle != null)
+                {
+                    bool blueDestroyed = IsTeamBaseDestroyed(battle.BlueTeam);
+                    bool redDestroyed = IsTeamBaseDestroyed(battle.RedTeam);
+                    if (blueDestroyed && !redDestroyed)
+                    {
+                        resolvedWinningTeam = 2;
+                        if (resolvedReason != "SURRENDER")
+                        {
+                            resolvedReason = "BASE_DESTROYED";
+                        }
+                    }
+                    else if (redDestroyed && !blueDestroyed)
+                    {
+                        resolvedWinningTeam = 1;
+                        if (resolvedReason != "SURRENDER")
+                        {
+                            resolvedReason = "BASE_DESTROYED";
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void ReportEndMatch(int winningTeam, string reason)
+        {
+            if (MatchEndReported || !IsOnlineGame || CurrentMatchInit == null) return;
+
+            int resolvedWinTeam;
+            string resolvedReason;
+            ResolveAuthoritativeBattleOutcome(winningTeam, reason, out resolvedWinTeam, out resolvedReason);
+
+            MatchEndReported = true;
+            LastMatchWinningTeam = resolvedWinTeam;
+            LastMatchEndReason = resolvedReason;
+            _nextAutoReconnectTime = 0f;
+
+            if (resolvedReason == "SURRENDER")
+            {
+                // PvcMobaPhase_Complete opens ResultFrame directly on SURRENDER without BattleResultEfx::ShowBattleResultFrame.
+                ClearCachedResultDataLists();
+            }
+
+            if (Socket.IsConnected)
+            {
+                JsonData req = new JsonData();
+                req["match_id"] = CurrentMatchInit.MatchId;
+                req["winning_team"] = resolvedWinTeam;
+                req["reason"] = resolvedReason;
+                Socket.SendJson(MsgType.END_MATCH_REQ, req);
+
+                JsonData leaveReq = new JsonData();
+                leaveReq.SetJsonType(JsonType.Object);
+                Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
+            }
+            IsOnlineRoom = false;
+            IsBattleStarted = false;
+            StatusMessage = "MATCH SETTLED";
+        }
+
+        public static void ResetOnlineState(string msg)
+        {
+            IsOnlineRoom = false;
+            IsOnlineGame = false;
+            IsBattleStarted = false;
+            IsExecutingFrameCmd = false;
+            PickingHeroViaNativeUI = false;
+            RoomHeroSelectSignal = 0;
+            HostWaitingAutoStart = false;
+            RoomCode = "";
+            CurrentRoom = null;
+            CurrentMatchInit = null;
+            OnlineSlotNames = null;
+            OnlineSlotHeroes = null;
+            OnlineSlotSkins = null;
+            LastExecutedFrame = 0;
+            HighestReceivedFrame = 0;
+            BattleLoadedSent = false;
+            MatchEndReported = false;
+            LastMatchWinningTeam = 0;
+            LastMatchEndReason = "";
+            _nextAutoReconnectTime = 0f;
+            _lastReplayReqTime = 0f;
+            _frameBuffer.Clear();
+            _pendingExtCmds.Clear();
+            _actorIdToSlot.Clear();
+            OnlineChatMaskedRoleIds.Clear();
+            try
+            {
+                FChatMgr mgr = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.chatMgr : null;
+                if (mgr != null && mgr.dicChatRecord != null)
+                {
+                    FChatRecord teamRec;
+                    if (mgr.dicChatRecord.TryGetValue(EChatChn.Team, out teamRec) && teamRec != null && teamRec.chats != null)
+                    {
+                        teamRec.chats.Clear();
+                        teamRec.overCnt = 0;
+                        teamRec.unreadCnt = 0;
+                        teamRec.countWhenBind = 0;
+                    }
+                    if (!mgr.isOpenChatPanel && mgr.curShowChn == EChatChn.Team)
+                    {
+                        mgr.curShowChn = EChatChn.All;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            WemobaLanNativeRoomUI.OnLeftRoom();
+            if (!string.IsNullOrEmpty(msg))
+            {
+                StatusMessage = msg;
+            }
+        }
+
+        // ---------------- Polling & Packet Dispatch (Main Unity Thread) ----------------
+
+        public static void PollNetwork()
+        {
+            LoadPrefsIfNeeded();
+
+            if (Socket.IsConnected)
+            {
+                if (!string.IsNullOrEmpty(_pendingActionAfterConnect))
+                {
+                    string act = _pendingActionAfterConnect;
+                    _pendingActionAfterConnect = "";
+                    if (act == "CREATE")
+                    {
+                        SendCreateRoomNow();
+                    }
+                    else if (act == "JOIN")
+                    {
+                        SendJoinRoomNow(_pendingJoinCode);
+                    }
+                    else if (act == "RECONNECT" && !string.IsNullOrEmpty(RoomCode) && !string.IsNullOrEmpty(PlayerId))
+                    {
+                        JsonData rec = new JsonData();
+                        rec["room_code"] = RoomCode;
+                        rec["player_id"] = PlayerId;
+                        rec["last_synced_frame"] = (int)LastExecutedFrame;
+                        Socket.SendJson(MsgType.RECONNECT_REQ, rec);
+                        StatusMessage = "RECONNECTING (F:" + LastExecutedFrame + ")...";
+                    }
+                    else
+                    {
+                        StatusMessage = "CONNECTED";
+                    }
+                }
+                else if (StatusMessage != null && StatusMessage.StartsWith("CONNECTING"))
+                {
+                    StatusMessage = "CONNECTED";
+                }
+
+                Socket.TickHeartbeat();
+            }
+            else
+            {
+                if (Socket.ConsumeUnexpectedDisconnectFlag())
+                {
+                    StatusMessage = "DISCONNECTED";
+                    if (IsOnlineGame && !MatchEndReported && !string.IsNullOrEmpty(RoomCode))
+                    {
+                        _nextAutoReconnectTime = Time.realtimeSinceStartup + 1.5f;
+                    }
+                    else if (IsOnlineRoom)
+                    {
+                        string deadRoom = RoomCode;
+                        ResetOnlineState("DISCONNECTED");
+                        WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
+                        WemobaLanNativeRoomUI.ShowToast("与服务器连接已断开（原房间 " + deadRoom + "），请重新进入", 2.8f);
+                    }
+                }
+
+                if (IsOnlineGame && !MatchEndReported && !Socket.IsConnecting && !string.IsNullOrEmpty(RoomCode) && Time.realtimeSinceStartup >= _nextAutoReconnectTime && _nextAutoReconnectTime > 0f)
+                {
+                    _nextAutoReconnectTime = Time.realtimeSinceStartup + 3.0f;
+                    _pendingActionAfterConnect = "RECONNECT";
+                    Socket.ConnectAsync(ServerHost, ServerPort);
+                }
+
+                if (!Socket.IsConnecting && !string.IsNullOrEmpty(_pendingActionAfterConnect) && !IsOnlineGame)
+                {
+                    string err = Socket.GetLastError();
+                    if (!string.IsNullOrEmpty(err))
+                    {
+                        _pendingActionAfterConnect = "";
+                        StatusMessage = "CONNECT FAILED";
+                        WemobaLanNativeRoomUI.ShowToast("连接联机服务器失败，请检查网络后重试", 2.5f);
+                    }
+                }
+            }
+
+            _drainScratch.Clear();
+            int n = Socket.DrainPackets(_drainScratch, 128);
+            for (int i = 0; i < n; i++)
+            {
+                DispatchPacket(_drainScratch[i]);
+            }
+        }
+
+        private static void BufferServerFrame(ServerFrameBroadcast fb)
+        {
+            if (fb == null || fb.FrameNo <= LastExecutedFrame)
+            {
+                return;
+            }
+            if (fb.FrameNo > LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD)
+            {
+                if (fb.FrameNo > HighestReceivedFrame)
+                {
+                    HighestReceivedFrame = fb.FrameNo;
+                }
+                return;
+            }
+            _frameBuffer[fb.FrameNo] = fb;
+            if (fb.FrameNo > HighestReceivedFrame)
+            {
+                HighestReceivedFrame = fb.FrameNo;
+            }
+        }
+
+        private static void DispatchPacket(RawWirePacket pkt)
+        {
+            try
+            {
+                switch (pkt.MsgType)
+                {
+                    case MsgType.PONG:
+                    {
+                        JsonData jd = LanProtocol.ParseJson(pkt.Payload);
+                        long cts = LanProtocol.GetLong(jd, "client_ts", 0L);
+                        Socket.RecordPong(cts);
+                        break;
+                    }
+                    case MsgType.ERROR:
+                    {
+                        JsonData jd = LanProtocol.ParseJson(pkt.Payload);
+                        string code = LanProtocol.GetString(jd, "code", "ERR");
+                        string msg = LanProtocol.GetString(jd, "message", "");
+                        StatusMessage = "[" + code + "]";
+
+                        if (code == "INVALID_CREATE_SECRET")
+                        {
+                            bool hadSaved = !string.IsNullOrEmpty(CreateRoomSecret);
+                            CreateRoomSecret = "";
+                            SavePrefs();
+                            WemobaLanNativeRoomUI.OpenCreateSecretDialog(hadSaved);
+                            return;
+                        }
+                        if (code == "RATE_LIMITED")
+                        {
+                            WemobaLanNativeRoomUI.ShowToast("操作过于频繁，请1分钟后再试", 2.4f);
+                            return;
+                        }
+                        if (code == "SERVER_FULL")
+                        {
+                            WemobaLanNativeRoomUI.ShowToast("当前服务器房间已满，请稍后再试", 2.4f);
+                            return;
+                        }
+                        if (code == "CHAT_RATE_LIMITED")
+                        {
+                            WemobaLanNativeRoomUI.ShowToast("发言过于频繁，请稍后再试", 2.0f);
+                            return;
+                        }
+                        if (code == "EMPTY_CHAT")
+                        {
+                            WemobaLanNativeRoomUI.ShowToast("聊天内容不能为空", 1.8f);
+                            return;
+                        }
+                        int reqType = LanProtocol.GetInt(jd, "req_msg_type", 0);
+                        if (reqType == (int)MsgType.RECONNECT_REQ &&
+                            (code == "ROOM_NOT_FOUND" || code == "PLAYER_NOT_FOUND"))
+                        {
+                            _nextAutoReconnectTime = 0f;
+                            WemobaLanNativeRoomUI.ShowToast("对局已结束或房间已失效", 2.4f);
+                            if (IsOnlineGame && !MatchEndReported)
+                            {
+                                MatchEndReported = true;
+                                IsOnlineRoom = false;
+                                IsBattleStarted = false;
+                            }
+                            return;
+                        }
+
+                        string safeMsg = (msg ?? "").Replace(LEGACY_SERVER_IP, "").Replace(DEFAULT_SERVER_HOST, "");
+                        if (!string.IsNullOrEmpty(ServerHost)) safeMsg = safeMsg.Replace(ServerHost, "");
+                        if (!string.IsNullOrEmpty(CreateRoomSecret)) safeMsg = safeMsg.Replace(CreateRoomSecret, "***");
+                        safeMsg = safeMsg.Trim();
+                        WemobaLanNativeRoomUI.ShowToast(string.IsNullOrEmpty(safeMsg) ? ("联机提示 [" + code + "]") : safeMsg, 2.2f);
+                        break;
+                    }
+                    case MsgType.CREATE_ROOM_RESP:
+                    case MsgType.JOIN_ROOM_RESP:
+                    {
+                        ClearOfflineGodxStateForOnline();
+                        JsonData jd = LanProtocol.ParseJson(pkt.Payload);
+                        RoomCode = LanProtocol.GetString(jd, "room_code", RoomCode);
+                        PlayerId = LanProtocol.GetString(jd, "player_id", PlayerId);
+                        MySlot = LanProtocol.GetInt(jd, "slot", MySlot);
+                        MyTeam = LanProtocol.GetInt(jd, "team", MyTeam);
+                        IsOnlineRoom = true;
+                        PickingHeroViaNativeUI = false;
+                        HostWaitingAutoStart = false;
+                        RoomHeroSelectSignal = 0;
+
+                        if (LanProtocol.HasKey(jd, "room"))
+                        {
+                            CurrentRoom = LanProtocol.ParseRoomSnapshot(jd["room"]);
+                            if (CurrentRoom != null && CurrentRoom.MapId > 0)
+                            {
+                                SelectedMapId = CurrentRoom.MapId;
+                            }
+                        }
+
+                        RefreshNicknameFromRoleIfAvailable();
+                        if (SelectedMapId == 1908)
+                        {
+                            RequestSelectHero(0, 0, false, 0);
+                        }
+                        else
+                        {
+                            EnsureDefaultHeroSelected();
+                            RequestSelectHero(SelectedHeroId, SelectedSkinId, false, 0);
+                        }
+                        StatusMessage = "IN ROOM [" + RoomCode + "] SLOT #" + (MySlot + 1) + " (" + (MyTeam == 1 ? "BLUE" : "RED") + ")";
+
+                        WemobaLanNativeRoomUI.OnEnteredRoom(CurrentRoom);
+                        WemobaLanNativeRoomUI.ShowToast("已进入房间 " + RoomCode + "（将6位房间号发给好友即可加入）", 2.4f);
+                        break;
+                    }
+                    case MsgType.LEAVE_ROOM_RESP:
+                    {
+                        if (!MatchEndReported)
+                        {
+                            ResetOnlineState("LEFT ROOM");
+                        }
+                        break;
+                    }
+                    case MsgType.ROOM_CHAT_BROADCAST:
+                    {
+                        if (!IsOnlineRoom && !IsOnlineGame) break;
+                        JsonData jd = LanProtocol.ParseJson(pkt.Payload);
+                        RoomChatBroadcastData chat = LanProtocol.ParseRoomChatBroadcast(jd);
+                        if (chat != null)
+                        {
+                            if (!string.IsNullOrEmpty(chat.RoomCode) && !string.IsNullOrEmpty(RoomCode) && chat.RoomCode != RoomCode)
+                            {
+                                break;
+                            }
+                            LanHooks.OnRoomChatBroadcast(chat);
+                        }
+                        break;
+                    }
+                    case MsgType.ROOM_STATE:
+                    {
+                        if (MatchEndReported) break;
+                        JsonData jd = LanProtocol.ParseJson(pkt.Payload);
+                        RoomSnapshotData snap = LanProtocol.ParseRoomSnapshot(jd);
+                        if (snap != null)
+                        {
+                            CurrentRoom = snap;
+                            if (!string.IsNullOrEmpty(snap.RoomCode)) RoomCode = snap.RoomCode;
+                            if (snap.MapId > 0) SelectedMapId = snap.MapId;
+                            IsOnlineRoom = true;
+                            SyncMySlotFromSnapshot(snap);
+                            WemobaLanNativeRoomUI.OnRoomStateUpdated(snap);
+
+                            if (IsHost() && HostWaitingAutoStart && snap.State == "LOBBY" && AreAllConnectedHumansReady(snap))
+                            {
+                                HostWaitingAutoStart = false;
+                                RequestStartMatch();
+                            }
+                        }
+                        break;
+                    }
+                    case MsgType.MATCH_INIT:
+                    {
+                        if (MatchEndReported) break;
+                        JsonData jd = LanProtocol.ParseJson(pkt.Payload);
+                        MatchInitData init = LanProtocol.ParseMatchInit(jd);
+                        if (init != null)
+                        {
+                            HandleMatchInit(init);
+                        }
+                        break;
+                    }
+                    case MsgType.BATTLE_START:
+                    {
+                        if (MatchEndReported) break;
+                        IsBattleStarted = true;
+                        StatusMessage = "BATTLE STARTED!";
+                        break;
+                    }
+                    case MsgType.RECONNECT_RESP:
+                    {
+                        if (MatchEndReported) break;
+                        JsonData jd = LanProtocol.ParseJson(pkt.Payload);
+                        string recRoomCode = LanProtocol.GetString(jd, "room_code", RoomCode);
+                        if (!string.IsNullOrEmpty(recRoomCode)) RoomCode = recRoomCode;
+                        MySlot = LanProtocol.GetInt(jd, "slot", MySlot);
+                        MyTeam = LanProtocol.GetInt(jd, "team", MyTeam);
+                        string st = LanProtocol.GetString(jd, "state", "LOBBY");
+                        uint srvFrame = LanProtocol.GetUInt(jd, "current_frame", 0);
+                        if (LanProtocol.HasKey(jd, "room"))
+                        {
+                            CurrentRoom = LanProtocol.ParseRoomSnapshot(jd["room"]);
+                            if (CurrentRoom != null)
+                            {
+                                SyncMySlotFromSnapshot(CurrentRoom);
+                            }
+                        }
+                        if (st != "ENDED")
+                        {
+                            IsOnlineRoom = true;
+                        }
+                        _nextAutoReconnectTime = 0f;
+                        if (CurrentMatchInit == null && (st == "LOADING" || st == "IN_BATTLE") &&
+                            LanProtocol.HasKey(jd, "match_init") && jd["match_init"] != null && jd["match_init"].IsObject)
+                        {
+                            MatchInitData recInit = LanProtocol.ParseMatchInit(jd["match_init"]);
+                            if (recInit != null)
+                            {
+                                HandleMatchInit(recInit);
+                            }
+                        }
+                        if (st == "IN_BATTLE")
+                        {
+                            IsBattleStarted = true;
+                            if (srvFrame > LastExecutedFrame)
+                            {
+                                _lastReplayReqTime = 0f;
+                                SendReplayReq(LastExecutedFrame + 1, 0);
+                            }
+                            StatusMessage = "RECONNECTED - REPLAY F:" + LastExecutedFrame + " -> F:" + srvFrame;
+                        }
+                        else if (st == "LOADING" && BattleLoadedSent && CurrentMatchInit != null)
+                        {
+                            BattleLoadedSent = false;
+                            SendBattleLoaded();
+                        }
+                        break;
+                    }
+                    case MsgType.MATCH_ENDED:
+                    {
+                        if (MatchEndReported) break;
+                        MatchEndReported = true;
+                        try
+                        {
+                            JsonData jd = LanProtocol.ParseJson(pkt.Payload);
+                            LastMatchWinningTeam = LanProtocol.GetInt(jd, "winning_team", 0);
+                            LastMatchEndReason = LanProtocol.GetString(jd, "reason", "");
+                        }
+                        catch
+                        {
+                            LastMatchWinningTeam = 0;
+                            LastMatchEndReason = "";
+                        }
+                        _nextAutoReconnectTime = 0f;
+                        if (Socket.IsConnected)
+                        {
+                            JsonData leaveReq = new JsonData();
+                            leaveReq.SetJsonType(JsonType.Object);
+                            Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
+                        }
+                        IsOnlineRoom = false;
+                        IsBattleStarted = false;
+                        StatusMessage = "MATCH ENDED";
+                        break;
+                    }
+                    case MsgType.FRAME_BROADCAST:
+                    {
+                        int readBytes;
+                        ServerFrameBroadcast fb = LanProtocol.DecodeFrameBroadcastPayload(pkt.Payload, 0, out readBytes);
+                        BufferServerFrame(fb);
+                        break;
+                    }
+                    case MsgType.REPLAY_RESP:
+                    {
+                        uint latest;
+                        bool hasMore;
+                        List<ServerFrameBroadcast> list = LanProtocol.DecodeReplayRespPayload(pkt.Payload, out latest, out hasMore);
+                        uint prevExecuted = LastExecutedFrame;
+                        uint maxGot = prevExecuted;
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            ServerFrameBroadcast fb = list[i];
+                            BufferServerFrame(fb);
+                            if (fb.FrameNo > maxGot) maxGot = fb.FrameNo;
+                        }
+                        if (hasMore && list.Count > 0 && maxGot > prevExecuted && maxGot < latest)
+                        {
+                            _lastReplayReqTime = 0f;
+                            SendReplayReq(maxGot + 1, 0);
+                        }
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] DispatchPacket error (msg=0x" + pkt.MsgType.ToString("X2") + "): " + ex);
+            }
+        }
+
+        private static void SyncMySlotFromSnapshot(RoomSnapshotData snap)
+        {
+            for (int i = 0; i < snap.Players.Count; i++)
+            {
+                RoomPlayerView p = snap.Players[i];
+                if (!p.IsAi && p.PlayerId == PlayerId)
+                {
+                    MySlot = p.Slot;
+                    MyTeam = p.Team;
+                    return;
+                }
+            }
+        }
+
+        // ---------------- Authoritative Match Launch (MSG_MATCH_INIT 0x21) ----------------
+
+        private static void HandleMatchInit(MatchInitData init)
+        {
+            if (init == null) return;
+            if (IsOnlineGame && !MatchEndReported && CurrentMatchInit != null &&
+                !string.IsNullOrEmpty(init.MatchId) && CurrentMatchInit.MatchId == init.MatchId)
+            {
+                return;
+            }
+            ClearOfflineGodxStateForOnline();
+            EnsureHeroCacheServerIdsInitialized();
+            try
+            {
+                if (RoleInfoCache.PvpAchievementInfo != null)
+                {
+                    RoleInfoCache.PvpAchievementInfo.dw5V5Count = 0u;
+                }
+            }
+            catch
+            {
+            }
+
+            WemobaLanDetRandom.ResolveMatchRosterDeterministically(init);
+            int canonicalMapId = WemobaLanDetRandom.ResolveCanonicalMapId(init.Mode, init.MapId);
+            init.MapId = canonicalMapId;
+
+            CurrentMatchInit = init;
+            IsOnlineRoom = true;
+            IsOnlineGame = true;
+            IsBattleStarted = false;
+            IsExecutingFrameCmd = false;
+            PickingHeroViaNativeUI = false;
+            HostWaitingAutoStart = false;
+            RoomHeroSelectSignal = 0;
+            BattleLoadedSent = false;
+            MatchEndReported = false;
+            LastMatchWinningTeam = 0;
+            LastMatchEndReason = "";
+            LastExecutedFrame = 0;
+            HighestReceivedFrame = 0;
+            _nextAutoReconnectTime = 0f;
+            _lastReplayReqTime = 0f;
+            _frameBuffer.Clear();
+            _pendingExtCmds.Clear();
+            _actorIdToSlot.Clear();
+            OnlineChatMaskedRoleIds.Clear();
+
+            WemobaLanNativeRoomUI.CloseJoinDialogsIfOpen();
+
+            int teamSize = (init.Mode == "1v1") ? 1 : ((init.Mode == "3v3") ? 3 : 5);
+            int totalSlots = teamSize * 2;
+            OnlineTeamSize = teamSize;
+            OnlineSlotNames = new string[totalSlots];
+            OnlineSlotHeroes = new int[totalSlots];
+            OnlineSlotSkins = new int[totalSlots];
+
+            for (int i = 0; i < init.Roster.Count; i++)
+            {
+                if (!init.Roster[i].IsAi && init.Roster[i].PlayerId == PlayerId)
+                {
+                    MySlot = init.Roster[i].Slot;
+                    MyTeam = init.Roster[i].Team;
+                    break;
+                }
+            }
+
+            WemobaLanDetRandom.SeedAll(init.RandomSeed);
+
+            MainlandPlayType playType = (MainlandPlayType)((teamSize == 1) ? 5 : ((teamSize == 3) ? 7 : 11));
+            MobaGameType.mainLandType = playType;
+            MobaGameType.gameType = (GameType)0;
+            BattleServerLogicCtrl.Default = false;
+            if (canonicalMapId == 1908)
+            {
+                BattleServerLogicCtrl.matchType = (MATCH_TYPE)7;
+                BattleServerLogicCtrl.iMapID = 1908;
+                ChapterDataCache.CurEnterMainlandID = 1908;
+            }
+            else if (canonicalMapId == 1914)
+            {
+                BattleServerLogicCtrl.matchType = (MATCH_TYPE)8;
+                BattleServerLogicCtrl.iMapID = 1914;
+                ChapterDataCache.CurEnterMainlandID = 1914;
+            }
+            else if (canonicalMapId == 1913)
+            {
+                BattleServerLogicCtrl.matchType = (MATCH_TYPE)9;
+                BattleServerLogicCtrl.iMapID = 1913;
+                ChapterDataCache.CurEnterMainlandID = 1913;
+            }
+            else
+            {
+                BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
+                BattleServerLogicCtrl.iMapID = canonicalMapId;
+                ChapterDataCache.CurEnterMainlandID = (teamSize == 1) ? 1900 : ((teamSize == 3) ? 2 : ((canonicalMapId == 1901) ? 1903 : 1902));
+            }
+
+            BattleServerLogicCtrl.myTeam = new int[teamSize];
+            BattleServerLogicCtrl.enemyTeam = new int[teamSize];
+
+            CSTeamRoleSkill teamASkill = new CSTeamRoleSkill();
+            teamASkill.bPlayerNum = (byte)teamSize;
+            CSTeamRoleSkill teamBSkill = new CSTeamRoleSkill();
+            teamBSkill.bPlayerNum = (byte)teamSize;
+
+            int skillCntForMap = (canonicalMapId == 1901) ? 1 : 2;
+
+            MBHeroData[] blueHeroes = new MBHeroData[teamSize];
+            MBHeroData[] redHeroes = new MBHeroData[teamSize];
+
+            for (int s = 0; s < totalSlots; s++)
+            {
+                MatchRosterSlot slotEntry = FindRosterSlot(init, s, teamSize);
+                int heroId = slotEntry.ResolvedHeroId;
+                int skinId = slotEntry.ResolvedSkinId;
+
+                MBHeroData cachedHd = HeroCache.GetHeroDataByID(heroId, false);
+                if (cachedHd != null && cachedHd.heroSeverData != null)
+                {
+                    cachedHd.heroSeverData.wID = (ushort)heroId;
+                }
+
+                HeroDataCS hcs = new HeroDataCS();
+                hcs.wID = (ushort)heroId;
+                hcs.dwUsingSkin = (uint)skinId;
+                MBHeroData mbHero = MBHeroData.CreateHeroDataBySeverData(hcs);
+                if (mbHero != null && mbHero.heroSeverData != null)
+                {
+                    mbHero.heroSeverData.wID = (ushort)heroId;
+                }
+
+                int sumSkill0;
+                int sumSkill1;
+                UnpackSummonerSkills(slotEntry.SummonerSkillId, out sumSkill0, out sumSkill1);
+
+                OnlineSlotNames[s] = slotEntry.Nickname;
+                OnlineSlotHeroes[s] = heroId;
+                OnlineSlotSkins[s] = skinId;
+
+                if (s < teamSize)
+                {
+                    BattleServerLogicCtrl.myTeam[s] = heroId;
+                    blueHeroes[s] = mbHero;
+                    if (teamASkill.astRoleSkillList != null && s < teamASkill.astRoleSkillList.Length && teamASkill.astRoleSkillList[s] != null)
+                    {
+                        teamASkill.astRoleSkillList[s].ullRoleID = (ulong)(s + 1);
+                        RoleSkillUsed rsu = teamASkill.astRoleSkillList[s].stRoleSkill;
+                        if (rsu != null)
+                        {
+                            rsu.iSkillCnt = skillCntForMap;
+                            if (rsu.SkillList == null || rsu.SkillList.Length < 2)
+                            {
+                                rsu.SkillList = new int[2];
+                            }
+                            rsu.SkillList[0] = sumSkill0;
+                            rsu.SkillList[1] = (skillCntForMap >= 2) ? sumSkill1 : 0;
+                        }
+                    }
+                }
+                else
+                {
+                    int redIdx = s - teamSize;
+                    BattleServerLogicCtrl.enemyTeam[redIdx] = heroId;
+                    redHeroes[redIdx] = mbHero;
+                    if (teamBSkill.astRoleSkillList != null && redIdx < teamBSkill.astRoleSkillList.Length && teamBSkill.astRoleSkillList[redIdx] != null)
+                    {
+                        teamBSkill.astRoleSkillList[redIdx].ullRoleID = (ulong)(s + 1);
+                        RoleSkillUsed rsu = teamBSkill.astRoleSkillList[redIdx].stRoleSkill;
+                        if (rsu != null)
+                        {
+                            rsu.iSkillCnt = skillCntForMap;
+                            if (rsu.SkillList == null || rsu.SkillList.Length < 2)
+                            {
+                                rsu.SkillList = new int[2];
+                            }
+                            rsu.SkillList[0] = sumSkill0;
+                            rsu.SkillList[1] = (skillCntForMap >= 2) ? sumSkill1 : 0;
+                        }
+                    }
+                }
+            }
+
+            BattleServerLogicCtrl.stTeamASkill = teamASkill;
+            BattleServerLogicCtrl.stTeamBSkill = teamBSkill;
+
+            GameContext ctx = CoreEntry.gameContext;
+            ctx._HalveFramInit = true;
+            ctx._HalveFram = false;
+            ctx.OwnerPlayerObjID = 0;
+            ctx.battleTeamType = (MyTeam == 1) ? BattleTeamType.TeamType_Blue : BattleTeamType.TeamType_Red;
+            ctx.InitLocalTeam(blueHeroes, redHeroes);
+            ctx.InitMap(canonicalMapId);
+            ctx.bcparams.randSeed = (int)init.RandomSeed;
+            ctx.bcparams.framePerSecond = 15;
+            DecimalMath.iFramesPerSecond = 15;
+
+            // Official fair full-IQ AI difficulty (BevAI_MODE_LVL3 = 2):
+            // - Saves hero skills/ultimates strictly for heroes (never wastes skills on minions)
+            // - 3000ms hit aggro teamfocus call
+            // - 100% full gold income & 0% stat cheat
+            AIBattleSetting.SetBevAI_LVL(BevAI_LVL.BevAI_MODE_LVL3);
+
+            StatusMessage = "LOADING MAP #" + canonicalMapId + " (" + init.Mode.ToUpperInvariant() + ")...";
+
+            if (UIEntryMgr.Instance != null)
+            {
+                try { UIEntryMgr.Instance.Hide(); } catch { }
+            }
+            CoreEntry.transActionMgr.ChangeScene((SceneType)5, "MobaEntry", false, true, null, null, null);
+        }
+
+        public static MatchRosterSlot FindRosterSlot(MatchInitData init, int slotIndex, int teamSize)
+        {
+            if (init != null && init.Roster != null)
+            {
+                for (int i = 0; i < init.Roster.Count; i++)
+                {
+                    if (init.Roster[i].Slot == slotIndex)
+                    {
+                        return init.Roster[i];
+                    }
+                }
+            }
+            int[] safeFallbackHeroes = new int[] { 22, 23, 28, 29, 30, 33, 34, 35, 36, 37 };
+            MatchRosterSlot fallback = new MatchRosterSlot();
+            fallback.Slot = slotIndex;
+            fallback.Team = (slotIndex < teamSize) ? 1 : 2;
+            fallback.PlayerId = "ai_fallback_" + slotIndex;
+            fallback.Nickname = "BOT_" + (slotIndex + 1);
+            fallback.IsAi = true;
+            fallback.AutoAiEnabled = true;
+            fallback.ResolvedHeroId = safeFallbackHeroes[slotIndex % safeFallbackHeroes.Length];
+            if (init != null && init.MapId == 1914 && init.Roster != null)
+            {
+                for (int i = 0; i < init.Roster.Count; i++)
+                {
+                    if (init.Roster[i].Team == fallback.Team && init.Roster[i].ResolvedHeroId > 0)
+                    {
+                        fallback.ResolvedHeroId = init.Roster[i].ResolvedHeroId;
+                        break;
+                    }
+                }
+            }
+            fallback.ResolvedSkinId = 0;
+            return fallback;
+        }
+
+        // ---------------- Frame Buffer & Actor Slot Mapping ----------------
+
+        public static void RegisterActorSlot(int actorId, int slotIndex)
+        {
+            _actorIdToSlot[actorId] = slotIndex;
+        }
+
+        public static MatchRosterSlot GetSlotForActor(BattleActor actor)
+        {
+            if (actor == null || CurrentMatchInit == null) return null;
+            int slotIdx;
+            if (_actorIdToSlot.TryGetValue(actor.ActorId, out slotIdx))
+            {
+                int ts = (CurrentMatchInit.Mode == "1v1") ? 1 : ((CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+                return FindRosterSlot(CurrentMatchInit, slotIdx, ts);
+            }
+            BattleTeam team = actor.Team;
+            if (team != null)
+            {
+                int idx = team.QueryHeroIndex(actor.ActorId);
+                if (idx >= 0)
+                {
+                    int ts = (CurrentMatchInit.Mode == "1v1") ? 1 : ((CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+                    int computedSlot = (team.m_TeamType == BattleTeamType.TeamType_Blue) ? idx : (ts + idx);
+                    _actorIdToSlot[actor.ActorId] = computedSlot;
+                    return FindRosterSlot(CurrentMatchInit, computedSlot, ts);
+                }
+            }
+            return null;
+        }
+
+        public static bool ShouldActorUseAutoAI(BattleActor actor)
+        {
+            if (actor == null) return false;
+            if (actor.ActorType != 0) return true;
+            MatchRosterSlot slot = GetSlotForActor(actor);
+            if (slot == null) return true;
+            return slot.IsAi || slot.AutoAiEnabled;
+        }
+
+        public static bool TryConsumeServerFrame(uint expectedFrameNo, out ServerFrameBroadcast frame)
+        {
+            if (_frameBuffer.TryGetValue(expectedFrameNo, out frame))
+            {
+                _frameBuffer.Remove(expectedFrameNo);
+                return true;
+            }
+            frame = null;
+            return false;
+        }
+
+        public static void QueueExtCommand(int extCmdId, int t1, int t2, int t3)
+        {
+            if (!IsOnlineGame) return;
+            comm_sync_struct cmd = new comm_sync_struct();
+            cmd.cmd_id = extCmdId;
+            cmd.player_id = MySlot + 1;
+            cmd.frame_cnt = (int)LastExecutedFrame;
+            cmd.t1 = t1;
+            cmd.t2 = t2;
+            cmd.t3 = t3;
+            _pendingExtCmds.Enqueue(cmd);
+        }
+
+        public static int DrainPendingExtCommands(List<comm_sync_struct> dest)
+        {
+            int c = 0;
+            while (_pendingExtCmds.Count > 0)
+            {
+                dest.Add(_pendingExtCmds.Dequeue());
+                c++;
+            }
+            return c;
+        }
+
+        public static bool IsMyAutoAiEnabled()
+        {
+            if (CurrentMatchInit == null) return false;
+            int ts = (CurrentMatchInit.Mode == "1v1") ? 1 : ((CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+            MatchRosterSlot s = FindRosterSlot(CurrentMatchInit, MySlot, ts);
+            return s != null && s.AutoAiEnabled;
+        }
+
+        public static void ToggleMyAutoAi()
+        {
+            if (!IsOnlineGame || CurrentMatchInit == null) return;
+            bool next = !IsMyAutoAiEnabled();
+            QueueExtCommand(ExtCmdId.SET_AUTO_AI, next ? 1 : 0, 0, 0);
+        }
+    }
+}

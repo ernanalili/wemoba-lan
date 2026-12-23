@@ -1,0 +1,2759 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Text;
+using MAMI;
+using Moba;
+using MOBAProtocol;
+using MobaResDBMeta;
+using UnityEngine;
+
+namespace WemobaLan
+{
+    /// <summary>
+    /// v2 Native NGUI Room Driver:
+    /// Drives the game's original custom room panel (PVPTeamPanelCtrl / PVPType01),
+    /// original join-room / create-secret input popup (PVPRoomTipsCtrl / PVPRoomTips),
+    /// and original 3D hero & skin selection stage (PVPHeroSelectCtrl).
+    /// Zero custom floating lobby windows, zero GUI.matrix, zero server IP/domain exposure.
+    /// </summary>
+    public static class WemobaLanNativeRoomUI
+    {
+        public static PVPTeamPanelCtrl ActiveTeamPanel = null;
+        public static PVPHeroSelectCtrl ActiveHeroSelectPanel = null;
+        public static bool WaitingForCreateSecret = false;
+
+        private static PVPRoomTipsCtrl _activeRoomTips = null;
+
+        // Saved return destination so exiting PVPTeamPanelCtrl restores the exact PVPSystemCtrl page & card
+        private static UIEntryFun _originEntryFun = (UIEntryFun)6; // UIEntryFun.PVP_BATTLE_ENTRY = 6
+        private static int _originPvpModeInt = 3;                  // PVPMODE_TYPE_big5v5 = 3
+        private static bool _hasCapturedOriginForSession = false;
+        private static float _postExitVerifyDeadline = 0f;
+        private static bool _pendingReturnToRoomPanel = false;
+
+        private static readonly Dictionary<GameObject, int> _emptySlotUiPosMap = new Dictionary<GameObject, int>();
+        private static readonly Dictionary<int, ulong> _slotHeadSignatureMap = new Dictionary<int, ulong>();
+        private static readonly Dictionary<int, Vector3> _roomOrigLocalPosMap = new Dictionary<int, Vector3>();
+        private static readonly Dictionary<int, int> _roomOrigWidgetWidthMap = new Dictionary<int, int>();
+        private static int _lastTeamLayoutPanelId = 0;
+        private static int _lastTeamLayoutScreenW = 0;
+        private static int _lastTeamLayoutScreenH = 0;
+        private static int _teamLayoutReassertFrames = 0;
+        private static float _nextPingRefreshTime = 0f;
+        private static int _lastObserved3DHeroId = 0;
+        private static int _lastObserved3DSkinId = -1;
+        private static float _next3DPickBroadcastTime = 0f;
+        private static bool _guestDismissedHeroSelect = false;
+
+        // Zero-MethodSpec reflection bridge for Messenger.Broadcast<EventDelegate.Callback>("UI_RegBackImp", cb)
+        private static bool _regBackMethodProbed = false;
+        private static MethodInfo _closedRegBackBroadcast = null;
+        private static readonly EventDelegate.Callback _roomBackCallback = new EventDelegate.Callback(OnNativeRoomBackClicked);
+        private static readonly EventDelegate.Callback _heroSelectBackCallback = new EventDelegate.Callback(OnNativeHeroSelectBackClicked);
+
+        // ---------------- Native System Toast & Top-Left BackCtrl Registration ----------------
+
+        public static void ShowToast(string msg, float duration = 1.8f)
+        {
+            if (string.IsNullOrEmpty(msg)) return;
+            try
+            {
+                TipsMgr.ShowSysTips(msg, null, string.Empty, duration);
+            }
+            catch
+            {
+                Debug.Log("[WemobaLan] " + msg);
+            }
+        }
+
+        private static void BroadcastRegBackImp(EventDelegate.Callback cb)
+        {
+            try
+            {
+                if (!_regBackMethodProbed)
+                {
+                    _regBackMethodProbed = true;
+                    MethodInfo[] methods = typeof(Messenger).GetMethods(BindingFlags.Public | BindingFlags.Static);
+                    for (int i = 0; i < methods.Length; i++)
+                    {
+                        MethodInfo mi = methods[i];
+                        if (mi.Name == "Broadcast" && mi.IsGenericMethodDefinition &&
+                            mi.GetGenericArguments().Length == 1 && mi.GetParameters().Length == 2)
+                        {
+                            _closedRegBackBroadcast = mi.MakeGenericMethod(new Type[] { typeof(EventDelegate.Callback) });
+                            break;
+                        }
+                    }
+                }
+                if (_closedRegBackBroadcast != null)
+                {
+                    _closedRegBackBroadcast.Invoke(null, new object[] { "UI_RegBackImp", cb });
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void EnsureNonNullCurrentEntryLogic(UIEntryFun fallbackFun)
+        {
+            try
+            {
+                if (UIEntryMgr.Instance != null && UIEntryMgr.Instance.CurrentEntryLogic == null)
+                {
+                    UIEntryLogic fallback = UIEntryMgr.Instance.GetEntryLogic(fallbackFun);
+                    if (fallback != null)
+                    {
+                        UIEntryMgr.Instance.CurrentEntryLogic = fallback;
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void OnNativeRoomBackClicked()
+        {
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
+            {
+                BroadcastRegBackImp(null);
+                return;
+            }
+            if (WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                HandleHeroSelectBackOut(true);
+                return;
+            }
+            WemobaLanSession.RequestLeaveRoom();
+            ExitRoomToOriginLobby();
+        }
+
+        private static void OnNativeHeroSelectBackClicked()
+        {
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
+            {
+                BroadcastRegBackImp(null);
+                return;
+            }
+            if (!WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                WemobaLanSession.RequestLeaveRoom();
+                ExitRoomToOriginLobby();
+                return;
+            }
+            HandleHeroSelectBackOut(true);
+        }
+
+        private static void HandleHeroSelectBackOut(bool switchUiImmediately)
+        {
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame || !WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                return;
+            }
+            // Disarm PickingHeroViaNativeUI FIRST so PVPHeroSelectCtrl::OnHide never double-triggers
+            WemobaLanSession.PickingHeroViaNativeUI = false;
+            WemobaLanSession.HostWaitingAutoStart = false;
+            ActiveHeroSelectPanel = null;
+            BroadcastRegBackImp(null);
+
+            int roomMapId = (WemobaLanSession.CurrentRoom != null)
+                ? ResolveRoomDisplayMapId(WemobaLanSession.CurrentRoom)
+                : 1902;
+            int backHeroId = (roomMapId == 1908) ? 0 : WemobaLanSession.SelectedHeroId;
+            int backSkinId = (roomMapId == 1908) ? 0 : WemobaLanSession.SelectedSkinId;
+
+            if (WemobaLanSession.IsHost())
+            {
+                WemobaLanSession.RoomHeroSelectSignal = 0;
+                WemobaLanSession.RequestSelectHero(backHeroId, backSkinId, false, 0);
+            }
+            else
+            {
+                _guestDismissedHeroSelect = true;
+                WemobaLanSession.RoomHeroSelectSignal = 0;
+                WemobaLanSession.RequestSelectHero(backHeroId, backSkinId, false, 0);
+            }
+
+            if (switchUiImmediately)
+            {
+                _pendingReturnToRoomPanel = false;
+                ReturnFromHeroSelectToRoomPanel();
+            }
+            else
+            {
+                // Deferred to top-level Tick() if triggered from inside native BackCtrl::Back -> UIEntryMgr::Exit(true)
+                _pendingReturnToRoomPanel = true;
+            }
+        }
+
+        // ---------------- 1. PVPSystemCtrl Entry Takeover & Exact Origin Tracking ----------------
+
+        public static void ResolveModeFromSystemCtrl(PVPSystemCtrl ctrl, out string mode, out int mapId)
+        {
+            mode = "5v5";
+            mapId = 1902;
+            if (ctrl == null) return;
+            try
+            {
+                int cur = (int)ctrl.GetCurPVPMode();
+                switch (cur)
+                {
+                    case 0: // PVPMODE_TYPE_1v1
+                        mode = "1v1";
+                        mapId = 1;
+                        break;
+                    case 1: // PVPMODE_TYPE_3v3
+                        mode = "3v3";
+                        mapId = WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 3);
+                        break;
+                    case 2: // PVPMODE_TYPE_5v5 (Classic Small 5v5)
+                        mode = "5v5";
+                        mapId = 1901;
+                        break;
+                    case 5: // PVPMODE_TYPE_RANDOM_PVP (1908 ARAM)
+                        mode = "5v5";
+                        mapId = 1908;
+                        break;
+                    case 6: // PVPMODE_TYPE_CLONE (1914 Clone)
+                        mode = "5v5";
+                        mapId = 1914;
+                        break;
+                    case 7: // PVPMODE_TYPE_UNLIMITED (1913 URF)
+                        mode = "5v5";
+                        mapId = 1913;
+                        break;
+                    default: // PVPMODE_TYPE_big5v5 (3)
+                        mode = "5v5";
+                        mapId = 1902;
+                        break;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool CaptureVisibleLobbyOrigin()
+        {
+            bool captured = false;
+            try
+            {
+                if (UIEntryMgr.Instance != null && UIEntryMgr.Instance.CurrentEntryLogic != null)
+                {
+                    UIEntryFun curFun = UIEntryMgr.Instance.CurrentEntryLogic.EntryFun;
+                    if ((int)curFun == 6 || (int)curFun == 84)
+                    {
+                        _originEntryFun = curFun;
+                        captured = true;
+                    }
+                }
+
+                if (UIManager.Instance != null)
+                {
+                    GameObject pvpGo = UIManager.Instance.GetInterface("PVPSelectPanel");
+                    if (pvpGo != null && pvpGo.activeInHierarchy)
+                    {
+                        PVPSystemCtrl pvpSys = pvpGo.GetComponent(typeof(PVPSystemCtrl)) as PVPSystemCtrl;
+                        if (pvpSys != null)
+                        {
+                            pvpSys.sendflag = false;
+                            int curMode = (int)pvpSys.GetCurPVPMode();
+                            if (curMode >= 0 && curMode <= 7)
+                            {
+                                _originPvpModeInt = curMode;
+                                _originEntryFun = (curMode >= 5) ? (UIEntryFun)84 : (UIEntryFun)6;
+                                captured = true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            if (captured)
+            {
+                _hasCapturedOriginForSession = true;
+            }
+            return captured;
+        }
+
+        private static void RecordCurrentLobbyOrigin(string mode, int mapId)
+        {
+            try
+            {
+                if (UIEntryMgr.Instance != null && UIEntryMgr.Instance.CurrentEntryLogic != null)
+                {
+                    UIEntryFun curFun = UIEntryMgr.Instance.CurrentEntryLogic.EntryFun;
+                    // PVP_BATTLE_ENTRY = 6, FUNMODE_ENTRY = 84
+                    if ((int)curFun == 6 || (int)curFun == 84)
+                    {
+                        _originEntryFun = curFun;
+                    }
+                }
+
+                if (UIManager.Instance != null)
+                {
+                    GameObject pvpGo = UIManager.Instance.GetInterface("PVPSelectPanel");
+                    if (pvpGo != null)
+                    {
+                        PVPSystemCtrl pvpSys = pvpGo.GetComponent(typeof(PVPSystemCtrl)) as PVPSystemCtrl;
+                        if (pvpSys != null)
+                        {
+                            pvpSys.sendflag = false;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            if (mode == "1v1")
+            {
+                _originEntryFun = (UIEntryFun)6;
+                _originPvpModeInt = 0;
+            }
+            else if (mode == "3v3")
+            {
+                _originEntryFun = (UIEntryFun)6;
+                _originPvpModeInt = 1;
+            }
+            else if (mapId == 1901)
+            {
+                _originEntryFun = (UIEntryFun)6;
+                _originPvpModeInt = 2;
+            }
+            else if (mapId == 1908)
+            {
+                _originEntryFun = (UIEntryFun)84;
+                _originPvpModeInt = 5;
+            }
+            else if (mapId == 1914)
+            {
+                _originEntryFun = (UIEntryFun)84;
+                _originPvpModeInt = 6;
+            }
+            else if (mapId == 1913)
+            {
+                _originEntryFun = (UIEntryFun)84;
+                _originPvpModeInt = 7;
+            }
+            else
+            {
+                _originEntryFun = (UIEntryFun)6;
+                _originPvpModeInt = 3;
+            }
+            _hasCapturedOriginForSession = true;
+        }
+
+        public static void StartCreateRoomFlow(string mode, int mapId)
+        {
+            WaitingForCreateSecret = false;
+            _postExitVerifyDeadline = 0f;
+            _pendingReturnToRoomPanel = false;
+            RecordCurrentLobbyOrigin(mode, mapId);
+            WemobaLanSession.RequestCreateRoom(mode, mapId);
+        }
+
+        public static void OpenNativeJoinRoomDialog()
+        {
+            WaitingForCreateSecret = false;
+            _postExitVerifyDeadline = 0f;
+            _pendingReturnToRoomPanel = false;
+            // Preserve the exact card & mode page the player actually clicked "Join Room" from!
+            CaptureVisibleLobbyOrigin();
+            OpenRoomTipsPanel();
+            WaitingForCreateSecret = false;
+            if (_activeRoomTips != null && _activeRoomTips.gameObject != null && _activeRoomTips.gameObject.activeInHierarchy)
+            {
+                ConfigureRoomTipsDialog(_activeRoomTips);
+            }
+        }
+
+        public static void OpenCreateSecretDialog(bool hadSavedSecret)
+        {
+            WaitingForCreateSecret = true;
+            OpenRoomTipsPanel();
+            // Re-assert in case an earlier hide transition synchronously fired OnRoomTipsHide()
+            WaitingForCreateSecret = true;
+            if (_activeRoomTips != null && _activeRoomTips.gameObject != null && _activeRoomTips.gameObject.activeInHierarchy)
+            {
+                ConfigureRoomTipsDialog(_activeRoomTips);
+            }
+            if (hadSavedSecret)
+            {
+                ShowToast("开房口令错误，请重新输入", 2.4f);
+            }
+            else
+            {
+                ShowToast("首次建房请输入开房口令（仅需输入一次）", 2.4f);
+            }
+        }
+
+        private static void OpenRoomTipsPanel()
+        {
+            try
+            {
+                if (UIManager.Instance == null) return;
+                PVPRoomTipsCtrl.PVPReqData req = new PVPRoomTipsCtrl.PVPReqData();
+                req.type = PVPRoomTipsCtrl.PVPMobaTeamData.pvp_req;
+                req.iMapID = 1902;
+                req.iMatchType = (MATCH_TYPE)0;
+                req.iType = (MainlandPlayType)9;
+                UIManager.Instance.EnableInterface("PVPRoomTips", null, req, false);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] OpenRoomTipsPanel failed: " + ex);
+            }
+        }
+
+        private static void ResetRoomTipsInputField(UIInput input, string placeholder, int charLimit)
+        {
+            if (input == null) return;
+            try
+            {
+                input.RemoveFocus();
+                input.inputType = UIInput.InputType.Standard;
+                input.validation = UIInput.Validation.None;
+                input.characterLimit = charLimit;
+                input.savedAs = string.Empty;
+                input.defaultText = placeholder;
+                input.value = string.Empty;
+                if (input.label != null)
+                {
+                    input.label.text = placeholder;
+                }
+                input.UpdateLabel();
+            }
+            catch
+            {
+            }
+        }
+
+        public static void CloseJoinDialogsIfOpen()
+        {
+            WaitingForCreateSecret = false;
+            try
+            {
+                if (_activeRoomTips != null && _activeRoomTips.idTxt != null)
+                {
+                    _activeRoomTips.idTxt.RemoveFocus();
+                    _activeRoomTips.idTxt.value = string.Empty;
+                    _activeRoomTips.idTxt.UpdateLabel();
+                }
+                if (UIManager.Instance != null)
+                {
+                    GameObject tipsGo = UIManager.Instance.GetInterface("PVPRoomTips");
+                    if (tipsGo != null && tipsGo.activeSelf)
+                    {
+                        UIManager.Instance.DisableInterface("PVPRoomTips", null, false);
+                    }
+                    GameObject waitGo = UIManager.Instance.GetInterface("PVPRoomWait");
+                    if (waitGo != null && waitGo.activeSelf)
+                    {
+                        UIManager.Instance.DisableInterface("PVPRoomWait", null, false);
+                    }
+                }
+
+                // When HandleMatchInit launches the battle scene (IsOnlineGame == true),
+                // PVPHeroSelectEntryLogic (0x29) does NOT override UIEntryLogic::Hide(), so explicitly clean room/stage UI here.
+                if (WemobaLanSession.IsOnlineGame)
+                {
+                    _pendingReturnToRoomPanel = false;
+                    _postExitVerifyDeadline = 0f;
+                    ClearTeamPanelDragState(ActiveTeamPanel);
+                    BroadcastRegBackImp(null);
+                    ActiveTeamPanel = null;
+                    ActiveHeroSelectPanel = null;
+                    HideInterfaceIfActiveOnly("PVPMapIntroduce");
+                    HideInterfaceIfActiveOnly("BattleChat");
+                    HideInterfaceIfActiveOnly("UI_PVPHeroSelect");
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // ---------------- 2. PVPRoomTipsCtrl (Native Join Room & Create Secret Input) ----------------
+
+        public static void ConfigureRoomTipsDialog(PVPRoomTipsCtrl ctrl)
+        {
+            if (ctrl == null) return;
+            _activeRoomTips = ctrl;
+            try
+            {
+                if (WaitingForCreateSecret)
+                {
+                    if (ctrl.title != null)
+                    {
+                        ctrl.title.text = "输入开房口令";
+                    }
+                    if (ctrl.enterTxt != null)
+                    {
+                        ctrl.enterTxt.text = "确认建房";
+                    }
+                    ResetRoomTipsInputField(ctrl.idTxt, "请输入开房口令（自动记住）", 64);
+                }
+                else
+                {
+                    if (ctrl.title != null)
+                    {
+                        ctrl.title.text = "加入联机房间";
+                    }
+                    if (ctrl.enterTxt != null)
+                    {
+                        ctrl.enterTxt.text = "加入";
+                    }
+                    ResetRoomTipsInputField(ctrl.idTxt, "输入6位数字房间号", 32);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] ConfigureRoomTipsDialog error: " + ex);
+            }
+        }
+
+        public static bool HandleRoomTipsConfirm(PVPRoomTipsCtrl ctrl)
+        {
+            if (ctrl == null) return false;
+            _activeRoomTips = ctrl;
+            string raw = "";
+            try
+            {
+                if (ctrl.idTxt != null)
+                {
+                    ctrl.idTxt.RemoveFocus();
+                    if (ctrl.idTxt.value != null)
+                    {
+                        raw = ctrl.idTxt.value.Trim();
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            if (WaitingForCreateSecret)
+            {
+                if (string.IsNullOrEmpty(raw))
+                {
+                    ResetRoomTipsInputField(ctrl.idTxt, "请输入开房口令（自动记住）", 64);
+                    ShowToast("请输入开房口令");
+                    return true;
+                }
+                WaitingForCreateSecret = false;
+                CloseJoinDialogsIfOpen();
+                WemobaLanSession.RetryPendingCreateWithSecret(raw);
+                return true;
+            }
+
+            if (string.IsNullOrEmpty(raw))
+            {
+                ResetRoomTipsInputField(ctrl.idTxt, "输入6位数字房间号", 32);
+                ShowToast("请输入6位数字房间号");
+                return true;
+            }
+
+            string lower = raw.ToLowerInvariant();
+            if (lower == "default" || lower == "cloud")
+            {
+                ApplyServerSwitch(ctrl, WemobaLanSession.DEFAULT_SERVER_HOST, WemobaLanSession.DEFAULT_SERVER_PORT);
+                return true;
+            }
+            if (raw.Contains(":") || raw.Contains("."))
+            {
+                string hostPart = raw;
+                int portPart = WemobaLanSession.DEFAULT_SERVER_PORT;
+                int colon = raw.LastIndexOf(':');
+                if (colon > 0 && colon < raw.Length - 1)
+                {
+                    hostPart = raw.Substring(0, colon).Trim();
+                    int parsedPort;
+                    if (!int.TryParse(raw.Substring(colon + 1).Trim(), out parsedPort) || parsedPort <= 0 || parsedPort > 65535)
+                    {
+                        ResetRoomTipsInputField(ctrl.idTxt, "输入6位数字房间号", 32);
+                        ShowToast("端口格式不正确，请输入 1~65535 的数字");
+                        return true;
+                    }
+                    portPart = parsedPort;
+                }
+                if (string.IsNullOrEmpty(hostPart))
+                {
+                    ResetRoomTipsInputField(ctrl.idTxt, "输入6位数字房间号", 32);
+                    ShowToast("服务器地址不能为空");
+                    return true;
+                }
+                ApplyServerSwitch(ctrl, hostPart, portPart);
+                return true;
+            }
+
+            if (raw.Length == 6 && IsAllDigits(raw))
+            {
+                WemobaLanSession.RequestJoinRoom(raw);
+                return true;
+            }
+
+            ResetRoomTipsInputField(ctrl.idTxt, "输入6位数字房间号", 32);
+            ShowToast("房号格式有误，请输入6位纯数字房间号");
+            return true;
+        }
+
+        private static void ApplyServerSwitch(PVPRoomTipsCtrl ctrl, string newHost, int newPort)
+        {
+            WemobaLanSession.Socket.Disconnect();
+            WemobaLanSession.ResetOnlineState("SERVER SWITCHED");
+            WemobaLanSession.ServerHost = newHost;
+            WemobaLanSession.ServerPort = newPort;
+            WemobaLanSession.SavePrefs();
+            WemobaLanSession.ConnectOnly();
+            if (ctrl != null && ctrl.idTxt != null)
+            {
+                ResetRoomTipsInputField(ctrl.idTxt, "服务器已更新，请输入6位房号", 32);
+            }
+            ShowToast("已切换联机服务器", 2.2f);
+        }
+
+        private static bool IsAllDigits(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c < '0' || c > '9') return false;
+            }
+            return true;
+        }
+
+        // ---------------- 3. Native Custom Room Panel (PVPTeamPanelCtrl) ----------------
+
+        private static void HideInterfaceIfActiveOnly(string name)
+        {
+            if (UIManager.Instance == null || string.IsNullOrEmpty(name)) return;
+            try
+            {
+                GameObject go = UIManager.Instance.GetInterface(name);
+                if (go != null && go.activeSelf)
+                {
+                    UIManager.Instance.DisableInterface(name, null, true);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void HideUnderlyingLobbyPanelsBeforeRoom()
+        {
+            try
+            {
+                bool exitedPvpLobbyViaMgr = false;
+                if (UIEntryMgr.Instance != null)
+                {
+                    UIEntryLogic cur = UIEntryMgr.Instance.CurrentEntryLogic;
+                    if (cur != null)
+                    {
+                        int curFun = (int)cur.EntryFun;
+                        if ((curFun == 6 || curFun == 84) && !_hasCapturedOriginForSession)
+                        {
+                            _originEntryFun = cur.EntryFun;
+                        }
+
+                        // START_ENTRY (MainEntryLogic) = 0: use Hide() instead of Exit(true) so the stack root is never popped!
+                        if (curFun == 0)
+                        {
+                            UIEntryMgr.Instance.Hide();
+                        }
+                        else if (curFun != 0x1d)
+                        {
+                            if (curFun == 6 || curFun == 84)
+                            {
+                                exitedPvpLobbyViaMgr = true;
+                            }
+                            UIEntryMgr.Instance.Exit(true);
+                        }
+                    }
+                }
+
+                // Only disable PVPSelectPanel directly if it was NOT already queued for hide/destroy by PVPEntryLogic/FunModeEntryLogic::Exit()
+                // (prevents overlapping OnHide tweens from stalling UIShowMgr.queueInfo and UICamera.ProhibitUI).
+                if (!exitedPvpLobbyViaMgr)
+                {
+                    HideInterfaceIfActiveOnly("PVPSelectPanel");
+                }
+                HideInterfaceIfActiveOnly("MainMenu");
+                HideInterfaceIfActiveOnly("ConsoleMenu");
+                HideInterfaceIfActiveOnly("RankUI");
+                HideInterfaceIfActiveOnly("MainUI");
+
+                EnsureUiBgBackdropHostAlive();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] HideUnderlyingLobbyPanelsBeforeRoom warning: " + ex);
+            }
+        }
+
+        private static void AdaptUiBg21x9(GameObject uiBgGo)
+        {
+            if (uiBgGo == null || Screen.height <= 0 || Screen.width <= 0)
+            {
+                return;
+            }
+            try
+            {
+                float aspect = (float)Screen.width / (float)Screen.height;
+                if (aspect <= 1.79f)
+                {
+                    return;
+                }
+                UIRoot root = FindParentUIRoot(uiBgGo.transform);
+                int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+
+                Component[] textures = uiBgGo.GetComponentsInChildren(typeof(UITexture), true);
+                if (textures != null)
+                {
+                    for (int i = 0; i < textures.Length; i++)
+                    {
+                        UITexture tex = textures[i] as UITexture;
+                        if (tex != null && tex.width >= 960 && tex.height >= 500 && !HasAncestorControlContainer(tex.transform))
+                        {
+                            EnsureHeroSelectTextureFullBleed(tex, activeH);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void EnsureUiBgBackdropHostAlive()
+        {
+            try
+            {
+                if (UIManager.Instance == null) return;
+                if (UIManager.Instance._interface != null)
+                {
+                    UIInterface uiBgIf;
+                    if (UIManager.Instance._interface.TryGetValue("UIBG", out uiBgIf) && uiBgIf != null)
+                    {
+                        uiBgIf.Destroyed = false;
+                        if (uiBgIf.gameObj != null)
+                        {
+                            if (!uiBgIf.gameObj.activeSelf)
+                            {
+                                uiBgIf.gameObj.SetActive(true);
+                            }
+                            if (uiBgIf.gameObj.activeInHierarchy)
+                            {
+                                AdaptUiBg21x9(uiBgIf.gameObj);
+                                return;
+                            }
+                        }
+                    }
+                }
+                UIManager.Instance.EnableInterface("UIBG", null, null, false);
+                GameObject enabledUiBg = UIManager.Instance.GetInterface("UIBG");
+                if (enabledUiBg != null)
+                {
+                    AdaptUiBg21x9(enabledUiBg);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] EnsureUiBgBackdropHostAlive warning: " + ex);
+            }
+        }
+
+        private static void SyncPvpSystemPanelToOrigin()
+        {
+            try
+            {
+                if (UIManager.Instance == null) return;
+                GameObject pvpGo = UIManager.Instance.GetInterface("PVPSelectPanel");
+                if (pvpGo == null) return;
+                PVPSystemCtrl pvpSys = pvpGo.GetComponent(typeof(PVPSystemCtrl)) as PVPSystemCtrl;
+                if (pvpSys == null) return;
+
+                pvpSys.sendflag = false;
+
+                int targetModeGroup = ((int)_originEntryFun == 84 || _originPvpModeInt >= 5) ? 1 : 0;
+                PVPSystemCtrl.PKMode pkMode = (PVPSystemCtrl.PKMode)targetModeGroup;
+                PVPSystemCtrl.PVPMODE_TYPE cardType = (PVPSystemCtrl.PVPMODE_TYPE)_originPvpModeInt;
+
+                bool needModeRebuild = (pvpSys.showParam == null || pvpSys.showParam.mode != targetModeGroup);
+                if (pvpSys.showParam == null)
+                {
+                    pvpSys.showParam = new PVPSystemCtrl.ShowParam();
+                }
+                pvpSys.showParam.mode = targetModeGroup;
+                pvpSys.showParam.type = _originPvpModeInt;
+
+                if (needModeRebuild)
+                {
+                    pvpSys.InitPVPModeList(pkMode);
+                    pvpSys.ShowModeList(pkMode);
+                }
+
+                if ((int)pvpSys.GetCurPVPMode() != _originPvpModeInt || needModeRebuild)
+                {
+                    pvpSys.CenterSelectMode(pkMode, cardType);
+                    pvpSys.CenterOn(PVPSystemCtrl.selectIndex);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void ClearTeamPanelDragState(PVPTeamPanelCtrl panel)
+        {
+            try
+            {
+                BattleServerLogicCtrl.Dargplayer = null;
+            }
+            catch
+            {
+            }
+            if (panel == null) return;
+            try
+            {
+                panel.strtDarg = false;
+                panel.tweenData = null;
+                if (panel.dargItem != null && panel.dargItem.gameObject != null && panel.dargItem.gameObject.activeSelf)
+                {
+                    panel.dargItem.gameObject.SetActive(false);
+                }
+                if (panel.headTip != null && panel.headTip.gameObject != null && panel.headTip.gameObject.activeSelf)
+                {
+                    panel.headTip.gameObject.SetActive(false);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void ExitRoomToOriginLobby()
+        {
+            try
+            {
+                // Disarm PickingHeroViaNativeUI BEFORE closing 0x29 so OnHeroSelectHidden never bounces back to 0x1d!
+                WemobaLanSession.PickingHeroViaNativeUI = false;
+                WemobaLanSession.RoomHeroSelectSignal = 0;
+                WemobaLanSession.HostWaitingAutoStart = false;
+                _guestDismissedHeroSelect = false;
+                _hasCapturedOriginForSession = false;
+                _pendingReturnToRoomPanel = false;
+
+                CloseJoinDialogsIfOpen();
+                ClearTeamPanelDragState(ActiveTeamPanel);
+                BroadcastRegBackImp(null);
+                ActiveTeamPanel = null;
+                ActiveHeroSelectPanel = null;
+                _emptySlotUiPosMap.Clear();
+                _slotHeadSignatureMap.Clear();
+
+                if (UIEntryMgr.Instance != null)
+                {
+                    // Close 3D Hero Select (0x29), Friends Detail (31), and Room Panel (29) cleanly without leftover overlap
+                    UIEntryMgr.Instance.Exit((UIEntryFun)0x29);
+                    UIEntryMgr.Instance.Exit((UIEntryFun)31);
+                    UIEntryMgr.Instance.Exit((UIEntryFun)29);
+                    HideInterfaceIfActiveOnly("PVPMapIntroduce");
+
+                    UIEntryMgr.Instance.CurrentEntryLogic = null;
+                    BattleServerLogicCtrl.teamInfoData = null;
+
+                    EnsureUiBgBackdropHostAlive();
+
+                    if ((int)_originEntryFun == 0)
+                    {
+                        UIEntryMgr.Instance.Entry((UIEntryFun)0, null);
+                        EnsureNonNullCurrentEntryLogic((UIEntryFun)0);
+                        BroadcastRegBackImp(null);
+                    }
+                    else
+                    {
+                        HideInterfaceIfActiveOnly("MainUI");
+                        HideInterfaceIfActiveOnly("RankUI");
+
+                        if (_originPvpModeInt >= 5)
+                        {
+                            _originEntryFun = (UIEntryFun)84;
+                        }
+                        else if ((int)_originEntryFun != 6 && (int)_originEntryFun != 84)
+                        {
+                            _originEntryFun = (UIEntryFun)6;
+                        }
+
+                        GameObject preExistingPvp = (UIManager.Instance != null)
+                            ? UIManager.Instance.GetInterface("PVPSelectPanel")
+                            : null;
+
+                        PVPSystemCtrl.PVPMODE_TYPE targetCard = (PVPSystemCtrl.PVPMODE_TYPE)_originPvpModeInt;
+                        BattleServerLogicCtrl.pvpModeTypeForJumpEntry = targetCard;
+                        UIEntryMgr.Instance.Entry(_originEntryFun, targetCard);
+                        EnsureNonNullCurrentEntryLogic(_originEntryFun);
+                        BroadcastRegBackImp(null);
+
+                        if (preExistingPvp != null)
+                        {
+                            SyncPvpSystemPanelToOrigin();
+                        }
+                    }
+                    _postExitVerifyDeadline = Time.realtimeSinceStartup + 0.85f;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] ExitRoomToOriginLobby warning: " + ex);
+            }
+        }
+
+        public static void OnEnteredRoom(RoomSnapshotData snap)
+        {
+            WemobaLanSession.ClearOfflineGodxStateForOnline();
+            _guestDismissedHeroSelect = false;
+            _postExitVerifyDeadline = 0f;
+            _pendingReturnToRoomPanel = false;
+            CloseJoinDialogsIfOpen();
+            if (snap == null) return;
+
+            int resolvedMapId = ResolveRoomDisplayMapId(snap);
+            if (!_hasCapturedOriginForSession)
+            {
+                RecordCurrentLobbyOrigin(snap.Mode, resolvedMapId);
+            }
+
+            BattleServerLogicCtrl.teamInfoData = BuildNativeTeamInfo(snap);
+            BattleServerLogicCtrl.iMapID = resolvedMapId;
+
+            // If a guest joins a room whose host is ALREADY inside 3D Hero Select, jump straight into 3D Hero Select
+            // without opening UI_PVPTeamPanel (0x1d) first and racing UIShowMgr on the very next packet!
+            RoomPlayerView hostView = FindHostPlayer(snap);
+            bool hostInHeroSelect = (hostView != null && hostView.SummonerSkill2 == 1);
+            if (hostInHeroSelect && !WemobaLanSession.IsHost() && !WemobaLanSession.IsOnlineGame && snap.State == "LOBBY")
+            {
+                HideUnderlyingLobbyPanelsBeforeRoom();
+                WemobaLanSession.RoomHeroSelectSignal = 1;
+                if (resolvedMapId == 1908)
+                {
+                    WemobaLanSession.RequestSelectHero(0, 0, false, 1);
+                }
+                else
+                {
+                    WemobaLanSession.EnsureDefaultHeroSelected();
+                    WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
+                }
+                EnterNative3DHeroSelect();
+                return;
+            }
+
+            if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeInHierarchy)
+            {
+                HideUnderlyingLobbyPanelsBeforeRoom();
+                RefreshTeamPanel(ActiveTeamPanel);
+                BroadcastRegBackImp(_roomBackCallback);
+                return;
+            }
+
+            try
+            {
+                HideUnderlyingLobbyPanelsBeforeRoom();
+                if (UIEntryMgr.Instance != null)
+                {
+                    // UIEntryFun.PVPTEAM_ENTRY = 0x1d (29) -> opens ["Money", "UI_PVPTeamPanel"] (PVPType01)
+                    UIEntryMgr.Instance.Entry((UIEntryFun)0x1d, null);
+                    EnsureNonNullCurrentEntryLogic((UIEntryFun)0x1d);
+                    // Re-assert top-left BackCtrl callback AFTER UIEntryMgr::Entry broadcasts ("UI_RegBackImp", null)!
+                    BroadcastRegBackImp(_roomBackCallback);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] Failed to open UI_PVPTeamPanel: " + ex);
+            }
+        }
+
+        public static void OnRoomStateUpdated(RoomSnapshotData snap)
+        {
+            if (snap == null || !WemobaLanSession.IsOnlineRoom) return;
+
+            int resolvedMapId = ResolveRoomDisplayMapId(snap);
+            BattleServerLogicCtrl.teamInfoData = BuildNativeTeamInfo(snap);
+            BattleServerLogicCtrl.iMapID = resolvedMapId;
+
+            RoomPlayerView hostView = FindHostPlayer(snap);
+            bool hostInHeroSelect = (hostView != null && hostView.SummonerSkill2 == 1);
+
+            if (!hostInHeroSelect)
+            {
+                _guestDismissedHeroSelect = false;
+            }
+
+            if (hostInHeroSelect && !_guestDismissedHeroSelect && !WemobaLanSession.PickingHeroViaNativeUI && !WemobaLanSession.IsOnlineGame && snap.State == "LOBBY")
+            {
+                _pendingReturnToRoomPanel = false;
+                WemobaLanSession.RoomHeroSelectSignal = 1;
+                if (resolvedMapId == 1908)
+                {
+                    WemobaLanSession.RequestSelectHero(0, 0, false, 1);
+                }
+                else
+                {
+                    WemobaLanSession.EnsureDefaultHeroSelected();
+                    WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
+                }
+                EnterNative3DHeroSelect();
+                return;
+            }
+
+            if (!hostInHeroSelect && !WemobaLanSession.IsHost() && !WemobaLanSession.IsOnlineGame && snap.State == "LOBBY")
+            {
+                int backHeroId = (resolvedMapId == 1908) ? 0 : WemobaLanSession.SelectedHeroId;
+                int backSkinId = (resolvedMapId == 1908) ? 0 : WemobaLanSession.SelectedSkinId;
+                RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
+
+                if (WemobaLanSession.PickingHeroViaNativeUI)
+                {
+                    // Host returned from 3D Hero Select back to room lobby -> clear guest's Ready & stage signal on server too!
+                    WemobaLanSession.PickingHeroViaNativeUI = false;
+                    WemobaLanSession.RoomHeroSelectSignal = 0;
+                    _pendingReturnToRoomPanel = false;
+                    WemobaLanSession.RequestSelectHero(backHeroId, backSkinId, false, 0);
+                    ReturnFromHeroSelectToRoomPanel();
+                }
+                else if (me != null && (me.Ready || me.SummonerSkill2 != 0))
+                {
+                    WemobaLanSession.RoomHeroSelectSignal = 0;
+                    WemobaLanSession.RequestSelectHero(backHeroId, backSkinId, false, 0);
+                }
+            }
+
+            if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeInHierarchy)
+            {
+                RefreshTeamPanel(ActiveTeamPanel);
+            }
+
+            if (ActiveHeroSelectPanel != null && ActiveHeroSelectPanel.gameObject != null && ActiveHeroSelectPanel.gameObject.activeInHierarchy)
+            {
+                RefreshHeroSelectStage(ActiveHeroSelectPanel);
+            }
+        }
+
+        private static void ReturnFromHeroSelectToRoomPanel()
+        {
+            try
+            {
+                if (UIEntryMgr.Instance != null)
+                {
+                    UIEntryMgr.Instance.Exit((UIEntryFun)0x29); // Exit PVT_HEROSELECT (41)
+                    HideInterfaceIfActiveOnly("PVPSelectPanel");
+                    HideInterfaceIfActiveOnly("MainMenu");
+                    HideInterfaceIfActiveOnly("ConsoleMenu");
+                    HideInterfaceIfActiveOnly("RankUI");
+                    HideInterfaceIfActiveOnly("MainUI");
+                    EnsureUiBgBackdropHostAlive();
+                    UIEntryMgr.Instance.CurrentEntryLogic = null;
+                    UIEntryMgr.Instance.Entry((UIEntryFun)0x1d, null); // Re-show PVPTEAM_ENTRY (29)
+                    EnsureNonNullCurrentEntryLogic((UIEntryFun)0x1d);
+                    // Re-assert top-left BackCtrl callback AFTER UIEntryMgr::Entry broadcasts ("UI_RegBackImp", null)!
+                    BroadcastRegBackImp(_roomBackCallback);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void OnLeftRoom()
+        {
+            ClearTeamPanelDragState(ActiveTeamPanel);
+            _emptySlotUiPosMap.Clear();
+            _slotHeadSignatureMap.Clear();
+            _guestDismissedHeroSelect = false;
+            _pendingReturnToRoomPanel = false;
+            WaitingForCreateSecret = false;
+            ActiveTeamPanel = null;
+            ActiveHeroSelectPanel = null;
+        }
+
+        private static RoomPlayerView FindHostPlayer(RoomSnapshotData snap)
+        {
+            if (snap == null || snap.Players == null) return null;
+            for (int i = 0; i < snap.Players.Count; i++)
+            {
+                if (snap.Players[i] != null && snap.Players[i].PlayerId == snap.HostPlayerId)
+                {
+                    return snap.Players[i];
+                }
+            }
+            return null;
+        }
+
+        private static int ResolveRoomDisplayMapId(RoomSnapshotData snap)
+        {
+            if (snap == null) return 1902;
+            return WemobaLanDetRandom.ResolveCanonicalMapId(snap.Mode, snap.MapId);
+        }
+
+        public static ulong GetLocalRoleId()
+        {
+            try
+            {
+                ulong pid = RoleInfoCache.playerID;
+                if (pid != 0UL) return pid;
+            }
+            catch
+            {
+            }
+            return 900001UL;
+        }
+
+        public static int ServerSlotToUiPosition(int serverSlot, int teamSize)
+        {
+            if (teamSize <= 0) teamSize = 5;
+            if (serverSlot < teamSize)
+            {
+                return Mathf.Clamp(serverSlot, 0, 4);
+            }
+            return Mathf.Clamp(5 + (serverSlot - teamSize), 5, 9);
+        }
+
+        public static void UiPositionToServerTarget(int uiPos, int teamSize, out int targetTeam, out int targetSlot)
+        {
+            if (teamSize <= 0) teamSize = 5;
+            if (uiPos < 5)
+            {
+                targetTeam = 1;
+                int idx = Mathf.Clamp(uiPos, 0, teamSize - 1);
+                targetSlot = idx;
+            }
+            else
+            {
+                targetTeam = 2;
+                int idx = Mathf.Clamp(uiPos - 5, 0, teamSize - 1);
+                targetSlot = teamSize + idx;
+            }
+        }
+
+        private static int ResolveMatchTypeIntForMap(int mapId)
+        {
+            if (mapId == 1908) return 7;
+            if (mapId == 1914) return 8;
+            if (mapId == 1913) return 9;
+            return 0;
+        }
+
+        public static CSTeamInfoNotify BuildNativeTeamInfo(RoomSnapshotData snap)
+        {
+            CSTeamInfoNotify info = new CSTeamInfoNotify();
+            ulong parsedRoomId = 100000UL;
+            if (snap != null && !string.IsNullOrEmpty(snap.RoomCode))
+            {
+                ulong.TryParse(snap.RoomCode, out parsedRoomId);
+            }
+
+            int mapId = ResolveRoomDisplayMapId(snap);
+            int teamSize = (snap != null && snap.Mode == "1v1") ? 1 : ((snap != null && snap.Mode == "3v3") ? 3 : 5);
+
+            info.ullTeamID = parsedRoomId;
+            info.iMapID = mapId;
+            info.iType = 9;
+            info.bIsRoom = 1;
+            info.iMatchType = ResolveMatchTypeIntForMap(mapId);
+
+            if (info.astMember == null || info.astMember.Length < 10)
+            {
+                info.astMember = new TeamMember[10];
+            }
+
+            ulong myRoleId = GetLocalRoleId();
+            short myLevel = 30;
+            try
+            {
+                ulong rlv = RoleInfoCache.PlayerRoleLevel;
+                if (rlv > 0UL && rlv <= 999UL) myLevel = (short)rlv;
+            }
+            catch { }
+
+            int count = 0;
+            if (snap != null && snap.Players != null)
+            {
+                for (int i = 0; i < snap.Players.Count && count < 10; i++)
+                {
+                    RoomPlayerView p = snap.Players[i];
+                    if (p == null) continue;
+
+                    TeamMember tm = new TeamMember();
+                    bool isMe = (!p.IsAi && p.PlayerId == WemobaLanSession.PlayerId);
+                    ulong roleId = isMe ? myRoleId : (910000UL + (ulong)(p.Slot + 1));
+                    if (!isMe && roleId == myRoleId) roleId += 100UL;
+
+                    tm.ullRoleID = roleId;
+                    tm.dwMemberID = (uint)(p.Slot + 1);
+                    tm.nLevel = isMe ? myLevel : (short)30;
+                    tm.bIsLeader = (byte)((p.PlayerId == snap.HostPlayerId) ? 1 : 0);
+                    tm.bPosition = (byte)ServerSlotToUiPosition(p.Slot, teamSize);
+                    tm.szName = EncodeFixedUtf8(p.Nickname, 64);
+
+                    info.astMember[count] = tm;
+                    count++;
+                }
+            }
+            info.bMemberNum = (byte)count;
+            return info;
+        }
+
+        private static byte[] EncodeFixedUtf8(string text, int maxLen)
+        {
+            byte[] buf = new byte[maxLen];
+            if (string.IsNullOrEmpty(text) || maxLen <= 1) return buf;
+            byte[] raw = Encoding.UTF8.GetBytes(text);
+            int copyLen = Mathf.Min(raw.Length, maxLen - 1);
+            if (copyLen < raw.Length)
+            {
+                while (copyLen > 0 && (raw[copyLen] & 0xC0) == 0x80)
+                {
+                    copyLen--;
+                }
+            }
+            if (copyLen > 0)
+            {
+                Buffer.BlockCopy(raw, 0, buf, 0, copyLen);
+            }
+            return buf;
+        }
+
+        private static Vector3 GetOrCacheRoomOrigLocalPos(Transform tr, bool hasKnownBaseline, Vector3 knownBaseline)
+        {
+            int id = tr.GetInstanceID();
+            Vector3 orig;
+            if (!_roomOrigLocalPosMap.TryGetValue(id, out orig))
+            {
+                orig = hasKnownBaseline ? knownBaseline : tr.localPosition;
+                _roomOrigLocalPosMap[id] = orig;
+            }
+            return orig;
+        }
+
+        private static void DisableAnchorIfPresent(GameObject go)
+        {
+            if (go == null) return;
+            UIAnchor anc = go.GetComponent(typeof(UIAnchor)) as UIAnchor;
+            if (anc != null && anc.enabled)
+            {
+                anc.enabled = false;
+            }
+        }
+
+        private static void SetRoomLocalPosXY(Transform tr, float targetX, float targetY, float targetZ)
+        {
+            if (tr == null) return;
+            Vector3 cur = tr.localPosition;
+            if (Mathf.Abs(cur.x - targetX) > 0.01f || Mathf.Abs(cur.y - targetY) > 0.01f)
+            {
+                tr.localPosition = new Vector3(targetX, targetY, targetZ);
+            }
+        }
+
+        public static void ApplyTeamPanelLayoutAndTypography(PVPTeamPanelCtrl panel)
+        {
+            if (panel == null || panel.transform == null)
+            {
+                return;
+            }
+            try
+            {
+                UIRoot root = FindParentUIRoot(panel.transform);
+                int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+                float aspect = (Screen.height > 0 && Screen.width > 0)
+                    ? ((float)Screen.width / (float)Screen.height)
+                    : (16f / 9f);
+                bool isWidescreen = (aspect > 1.85f);
+                float inset = isWidescreen ? WidescreenSafe55.GetSafeInsetRatio() : 0f;
+                float fullW = (float)activeH * aspect;
+                float halfSafeW = fullW * (0.5f - inset);
+                float baseHalfW = (float)activeH * (568f / 640f);
+                float extraHalfW = isWidescreen ? Mathf.Max(0f, halfSafeW - baseHalfW) : 0f;
+
+                // Smoothly remove the legacy +25f 16:9 center bias on widescreen (0f shift on 16:9, -25f -> exact x=0 center on 21:9)
+                float centerShiftLeft = isWidescreen ? Mathf.Min(25f, extraHalfW * 0.5f) : 0f;
+                float centerRatio = (25f > 0f) ? (centerShiftLeft / 25f) : 0f;
+                // Expand left chat column & right friend column symmetrically toward 21:9 safe edges (0f on 16:9)
+                float sideExpand = isWidescreen ? Mathf.Max(0f, extraHalfW - 14f) : 0f;
+                float rightChildCompensateX = 2f * sideExpand;
+
+                // 1. Left_logic (contains BOTH left map/chat AND right '我的好友' children at hardcoded +760/+766/+790!)
+                Transform leftLogicTr = panel.transform.Find("Left_logic");
+                if (leftLogicTr != null)
+                {
+                    DisableAnchorIfPresent(leftLogicTr.gameObject);
+                    Vector3 rawLp = leftLogicTr.localPosition;
+                    bool anchorAlreadyShifted = (rawLp.x < -326f || rawLp.x > -310f);
+                    Vector3 leftOrig = GetOrCacheRoomOrigLocalPos(
+                        leftLogicTr,
+                        anchorAlreadyShifted,
+                        new Vector3(-318.5f, 223.8f, rawLp.z));
+                    SetRoomLocalPosXY(leftLogicTr, leftOrig.x - sideExpand, leftOrig.y, leftOrig.z);
+
+                    // Compensate + expand right-side '我的好友' tabs, list/gildBtn/noFriendObj, and bg02 frame symmetrically right
+                    Transform checkboxTr = leftLogicTr.Find("checkbox");
+                    if (checkboxTr != null)
+                    {
+                        Vector3 cbOrig = GetOrCacheRoomOrigLocalPos(checkboxTr, false, Vector3.zero);
+                        SetRoomLocalPosXY(checkboxTr, cbOrig.x + rightChildCompensateX, cbOrig.y, cbOrig.z);
+                    }
+                    Transform myFriendTr = leftLogicTr.Find("info/myfriend");
+                    if (myFriendTr != null)
+                    {
+                        Vector3 mfOrig = GetOrCacheRoomOrigLocalPos(myFriendTr, false, Vector3.zero);
+                        SetRoomLocalPosXY(myFriendTr, mfOrig.x + rightChildCompensateX, mfOrig.y, mfOrig.z);
+                    }
+                    Transform bg02Tr = leftLogicTr.Find("bg/bg02");
+                    if (bg02Tr != null)
+                    {
+                        Vector3 b2Orig = GetOrCacheRoomOrigLocalPos(bg02Tr, false, Vector3.zero);
+                        SetRoomLocalPosXY(bg02Tr, b2Orig.x + rightChildCompensateX, b2Orig.y, b2Orig.z);
+                    }
+                }
+
+                // 2. Right_logic (the center 10-slot + VS + '开始选人' column) -> strictly centered at x = 0 on 21:9, 0 delta on 16:9
+                Transform rightLogicTr = panel.transform.Find("Right_logic");
+                if (rightLogicTr != null)
+                {
+                    string[] centerGroupNames = new string[] { "moba5v5", "1v1", "2v2", "3v3", "5v5", "tital", "ID" };
+                    for (int i = 0; i < centerGroupNames.Length; i++)
+                    {
+                        Transform subTr = rightLogicTr.Find(centerGroupNames[i]);
+                        if (subTr != null)
+                        {
+                            Vector3 subOrig = GetOrCacheRoomOrigLocalPos(subTr, false, Vector3.zero);
+                            SetRoomLocalPosXY(subTr, subOrig.x - centerShiftLeft, subOrig.y, subOrig.z);
+                        }
+                    }
+                }
+
+                if (panel.fBtn != null && panel.fBtn.transform != null)
+                {
+                    DisableAnchorIfPresent(panel.fBtn);
+                    Vector3 rawF = panel.fBtn.transform.localPosition;
+                    bool fShifted = (Mathf.Abs(rawF.x - 26f) > 3f);
+                    Vector3 fOrig = GetOrCacheRoomOrigLocalPos(
+                        panel.fBtn.transform,
+                        fShifted,
+                        new Vector3(26f, -274.9f, rawF.z));
+                    float targetFX = fOrig.x - (26f * centerRatio);
+                    SetRoomLocalPosXY(panel.fBtn.transform, targetFX, fOrig.y, fOrig.z);
+                }
+
+                // 3. BG full-bleed backdrop + center magic circle / glow aligned with VS center
+                Transform bgRootTr = panel.transform.Find("BG");
+                if (bgRootTr != null)
+                {
+                    int bgChildren = bgRootTr.childCount;
+                    for (int i = 0; i < bgChildren; i++)
+                    {
+                        Transform c = bgRootTr.GetChild(i);
+                        if (c == null) continue;
+                        UITexture bgTex = c.GetComponent(typeof(UITexture)) as UITexture;
+                        if (c.name == "bg" && bgTex != null)
+                        {
+                            LanHooks.AdaptNonBattleFullScreenWidget(bgTex);
+                        }
+                        else
+                        {
+                            Vector3 cOrig = GetOrCacheRoomOrigLocalPos(c, false, Vector3.zero);
+                            if (Mathf.Abs(cOrig.x - 25f) < 2f)
+                            {
+                                SetRoomLocalPosXY(c, cOrig.x - centerShiftLeft, cOrig.y, cOrig.z);
+                            }
+                        }
+                    }
+                }
+
+                // 4. Typography Polish A: Top header '房间 436974 · 无限火力 · 24ms' centered directly above center tip bar
+                if (panel.playerId != null && panel.playerId.transform != null)
+                {
+                    Vector3 pidOrig = GetOrCacheRoomOrigLocalPos(panel.playerId.transform, false, new Vector3(0f, 260f, 0f));
+                    panel.playerId.pivot = UIWidget.Pivot.Center;
+                    panel.playerId.alignment = NGUIText.Alignment.Center;
+                    panel.playerId.maxLineCount = 1;
+                    panel.playerId.overflowMethod = UILabel.Overflow.ShrinkContent;
+                    panel.playerId.fontSize = 25;
+                    panel.playerId.width = 460;
+                    if (panel.playerId.height < 30)
+                    {
+                        panel.playerId.height = 30;
+                    }
+                    SetRoomLocalPosXY(panel.playerId.transform, 0f, pidOrig.y + 4f, pidOrig.z);
+                    panel.playerId.MarkAsChanged();
+                }
+
+                // 5. Typography Polish B: Blue '补人机:开' button (acvBtn) generous inner padding & clean placement
+                if (panel.acvBtn != null && panel.acvBtn.transform != null)
+                {
+                    DisableAnchorIfPresent(panel.acvBtn);
+                    Vector3 rawAcv = panel.acvBtn.transform.localPosition;
+                    bool acvShifted = (Mathf.Abs(rawAcv.x - 225.3f) > 4f);
+                    Vector3 acvOrig = GetOrCacheRoomOrigLocalPos(
+                        panel.acvBtn.transform,
+                        acvShifted,
+                        new Vector3(225.3f, -275.5f, rawAcv.z));
+                    float targetAcvX = acvOrig.x + (14.7f * centerRatio);
+                    SetRoomLocalPosXY(panel.acvBtn.transform, targetAcvX, acvOrig.y, acvOrig.z);
+
+                    UISprite acvSp = panel.acvBtn.GetComponent(typeof(UISprite)) as UISprite;
+                    if (acvSp != null)
+                    {
+                        int spId = acvSp.GetInstanceID();
+                        int origW;
+                        if (!_roomOrigWidgetWidthMap.TryGetValue(spId, out origW))
+                        {
+                            origW = acvSp.width;
+                            _roomOrigWidgetWidthMap[spId] = origW;
+                        }
+                        int targetBtnW = Mathf.Max(origW, 140);
+                        if (acvSp.width != targetBtnW)
+                        {
+                            acvSp.width = targetBtnW;
+                            NGUITools.UpdateWidgetCollider(panel.acvBtn);
+                        }
+                    }
+
+                    UILabel acvLbl = panel.acvBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
+                    if (acvLbl != null && acvLbl.transform != null)
+                    {
+                        Vector3 lblOrig = GetOrCacheRoomOrigLocalPos(acvLbl.transform, false, Vector3.zero);
+                        acvLbl.pivot = UIWidget.Pivot.Center;
+                        acvLbl.alignment = NGUIText.Alignment.Center;
+                        acvLbl.maxLineCount = 1;
+                        acvLbl.overflowMethod = UILabel.Overflow.ShrinkContent;
+                        acvLbl.fontSize = 22;
+                        acvLbl.width = 112;
+                        if (acvLbl.height < 28)
+                        {
+                            acvLbl.height = 28;
+                        }
+                        SetRoomLocalPosXY(acvLbl.transform, 0f, lblOrig.y, lblOrig.z);
+                        acvLbl.MarkAsChanged();
+                    }
+                }
+
+                // 6. Typography Polish C: Left map title '超神峡谷(无限火力) [补人机:开]' clamped to mapIcon width with ShrinkContent
+                if (panel.mapTxt != null && panel.mapTxt.transform != null)
+                {
+                    Vector3 mapTxtOrig = GetOrCacheRoomOrigLocalPos(panel.mapTxt.transform, false, new Vector3(-95f, 195f, 0f));
+                    int mapFrameW = (panel.mapIcon != null && panel.mapIcon.width > 100) ? panel.mapIcon.width : 300;
+                    float mapCenterX = (panel.mapIcon != null && panel.mapIcon.transform != null)
+                        ? panel.mapIcon.transform.localPosition.x
+                        : -98f;
+                    panel.mapTxt.pivot = UIWidget.Pivot.Center;
+                    panel.mapTxt.alignment = NGUIText.Alignment.Center;
+                    panel.mapTxt.maxLineCount = 1;
+                    panel.mapTxt.overflowMethod = UILabel.Overflow.ShrinkContent;
+                    panel.mapTxt.width = mapFrameW - 8;
+                    if (panel.mapTxt.height < 26)
+                    {
+                        panel.mapTxt.height = 26;
+                    }
+                    SetRoomLocalPosXY(panel.mapTxt.transform, mapCenterX, mapTxtOrig.y, mapTxtOrig.z);
+                    panel.mapTxt.MarkAsChanged();
+                }
+
+                // 7. Ensure top Money bar '<' back button & currency strip also snap to 21:9 safe edges immediately
+                if (UIManager.Instance != null)
+                {
+                    GameObject moneyGo = UIManager.Instance.GetInterface("Money");
+                    if (moneyGo != null && moneyGo.activeInHierarchy)
+                    {
+                        MoneyBarCtrl mb = moneyGo.GetComponent(typeof(MoneyBarCtrl)) as MoneyBarCtrl;
+                        if (mb != null)
+                        {
+                            LanHooks.FixMoneyBarOverflow(mb);
+                        }
+                    }
+                }
+
+                _lastTeamLayoutPanelId = panel.GetInstanceID();
+                _lastTeamLayoutScreenW = Screen.width;
+                _lastTeamLayoutScreenH = Screen.height;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] ApplyTeamPanelLayoutAndTypography warning: " + ex.Message);
+            }
+        }
+
+        private static void EnsureRoomBackdropAndCleanForeground(PVPTeamPanelCtrl panel)
+        {
+            if (panel == null || panel.gameObject == null) return;
+            try
+            {
+                // Hide lobby/home overlays (including MainUI with bottom bar & winter snow) and keep official native UIBG alive
+                HideInterfaceIfActiveOnly("PVPSelectPanel");
+                HideInterfaceIfActiveOnly("MainMenu");
+                HideInterfaceIfActiveOnly("ConsoleMenu");
+                HideInterfaceIfActiveOnly("RankUI");
+                HideInterfaceIfActiveOnly("MainUI");
+                EnsureUiBgBackdropHostAlive();
+
+                Transform legacyBg = panel.transform.Find("__WemobaOpaqueRoomBg__");
+                if (legacyBg != null && legacyBg.gameObject.activeSelf)
+                {
+                    legacyBg.gameObject.SetActive(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] EnsureRoomBackdropAndCleanForeground warning: " + ex);
+            }
+        }
+
+        private static string FormatRoomHeaderText(RoomSnapshotData snap)
+        {
+            if (snap == null) return string.Empty;
+            int teamSize = (snap.Mode == "1v1") ? 1 : ((snap.Mode == "3v3") ? 3 : 5);
+            int mapId = ResolveRoomDisplayMapId(snap);
+            string modeShort;
+            if (mapId == 1913)
+            {
+                modeShort = "无限火力";
+            }
+            else if (mapId == 1914)
+            {
+                modeShort = "克隆模式";
+            }
+            else if (mapId == 1908)
+            {
+                modeShort = "大乱斗";
+            }
+            else
+            {
+                modeShort = (teamSize == 1) ? "1v1单挑" : ((teamSize == 3) ? "3v3乱斗" : "5v5开黑");
+            }
+            string pingPart = WemobaLanSession.Socket.IsConnected
+                ? (WemobaLanSession.Socket.RttMs + "ms")
+                : "连接中";
+            return "房间 " + snap.RoomCode + " · " + modeShort + " · " + pingPart;
+        }
+
+        private static int PickDeterministicAvatarHeroId(RoomPlayerView occupant, int serverSlot)
+        {
+            if (occupant != null && occupant.HeroId > 0 && WemobaLanDetRandom.IsValidPlayableHero(occupant.HeroId))
+            {
+                return occupant.HeroId;
+            }
+            List<HeroChoiceInfo> catalog = WemobaLanDetRandom.GetValidHeroCatalog();
+            if (catalog != null && catalog.Count > 0)
+            {
+                uint hash = (uint)(serverSlot + 7);
+                if (occupant != null && !string.IsNullOrEmpty(occupant.PlayerId))
+                {
+                    for (int i = 0; i < occupant.PlayerId.Length; i++)
+                    {
+                        hash = hash * 31u + (uint)occupant.PlayerId[i];
+                    }
+                }
+                int idx = (int)(hash % (uint)catalog.Count);
+                if (catalog[idx] != null && catalog[idx].HeroId > 0)
+                {
+                    return catalog[idx].HeroId;
+                }
+            }
+            return 22;
+        }
+
+        private static void SyncRoomSlotPlayerHead(PlayerHeadCtrl headCtrl, RoomPlayerView occupant, int serverSlot, bool isMe, ulong myRoleId, uint localLvUint, string localLvStr)
+        {
+            if (headCtrl == null) return;
+            try
+            {
+                int headKey = headCtrl.GetInstanceID();
+                if (occupant == null)
+                {
+                    _slotHeadSignatureMap.Remove(headKey);
+                    if (headCtrl.playerIcon != null)
+                    {
+                        headCtrl.playerIcon.material = null;
+                        headCtrl.playerIcon.mainTexture = null;
+                    }
+                    if (headCtrl.qqPrivilege != null)
+                    {
+                        headCtrl.qqPrivilege.gameObject.SetActive(false);
+                    }
+                    if (headCtrl.vipLv != null)
+                    {
+                        headCtrl.vipLv.text = string.Empty;
+                        headCtrl.vipLv.gameObject.SetActive(false);
+                    }
+                    return;
+                }
+
+                ulong slotRoleId = isMe ? myRoleId : (910000UL + (ulong)(serverSlot + 1));
+                if (!isMe && slotRoleId == myRoleId) slotRoleId += 100UL;
+                int avatarHeroId = isMe ? 0 : PickDeterministicAvatarHeroId(occupant, serverSlot);
+
+                ulong sig = (slotRoleId << 16) ^ (ulong)(uint)avatarHeroId ^ (isMe ? (ulong)localLvUint : 30UL);
+                ulong prevSig;
+                bool needReload = !_slotHeadSignatureMap.TryGetValue(headKey, out prevSig) ||
+                                  prevSig != sig ||
+                                  (!isMe && headCtrl.playerIcon != null && headCtrl.playerIcon.mainTexture == null);
+
+                if (needReload)
+                {
+                    _slotHeadSignatureMap[headKey] = sig;
+                    if (isMe)
+                    {
+                        headCtrl.UpdatePlayerHeadByOpenID(myRoleId);
+                    }
+                    else
+                    {
+                        PlayerHeadCtrl.PlayerHead ph = new PlayerHeadCtrl.PlayerHead();
+                        ph.roleID = slotRoleId;
+                        ph.name = string.IsNullOrEmpty(occupant.Nickname) ? ("玩家#" + (serverSlot + 1)) : occupant.Nickname;
+                        ph.vipLevel = 0u;
+                        ph.level = 30u;
+                        ph.logoFrameID = 0;
+                        ph.headUrl = string.Empty;
+                        IdTypeItem logo = new IdTypeItem();
+                        logo.bType = 2; // PLAYER_LOGO_TYPE HeroHead -> HeroResMgr.LoadHeroHead
+                        logo.wID = (ushort)avatarHeroId;
+                        ph.stLogoID = logo;
+                        headCtrl.UpdatePlayerHead(ph);
+
+                        if (headCtrl.qqPrivilege != null)
+                        {
+                            headCtrl.qqPrivilege.gameObject.SetActive(false);
+                        }
+                        if (headCtrl.vipLv != null)
+                        {
+                            headCtrl.vipLv.text = string.Empty;
+                            headCtrl.vipLv.gameObject.SetActive(false);
+                        }
+                    }
+                }
+
+                // Keep LVTxt strictly numeric level (never Ping!) so it never overlaps the native "Lv" badge
+                if (headCtrl.LVTxt != null)
+                {
+                    headCtrl.LVTxt.text = isMe ? localLvStr : "30";
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void UnbindItemDragGhost(GameObject dragGo)
+        {
+            if (dragGo == null) return;
+            try
+            {
+                UIEventListener listener = dragGo.GetComponent(typeof(UIEventListener)) as UIEventListener;
+                if (listener != null)
+                {
+                    listener.onPress = null;
+                }
+                Collider col = dragGo.GetComponent(typeof(Collider)) as Collider;
+                if (col != null)
+                {
+                    col.enabled = false;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void RefreshTeamPanel(PVPTeamPanelCtrl panel)
+        {
+            if (panel == null || !WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
+            {
+                return;
+            }
+            ActiveTeamPanel = panel;
+            if (!WemobaLanSession.PickingHeroViaNativeUI && !WemobaLanSession.IsOnlineGame)
+            {
+                BroadcastRegBackImp(_roomBackCallback);
+            }
+            RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+            int teamSize = (snap.Mode == "1v1") ? 1 : ((snap.Mode == "3v3") ? 3 : 5);
+            int mapId = ResolveRoomDisplayMapId(snap);
+            bool isHost = WemobaLanSession.IsHost();
+            RoomPlayerView hostView = FindHostPlayer(snap);
+            bool hostInHeroSelect = (hostView != null && hostView.SummonerSkill2 == 1);
+
+            try
+            {
+                // 1. Keep official native UIBG backdrop alive, hide MainUI/lobby foregrounds, clear drag ghosts, and apply 21:9 3-column layout
+                EnsureRoomBackdropAndCleanForeground(panel);
+                ClearTeamPanelDragState(panel);
+                ApplyTeamPanelLayoutAndTypography(panel);
+                _teamLayoutReassertFrames = 2;
+
+                // 2. Single non-overlapping centered top header: clear/hide titleTxt and render unified Room Code + Mode + Ping in playerId
+                if (panel.titleTxt != null)
+                {
+                    panel.titleTxt.text = string.Empty;
+                    panel.titleTxt.gameObject.SetActive(false);
+                }
+
+                if (panel.playerId != null)
+                {
+                    panel.playerId.gameObject.SetActive(true);
+                    panel.playerId.text = FormatRoomHeaderText(snap);
+                }
+
+                if (panel.mapTxt != null)
+                {
+                    string mapLabel = (teamSize == 1) ? "单挑峡谷"
+                        : ((teamSize == 3) ? "乱斗峡谷"
+                        : ((mapId == 1908) ? "试炼深渊(大乱斗)"
+                        : ((mapId == 1914) ? "超神峡谷(克隆模式)"
+                        : ((mapId == 1913) ? "超神峡谷(无限火力)"
+                        : ((mapId == 1901) ? "超神峡谷(小)" : "超神峡谷(大·HD)")))));
+                    string botLabel = WemobaLanSession.FillAiBots ? " [补人机:开]" : " [补人机:关]";
+                    panel.mapTxt.text = mapLabel + botLabel;
+                }
+
+                if (panel.enterTxt != null)
+                {
+                    panel.enterTxt.text = isHost
+                        ? "开始选人"
+                        : (hostInHeroSelect ? "进入选人" : "等待房主开始");
+                }
+
+                if (panel.acvBtn != null)
+                {
+                    panel.acvBtn.SetActive(true);
+                    Collider acvCol = panel.acvBtn.GetComponent(typeof(Collider)) as Collider;
+                    if (acvCol != null) acvCol.enabled = true;
+                    UILabel acvLbl = panel.acvBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
+                    if (acvLbl != null)
+                    {
+                        acvLbl.text = isHost
+                            ? (WemobaLanSession.FillAiBots ? "补人机:开" : "补人机:关")
+                            : "一键换边";
+                    }
+                }
+
+                // Always lock onto the 10-slot custom room container (playerList[3]) across all modes
+                PVPTeamCtrl roomTeam = panel.curTeam;
+                if (panel.playerList != null && panel.playerList.Count > 3 && panel.playerList[3] != null)
+                {
+                    for (int k = 0; k < panel.playerList.Count; k++)
+                    {
+                        if (panel.playerList[k] != null && panel.playerList[k].gameObject != null)
+                        {
+                            bool wantActive = (k == 3);
+                            if (panel.playerList[k].gameObject.activeSelf != wantActive)
+                            {
+                                panel.playerList[k].gameObject.SetActive(wantActive);
+                            }
+                        }
+                    }
+                    roomTeam = panel.playerList[3];
+                    panel.curTeam = roomTeam;
+                }
+                if (roomTeam == null || roomTeam.playerList == null)
+                {
+                    return;
+                }
+
+                ulong myRoleId = GetLocalRoleId();
+                uint localLvUint = 30u;
+                string localLvStr = "30";
+                try
+                {
+                    ulong rlv = RoleInfoCache.PlayerRoleLevel;
+                    if (rlv > 0UL && rlv <= 999UL)
+                    {
+                        localLvUint = (uint)rlv;
+                        localLvStr = rlv.ToString();
+                    }
+                }
+                catch { }
+
+                for (int uiPos = 0; uiPos < roomTeam.playerList.Count && uiPos < 10; uiPos++)
+                {
+                    PVPPlayerItem item = roomTeam.playerList[uiPos];
+                    if (item == null) continue;
+
+                    item.postion = (byte)uiPos;
+                    UnbindItemDragGhost(item.darg);
+
+                    if (item.closeBtn != null)
+                    {
+                        item.closeBtn.SetActive(false);
+                    }
+                    if (item.callingTag != null)
+                    {
+                        item.callingTag.SetActive(false);
+                    }
+
+                    int localIdxInSide = (uiPos < 5) ? uiPos : (uiPos - 5);
+                    bool slotActiveForMode = (localIdxInSide < teamSize);
+
+                    if (roomTeam.palyerContain != null && uiPos < roomTeam.palyerContain.Count && roomTeam.palyerContain[uiPos] != null)
+                    {
+                        roomTeam.palyerContain[uiPos].SetActive(slotActiveForMode);
+                    }
+                    item.gameObject.SetActive(slotActiveForMode);
+                    if (!slotActiveForMode)
+                    {
+                        item.astMember = null;
+                        item.simRole = null;
+                        UnbindEmptySlotClick(item.noPlayerObj);
+                        continue;
+                    }
+
+                    int serverSlot = (uiPos < 5) ? uiPos : (teamSize + (uiPos - 5));
+                    RoomPlayerView occupant = FindPlayerByServerSlot(snap, serverSlot);
+
+                    if (occupant != null)
+                    {
+                        item.astMember = null;
+                        if (item.noPlayerObj != null)
+                        {
+                            UnbindEmptySlotClick(item.noPlayerObj);
+                            item.noPlayerObj.SetActive(false);
+                        }
+                        if (item.playerObj != null) item.playerObj.SetActive(true);
+
+                        bool isSlotHost = (occupant.PlayerId == snap.HostPlayerId);
+                        bool isMe = (!occupant.IsAi && occupant.PlayerId == WemobaLanSession.PlayerId);
+
+                        if (item.hostTxt != null)
+                        {
+                            item.hostTxt.gameObject.SetActive(isSlotHost);
+                        }
+
+                        if (item.nameTxt != null)
+                        {
+                            string dispName = string.IsNullOrEmpty(occupant.Nickname) ? ("玩家#" + (serverSlot + 1)) : occupant.Nickname;
+                            string statusSuffix = occupant.Ready
+                                ? " [已就绪]"
+                                : ((occupant.SummonerSkill2 == 1) ? " [选人中]" : string.Empty);
+                            item.nameTxt.text = isMe
+                                ? ("[fbc932]" + dispName + statusSuffix + "[-]")
+                                : (dispName + statusSuffix);
+                        }
+
+                        SyncRoomSlotPlayerHead(item.playerHead, occupant, serverSlot, isMe, myRoleId, localLvUint, localLvStr);
+                    }
+                    else
+                    {
+                        item.astMember = null;
+                        item.simRole = null;
+                        SyncRoomSlotPlayerHead(item.playerHead, null, serverSlot, false, myRoleId, localLvUint, localLvStr);
+
+                        if (item.noPlayerObj != null)
+                        {
+                            item.noPlayerObj.SetActive(true);
+                            BindEmptySlotClick(item.noPlayerObj, uiPos);
+                        }
+                        if (item.playerObj != null) item.playerObj.SetActive(false);
+                        if (item.hostTxt != null) item.hostTxt.gameObject.SetActive(false);
+
+                        if (item.nameTxt != null)
+                        {
+                            item.nameTxt.text = "空位 · 点此换位";
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] RefreshTeamPanel error: " + ex);
+            }
+        }
+
+        private static RoomPlayerView FindPlayerByServerSlot(RoomSnapshotData snap, int serverSlot)
+        {
+            if (snap == null || snap.Players == null) return null;
+            for (int i = 0; i < snap.Players.Count; i++)
+            {
+                if (snap.Players[i] != null && snap.Players[i].Slot == serverSlot)
+                {
+                    return snap.Players[i];
+                }
+            }
+            return null;
+        }
+
+        private static void BindEmptySlotClick(GameObject noPlayerGo, int uiPos)
+        {
+            if (noPlayerGo == null) return;
+            _emptySlotUiPosMap[noPlayerGo] = uiPos;
+            try
+            {
+                Collider col = noPlayerGo.GetComponent(typeof(Collider)) as Collider;
+                if (col == null)
+                {
+                    NGUITools.AddWidgetCollider(noPlayerGo);
+                }
+                else if (!col.enabled)
+                {
+                    col.enabled = true;
+                }
+                UIEventListener listener = UIEventListener.Get(noPlayerGo);
+                if (listener != null)
+                {
+                    listener.onClick = OnEmptySlotClicked;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void UnbindEmptySlotClick(GameObject noPlayerGo)
+        {
+            if (noPlayerGo == null) return;
+            _emptySlotUiPosMap.Remove(noPlayerGo);
+            try
+            {
+                UIEventListener listener = noPlayerGo.GetComponent(typeof(UIEventListener)) as UIEventListener;
+                if (listener != null)
+                {
+                    listener.onClick = null;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void OnEmptySlotClicked(GameObject go)
+        {
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null || go == null)
+            {
+                return;
+            }
+            int uiPos;
+            if (!_emptySlotUiPosMap.TryGetValue(go, out uiPos))
+            {
+                return;
+            }
+            int teamSize = (WemobaLanSession.CurrentRoom.Mode == "1v1") ? 1
+                : ((WemobaLanSession.CurrentRoom.Mode == "3v3") ? 3 : 5);
+            int targetTeam;
+            int targetSlot;
+            UiPositionToServerTarget(uiPos, teamSize, out targetTeam, out targetSlot);
+            WemobaLanSession.RequestSwitchSlot(targetTeam, targetSlot);
+        }
+
+        public static bool HandleTeamPanelAuxiliaryBtn()
+        {
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
+            {
+                return false;
+            }
+            if (WemobaLanSession.IsHost())
+            {
+                WemobaLanSession.FillAiBots = !WemobaLanSession.FillAiBots;
+                ShowToast("空位自动补人机: " + (WemobaLanSession.FillAiBots ? "已开启" : "已关闭") + "  (房间号 " + WemobaLanSession.RoomCode + ")");
+                if (ActiveTeamPanel != null) RefreshTeamPanel(ActiveTeamPanel);
+            }
+            else
+            {
+                int nextTeam = (WemobaLanSession.MyTeam == 1) ? 2 : 1;
+                WemobaLanSession.RequestSwitchSlot(nextTeam, -1);
+                ShowToast("正在切换至" + (nextTeam == 1 ? "蓝方" : "红方") + "阵营...");
+            }
+            return true;
+        }
+
+        public static bool HandleTeamPanelStartMatch(PVPTeamPanelCtrl panel)
+        {
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
+            {
+                return false;
+            }
+            RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+            int roomMapId = ResolveRoomDisplayMapId(snap);
+
+            if (!WemobaLanSession.IsHost())
+            {
+                // Allow a guest who previously backed out of 3D Hero Select to click straight back in while the host is still in Hero Select!
+                RoomPlayerView hostView = FindHostPlayer(snap);
+                bool hostInHeroSelect = (hostView != null && hostView.SummonerSkill2 == 1);
+                if (hostInHeroSelect && !WemobaLanSession.IsOnlineGame && snap.State == "LOBBY")
+                {
+                    _guestDismissedHeroSelect = false;
+                    WemobaLanSession.RoomHeroSelectSignal = 1;
+                    if (roomMapId == 1908)
+                    {
+                        WemobaLanSession.RequestSelectHero(0, 0, false, 1);
+                    }
+                    else
+                    {
+                        WemobaLanSession.EnsureDefaultHeroSelected();
+                        WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
+                    }
+                    EnterNative3DHeroSelect();
+                    return true;
+                }
+
+                ShowToast("等待房主点击开始选人");
+                return true;
+            }
+
+            WemobaLanSession.RoomHeroSelectSignal = 1;
+            WemobaLanSession.HostWaitingAutoStart = false;
+            if (roomMapId == 1908)
+            {
+                WemobaLanSession.RequestSelectHero(0, 0, false, 1);
+            }
+            else
+            {
+                WemobaLanSession.EnsureDefaultHeroSelected();
+                WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
+            }
+            EnterNative3DHeroSelect();
+            return true;
+        }
+
+        // ---------------- 4. Native 3D Hero & Skin Select (PVPHeroSelectCtrl) ----------------
+
+        private static CSTeamRoleSkill CreateSafeTeamRoleSkill(int teamSize)
+        {
+            CSTeamRoleSkill skill = new CSTeamRoleSkill();
+            skill.bPlayerNum = (byte)teamSize;
+            int cap = Mathf.Max(teamSize, 5);
+            if (skill.astRoleSkillList == null || skill.astRoleSkillList.Length < cap)
+            {
+                skill.astRoleSkillList = new CSPlayerRoleSkill[cap];
+            }
+            for (int i = 0; i < skill.astRoleSkillList.Length; i++)
+            {
+                if (skill.astRoleSkillList[i] == null)
+                {
+                    skill.astRoleSkillList[i] = new CSPlayerRoleSkill();
+                }
+                if (skill.astRoleSkillList[i].stRoleSkill == null)
+                {
+                    skill.astRoleSkillList[i].stRoleSkill = new RoleSkillUsed();
+                }
+                if (skill.astRoleSkillList[i].stRoleSkill.SkillList == null ||
+                    skill.astRoleSkillList[i].stRoleSkill.SkillList.Length < 2)
+                {
+                    skill.astRoleSkillList[i].stRoleSkill.SkillList = new int[2];
+                }
+            }
+            return skill;
+        }
+
+        private static UIRoot FindParentUIRoot(Transform tr)
+        {
+            while (tr != null)
+            {
+                UIRoot r = tr.GetComponent(typeof(UIRoot)) as UIRoot;
+                if (r != null)
+                {
+                    return r;
+                }
+                tr = tr.parent;
+            }
+            return null;
+        }
+
+        private static bool HasAncestorControlContainer(Transform tr)
+        {
+            Transform cur = (tr != null) ? tr.parent : null;
+            while (cur != null)
+            {
+                if (cur.GetComponent(typeof(UIScrollView)) != null ||
+                    cur.GetComponent(typeof(UIGrid)) != null ||
+                    cur.GetComponent(typeof(UITable)) != null ||
+                    cur.GetComponent(typeof(PVPHeroHeadCtrl)) != null ||
+                    cur.GetComponent(typeof(HeroSkinItem)) != null)
+                {
+                    return true;
+                }
+                cur = cur.parent;
+            }
+            return false;
+        }
+
+        private static void EnsureHeroSelectTextureFullBleed(UITexture tex, int activeHeight)
+        {
+            if (tex == null || tex.transform == null || tex.width <= 0 || tex.height <= 0)
+            {
+                return;
+            }
+            if (Screen.height <= 0 || Screen.width <= 0 || activeHeight <= 0)
+            {
+                return;
+            }
+            float aspect = (float)Screen.width / (float)Screen.height;
+            if (aspect <= 1.79f)
+            {
+                return;
+            }
+            float fullW = (float)activeHeight * aspect + 12f;
+            float fullH = (float)activeHeight + 12f;
+            float cover = Mathf.Clamp(Mathf.Max(fullW / (float)tex.width, fullH / (float)tex.height), 1.0f, 1.85f);
+            Vector3 ls = tex.transform.localScale;
+            if (Mathf.Abs(ls.x - cover) > 0.005f || Mathf.Abs(ls.y - cover) > 0.005f)
+            {
+                tex.transform.localScale = new Vector3(cover, cover, 1.0f);
+            }
+        }
+
+        private static void AdaptHeroSelect21x9(PVPHeroSelectCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.gameObject == null || Screen.height <= 0 || Screen.width <= 0)
+            {
+                return;
+            }
+            try
+            {
+                float aspect = (float)Screen.width / (float)Screen.height;
+                if (aspect <= 1.79f)
+                {
+                    return;
+                }
+                UIRoot root = FindParentUIRoot(ctrl.transform);
+                int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
+
+                if (ctrl.heroModel != null && ctrl.heroModel.modeBg != null)
+                {
+                    EnsureHeroSelectTextureFullBleed(ctrl.heroModel.modeBg, activeH);
+                }
+
+                Component[] textures = ctrl.gameObject.GetComponentsInChildren(typeof(UITexture), true);
+                if (textures != null)
+                {
+                    for (int i = 0; i < textures.Length; i++)
+                    {
+                        UITexture tex = textures[i] as UITexture;
+                        if (tex != null && tex.width >= 960 && tex.height >= 500 && !HasAncestorControlContainer(tex.transform))
+                        {
+                            EnsureHeroSelectTextureFullBleed(tex, activeH);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void EnterNative3DHeroSelect()
+        {
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
+            {
+                return;
+            }
+            try
+            {
+                RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+                int teamSize = (snap.Mode == "1v1") ? 1 : ((snap.Mode == "3v3") ? 3 : 5);
+                int mapId = ResolveRoomDisplayMapId(snap);
+
+                MainlandPlayType pt = (MainlandPlayType)((teamSize == 1) ? 5 : ((teamSize == 3) ? 7 : 11));
+                MobaGameType.mainLandType = pt;
+                MobaGameType.gameType = (GameType)0;
+                BattleServerLogicCtrl.Default = false;
+                BattleServerLogicCtrl.matchType = (MATCH_TYPE)ResolveMatchTypeIntForMap(mapId);
+                BattleServerLogicCtrl.iMapID = mapId;
+                BattleServerLogicCtrl.myTeam = new int[teamSize];
+                BattleServerLogicCtrl.enemyTeam = new int[teamSize];
+                BattleServerLogicCtrl.stTeamASkill = CreateSafeTeamRoleSkill(teamSize);
+                BattleServerLogicCtrl.stTeamBSkill = CreateSafeTeamRoleSkill(teamSize);
+
+                WemobaLanSession.PickingHeroViaNativeUI = true;
+                _pendingReturnToRoomPanel = false;
+                _lastObserved3DHeroId = 0;
+                _lastObserved3DSkinId = -1;
+
+                if (UIEntryMgr.Instance != null)
+                {
+                    // Hide UI_PVPTeamPanel & Money first so 3D Hero Select renders cleanly without overlap
+                    UIEntryMgr.Instance.Hide();
+                    UIEntryMgr.Instance.Entry((UIEntryFun)0x29, null);
+                    EnsureNonNullCurrentEntryLogic((UIEntryFun)0x29);
+                    BroadcastRegBackImp(_heroSelectBackCallback);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] EnterNative3DHeroSelect error: " + ex);
+                ShowToast("打开选人界面失败");
+            }
+        }
+
+        private static RoomPlayerView FindLocalPlayerInSnapshot(RoomSnapshotData snap)
+        {
+            if (snap == null || snap.Players == null) return null;
+            for (int i = 0; i < snap.Players.Count; i++)
+            {
+                RoomPlayerView p = snap.Players[i];
+                if (p != null && !p.IsAi && p.PlayerId == WemobaLanSession.PlayerId)
+                {
+                    return p;
+                }
+            }
+            return null;
+        }
+
+        public static void OnHeroSelectShown(PVPHeroSelectCtrl ctrl)
+        {
+            if (ctrl == null || !WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                return;
+            }
+            ActiveHeroSelectPanel = ctrl;
+            BroadcastRegBackImp(_heroSelectBackCallback);
+            try
+            {
+                // Disable offline difficulty toggles and dead online-server buttons (ARAM dice / Clone server lock / Ban overlay)
+                if (ctrl.boxRJ != null) ctrl.boxRJ.SetActive(false);
+                if (ctrl.ToggleNormal != null) ctrl.ToggleNormal.gameObject.SetActive(false);
+                if (ctrl.ToggleDiffic != null) ctrl.ToggleDiffic.gameObject.SetActive(false);
+                if (ctrl.centerBtn != null) ctrl.centerBtn.SetActive(false);
+                if (ctrl.centerTxt != null) ctrl.centerTxt.SetActive(false);
+                if (ctrl.dldPanel != null) ctrl.dldPanel.SetActive(false);
+                if (ctrl.dldBtn != null) ctrl.dldBtn.SetActive(false);
+                if (ctrl.cloneSelectBtn != null) ctrl.cloneSelectBtn.SetActive(false);
+                if (ctrl.cloneCancelBtn != null) ctrl.cloneCancelBtn.SetActive(false);
+                if (ctrl.UI_Ban != null) ctrl.UI_Ban.SetActive(false);
+                if (ctrl.BanInfo != null) ctrl.BanInfo.SetActive(false);
+                if (ctrl.UI_Select != null) ctrl.UI_Select.SetActive(true);
+                if (ctrl.backBtn != null) ctrl.backBtn.SetActive(true);
+                if (ctrl.startBtn != null) ctrl.startBtn.SetActive(true);
+
+                // Cancel any native timer that could call BattleServerLogicCtrl.QuitPvc()
+                ctrl.CancelInvoke("showCountDown");
+                ctrl.CancelInvoke("showTime");
+                if (ctrl.timeClip != null) ctrl.timeClip.SetActive(false);
+                if (ctrl.timeClip2 != null) ctrl.timeClip2.SetActive(false);
+                if (ctrl.timeTxt != null) ctrl.timeTxt.text = "vs";
+
+                int roomMapId = (WemobaLanSession.CurrentRoom != null)
+                    ? ResolveRoomDisplayMapId(WemobaLanSession.CurrentRoom)
+                    : 1902;
+                RoomPlayerView me = FindLocalPlayerInSnapshot(WemobaLanSession.CurrentRoom);
+
+                if (roomMapId == 1908 && (me == null || me.HeroId <= 0))
+                {
+                    // Prevent a cached UI_PVPHeroSelect from an earlier 5v5 match from leaking its old heroModel.heroId into 1908 ARAM!
+                    if (ctrl.heroModel != null && ctrl.heroModel.heroId != 0)
+                    {
+                        ctrl.heroModel.RemoveHero();
+                    }
+                    if (ctrl.heroInfoObj != null) ctrl.heroInfoObj.SetActive(false);
+                    if (ctrl.nameTxt != null) ctrl.nameTxt.text = "大乱斗 · 随机出战";
+                    if (ctrl.nameTxt2 != null) ctrl.nameTxt2.text = "直接点右下角锁定随机英雄，或从列表自选";
+                    _lastObserved3DHeroId = 0;
+                    _lastObserved3DSkinId = -1;
+                }
+                else if (ctrl.heroModel != null && ctrl.heroModel.heroId > 0)
+                {
+                    _lastObserved3DHeroId = ctrl.heroModel.heroId;
+                    _lastObserved3DSkinId = (int)ctrl.heroModel.heroSkin;
+                    if (me == null || me.HeroId != _lastObserved3DHeroId || me.SkinId != _lastObserved3DSkinId)
+                    {
+                        WemobaLanSession.RequestSelectHero(_lastObserved3DHeroId, _lastObserved3DSkinId, false, 1);
+                    }
+                }
+
+                AdaptHeroSelect21x9(ctrl);
+                RefreshHeroSelectStage(ctrl);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] OnHeroSelectShown error: " + ex);
+            }
+        }
+
+        public static void OnHeroSelectHidden(PVPHeroSelectCtrl ctrl)
+        {
+            if (ActiveHeroSelectPanel == ctrl)
+            {
+                ActiveHeroSelectPanel = null;
+            }
+            if (WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame && WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                // Defer UIEntryMgr stack switch out of synchronous OnHide call stack so outer UIEntryMgr::Exit(true) never pops 0x1d!
+                HandleHeroSelectBackOut(false);
+            }
+        }
+
+        public static void RefreshHeroSelectStage(PVPHeroSelectCtrl ctrl)
+        {
+            if (ctrl == null || !WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
+            {
+                return;
+            }
+            RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+            int teamSize = (snap.Mode == "1v1") ? 1 : ((snap.Mode == "3v3") ? 3 : 5);
+            bool myTeamIsBlue = (WemobaLanSession.MyTeam == 1);
+            bool isHost = WemobaLanSession.IsHost();
+
+            try
+            {
+                int readyHumans = 0;
+                int totalHumans = 0;
+                bool amIReady = false;
+                if (snap.Players != null)
+                {
+                    for (int i = 0; i < snap.Players.Count; i++)
+                    {
+                        RoomPlayerView p = snap.Players[i];
+                        if (p != null && !p.IsAi && p.Connected)
+                        {
+                            totalHumans++;
+                            if (p.Ready) readyHumans++;
+                            if (p.PlayerId == WemobaLanSession.PlayerId && p.Ready) amIReady = true;
+                        }
+                    }
+                }
+
+                // Keep HostWaitingAutoStart synced even if host transferred mid-hero-select after the new host had already locked!
+                if (isHost && amIReady && readyHumans < totalHumans)
+                {
+                    WemobaLanSession.HostWaitingAutoStart = true;
+                }
+
+                if (ctrl.startBtn != null)
+                {
+                    UILabel btnLbl = ctrl.startBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
+                    if (btnLbl != null)
+                    {
+                        if (!amIReady)
+                        {
+                            btnLbl.text = "锁定出战";
+                        }
+                        else if (isHost && readyHumans < totalHumans)
+                        {
+                            btnLbl.text = "强制开局(" + readyHumans + "/" + totalHumans + ")";
+                        }
+                        else if (isHost)
+                        {
+                            btnLbl.text = "立即开局(" + readyHumans + "/" + totalHumans + ")";
+                        }
+                        else
+                        {
+                            btnLbl.text = "已就绪(" + readyHumans + "/" + totalHumans + ")";
+                        }
+                    }
+                }
+
+                // Align "my slot" highlight frame (myIconBg) to local player's actual team slot instead of offline hardcoded index 0
+                int myLocalIdxInSide = myTeamIsBlue ? WemobaLanSession.MySlot : (WemobaLanSession.MySlot - teamSize);
+                if (ctrl.myIconBg != null && ctrl.myTeam != null)
+                {
+                    if (myLocalIdxInSide >= 0 && myLocalIdxInSide < teamSize && myLocalIdxInSide < ctrl.myTeam.Length &&
+                        ctrl.myTeam[myLocalIdxInSide] != null && ctrl.myTeam[myLocalIdxInSide].transform != null &&
+                        ctrl.myTeam[myLocalIdxInSide].transform.parent != null)
+                    {
+                        ctrl.myIconBg.SetActive(true);
+                        ctrl.myIconBg.transform.localPosition = ctrl.myTeam[myLocalIdxInSide].transform.parent.localPosition;
+                    }
+                }
+
+                UpdateHeroSelectSideHeads(ctrl.myTeam, snap, myTeamIsBlue ? 1 : 2, teamSize);
+                UpdateHeroSelectSideHeads(ctrl.enemyTeam, snap, myTeamIsBlue ? 2 : 1, teamSize);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void ClearHeroHeadSlotVisuals(PVPHeroHeadCtrl head, bool readyFlag)
+        {
+            if (head == null) return;
+            head.HeroID = 0;
+            head.memberData = null;
+            if (head.icon != null)
+            {
+                head.icon.material = null;
+                head.icon.mainTexture = null;
+            }
+            if (head.cancelIcon != null)
+            {
+                head.cancelIcon.SetActive(false);
+            }
+            if (head.callingTag != null)
+            {
+                head.callingTag.SetActive(false);
+            }
+            if (head.vStateClip != null)
+            {
+                head.vStateClip.SetActive(false);
+            }
+            head.ReadyHero(readyFlag);
+        }
+
+        private static void UpdateHeroSelectSideHeads(PVPHeroHeadCtrl[] heads, RoomSnapshotData snap, int serverTeam, int teamSize)
+        {
+            if (heads == null) return;
+            for (int idx = 0; idx < heads.Length; idx++)
+            {
+                PVPHeroHeadCtrl head = heads[idx];
+                if (head == null || head.gameObject == null) continue;
+
+                if (idx >= teamSize)
+                {
+                    if (head.gameObject.activeSelf)
+                    {
+                        head.gameObject.SetActive(false);
+                    }
+                    continue;
+                }
+
+                if (!head.gameObject.activeSelf)
+                {
+                    head.gameObject.SetActive(true);
+                }
+
+                int serverSlot = (serverTeam == 1) ? idx : (teamSize + idx);
+                RoomPlayerView pv = FindPlayerByServerSlot(snap, serverSlot);
+                if (pv != null && pv.HeroId > 0 && WemobaLanDetRandom.IsValidPlayableHero(pv.HeroId))
+                {
+                    MBHeroData hd = HeroCache.GetHeroDataByID(pv.HeroId, false);
+                    if (hd == null) hd = MBHeroData.CreateHeroDataById(pv.HeroId);
+                    if (hd != null)
+                    {
+                        head.HeroID = pv.HeroId;
+                        head.UpdateHead(hd, idx, false);
+                        head.ReadyHero(pv.Ready);
+                        if (head.vStateClip != null) head.vStateClip.SetActive(false);
+                        if (head.callingTag != null) head.callingTag.SetActive(false);
+                        continue;
+                    }
+                }
+
+                // Vacated slot, unpicked slot, or 1908 ARAM random-pick player (HeroId == 0):
+                // Wipe any stale portrait or native RandomSelectHero fake AI portrait while preserving Ready checkmark for ARAM!
+                ClearHeroHeadSlotVisuals(head, (pv != null && pv.Ready));
+            }
+        }
+
+        private static bool NeedsSideHeadsSanitization(PVPHeroHeadCtrl[] heads, RoomSnapshotData snap, int serverTeam, int teamSize)
+        {
+            if (heads == null) return false;
+            for (int idx = 0; idx < heads.Length && idx < teamSize; idx++)
+            {
+                PVPHeroHeadCtrl head = heads[idx];
+                if (head == null) continue;
+                int serverSlot = (serverTeam == 1) ? idx : (teamSize + idx);
+                RoomPlayerView pv = FindPlayerByServerSlot(snap, serverSlot);
+                int expectedHero = (pv != null && pv.HeroId > 0 && WemobaLanDetRandom.IsValidPlayableHero(pv.HeroId))
+                    ? pv.HeroId
+                    : 0;
+                if (expectedHero == 0)
+                {
+                    if (head.HeroID != 0 || (head.icon != null && head.icon.mainTexture != null))
+                    {
+                        return true;
+                    }
+                }
+                else if (head.HeroID != expectedHero)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool HandleHeroSelectConfirm(PVPHeroSelectCtrl ctrl)
+        {
+            if (!WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                return false;
+            }
+            int roomMapId = (WemobaLanSession.CurrentRoom != null) ? ResolveRoomDisplayMapId(WemobaLanSession.CurrentRoom) : 1902;
+            bool isAramRandom = (roomMapId == 1908 && (ctrl == null || ctrl.heroModel == null || ctrl.heroModel.heroId == 0));
+            if (!isAramRandom && (ctrl == null || ctrl.heroModel == null || ctrl.heroModel.heroId == 0))
+            {
+                ShowToast("请先选择一名出战英雄");
+                return true;
+            }
+
+            int heroId = isAramRandom ? 0 : ctrl.heroModel.heroId;
+            int skinId = isAramRandom ? 0 : (int)ctrl.heroModel.heroSkin;
+            bool alreadyReady = WemobaLanSession.IsLocalPlayerReadyInSnapshot();
+
+            // Host clicking again after locking (including when promoted to host mid-hero-select!) immediately starts match
+            if (WemobaLanSession.IsHost() && (WemobaLanSession.HostWaitingAutoStart || alreadyReady))
+            {
+                WemobaLanSession.HostWaitingAutoStart = false;
+                WemobaLanSession.RequestStartMatch();
+                return true;
+            }
+
+            _lastObserved3DHeroId = heroId;
+            _lastObserved3DSkinId = skinId;
+            WemobaLanSession.RequestSelectHero(heroId, skinId, true, 1);
+
+            if (WemobaLanSession.IsHost())
+            {
+                WemobaLanSession.HostWaitingAutoStart = true;
+                if (WemobaLanSession.AreAllOtherConnectedHumansReady())
+                {
+                    WemobaLanSession.HostWaitingAutoStart = false;
+                    WemobaLanSession.RequestStartMatch();
+                }
+                else
+                {
+                    ShowToast("已锁定英雄！等待队友确认后自动开局（再点一次可立即开局）", 2.2f);
+                }
+            }
+            else
+            {
+                ShowToast(isAramRandom ? "已锁定随机出战，等待全员就绪开局..." : "已锁定英雄与皮肤，等待全员就绪开局...");
+            }
+
+            RefreshHeroSelectStage(ctrl);
+            return true;
+        }
+
+        public static bool HandleHeroSkinItemUse(HeroSkinItem item)
+        {
+            if (item == null || !item.isTop || item.heroId <= 0 || item.skinId <= 0)
+            {
+                return false;
+            }
+            try
+            {
+                if (!WemobaLanSession.IsOnlineRoom && !HeroSkinMgr.HasSkinById(item.heroId, item.skinId))
+                {
+                    return false;
+                }
+
+                // 1. Update local persistent skin preference & HeroCache.dwUsingSkin FIRST
+                //    so HeroSkinMgr.GetUseSkinId(heroId) immediately returns item.skinId when UpdateCtrls() runs!
+                HeroSkinMgr.UseHeroSkin(item.heroId, item.skinId);
+                MBHeroData hd = HeroCache.GetHeroDataByID(item.heroId, false);
+                if (hd != null && hd.heroSeverData != null)
+                {
+                    hd.heroSeverData.dwUsingSkin = (uint)item.skinId;
+                }
+
+                // 2. Keep offline PVE 3D Hero Select (BattleServerLogicCtrl.Default == true) stTeamA slot synced
+                if ((int)item.fromType == 2 &&
+                    BattleServerLogicCtrl.Default &&
+                    BattleServerLogicCtrl.stTeamA != null &&
+                    BattleServerLogicCtrl.stTeamA.astPlayerList != null &&
+                    BattleServerLogicCtrl.stTeamA.astPlayerList.Length > 0 &&
+                    BattleServerLogicCtrl.stTeamA.astPlayerList[0] != null &&
+                    BattleServerLogicCtrl.stTeamA.astPlayerList[0].SkinList != null &&
+                    BattleServerLogicCtrl.stTeamA.astPlayerList[0].SkinList.Length > 0)
+                {
+                    BattleServerLogicCtrl.stTeamA.astPlayerList[0].SkinList[0] = item.skinId;
+                }
+
+                // 3. Sync 3D stage hero model
+                if (item.heroModel != null)
+                {
+                    if (item.skinDesc != null)
+                    {
+                        item.heroModel.SetHeroModel(item.skinDesc);
+                    }
+                    item.heroModel.heroSkin = (uint)item.skinId;
+                }
+
+                // 4. Refresh all visible skin cards so the chosen card flips to「使用中」(useLb=true, useSp=false)
+                bool refreshedSelf = false;
+                if (HeroSkinMgr.skinItemList != null)
+                {
+                    for (int i = 0; i < HeroSkinMgr.skinItemList.Count; i++)
+                    {
+                        HeroSkinItem card = HeroSkinMgr.skinItemList[i];
+                        if (card != null)
+                        {
+                            card.SetUseInCombat(item.skinId);
+                            if (card == item)
+                            {
+                                refreshedSelf = true;
+                            }
+                        }
+                    }
+                }
+                if (!refreshedSelf)
+                {
+                    item.SetUseInCombat(item.skinId);
+                }
+
+                if (ActiveHeroSelectPanel != null)
+                {
+                    AdaptHeroSelect21x9(ActiveHeroSelectPanel);
+                }
+
+                // 5. Sync online room selection state & notify room if inside an active online room
+                if (WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame)
+                {
+                    _lastObserved3DHeroId = item.heroId;
+                    _lastObserved3DSkinId = item.skinId;
+                    WemobaLanSession.RequestSelectHero(
+                        item.heroId,
+                        item.skinId,
+                        WemobaLanSession.IsLocalPlayerReadyInSnapshot(),
+                        WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
+                }
+                else
+                {
+                    WemobaLanSession.SelectedSkinId = item.skinId;
+                    WemobaLanSession.SavePrefs();
+                }
+
+                ShowToast("皮肤使用成功", 1.5f);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] HandleHeroSkinItemUse error: " + ex);
+                return false;
+            }
+        }
+
+        // ---------------- Per-Frame Lightweight UI Sync & Post-Exit Recovery Watchdog ----------------
+
+        public static void Tick()
+        {
+            float now = Time.realtimeSinceStartup;
+
+            if (!WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame && _postExitVerifyDeadline > 0f)
+            {
+                try
+                {
+                    EnsureUiBgBackdropHostAlive();
+                    if ((int)_originEntryFun != 0)
+                    {
+                        HideInterfaceIfActiveOnly("MainUI");
+                        HideInterfaceIfActiveOnly("RankUI");
+                        SyncPvpSystemPanelToOrigin();
+                    }
+                    if (UIManager.Instance != null)
+                    {
+                        GameObject staleTeamGo = UIManager.Instance.GetInterface("UI_PVPTeamPanel");
+                        if (staleTeamGo != null && staleTeamGo.activeSelf)
+                        {
+                            staleTeamGo.SetActive(false);
+                        }
+                        GameObject staleHeroGo = UIManager.Instance.GetInterface("UI_PVPHeroSelect");
+                        if (staleHeroGo != null && staleHeroGo.activeSelf)
+                        {
+                            staleHeroGo.SetActive(false);
+                        }
+                    }
+                    if (now >= _postExitVerifyDeadline)
+                    {
+                        _postExitVerifyDeadline = 0f;
+                        if (UICamera.ProhibitUI)
+                        {
+                            UICamera.ProhibitUI = false;
+                        }
+                    }
+                }
+                catch
+                {
+                    _postExitVerifyDeadline = 0f;
+                }
+                return;
+            }
+
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
+            {
+                _pendingReturnToRoomPanel = false;
+                return;
+            }
+
+            if (_pendingReturnToRoomPanel && !WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                _pendingReturnToRoomPanel = false;
+                ReturnFromHeroSelectToRoomPanel();
+                return;
+            }
+
+            if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeInHierarchy)
+            {
+                if (_teamLayoutReassertFrames > 0 ||
+                    ActiveTeamPanel.GetInstanceID() != _lastTeamLayoutPanelId ||
+                    Screen.width != _lastTeamLayoutScreenW ||
+                    Screen.height != _lastTeamLayoutScreenH)
+                {
+                    if (_teamLayoutReassertFrames > 0)
+                    {
+                        _teamLayoutReassertFrames--;
+                    }
+                    ApplyTeamPanelLayoutAndTypography(ActiveTeamPanel);
+                }
+                if (now >= _nextPingRefreshTime)
+                {
+                    _nextPingRefreshTime = now + 2.0f;
+                    if (ActiveTeamPanel.playerId != null && WemobaLanSession.CurrentRoom != null)
+                    {
+                        ActiveTeamPanel.playerId.text = FormatRoomHeaderText(WemobaLanSession.CurrentRoom);
+                    }
+                }
+            }
+
+            if (WemobaLanSession.PickingHeroViaNativeUI &&
+                ActiveHeroSelectPanel != null &&
+                ActiveHeroSelectPanel.gameObject != null &&
+                ActiveHeroSelectPanel.gameObject.activeInHierarchy &&
+                ActiveHeroSelectPanel.heroModel != null)
+            {
+                RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+                int curHero = ActiveHeroSelectPanel.heroModel.heroId;
+                int curSkin = (int)ActiveHeroSelectPanel.heroModel.heroSkin;
+                bool heroChanged = (curHero > 0 && curHero != _lastObserved3DHeroId);
+                bool skinChanged = (curHero > 0 && curSkin != _lastObserved3DSkinId);
+                bool sumChanged = (curHero > 0) && WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(curHero);
+
+                if (heroChanged || skinChanged)
+                {
+                    // UIHeroModelCtrl::SetModeBg may load a new stage background texture on hero/skin swap -> keep 21:9 full-bleed
+                    AdaptHeroSelect21x9(ActiveHeroSelectPanel);
+                }
+
+                if (snap != null)
+                {
+                    int teamSize = (snap.Mode == "1v1") ? 1 : ((snap.Mode == "3v3") ? 3 : 5);
+                    bool myTeamIsBlue = (WemobaLanSession.MyTeam == 1);
+                    // Native single-player PVPHeroSelectCtrl::HeroSelected populates random fake AI bot heads into myTeam/enemyTeam;
+                    // sanitize them on the exact same frame so online room slots never flicker or show fake AI portraits!
+                    if (heroChanged ||
+                        NeedsSideHeadsSanitization(ActiveHeroSelectPanel.myTeam, snap, myTeamIsBlue ? 1 : 2, teamSize) ||
+                        NeedsSideHeadsSanitization(ActiveHeroSelectPanel.enemyTeam, snap, myTeamIsBlue ? 2 : 1, teamSize))
+                    {
+                        RefreshHeroSelectStage(ActiveHeroSelectPanel);
+                    }
+                }
+
+                bool wasReady = WemobaLanSession.IsLocalPlayerReadyInSnapshot();
+                if (heroChanged && wasReady)
+                {
+                    // Player switched to a different hero after locking -> unlock automatically & sync new hero immediately
+                    _lastObserved3DHeroId = curHero;
+                    _lastObserved3DSkinId = curSkin;
+                    _next3DPickBroadcastTime = now + 0.20f;
+                    WemobaLanSession.HostWaitingAutoStart = false;
+                    WemobaLanSession.RequestSelectHero(curHero, curSkin, false, 1);
+                    RefreshHeroSelectStage(ActiveHeroSelectPanel);
+                    return;
+                }
+
+                if (curHero > 0 && (heroChanged || skinChanged || sumChanged) && now >= _next3DPickBroadcastTime)
+                {
+                    _lastObserved3DHeroId = curHero;
+                    _lastObserved3DSkinId = curSkin;
+                    _next3DPickBroadcastTime = now + 0.25f;
+
+                    WemobaLanSession.RequestSelectHero(curHero, curSkin, wasReady, 1);
+                }
+            }
+        }
+    }
+}
