@@ -21,6 +21,7 @@ import {
 
 const UNAUTH_CONN_TIMEOUT_MS = 20000;
 const UNAUTH_ACTIVE_EXTEND_MS = 45000;
+const UNAUTH_MAX_LIFETIME_MS = 120000;
 
 function isValidJsonObjectPayload(payload: Buffer): boolean {
   if (payload.length === 0) {
@@ -151,6 +152,9 @@ export class WeMobaLanServer {
       new Promise<void>((resolve) => {
         if (this.httpServer.listening) {
           this.httpServer.close(() => resolve());
+          if (typeof this.httpServer.closeIdleConnections === 'function') {
+            this.httpServer.closeIdleConnections();
+          }
         } else {
           resolve();
         }
@@ -394,7 +398,13 @@ export class WeMobaLanServer {
               pkt.msgType === MsgType.JOIN_ROOM_REQ) &&
             isValidJsonObjectPayload(pkt.payload)
           ) {
-            armUnauthTimer(UNAUTH_ACTIVE_EXTEND_MS);
+            const elapsedMs = Date.now() - session.connectedAtMs;
+            const remainingLifetimeMs = UNAUTH_MAX_LIFETIME_MS - elapsedMs;
+            if (remainingLifetimeMs <= 0) {
+              session.close('unauthenticated_timeout');
+              break;
+            }
+            armUnauthTimer(Math.min(UNAUTH_ACTIVE_EXTEND_MS, remainingLifetimeMs));
           }
         }
       } catch (err) {

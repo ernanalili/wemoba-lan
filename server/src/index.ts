@@ -21,13 +21,25 @@ async function main(): Promise<void> {
     createSecret: config.createRoomSecret.length > 0 ? 'enabled' : 'disabled',
   });
 
+  let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    const forceExitTimer = setTimeout(() => {
+      logger.warn('SERVER', 'server_stop_forced_exit', { signal });
+      process.exit(0);
+    }, 5000);
+    forceExitTimer.unref();
+
     logger.info('SERVER', 'server_stopping', {
       signal,
       activeRooms: server.roomManager.getRoomCount(),
       connectedClients: server.roomManager.getConnectedSessionCount(),
     });
     await server.stop();
+    clearTimeout(forceExitTimer);
     logger.info('SERVER', 'server_stopped', { signal });
     process.exit(0);
   };

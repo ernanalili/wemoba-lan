@@ -58,6 +58,7 @@ namespace WemobaLan
         {
             if (hasFocus)
             {
+                WemobaLanSession.Socket.SetBackgroundPaused(false);
                 LanHooks.ReassertAndroidFullscreenAndCutout(true);
                 HandleResumeFromBackground();
             }
@@ -65,11 +66,13 @@ namespace WemobaLan
 
         private static void HandleResumeFromBackground()
         {
+            WemobaLanSession.Socket.SetBackgroundPaused(false);
             float now = Time.realtimeSinceStartup;
             if (now - _lastResumeHandledTime < 0.5f)
             {
                 return;
             }
+            _lastResumeHandledTime = now;
             if (!WemobaLanSession.Socket.IsConnected)
             {
                 if (WemobaLanSession.IsOnlineGame && !WemobaLanSession.MatchEndReported)
@@ -78,7 +81,6 @@ namespace WemobaLan
                 }
                 return;
             }
-            _lastResumeHandledTime = now;
             if (WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
             {
                 WemobaLanSession.Socket.OnResumeFromBackground();

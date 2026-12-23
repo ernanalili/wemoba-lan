@@ -46,6 +46,8 @@ namespace WemobaLan
         private static float _next3DPickBroadcastTime = 0f;
         private static float _nextHeroForbidRefreshTime = 0f;
         private static bool _guestDismissedHeroSelect = false;
+        private static bool _localHeroExplicitlyLocked = false;
+        private static string _lastObservedHostPlayerId = "";
 
         private static readonly Dictionary<int, bool> _teammateGrayedIconIds = new Dictionary<int, bool>();
         private static readonly UIEventListener.VoidDelegate _onlineHeroIconClickDelegate = new UIEventListener.VoidDelegate(OnOnlineHeroIconClicked);
@@ -168,6 +170,15 @@ namespace WemobaLan
                 : 1902;
             int backHeroId = (roomMapId == 1908) ? 0 : WemobaLanSession.SelectedHeroId;
             int backSkinId = (roomMapId == 1908) ? 0 : WemobaLanSession.SelectedSkinId;
+            if (backHeroId > 0 &&
+                roomMapId != 1908 &&
+                roomMapId != 1914 &&
+                WemobaLanSession.IsHeroPickedByTeammate(WemobaLanSession.CurrentRoom, backHeroId))
+            {
+                backHeroId = 0;
+                backSkinId = 0;
+            }
+            _localHeroExplicitlyLocked = false;
 
             if (WemobaLanSession.IsHost())
             {
@@ -470,8 +481,15 @@ namespace WemobaLan
                 {
                     _pendingReturnToRoomPanel = false;
                     _postExitVerifyDeadline = 0f;
+                    _localHeroExplicitlyLocked = false;
+                    _lastObservedHostPlayerId = "";
                     RestoreAllTeammateGrayedHeroIcons(ActiveHeroSelectPanel);
                     ClearTeamPanelDragState(ActiveTeamPanel);
+                    _emptySlotUiPosMap.Clear();
+                    _slotHeadSignatureMap.Clear();
+                    _roomOrigLocalPosMap.Clear();
+                    _roomOrigWidgetWidthMap.Clear();
+                    _lastTeamLayoutPanelId = 0;
                     BroadcastRegBackImp(null);
                     ActiveTeamPanel = null;
                     ActiveHeroSelectPanel = null;
@@ -1025,6 +1043,14 @@ namespace WemobaLan
             {
                 int backHeroId = (resolvedMapId == 1908) ? 0 : WemobaLanSession.SelectedHeroId;
                 int backSkinId = (resolvedMapId == 1908) ? 0 : WemobaLanSession.SelectedSkinId;
+                if (backHeroId > 0 &&
+                    resolvedMapId != 1908 &&
+                    resolvedMapId != 1914 &&
+                    WemobaLanSession.IsHeroPickedByTeammate(snap, backHeroId))
+                {
+                    backHeroId = 0;
+                    backSkinId = 0;
+                }
                 RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
 
                 if (WemobaLanSession.PickingHeroViaNativeUI)
@@ -1086,7 +1112,12 @@ namespace WemobaLan
             ClearTeamPanelDragState(ActiveTeamPanel);
             _emptySlotUiPosMap.Clear();
             _slotHeadSignatureMap.Clear();
+            _roomOrigLocalPosMap.Clear();
+            _roomOrigWidgetWidthMap.Clear();
+            _lastTeamLayoutPanelId = 0;
             _guestDismissedHeroSelect = false;
+            _localHeroExplicitlyLocked = false;
+            _lastObservedHostPlayerId = "";
             _pendingReturnToRoomPanel = false;
             WaitingForCreateSecret = false;
             ActiveTeamPanel = null;
@@ -1728,7 +1759,9 @@ namespace WemobaLan
                         : ((mapId == 1914) ? "超神峡谷(克隆模式)"
                         : ((mapId == 1913) ? "超神峡谷(无限火力)"
                         : ((mapId == 1901) ? "超神峡谷(小)" : "超神峡谷(大·HD)")))));
-                    string botLabel = WemobaLanSession.FillAiBots ? " [补人机:开]" : " [补人机:关]";
+                    string botLabel = isHost
+                        ? (WemobaLanSession.FillAiBots ? " [补人机:开]" : " [补人机:关]")
+                        : "";
                     panel.mapTxt.text = mapLabel + botLabel;
                 }
 
@@ -2594,6 +2627,8 @@ namespace WemobaLan
                 BattleServerLogicCtrl.stTeamBSkill = CreateSafeTeamRoleSkill(teamSize);
 
                 WemobaLanSession.PickingHeroViaNativeUI = true;
+                _localHeroExplicitlyLocked = false;
+                _lastObservedHostPlayerId = snap.HostPlayerId ?? "";
                 _pendingReturnToRoomPanel = false;
                 _lastObserved3DHeroId = 0;
                 _lastObserved3DSkinId = -1;
@@ -2855,6 +2890,25 @@ namespace WemobaLan
                         rolledHero = chosen.heroID;
                         rolledSkin = 0;
                     }
+                    if (ctrl.heroModel != null && ctrl.heroModel.heroId != rolledHero)
+                    {
+                        HeroSkinDesc forcedDesc = (rolledSkin > 0) ? HeroSkinMgr.GetSkinDesc(rolledSkin) : null;
+                        if (forcedDesc == null)
+                        {
+                            HeroDescCompress forcedCfg = HeroCache.GetHeroConfigByID(rolledHero);
+                            if (forcedCfg != null && forcedCfg.stDefaultSkin != null && forcedCfg.stDefaultSkin.iSkinID > 0)
+                            {
+                                forcedDesc = HeroSkinMgr.GetSkinDesc(forcedCfg.stDefaultSkin.iSkinID);
+                            }
+                        }
+                        ctrl.heroModel.RemoveHero();
+                        if (forcedDesc != null)
+                        {
+                            ctrl.heroModel.SetHeroModel(forcedDesc);
+                        }
+                        ctrl.heroModel.heroId = rolledHero;
+                        ctrl.heroModel.heroSkin = (uint)rolledSkin;
+                    }
                     _lastObserved3DHeroId = rolledHero;
                     _lastObserved3DSkinId = rolledSkin;
                     WemobaLanSession.SelectedHeroId = rolledHero;
@@ -2900,6 +2954,18 @@ namespace WemobaLan
                         {
                             ctrl.heroModel.heroId = 0;
                             ctrl.heroModel.heroSkin = 0;
+                            if (ctrl.heroInfoObj != null)
+                            {
+                                ctrl.heroInfoObj.SetActive(false);
+                            }
+                            if (ctrl.nameTxt != null)
+                            {
+                                ctrl.nameTxt.text = "";
+                            }
+                            if (me != null && me.HeroId != 0)
+                            {
+                                WemobaLanSession.RequestSelectHero(0, 0, false, WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
+                            }
                         }
                     }
                 }
@@ -2949,8 +3015,30 @@ namespace WemobaLan
                     ResolveLocalStageHeroConflict();
                 }
 
+                // Guard against host transfer mid-hero-select auto-setting new host Ready=true before explicit lock
+                bool hostChanged = !string.IsNullOrEmpty(_lastObservedHostPlayerId) &&
+                                   !string.IsNullOrEmpty(snap.HostPlayerId) &&
+                                   _lastObservedHostPlayerId != snap.HostPlayerId;
+                if (!string.IsNullOrEmpty(snap.HostPlayerId))
+                {
+                    _lastObservedHostPlayerId = snap.HostPlayerId;
+                }
+                if (hostChanged && isHost && amIReady && !_localHeroExplicitlyLocked && WemobaLanSession.PickingHeroViaNativeUI)
+                {
+                    int curStageHero = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? ctrl.heroModel.heroId : WemobaLanSession.SelectedHeroId;
+                    int curStageSkin = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? (int)ctrl.heroModel.heroSkin : WemobaLanSession.SelectedSkinId;
+                    if (ResolveRoomDisplayMapId(snap) == 1908)
+                    {
+                        curStageHero = 0;
+                        curStageSkin = 0;
+                    }
+                    WemobaLanSession.HostWaitingAutoStart = false;
+                    WemobaLanSession.RequestSelectHero(curStageHero, curStageSkin, false, 1);
+                    amIReady = false;
+                }
+
                 // Keep HostWaitingAutoStart synced even if host transferred mid-hero-select after the new host had already locked!
-                if (isHost && amIReady && readyHumans < totalHumans)
+                if (isHost && amIReady && _localHeroExplicitlyLocked && readyHumans < totalHumans)
                 {
                     WemobaLanSession.HostWaitingAutoStart = true;
                 }
@@ -3134,6 +3222,7 @@ namespace WemobaLan
                 return true;
             }
 
+            _localHeroExplicitlyLocked = true;
             _lastObserved3DHeroId = heroId;
             _lastObserved3DSkinId = skinId;
             WemobaLanSession.RequestSelectHero(heroId, skinId, true, 1);
@@ -3249,10 +3338,13 @@ namespace WemobaLan
                         WemobaLanSession.IsLocalPlayerReadyInSnapshot(),
                         WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
                 }
-                else
+                else if (item.heroId > 0 && !WemobaLanDetRandom.IsBlacklistedSkinId(item.skinId))
                 {
-                    WemobaLanSession.SelectedSkinId = item.skinId;
-                    WemobaLanSession.SavePrefs();
+                    if (WemobaLanSession.SelectedHeroId == item.heroId)
+                    {
+                        WemobaLanSession.SelectedSkinId = item.skinId;
+                        WemobaLanSession.SavePrefs();
+                    }
                 }
 
                 ShowToast("皮肤使用成功", 1.5f);

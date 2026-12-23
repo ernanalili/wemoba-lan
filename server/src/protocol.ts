@@ -51,6 +51,7 @@ export const MsgType = {
   REPLAY_REQ: 0x32,
   REPLAY_RESP: 0x33,
   FRAME_STATE_HASH: 0x34,
+  FRAME_DESYNC_DIAG: 0x35,
 } as const;
 
 export type MsgTypeCode = (typeof MsgType)[keyof typeof MsgType];
@@ -71,8 +72,8 @@ export interface ModeSpec {
  * Verified from Assembly-CSharp.dll (PVPSystemCtrl::PVE1Fuc / PVE3Fuc / PVE5Fuc / PVPMobaFuc),
  * MobaResDBMeta.MainlandPlayType, MobaResDBMeta.MapDesc, and wemoba-lan/docs/protocol-spec.md:
  *   - 1v1: map_id = 1 ("PVP正式"), mainland_play_type = 5 (EN_MAINLAND_PLAY_TYPE_PVP_1V1_PVC)
- *   - 3v3: map_id = 1 ("PVP正式"), mainland_play_type = 3
- *   - 5v5: map_id = 1901 ("PVP正式" 5v5 MOBA map; 1902 = "MOBA大地图"), mainland_play_type = 9 (EN_MAINLAND_PLAY_TYPE_PVP_MOBA_5V5)
+ *   - 3v3: map_id = 1 ("PVP正式"), mainland_play_type = 7 (aligned with client HandleMatchInit)
+ *   - 5v5: map_id = 1901 ("PVP正式" 5v5 MOBA map; 1902 = "MOBA大地图"), mainland_play_type = 11 (aligned with client HandleMatchInit)
  */
 export const MODE_SPECS: Record<MatchMode, ModeSpec> = {
   '1v1': {
@@ -87,14 +88,14 @@ export const MODE_SPECS: Record<MatchMode, ModeSpec> = {
     teamSize: 3,
     maxPlayers: 6,
     defaultMapId: 1,
-    defaultMainlandPlayType: 3,
+    defaultMainlandPlayType: 7,
   },
   '5v5': {
     mode: '5v5',
     teamSize: 5,
     maxPlayers: 10,
     defaultMapId: 1901,
-    defaultMainlandPlayType: 9,
+    defaultMainlandPlayType: 11,
   },
 };
 

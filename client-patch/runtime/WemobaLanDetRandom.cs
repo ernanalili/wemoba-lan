@@ -57,6 +57,10 @@ namespace WemobaLan
 
         public static void BeginAuthoritativeLogicScope()
         {
+            if (_authLogicScopeDepth < 0)
+            {
+                _authLogicScopeDepth = 0;
+            }
             _authLogicScopeDepth++;
         }
 
@@ -66,10 +70,18 @@ namespace WemobaLan
             {
                 _authLogicScopeDepth--;
             }
+            else
+            {
+                _authLogicScopeDepth = 0;
+            }
         }
 
         public static void BeginVisualOnlyScope()
         {
+            if (_visualOnlyScopeDepth < 0)
+            {
+                _visualOnlyScopeDepth = 0;
+            }
             _visualOnlyScopeDepth++;
         }
 
@@ -78,6 +90,10 @@ namespace WemobaLan
             if (_visualOnlyScopeDepth > 0)
             {
                 _visualOnlyScopeDepth--;
+            }
+            else
+            {
+                _visualOnlyScopeDepth = 0;
             }
         }
 

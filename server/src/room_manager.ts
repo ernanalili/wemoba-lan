@@ -427,10 +427,16 @@ interface Room {
   frameHashBuckets: Map<number, Map<number, FrameHashSample>>;
   firstDesyncFrame: number | null;
   desyncReportCount: number;
+  reportedDesyncKeys: Set<string>;
+  desyncDiagRequested: boolean;
+  desyncDiagLoggedSlots: Set<number>;
+  pendingEndMatchVotes: Map<number, { winningTeam: number; reason: string; reportedBy: string }>;
   lastSyncedOkLogFrame: number;
 
   // Timers
   loadTimeoutTimer: NodeJS.Timeout | null;
+  loadingDisconnectGraceTimer: NodeJS.Timeout | null;
+  pendingEndMatchTimer: NodeJS.Timeout | null;
   tickTimer: NodeJS.Timeout | null;
   nextTickDeadlinePerf: number;
   abandonTimer: NodeJS.Timeout | null;
@@ -646,6 +652,9 @@ export class RoomManager {
         case MsgType.FRAME_STATE_HASH:
           this.handleFrameStateHash(session, payload);
           return;
+        case MsgType.FRAME_DESYNC_DIAG:
+          this.handleFrameDesyncDiag(session, payload);
+          return;
         default: {
           const msg = `Unsupported MsgType 0x${msgType.toString(16).padStart(2, '0')}`;
           logger.warn('PROTO', 'unknown_opcode', {
@@ -770,6 +779,8 @@ export class RoomManager {
 
     if (connectedHumans === 0) {
       this.armAbandonTimer(room);
+    } else if (room.state === 'LOADING') {
+      this.maybeArmLoadingDisconnectGrace(room);
     }
   }
 
@@ -1094,8 +1105,14 @@ export class RoomManager {
       frameHashBuckets: new Map<number, Map<number, FrameHashSample>>(),
       firstDesyncFrame: null,
       desyncReportCount: 0,
+      reportedDesyncKeys: new Set<string>(),
+      desyncDiagRequested: false,
+      desyncDiagLoggedSlots: new Set<number>(),
+      pendingEndMatchVotes: new Map(),
       lastSyncedOkLogFrame: 0,
       loadTimeoutTimer: null,
+      loadingDisconnectGraceTimer: null,
+      pendingEndMatchTimer: null,
       tickTimer: null,
       nextTickDeadlinePerf: 0,
       abandonTimer: null,
@@ -1888,13 +1905,33 @@ export class RoomManager {
       }
     }
 
-    // For 1914 克隆模式 (Clone Mode), align all AI bots on each team to that team's lead clone hero
-    // so server roster & logs match client WemobaLanDetRandom clone resolution 1:1.
+    // For 1914 克隆模式 (Clone Mode), align all AI bots on each team to deterministic majority vote
+    // among explicit human picks (ties broken by lowest slot) matching client WemobaLanDetRandom 1:1.
     if (room.mapId === 1914) {
-      const resolveTeamCloneHero = (team: TeamId, leadSlot: number): number => {
-        const lead = room.slots.get(leadSlot);
-        if (lead && lead.heroId > 0) {
-          return lead.heroId;
+      const resolveTeamCloneHero = (team: TeamId): number => {
+        const voteCounts = new Map<number, number>();
+        const firstSlotByHero = new Map<number, number>();
+        for (let s = 0; s < room.maxPlayers; s++) {
+          const p = room.slots.get(s);
+          if (!p || p.team !== team || p.isAi || p.heroId <= 0) continue;
+          voteCounts.set(p.heroId, (voteCounts.get(p.heroId) ?? 0) + 1);
+          if (!firstSlotByHero.has(p.heroId)) {
+            firstSlotByHero.set(p.heroId, s);
+          }
+        }
+        let bestHero = 0;
+        let bestVotes = -1;
+        let bestSlot = Number.MAX_SAFE_INTEGER;
+        for (const [heroId, votes] of voteCounts.entries()) {
+          const firstSlot = firstSlotByHero.get(heroId) ?? Number.MAX_SAFE_INTEGER;
+          if (votes > bestVotes || (votes === bestVotes && firstSlot < bestSlot)) {
+            bestHero = heroId;
+            bestVotes = votes;
+            bestSlot = firstSlot;
+          }
+        }
+        if (bestHero > 0) {
+          return bestHero;
         }
         for (let s = 0; s < room.maxPlayers; s++) {
           const p = room.slots.get(s);
@@ -1904,8 +1941,8 @@ export class RoomManager {
         }
         return 0;
       };
-      const team1Clone = resolveTeamCloneHero(1, 0);
-      const team2Clone = resolveTeamCloneHero(2, room.teamSize);
+      const team1Clone = resolveTeamCloneHero(1);
+      const team2Clone = resolveTeamCloneHero(2);
       for (const p of room.slots.values()) {
         const cloneHero = p.team === 1 ? team1Clone : team2Clone;
         if (cloneHero > 0 && p.isAi && p.heroId !== cloneHero) {
@@ -1962,6 +1999,10 @@ export class RoomManager {
     room.frameHashBuckets.clear();
     room.firstDesyncFrame = null;
     room.desyncReportCount = 0;
+    room.reportedDesyncKeys.clear();
+    room.desyncDiagRequested = false;
+    room.desyncDiagLoggedSlots.clear();
+    room.pendingEndMatchVotes.clear();
     room.lastSyncedOkLogFrame = 0;
 
     const matchInit: MatchInitPayload = {
@@ -2141,6 +2182,8 @@ export class RoomManager {
 
     if (this.areAllActiveHumansLoaded(room)) {
       this.beginBattle(room, false);
+    } else {
+      this.maybeArmLoadingDisconnectGrace(room);
     }
   }
 
@@ -2564,12 +2607,108 @@ export class RoomManager {
       192,
       'MATCH_SETTLED',
     );
+    const reporterTag = `${player.playerId}(slot${player.slot})`;
+
+    if (room.state === 'IN_BATTLE') {
+      if (reason === 'SURRENDER') {
+        const expectedEnemyWin: TeamId = player.team === 1 ? 2 : 1;
+        if (winningTeam !== expectedEnemyWin) {
+          this.rejectWithLog(
+            session,
+            MsgType.END_MATCH_REQ,
+            payload.length,
+            'INVALID_SURRENDER_RESULT',
+            'Surrender must award victory to the opposing team',
+            { playerTeam: player.team, gotWinningTeam: winningTeam },
+          );
+          return;
+        }
+      }
+
+      const onlineHumans = this.countConnectedHumans(room);
+      if (reason !== 'SURRENDER' && onlineHumans >= 2) {
+        room.pendingEndMatchVotes.set(player.slot, {
+          winningTeam,
+          reason,
+          reportedBy: reporterTag,
+        });
+        let matchingVotes = 0;
+        for (const v of room.pendingEndMatchVotes.values()) {
+          if (v.winningTeam === winningTeam) {
+            matchingVotes += 1;
+          }
+        }
+        if (matchingVotes < 2) {
+          logger.info('MATCH', 'end_match_vote_pending', {
+            roomCode: room.roomCode,
+            matchId: room.matchId,
+            slot: player.slot,
+            winningTeam,
+            reason,
+            votes: matchingVotes,
+            onlineHumans,
+          });
+          if (room.pendingEndMatchTimer === null) {
+            const expectedMatchId = room.matchId;
+            room.pendingEndMatchTimer = setTimeout(() => {
+              room.pendingEndMatchTimer = null;
+              if (
+                this.rooms.get(room.roomCode) !== room ||
+                room.state !== 'IN_BATTLE' ||
+                room.matchId !== expectedMatchId ||
+                room.pendingEndMatchVotes.size === 0
+              ) {
+                return;
+              }
+              const counts = new Map<number, number>();
+              let firstVote: { winningTeam: number; reason: string; reportedBy: string } | null = null;
+              for (const v of room.pendingEndMatchVotes.values()) {
+                if (!firstVote) firstVote = v;
+                counts.set(v.winningTeam, (counts.get(v.winningTeam) ?? 0) + 1);
+              }
+              if (!firstVote) return;
+              let bestWinTeam = firstVote.winningTeam;
+              let bestVotes = 0;
+              let bestReason = firstVote.reason;
+              let bestReporter = firstVote.reportedBy;
+              for (const v of room.pendingEndMatchVotes.values()) {
+                const c = counts.get(v.winningTeam) ?? 0;
+                if (c > bestVotes) {
+                  bestVotes = c;
+                  bestWinTeam = v.winningTeam;
+                  bestReason = v.reason;
+                  bestReporter = v.reportedBy;
+                }
+              }
+              if (counts.size > 1) {
+                logger.warn('MATCH', 'end_match_vote_conflict', {
+                  roomCode: room.roomCode,
+                  matchId: room.matchId,
+                  distinctTeams: counts.size,
+                  chosenWinningTeam: bestWinTeam,
+                  chosenVotes: bestVotes,
+                  totalVotes: room.pendingEndMatchVotes.size,
+                });
+              }
+              this.finishMatchAndResetToLobby(
+                room,
+                bestWinTeam,
+                bestReason,
+                `${bestReporter}(fallback_6s)`,
+              );
+            }, 6000);
+            room.pendingEndMatchTimer.unref();
+          }
+          return;
+        }
+      }
+    }
 
     this.finishMatchAndResetToLobby(
       room,
       winningTeam,
       reason,
-      `${player.playerId}(slot${player.slot})`,
+      reporterTag,
     );
   }
 
@@ -2597,6 +2736,10 @@ export class RoomManager {
     room.frameHashBuckets.clear();
     room.firstDesyncFrame = null;
     room.desyncReportCount = 0;
+    room.reportedDesyncKeys.clear();
+    room.desyncDiagRequested = false;
+    room.desyncDiagLoggedSlots.clear();
+    room.pendingEndMatchVotes.clear();
     room.lastSyncedOkLogFrame = 0;
 
     logger.info('MATCH', 'battle_started', {
@@ -2846,6 +2989,10 @@ export class RoomManager {
     room.frameHashBuckets.clear();
     room.firstDesyncFrame = null;
     room.desyncReportCount = 0;
+    room.reportedDesyncKeys.clear();
+    room.desyncDiagRequested = false;
+    room.desyncDiagLoggedSlots.clear();
+    room.pendingEndMatchVotes.clear();
     room.lastSyncedOkLogFrame = 0;
 
     if (remainingConnected === 0) {
@@ -2904,6 +3051,20 @@ export class RoomManager {
     newSession.playerId = player.playerId;
 
     this.clearAbandonTimer(room);
+
+    if (room.state === 'LOADING' && room.loadingDisconnectGraceTimer !== null) {
+      let hasUnloadedDisconnected = false;
+      for (const p of room.slots.values()) {
+        if (!p.isAi && !p.leftExplicitly && !p.connected && !p.loaded) {
+          hasUnloadedDisconnected = true;
+          break;
+        }
+      }
+      if (!hasUnloadedDisconnected) {
+        clearTimeout(room.loadingDisconnectGraceTimer);
+        room.loadingDisconnectGraceTimer = null;
+      }
+    }
 
     const currentHost = this.findHumanById(room, room.hostPlayerId);
     if (!currentHost || !currentHost.connected) {
@@ -3357,6 +3518,64 @@ export class RoomManager {
       clearTimeout(room.loadTimeoutTimer);
       room.loadTimeoutTimer = null;
     }
+    if (room.loadingDisconnectGraceTimer !== null) {
+      clearTimeout(room.loadingDisconnectGraceTimer);
+      room.loadingDisconnectGraceTimer = null;
+    }
+  }
+
+  private clearPendingEndMatchTimer(room: Room): void {
+    if (room.pendingEndMatchTimer !== null) {
+      clearTimeout(room.pendingEndMatchTimer);
+      room.pendingEndMatchTimer = null;
+    }
+  }
+
+  private maybeArmLoadingDisconnectGrace(room: Room): void {
+    if (room.state !== 'LOADING' || room.loadingDisconnectGraceTimer !== null) {
+      return;
+    }
+    let connectedHumans = 0;
+    let unloadedDisconnectedHumans = 0;
+    for (const p of room.slots.values()) {
+      if (p.isAi || p.leftExplicitly) continue;
+      if (p.connected) {
+        connectedHumans += 1;
+        if (!p.loaded) {
+          return;
+        }
+      } else if (!p.loaded) {
+        unloadedDisconnectedHumans += 1;
+      }
+    }
+    if (connectedHumans <= 0 || unloadedDisconnectedHumans <= 0) {
+      return;
+    }
+    const expectedMatchId = room.matchId;
+    room.loadingDisconnectGraceTimer = setTimeout(() => {
+      room.loadingDisconnectGraceTimer = null;
+      if (
+        this.rooms.get(room.roomCode) !== room ||
+        room.state !== 'LOADING' ||
+        room.matchId !== expectedMatchId
+      ) {
+        return;
+      }
+      for (const p of room.slots.values()) {
+        if (!p.isAi && !p.leftExplicitly && p.connected && !p.loaded) {
+          return;
+        }
+      }
+      if (this.countConnectedHumans(room) > 0) {
+        logger.warn('MATCH', 'loading_disconnected_grace_start', {
+          roomCode: room.roomCode,
+          matchId: room.matchId,
+          connectedHumans: this.countConnectedHumans(room),
+        });
+        this.beginBattle(room, true);
+      }
+    }, 25000);
+    room.loadingDisconnectGraceTimer.unref();
   }
 
   private clearTickTimer(room: Room): void {
@@ -3368,6 +3587,7 @@ export class RoomManager {
 
   private clearRoomTimers(room: Room): void {
     this.clearLoadTimer(room);
+    this.clearPendingEndMatchTimer(room);
     this.clearTickTimer(room);
     this.clearAbandonTimer(room);
   }
@@ -3418,8 +3638,9 @@ export class RoomManager {
 
     const decoded = decodeFrameStateHashPayload(payload);
     const frameNo = decoded.frameNo;
-    // Audit #3 [P1-3]: Reject invalid/future client frameNo so spoofed values cannot corrupt or clear buckets
-    if (frameNo <= 0 || frameNo > room.currentFrame + 15) {
+    // Reject invalid/stale/future client frameNo so spoofed or old replay hashes cannot corrupt live buckets
+    const minAcceptedFrame = Math.max(1, room.currentFrame - 600);
+    if (frameNo < minAcceptedFrame || frameNo > room.currentFrame + 15) {
       return;
     }
 
@@ -3463,7 +3684,20 @@ export class RoomManager {
           if (isFirst) {
             room.firstDesyncFrame = frameNo;
           }
-          if (room.desyncReportCount < 30) {
+          if (!room.desyncDiagRequested) {
+            room.desyncDiagRequested = true;
+            const diagReqPkt = encodeJsonPacket(MsgType.FRAME_DESYNC_DIAG, {
+              frame: frameNo,
+            });
+            for (const p of room.slots.values()) {
+              if (!p.isAi && p.connected && p.session !== null) {
+                p.session.sendRaw(diagReqPkt);
+              }
+            }
+          }
+          const reportKey = `${frameNo}:${entry.slot}`;
+          if (room.desyncReportCount < 300 && !room.reportedDesyncKeys.has(reportKey)) {
+            room.reportedDesyncKeys.add(reportKey);
             room.desyncReportCount += 1;
             logger.error('MATCH', 'frame_state_hash_mismatch', {
               roomCode: room.roomCode,
@@ -3494,7 +3728,7 @@ export class RoomManager {
       if (
         allMatch &&
         room.firstDesyncFrame === null &&
-        frameNo >= room.lastSyncedOkLogFrame + 450
+        frameNo >= room.lastSyncedOkLogFrame + 150
       ) {
         room.lastSyncedOkLogFrame = frameNo;
         logger.info('MATCH', 'frame_state_hash_ok', {
@@ -3507,7 +3741,7 @@ export class RoomManager {
       }
     }
 
-    // Prune stale buckets using authoritative room.currentFrame (never client frameNo) + hard 64-bucket cap
+    // Prune stale buckets using authoritative room.currentFrame + evict smallest frameNo when over 64-bucket cap
     if (room.frameHashBuckets.size > 64) {
       const cutoff = room.currentFrame - 600;
       for (const oldFrame of room.frameHashBuckets.keys()) {
@@ -3516,11 +3750,75 @@ export class RoomManager {
         }
       }
       while (room.frameHashBuckets.size > 64) {
-        const oldestKey = room.frameHashBuckets.keys().next().value;
-        if (oldestKey === undefined) break;
-        room.frameHashBuckets.delete(oldestKey);
+        let minFrame = Number.POSITIVE_INFINITY;
+        for (const f of room.frameHashBuckets.keys()) {
+          if (f < minFrame) minFrame = f;
+        }
+        if (!Number.isFinite(minFrame)) break;
+        room.frameHashBuckets.delete(minFrame);
       }
     }
+  }
+
+  private handleFrameDesyncDiag(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.FRAME_DESYNC_DIAG,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+    if (room.state !== 'IN_BATTLE') {
+      return;
+    }
+    if (payload.length === 0 || payload.length > 4096) {
+      return;
+    }
+    if (room.desyncDiagLoggedSlots.has(player.slot)) {
+      return;
+    }
+    room.desyncDiagLoggedSlots.add(player.slot);
+
+    let diagFrame = 0;
+    const fields: LogFields = {
+      roomCode: room.roomCode,
+      matchId: room.matchId,
+      slot: player.slot,
+      player: sanitizeLogString(player.nickname, 18),
+      firstDesyncFrame: room.firstDesyncFrame,
+    };
+    try {
+      const parsed = JSON.parse(payload.toString('utf8')) as {
+        frame?: unknown;
+        heroes?: unknown;
+      };
+      if (typeof parsed.frame === 'number' && Number.isFinite(parsed.frame)) {
+        diagFrame = Math.trunc(parsed.frame);
+      }
+      fields.diagFrame = diagFrame;
+      if (Array.isArray(parsed.heroes)) {
+        const maxHeroes = Math.min(parsed.heroes.length, 12);
+        for (let i = 0; i < maxHeroes; i++) {
+          const h = parsed.heroes[i] as Record<string, unknown> | null;
+          if (!h || typeof h !== 'object') continue;
+          const id = typeof h.id === 'number' ? Math.trunc(h.id) : 0;
+          const x = typeof h.x === 'number' ? Math.trunc(h.x) : 0;
+          const z = typeof h.z === 'number' ? Math.trunc(h.z) : 0;
+          const hp = typeof h.hp === 'number' ? Math.trunc(h.hp) : 0;
+          const st = typeof h.st === 'number' ? Math.trunc(h.st) : -1;
+          const aim = typeof h.aim === 'number' ? Math.trunc(h.aim) : 0;
+          fields[`h${i}`] = `id=${id},x=${x},z=${z},hp=${hp},st=${st},aim=${aim}`;
+        }
+      } else {
+        fields.raw = sanitizeLogString(payload.toString('utf8'), 150);
+      }
+    } catch {
+      fields.raw = sanitizeLogString(payload.toString('utf8'), 150);
+    }
+
+    logger.error('MATCH', 'frame_desync_diag', fields);
   }
 
   private destroyRoom(room: Room, reason: string): void {
@@ -3533,6 +3831,9 @@ export class RoomManager {
     room.frameHistoryBytes = 0;
     room.earliestBufferedFrame = 1;
     room.frameHashBuckets.clear();
+    room.reportedDesyncKeys.clear();
+    room.desyncDiagLoggedSlots.clear();
+    room.pendingEndMatchVotes.clear();
     room.pendingInputs = [];
     room.pendingCmdCountBySlot.clear();
     room.slots.clear();

@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: wemoba-lan-server
     restart: unless-stopped
-    mem_limit: 512m
+    mem_limit: 1g
     read_only: true
     security_opt:
       - "no-new-privileges:true"
@@ -18,6 +18,7 @@ services:
       TICK_MS: "${TICK_MS:-66}"
       LOAD_TIMEOUT_MS: "${LOAD_TIMEOUT_MS:-105000}"
       HEARTBEAT_TIMEOUT_MS: "${HEARTBEAT_TIMEOUT_MS:-75000}"
+      HEARTBEAT_SWEEP_MS: "${HEARTBEAT_SWEEP_MS:-5000}"
       AUTO_AI_GRACE_MS: "${AUTO_AI_GRACE_MS:-2000}"
       ALLOW_HUMAN_AUTO_AI_TAKEOVER: "${ALLOW_HUMAN_AUTO_AI_TAKEOVER:-0}"
       ABANDONED_MATCH_TTL_MS: "${ABANDONED_MATCH_TTL_MS:-60000}"
@@ -25,10 +26,15 @@ services:
       MAX_CONNS_PER_IP: "${MAX_CONNS_PER_IP:-36}"
       AUTH_FAIL_WINDOW_MS: "${AUTH_FAIL_WINDOW_MS:-60000}"
       AUTH_FAIL_LIMIT: "${AUTH_FAIL_LIMIT:-10}"
-      MIN_CLIENT_BUILD: "${MIN_CLIENT_BUILD:-5}"
+      MAX_FRAMES_PER_MATCH: "${MAX_FRAMES_PER_MATCH:-54000}"
+      MAX_CMDS_PER_PLAYER_PER_TICK: "${MAX_CMDS_PER_PLAYER_PER_TICK:-64}"
+      MAX_FRAME_HISTORY_BYTES: "${MAX_FRAME_HISTORY_BYTES:-12582912}"
+      MAX_FRAME_HISTORY_FRAMES: "${MAX_FRAME_HISTORY_FRAMES:-22000}"
+      MAX_REPLAY_FRAMES_PER_RESP: "${MAX_REPLAY_FRAMES_PER_RESP:-900}"
+      MIN_CLIENT_BUILD: "${MIN_CLIENT_BUILD:-6}"
       CREATE_ROOM_SECRET: "${CREATE_ROOM_SECRET:-}"
     logging:
       driver: json-file
       options:
-        max-size: "10m"
-        max-file: "3"
+        max-size: "50m"
+        max-file: "10"

@@ -78,12 +78,17 @@ namespace WemobaLan
         private bool _resumeProbePingSent;
         private bool _disconnectNotified;
         private volatile bool _pausedInBackground;
+        private long _resumeProbeSentAtMs;
 
         public bool IsConnected { get { return _connected; } }
         public bool IsConnecting { get { return _connecting; } }
         public int RttMs { get { return _rttMs; } }
         public string Host { get { return _host; } }
         public int Port { get { return _port; } }
+        public int InboxCount
+        {
+            get { lock (_sync) { return _inbox.Count; } }
+        }
 
         public string GetLastError()
         {
@@ -100,12 +105,15 @@ namespace WemobaLan
                 {
                     _resumePongDeadlineMs = 0;
                     _resumeProbePingSent = false;
+                    _resumeProbeSentAtMs = 0;
                 }
                 else if (wasPaused && _connected && _running && _socket != null)
                 {
                     if (_resumePongDeadlineMs == 0)
                     {
-                        _resumePongDeadlineMs = LanProtocol.NowUnixMs() + RESUME_PROBE_TIMEOUT_MS;
+                        long now = LanProtocol.NowUnixMs();
+                        _resumePongDeadlineMs = now + RESUME_PROBE_TIMEOUT_MS;
+                        _resumeProbeSentAtMs = now;
                         _resumeProbePingSent = false;
                     }
                 }
@@ -124,6 +132,7 @@ namespace WemobaLan
                 {
                     _resumePongDeadlineMs = now + RESUME_PROBE_TIMEOUT_MS;
                 }
+                _resumeProbeSentAtMs = now;
                 _resumeProbePingSent = true;
                 _lastPingSentMs = now;
                 _pingSeq++;
@@ -151,9 +160,11 @@ namespace WemobaLan
                 _lastError = "";
                 _inbox.Clear();
                 _outbox.Clear();
+                _pausedInBackground = false;
                 _lastPingSentMs = 0;
                 _lastRecvMs = 0;
                 _resumePongDeadlineMs = 0;
+                _resumeProbeSentAtMs = 0;
                 _resumeProbePingSent = false;
                 _disconnectNotified = false;
                 _running = true;
@@ -418,7 +429,7 @@ namespace WemobaLan
                     if (requireFresh)
                     {
                         bool withinTtl = _lastResolvedAtMs > 0L && (now - _lastResolvedAtMs) <= DNS_CACHE_TTL_MS;
-                        bool forceProbeAfterFailures = (_cachedConnectFailures > 0) && ((_cachedConnectFailures % 4) == 0);
+                        bool forceProbeAfterFailures = (_cachedConnectFailures >= 1);
                         if (!withinTtl || forceProbeAfterFailures)
                         {
                             return null;
@@ -563,10 +574,18 @@ namespace WemobaLan
                 return resolved;
             }
 
-            IPAddress[] cachedFallback = TryGetCachedAddresses(host, false);
-            if (cachedFallback != null && cachedFallback.Length > 0)
+            bool allowCachedFallback;
+            lock (_dnsCacheSync)
             {
-                return cachedFallback;
+                allowCachedFallback = (_cachedConnectFailures == 0);
+            }
+            if (allowCachedFallback)
+            {
+                IPAddress[] cachedFallback = TryGetCachedAddresses(host, false);
+                if (cachedFallback != null && cachedFallback.Length > 0)
+                {
+                    return cachedFallback;
+                }
             }
 
             if (dnsError != null)
@@ -599,8 +618,10 @@ namespace WemobaLan
                 _socket = null;
                 _inbox.Clear();
                 _outbox.Clear();
+                _pausedInBackground = false;
                 _lastRecvMs = 0;
                 _resumePongDeadlineMs = 0;
+                _resumeProbeSentAtMs = 0;
                 _resumeProbePingSent = false;
                 _disconnectNotified = false;
                 Monitor.Pulse(_sync);
@@ -659,26 +680,26 @@ namespace WemobaLan
             lock (_sync)
             {
                 if (!_connected || !_running || _socket == null) return;
-                if (!_pausedInBackground)
+                if (_pausedInBackground)
                 {
-                    if (_resumePongDeadlineMs > 0)
-                    {
-                        if (now > _resumePongDeadlineMs)
-                        {
-                            timeoutSock = _socket;
-                            timeoutReason = "后台恢复连接超时，正在重连";
-                        }
-                    }
-                    else if (_lastRecvMs > 0 && now - _lastRecvMs > HEARTBEAT_TIMEOUT_MS)
+                    return;
+                }
+                if (_resumePongDeadlineMs > 0)
+                {
+                    if (now > _resumePongDeadlineMs)
                     {
                         timeoutSock = _socket;
-                        timeoutReason = "服务器心跳响应超时，正在重连";
+                        timeoutReason = "后台恢复连接超时，正在重连";
                     }
+                }
+                else if (_lastRecvMs > 0 && now - _lastRecvMs > HEARTBEAT_TIMEOUT_MS)
+                {
+                    timeoutSock = _socket;
+                    timeoutReason = "服务器心跳响应超时，正在重连";
                 }
                 if (timeoutSock == null)
                 {
                     bool needImmediateResumeProbe =
-                        !_pausedInBackground &&
                         _resumePongDeadlineMs > 0 &&
                         (!_resumeProbePingSent || _lastPingSentMs < (_resumePongDeadlineMs - RESUME_PROBE_TIMEOUT_MS));
                     if (!needImmediateResumeProbe && (now - _lastPingSentMs < HEARTBEAT_INTERVAL_MS))
@@ -688,6 +709,7 @@ namespace WemobaLan
                     if (_resumePongDeadlineMs > 0)
                     {
                         _resumeProbePingSent = true;
+                        _resumeProbeSentAtMs = now;
                     }
                     _lastPingSentMs = now;
                     _pingSeq++;
@@ -712,8 +734,12 @@ namespace WemobaLan
             lock (_sync)
             {
                 _lastRecvMs = now;
-                _resumePongDeadlineMs = 0;
-                _resumeProbePingSent = false;
+                if (_resumePongDeadlineMs > 0 && clientTs > 0 && clientTs >= _resumeProbeSentAtMs)
+                {
+                    _resumePongDeadlineMs = 0;
+                    _resumeProbeSentAtMs = 0;
+                    _resumeProbePingSent = false;
+                }
             }
             if (clientTs > 0)
             {
@@ -861,8 +887,6 @@ namespace WemobaLan
                             return;
                         }
                         _lastRecvMs = recvNow;
-                        _resumePongDeadlineMs = 0;
-                        _resumeProbePingSent = false;
                         if (_pausedInBackground &&
                             msgType == MsgType.FRAME_BROADCAST &&
                             _inbox.Count >= MAX_INBOX_PACKETS - INBOX_CONTROL_RESERVE)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using MAMI;
 using MAMI_Logic;
 using Moba;
@@ -10,7 +11,35 @@ namespace WemobaLan
     public sealed class WemobaLanLockstepDriver : BattleDriver
     {
         public static int ExecutedAuthoritativeFrames = 0;
-        public static bool IsInAuthoritativeLogicFrame = false;
+
+        private static int _authoritativeLogicFrameDepth = 0;
+        private static WemobaLanLockstepDriver _activeInstance = null;
+
+        public static bool IsInAuthoritativeLogicFrame
+        {
+            get { return _authoritativeLogicFrameDepth > 0; }
+        }
+
+        public static void EnterAuthoritativeLogicFrame()
+        {
+            if (_authoritativeLogicFrameDepth < 0)
+            {
+                _authoritativeLogicFrameDepth = 0;
+            }
+            _authoritativeLogicFrameDepth++;
+        }
+
+        public static void ExitAuthoritativeLogicFrame()
+        {
+            if (_authoritativeLogicFrameDepth > 0)
+            {
+                _authoritativeLogicFrameDepth--;
+            }
+            else
+            {
+                _authoritativeLogicFrameDepth = 0;
+            }
+        }
 
         private static readonly SlotSyncCommand[] EmptyCommands = new SlotSyncCommand[0];
 
@@ -28,6 +57,14 @@ namespace WemobaLan
         private bool _hasPendingMoveForward = false;
         private comm_sync_struct _pendingMoveForward;
         private int _lastSyncedAimActorId = 0;
+
+        // Per-render-frame catch-up quota & wall-clock budget to eliminate Unity FixedUpdate death-spiral / ANR
+        private const int MAX_CATCHUP_STEPS_PER_RENDER_FRAME = 20;
+        private const int MAX_NORMAL_STEPS_PER_RENDER_FRAME = 2;
+        private const float MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC = 0.012f;
+        private int _lastStepRenderFrame = -1;
+        private int _stepsThisRenderFrame = 0;
+        private float _renderFrameStepElapsedSec = 0f;
 
         // Local 15Hz tick accumulator used once MatchEndReported == true so PvcMobaPhase_Complete
         // smoothly plays the crystal explosion timeline and opens the native Victory/Defeat settlement screen!
@@ -64,15 +101,20 @@ namespace WemobaLan
         public override void OnInit(Battle battle)
         {
             base.OnInit(battle);
+            _activeInstance = this;
             _syncCmd.InitSync(false);
             ForceDisableHalveFrame();
 
             int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
             _currFrame = 0L;
             ExecutedAuthoritativeFrames = 0;
-            IsInAuthoritativeLogicFrame = false;
+            _authoritativeLogicFrameDepth = 0;
             _currFrameInterval = 10000L / (long)fps;
             m_bBattleRuning = false;
+
+            _lastStepRenderFrame = -1;
+            _stepsThisRenderFrame = 0;
+            _renderFrameStepElapsedSec = 0f;
 
             _lastMoveForwardSendTime = 0f;
             _lastLocalNonNormalSkillSendTime = -10f;
@@ -96,6 +138,8 @@ namespace WemobaLan
             _remoteSettlementApplied = false;
 
             LanHooks.ResetOnlineBattleHooksState();
+            WemobaLanDeterministicMoveAgent.FilterLogicMovePos = LanHooks.ClampOnlineFountainDoorMove;
+            WemobaLanSession.OnDesyncDiagRequested = WemobaLanLockstepDriver.BuildHeroDesyncDiagJson;
 
             ClearAndRecycleInputCollection(mCurrentInputCollection);
             ClearAndRecycleInputCollection(mLastInputCollection);
@@ -108,8 +152,15 @@ namespace WemobaLan
             ClearAndRecycleInputCollection(mLastInputCollection);
             ClearAndRecycleInputCollection(_dummyLogicInputCollection);
 
+            if (_activeInstance == this)
+            {
+                _activeInstance = null;
+            }
             ExecutedAuthoritativeFrames = 0;
-            IsInAuthoritativeLogicFrame = false;
+            _authoritativeLogicFrameDepth = 0;
+            _lastStepRenderFrame = -1;
+            _stepsThisRenderFrame = 0;
+            _renderFrameStepElapsedSec = 0f;
             _lastMoveForwardSendTime = 0f;
             _lastLocalNonNormalSkillSendTime = -10f;
             _lastMoveForwardDirX = 0;
@@ -142,6 +193,8 @@ namespace WemobaLan
             }
 
             LanHooks.ResetOnlineBattleHooksState();
+            WemobaLanDeterministicMoveAgent.FilterLogicMovePos = null;
+            WemobaLanSession.OnDesyncDiagRequested = null;
             LanHooks.ResetBattleCameraToSelf(null);
             WemobaLanDeterministicMoveAgent.ClearRegistry();
             WemobaLanDetRandom.ResetBattleState();
@@ -373,6 +426,7 @@ namespace WemobaLan
         {
             if (actor == null || rs == null) return;
             bool useAuto = rs.IsAi || rs.AutoAiEnabled;
+            actor.SetPVPMobaHostAI(useAuto);
             actor.EnableAutoAI(useAuto);
             if (!useAuto && actor.m_AISystem != null)
             {
@@ -572,9 +626,24 @@ namespace WemobaLan
             return true;
         }
 
+        private bool ShouldDeferPendingMoveForwardForSkillDebounce(float now)
+        {
+            if (!_hasPendingMoveForward)
+            {
+                return false;
+            }
+            float sinceSkill = now - _lastLocalNonNormalSkillSendTime;
+            if (sinceSkill >= 0f && sinceSkill < 0.095f)
+            {
+                return !HasSignificantMoveForwardTurn(_pendingMoveForward.t5, _pendingMoveForward.t6);
+            }
+            return false;
+        }
+
         private void FlushPendingMoveForwardToBatch(float now)
         {
             if (!_hasPendingMoveForward) return;
+            if (ShouldDeferPendingMoveForwardForSkillDebounce(now)) return;
             _pendingMoveForward.frame_cnt = (int)_currFrame;
             _outgoingBatch.Add(_pendingMoveForward);
             _lastMoveForwardDirX = _pendingMoveForward.t5;
@@ -754,11 +823,8 @@ namespace WemobaLan
                         {
                             if (isConnected)
                             {
-                                float sinceSkill = now - _lastLocalNonNormalSkillSendTime;
-                                if (sinceSkill >= 0f && sinceSkill < 0.095f && !HasSignificantMoveForwardTurn(encoded.t5, encoded.t6))
-                                {
-                                    continue;
-                                }
+                                // Always record the latest joystick vector even inside the 95ms post-skill debounce window;
+                                // defer emission until the 95ms window expires (unless a sharp turn occurs or MoveEnd clears it).
                                 _pendingMoveForward = encoded;
                                 _hasPendingMoveForward = true;
                             }
@@ -801,7 +867,8 @@ namespace WemobaLan
                                             _lastMoveForwardDirX = _pendingMoveForward.t5;
                                             _lastMoveForwardDirZ = _pendingMoveForward.t6;
                                         }
-                                        _hasPendingMoveForward = false;
+                                        // Keep _hasPendingMoveForward intact so a held joystick vector flushes right after
+                                        // the 95ms debounce window instead of being permanently lost (cleared only on MoveEnd).
                                         _lastLocalNonNormalSkillSendTime = now;
                                     }
                                     else
@@ -859,7 +926,10 @@ namespace WemobaLan
                 return;
             }
 
-            if (_hasPendingMoveForward && (now - _lastMoveForwardSendTime >= 0.042f))
+            if (_hasPendingMoveForward &&
+                !ShouldDeferPendingMoveForwardForSkillDebounce(now) &&
+                (now - _lastMoveForwardSendTime >= 0.042f ||
+                 HasSignificantMoveForwardTurn(_pendingMoveForward.t5, _pendingMoveForward.t6)))
             {
                 FlushPendingMoveForwardToBatch(now);
             }
@@ -949,6 +1019,14 @@ namespace WemobaLan
             if (CurrentBattle == null) return;
             ForceDisableHalveFrame();
 
+            int renderFrame = Time.frameCount;
+            if (renderFrame != _lastStepRenderFrame)
+            {
+                _lastStepRenderFrame = renderFrame;
+                _stepsThisRenderFrame = 0;
+                _renderFrameStepElapsedSec = 0f;
+            }
+
             // Post-settlement local tick continuation:
             // Once base crystal is destroyed (MatchEndReported == true), server has received END_MATCH_REQ and stopped
             // sending frames. Drain all remaining buffered server frames (bridging any dropped gap frame) and step
@@ -1000,7 +1078,12 @@ namespace WemobaLan
                     else
                     {
                         int drainedResidual = 0;
-                        while (!m_bWillEndBattle && !m_bBattleIsFinished && drainedResidual < 32 && (uint)_currFrame < highestBuffered)
+                        while (!m_bWillEndBattle &&
+                               !m_bBattleIsFinished &&
+                               drainedResidual < MAX_CATCHUP_STEPS_PER_RENDER_FRAME &&
+                               _stepsThisRenderFrame < MAX_CATCHUP_STEPS_PER_RENDER_FRAME &&
+                               (_stepsThisRenderFrame < 1 || _renderFrameStepElapsedSec < MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC) &&
+                               (uint)_currFrame < highestBuffered)
                         {
                             uint pendingNext = (uint)(_currFrame + 1L);
                             ServerFrameBroadcast residualFb;
@@ -1015,8 +1098,15 @@ namespace WemobaLan
                                 residualFb.FrameNo = pendingNext;
                                 residualFb.Commands = EmptyCommands;
                             }
+                            float resT0 = Time.realtimeSinceStartup;
                             ExecuteSingleAuthoritativeFrame(residualFb, (highestBuffered - (uint)_currFrame) > 2u);
+                            float resDt = Time.realtimeSinceStartup - resT0;
+                            if (resDt > 0f)
+                            {
+                                _renderFrameStepElapsedSec += resDt;
+                            }
                             drainedResidual++;
+                            _stepsThisRenderFrame++;
                             if (CheckAndFinishBattleIfNeeded())
                             {
                                 return;
@@ -1054,7 +1144,12 @@ namespace WemobaLan
                 }
 
                 int localStepped = 0;
-                while (now - _lastPostMatchLocalTickTime >= 0.066f && localStepped < 2 && !m_bWillEndBattle && !m_bBattleIsFinished)
+                while (now - _lastPostMatchLocalTickTime >= 0.066f &&
+                       localStepped < MAX_NORMAL_STEPS_PER_RENDER_FRAME &&
+                       _stepsThisRenderFrame < MAX_NORMAL_STEPS_PER_RENDER_FRAME &&
+                       (_stepsThisRenderFrame < 1 || _renderFrameStepElapsedSec < MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC) &&
+                       !m_bWillEndBattle &&
+                       !m_bBattleIsFinished)
                 {
                     _lastPostMatchLocalTickTime += 0.066f;
                     if (now - _lastPostMatchLocalTickTime > 0.264f)
@@ -1065,8 +1160,15 @@ namespace WemobaLan
                     ServerFrameBroadcast localFb = new ServerFrameBroadcast();
                     localFb.FrameNo = (uint)(_currFrame + 1L);
                     localFb.Commands = EmptyCommands;
+                    float locT0 = Time.realtimeSinceStartup;
                     ExecuteSingleAuthoritativeFrame(localFb);
+                    float locDt = Time.realtimeSinceStartup - locT0;
+                    if (locDt > 0f)
+                    {
+                        _renderFrameStepElapsedSec += locDt;
+                    }
                     localStepped++;
+                    _stepsThisRenderFrame++;
 
                     if (LanHooks.IsResultFrameOpenOrLoading())
                     {
@@ -1093,7 +1195,7 @@ namespace WemobaLan
                             CurrentBattle != null &&
                             (wt == 1 || wt == 2))
                         {
-                            ApplyRemoteAuthoritativeSettlement(wt, false);
+                            ApplyRemoteAuthoritativeSettlement(wt, WemobaLanSession.LastMatchEndReason == "SURRENDER");
                             if (CurrentBattle.CheckRunningComplete())
                             {
                                 _postMatchUnfinishedElapsed = 0f;
@@ -1125,14 +1227,25 @@ namespace WemobaLan
                 return;
             }
 
-            // Smooth 4-tier adaptive catch-up (eliminates WiFi micro-jitter teleportation while
-            // accelerating background-resume / reconnect replay catch-up):
-            //   backlog <= 1   -> max 1 frame per tick
-            //   2..9           -> max 2 frames per tick
-            //   10..45         -> max 8 frames per tick
-            //   > 45           -> max 20 frames per tick (fast resume after backgrounding/reconnect)
+            // Smooth 4-tier adaptive catch-up capped STRICTLY per render frame (<= 20 steps & <= 12ms in catch-up,
+            // <= 2 steps in normal following) so multiple Unity FixedUpdate ticks in one render frame NEVER spiral into ANR.
             long backlog = (long)WemobaLanSession.HighestReceivedFrame - _currFrame;
-            int maxSteps = (backlog > 45L) ? 20 : ((backlog >= 10L) ? 8 : ((backlog >= 2L) ? 2 : 1));
+            if (backlog <= 0L)
+            {
+                return;
+            }
+            int renderFrameQuota = (backlog > 2L)
+                ? MAX_CATCHUP_STEPS_PER_RENDER_FRAME
+                : MAX_NORMAL_STEPS_PER_RENDER_FRAME;
+            if (_stepsThisRenderFrame >= renderFrameQuota ||
+                (_stepsThisRenderFrame >= 1 && _renderFrameStepElapsedSec >= MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC))
+            {
+                return;
+            }
+
+            int tierMaxSteps = (backlog > 45L) ? 20 : ((backlog >= 10L) ? 8 : ((backlog >= 2L) ? 2 : 1));
+            int remainingQuota = renderFrameQuota - _stepsThisRenderFrame;
+            int maxSteps = (tierMaxSteps < remainingQuota) ? tierMaxSteps : remainingQuota;
             // Audit #1 [P2-2]: Only disable visual smoothing during real catch-up (>=10 frames),
             // never on normal 2..3-frame WiFi micro-jitter (eliminates walking micro-teleports).
             bool isCatchingUp = (backlog >= 10L);
@@ -1140,6 +1253,11 @@ namespace WemobaLan
             int stepped = 0;
             while (stepped < maxSteps && !m_bWillEndBattle && !m_bBattleIsFinished)
             {
+                if (_stepsThisRenderFrame >= 1 && _renderFrameStepElapsedSec >= MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC)
+                {
+                    break;
+                }
+
                 uint nextFrameNo = (uint)(_currFrame + 1L);
                 ServerFrameBroadcast fb;
                 if (!WemobaLanSession.TryConsumeServerFrame(nextFrameNo, out fb))
@@ -1151,8 +1269,15 @@ namespace WemobaLan
                     break;
                 }
 
+                float stepT0 = Time.realtimeSinceStartup;
                 ExecuteSingleAuthoritativeFrame(fb, isCatchingUp);
+                float stepDt = Time.realtimeSinceStartup - stepT0;
+                if (stepDt > 0f)
+                {
+                    _renderFrameStepElapsedSec += stepDt;
+                }
                 stepped++;
+                _stepsThisRenderFrame++;
 
                 if (CheckAndFinishBattleIfNeeded())
                 {
@@ -1296,6 +1421,10 @@ namespace WemobaLan
                 BattleActor actor = members[i];
                 if (actor != null && !actor.IsInvalid && actor.ActorType == 0 && !WemobaLanSession.ShouldActorUseAutoAI(actor))
                 {
+                    if (actor.GetPVPMobaHostAI())
+                    {
+                        actor.SetPVPMobaHostAI(false);
+                    }
                     // Preserve official press-once-to-auto-attack flags:
                     // BEV_AUTO_NORMALSKILL (1), BEV_AUTO_SEEKTARGET (3), and BEV_SEMI_AUTO (1).
                     if (actor.m_AISystem != null)
@@ -1308,6 +1437,28 @@ namespace WemobaLan
                     }
                 }
             }
+        }
+
+        private bool IsAuthoritativeSlotNonNormalSkill(int slotIndex, int skillId)
+        {
+            if (skillId <= 0)
+            {
+                return false;
+            }
+            if (CurrentBattle != null && CurrentBattle.PlayerManager != null)
+            {
+                BattlePlayer bp = CurrentBattle.PlayerManager.GetPlayerById(slotIndex + 1);
+                BattleActor actor = (bp != null) ? bp.GetControlledActor() : null;
+                if (actor != null && actor.behavior != null)
+                {
+                    int normalSkillId = actor.behavior.GetNormalSkillID();
+                    if (normalSkillId > 0)
+                    {
+                        return skillId != normalSkillId;
+                    }
+                }
+            }
+            return true;
         }
 
         private void ExecuteSingleAuthoritativeFrame(ServerFrameBroadcast fb)
@@ -1342,7 +1493,7 @@ namespace WemobaLan
             BattleInputCollection savedLocalInputs = mCurrentInputCollection;
             ClearAndRecycleInputCollection(_dummyLogicInputCollection);
             mCurrentInputCollection = _dummyLogicInputCollection;
-            IsInAuthoritativeLogicFrame = true;
+            EnterAuthoritativeLogicFrame();
             WemobaLanDetRandom.BeginAuthoritativeLogicScope();
             try
             {
@@ -1360,7 +1511,9 @@ namespace WemobaLan
                         SlotSyncCommand scPre = fb.Commands[i];
                         if (!scPre.HasValidStruct) continue;
                         int slotPre = (int)scPre.PlayerSlot;
-                        if (slotPre >= 0 && slotPre < 16 && scPre.Cmd.cmd_id == 4)
+                        if (slotPre >= 0 && slotPre < 16 &&
+                            scPre.Cmd.cmd_id == 4 &&
+                            IsAuthoritativeSlotNonNormalSkill(slotPre, scPre.Cmd.t1))
                         {
                             _lastSkillIdxBySlot[slotPre] = i;
                         }
@@ -1373,10 +1526,12 @@ namespace WemobaLan
 
                         int slotIdx = (int)sc.PlayerSlot;
                         comm_sync_struct cs = sc.Cmd;
+                        // Drop only trailing MoveForward(2) after a non-normal skill in the same frame;
+                        // NEVER drop MoveEnd(3) or MoveTo(1) (fixes walk-attack / joystick-release tower-slide bug).
                         if (slotIdx >= 0 && slotIdx < 16 &&
                             _lastSkillIdxBySlot[slotIdx] >= 0 &&
                             i > _lastSkillIdxBySlot[slotIdx] &&
-                            (cs.cmd_id == 1 || cs.cmd_id == 2 || cs.cmd_id == 3))
+                            cs.cmd_id == 2)
                         {
                             continue;
                         }
@@ -1443,7 +1598,7 @@ namespace WemobaLan
             finally
             {
                 WemobaLanDetRandom.EndAuthoritativeLogicScope();
-                IsInAuthoritativeLogicFrame = false;
+                ExitAuthoritativeLogicFrame();
                 ClearAndRecycleInputCollection(_dummyLogicInputCollection);
                 mCurrentInputCollection = savedLocalInputs;
             }
@@ -1550,7 +1705,8 @@ namespace WemobaLan
                     {
                         try
                         {
-                            hero.AIActorAIVisual.LockTarget(null, (AILockTargetType)3, (AITargetInputType)1);
+                            hero.AIActorAIVisual.UnLockTarget();
+                            hero.AIActorAIVisual.OnCheckTargetChange();
                         }
                         catch
                         {
@@ -1561,6 +1717,79 @@ namespace WemobaLan
                         _lastSyncedAimActorId = 0;
                     }
                 }
+            }
+        }
+
+        public static string BuildHeroDesyncDiagJson(uint frameNo)
+        {
+            StringBuilder sb = new StringBuilder(512);
+            sb.Append("{\"frame\":");
+            sb.Append(frameNo);
+            sb.Append(",\"heroes\":[");
+            try
+            {
+                Battle battle = (_activeInstance != null && _activeInstance.CurrentBattle != null)
+                    ? _activeInstance.CurrentBattle
+                    : BattleUitls.CurrentBattle;
+                if (battle != null)
+                {
+                    bool first = true;
+                    AppendTeamHeroDesyncDiagJson(battle.BlueTeam, sb, ref first);
+                    AppendTeamHeroDesyncDiagJson(battle.RedTeam, sb, ref first);
+                }
+            }
+            catch
+            {
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private static void AppendTeamHeroDesyncDiagJson(BattleTeam team, StringBuilder sb, ref bool first)
+        {
+            if (team == null || team.Members == null) return;
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor a = members[i];
+                if (a == null || a.ActorType != 0) continue;
+                ActorInfo ai = a.actorInfo;
+                int posX = (ai != null && ai.Transform != null) ? ai.Transform.position.x : 0;
+                int posZ = (ai != null && ai.Transform != null) ? ai.Transform.position.z : 0;
+                int curHp = (ai != null && ai.attrib != null) ? ai.attrib.GetAttrValue((MobaResDBMeta.AttrType)1) : 0;
+                ActorBehavior beh = (a.behavior != null) ? a.behavior : ((ai != null) ? ai.behavior : null);
+                int stateId = -1;
+                if (beh != null && beh.logicMovement != null && beh.logicMovement.state != null)
+                {
+                    stateId = (int)beh.logicMovement.state.stateId;
+                }
+                int aimId = (a.curAim != null && !a.curAim.IsInvalid) ? a.curAim.ActorId : 0;
+
+                if (sb.Length >= 3300)
+                {
+                    return;
+                }
+                int isDead = (ai != null && ai.IsDead()) ? 1 : 0;
+                if (!first)
+                {
+                    sb.Append(',');
+                }
+                first = false;
+                sb.Append("{\"id\":");
+                sb.Append(a.ActorId);
+                sb.Append(",\"x\":");
+                sb.Append(posX);
+                sb.Append(",\"z\":");
+                sb.Append(posZ);
+                sb.Append(",\"hp\":");
+                sb.Append(curHp);
+                sb.Append(",\"st\":");
+                sb.Append(stateId);
+                sb.Append(",\"aim\":");
+                sb.Append(aimId);
+                sb.Append(",\"d\":");
+                sb.Append(isDead);
+                sb.Append('}');
             }
         }
 
@@ -1717,6 +1946,11 @@ namespace WemobaLan
                             {
                                 rs.AutoAiEnabled = enable;
                             }
+                        }
+                        actor.SetPVPMobaHostAI(enable);
+                        if (enable)
+                        {
+                            actor.EnableAI(true);
                         }
                         actor.EnableAutoAI(enable);
                         if (!enable && actor.m_AISystem != null)

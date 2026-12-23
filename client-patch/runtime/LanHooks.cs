@@ -527,6 +527,7 @@ namespace WemobaLan
             try
             {
                 BattleServerLogicCtrl.PVPResult = null;
+                BattleServerLogicCtrl.Default = true;
                 if (WemobaLanSession.IsOnlineRoom ||
                     WemobaLanSession.IsOnlineGame ||
                     WemobaLanSession.MatchEndReported ||
@@ -1320,6 +1321,405 @@ namespace WemobaLan
         private static readonly List<BattleActor> _lockBuildingScratch = new List<BattleActor>(12);
         private static List<ActorInfo> _quadRangeScratch = new List<ActorInfo>(48);
 
+        // ---------------- v6 P0/P1 Determinism, Async Doors/Obstruct/Arrows & Vision Hooks ----------------
+
+        public struct OnlineDoorAabb
+        {
+            public int MinX;
+            public int MaxX;
+            public int MinZ;
+            public int MaxZ;
+        }
+
+        private static readonly List<OnlineDoorAabb> _onlineFountainDoors = new List<OnlineDoorAabb>(4);
+        private static bool _onlineDoorOpened = false;
+        private static bool _fountainDoorsScanned = false;
+        private static int _logicArrowTickDepth = 0;
+        private static readonly List<Moba.Skill.FlyBackArrow> _activeOnlineFlyBackArrows = new List<Moba.Skill.FlyBackArrow>(8);
+
+        public static bool IsOnlineDoorOpened
+        {
+            get { return _onlineDoorOpened; }
+        }
+
+        public static void OnOpenDoorEvent()
+        {
+            _onlineDoorOpened = true;
+        }
+
+        public static void RegisterOnlineFountainDoor(CtrlElement ctrl)
+        {
+            if (!WemobaLanSession.IsOnlineGame || ctrl == null)
+            {
+                return;
+            }
+            if (ctrl.eventName != "OpenDoor" || ctrl.target == null)
+            {
+                return;
+            }
+            try
+            {
+                GameObject doorGo = ctrl.target;
+                bool recorded = false;
+                Component[] obs = doorGo.GetComponentsInChildren(typeof(NavMeshObstacle), true);
+                if (obs != null)
+                {
+                    for (int i = 0; i < obs.Length; i++)
+                    {
+                        Behaviour ob = obs[i] as Behaviour;
+                        if (ob != null)
+                        {
+                            // Disable C++ async NavMeshObstacle carving immediately; keep visual door mesh until frame 120 OpenDoor()
+                            ob.enabled = false;
+                        }
+                    }
+                }
+                if (!recorded)
+                {
+                    Component[] cols = doorGo.GetComponentsInChildren(typeof(Collider), true);
+                    if (cols != null)
+                    {
+                        for (int i = 0; i < cols.Length; i++)
+                        {
+                            Collider c = cols[i] as Collider;
+                            if (c == null) continue;
+                            Bounds b = c.bounds;
+                            OnlineDoorAabb box;
+                            box.MinX = (int)Math.Round(b.min.x * 10000.0);
+                            box.MaxX = (int)Math.Round(b.max.x * 10000.0);
+                            box.MinZ = (int)Math.Round(b.min.z * 10000.0);
+                            box.MaxZ = (int)Math.Round(b.max.z * 10000.0);
+                            _onlineFountainDoors.Add(box);
+                            recorded = true;
+                        }
+                    }
+                }
+                if (!recorded)
+                {
+                    Component[] rends = doorGo.GetComponentsInChildren(typeof(Renderer), true);
+                    if (rends != null)
+                    {
+                        for (int i = 0; i < rends.Length; i++)
+                        {
+                            Renderer r = rends[i] as Renderer;
+                            if (r == null) continue;
+                            Bounds b = r.bounds;
+                            OnlineDoorAabb box;
+                            box.MinX = (int)Math.Round(b.min.x * 10000.0);
+                            box.MaxX = (int)Math.Round(b.max.x * 10000.0);
+                            box.MinZ = (int)Math.Round(b.min.z * 10000.0);
+                            box.MaxZ = (int)Math.Round(b.max.z * 10000.0);
+                            _onlineFountainDoors.Add(box);
+                            recorded = true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void ScanAndDisableOnlineFountainDoors()
+        {
+            if (_fountainDoorsScanned || !WemobaLanSession.IsOnlineGame)
+            {
+                return;
+            }
+            _fountainDoorsScanned = true;
+            // CtrlElement extends System.Object and is hooked directly in CtrlElement::RegisterEvent().
+        }
+
+        public static LogicVector3 ClampOnlineFountainDoorMove(BattleActor actor, LogicVector3 prevPos, LogicVector3 nextPos)
+        {
+            if (!WemobaLanSession.IsOnlineGame || actor == null || actor.ActorType != 0 || _onlineDoorOpened)
+            {
+                return nextPos;
+            }
+            int count = _onlineFountainDoors.Count;
+            if (count == 0)
+            {
+                return nextPos;
+            }
+            for (int i = 0; i < count; i++)
+            {
+                OnlineDoorAabb box = _onlineFountainDoors[i];
+                bool prevInside = (prevPos.x >= box.MinX && prevPos.x <= box.MaxX && prevPos.z >= box.MinZ && prevPos.z <= box.MaxZ);
+                if (prevInside) continue;
+                bool nextInside = (nextPos.x >= box.MinX && nextPos.x <= box.MaxX && nextPos.z >= box.MinZ && nextPos.z <= box.MaxZ);
+                if (nextInside)
+                {
+                    // Allow axis-aligned sliding outside the door box before blocking completely
+                    bool slideXInside = (nextPos.x >= box.MinX && nextPos.x <= box.MaxX && prevPos.z >= box.MinZ && prevPos.z <= box.MaxZ);
+                    if (!slideXInside)
+                    {
+                        return new LogicVector3(nextPos.x, nextPos.y, prevPos.z);
+                    }
+                    bool slideZInside = (prevPos.x >= box.MinX && prevPos.x <= box.MaxX && nextPos.z >= box.MinZ && nextPos.z <= box.MaxZ);
+                    if (!slideZInside)
+                    {
+                        return new LogicVector3(prevPos.x, nextPos.y, nextPos.z);
+                    }
+                    return prevPos;
+                }
+            }
+            return nextPos;
+        }
+
+        // A.1: BattleAIGankGroupSystem::CheckGankGroupStatus symmetric local-owner & human-member checks
+        public static bool ShouldSkipGankGroupNullLocalOwner(BattleActor localOwner)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            return localOwner == null;
+        }
+
+        public static bool ShouldSkipGankGroupMember(BattleActor localOwner, BattleActor member)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return member != null && IsHumanControlledOperationActor(member);
+            }
+            if (localOwner != null && localOwner == member)
+            {
+                Battle b = localOwner.OwnerBattle;
+                bool isAuto = (b != null && b.IsAutoBattle());
+                if (!isAuto && !localOwner.GetPVPMobaHostAI())
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // A.2: ActorAIVisual::CheckDistanceActorVisual & ActorAIHeroVisual::GetTargetPosNearsetBattleActor
+        public static bool ShouldSkipPassiveAICandidate(BattleActor owner, BattleActor candidate)
+        {
+            if (candidate == null || !candidate.GetPassiveAI())
+            {
+                return false;
+            }
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                // Human-controlled heroes can hit passive jungle monsters; AI/bots skip them symmetrically on all 10 peers.
+                return !IsHumanControlledOperationActor(owner);
+            }
+            return BattleUitls.GetOwnerControlledActor() != owner;
+        }
+
+        // A.3b: BattleObstruct::Update -> FrameTick deterministic notify
+        public static bool ShouldSkipBattleObstructRenderNotify()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static void OnBattleObstructFrameTick(BattleObstruct obs)
+        {
+            if (!WemobaLanSession.IsOnlineGame || obs == null)
+            {
+                return;
+            }
+            if (obs.mNotifyCount < 1)
+            {
+                obs.mNotifyCount++;
+                obs.NotifyDynamicObstructSystem();
+            }
+        }
+
+        // A.3c: Isolate render-frame LogicTransform.position writes in CreateFlyArrow & FlyBackArrow
+        public static bool ShouldSkipRenderFrameArrowUpdate()
+        {
+            return WemobaLanSession.IsOnlineGame && _logicArrowTickDepth <= 0;
+        }
+
+        public static void OnCreateFlyArrowFrameTick(Moba.Skill.CreateFlyArrow arrow)
+        {
+            if (!WemobaLanSession.IsOnlineGame || arrow == null)
+            {
+                return;
+            }
+            if ((int)arrow.mState == 3)
+            {
+                int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+                float fixedDt = 1f / (float)fps;
+                _logicArrowTickDepth++;
+                try
+                {
+                    arrow.OnGraphicUpateBack(fixedDt);
+                }
+                finally
+                {
+                    if (_logicArrowTickDepth > 0) _logicArrowTickDepth--;
+                }
+            }
+        }
+
+        public static void OnFlyBackArrowStart(Moba.Skill.FlyBackArrow arrow)
+        {
+            if (!WemobaLanSession.IsOnlineGame || arrow == null)
+            {
+                return;
+            }
+            if (!_activeOnlineFlyBackArrows.Contains(arrow))
+            {
+                _activeOnlineFlyBackArrows.Add(arrow);
+            }
+        }
+
+        public static void TickOnlineFlyBackArrows()
+        {
+            if (!WemobaLanSession.IsOnlineGame || _activeOnlineFlyBackArrows.Count == 0)
+            {
+                return;
+            }
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            float fixedDt = 1f / (float)fps;
+            _logicArrowTickDepth++;
+            try
+            {
+                for (int i = _activeOnlineFlyBackArrows.Count - 1; i >= 0; i--)
+                {
+                    Moba.Skill.FlyBackArrow a = _activeOnlineFlyBackArrows[i];
+                    if (a == null || a.bIsEnd)
+                    {
+                        _activeOnlineFlyBackArrows.RemoveAt(i);
+                        continue;
+                    }
+                    a.OnGraphicUpate(fixedDt);
+                }
+            }
+            finally
+            {
+                if (_logicArrowTickDepth > 0) _logicArrowTickDepth--;
+            }
+        }
+
+        // B.5: WuDiMgr::Enter & XSpaceMgr::Enter symmetric curAim clear across all 10 heroes
+        public static bool InterceptClearAimAllOnline(BattleActor target)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (target == null)
+            {
+                return true;
+            }
+            Battle battle = BattleUitls.CurrentBattle;
+            if (battle == null)
+            {
+                return true;
+            }
+            ClearTeamAimForTarget(battle.BlueTeam, target);
+            ClearTeamAimForTarget(battle.RedTeam, target);
+            return true;
+        }
+
+        private static void ClearTeamAimForTarget(BattleTeam team, BattleActor target)
+        {
+            if (team == null || team.Members == null) return;
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor hero = members[i];
+                if (hero != null && hero.ActorType == 0 && hero.curAim == target)
+                {
+                    BattleActorPicker.SetTarget(hero, null, true);
+                    BattleActorPicker.ClearSelectedFlag(hero, target);
+                }
+            }
+        }
+
+        // B.6: BattleActor::WalkActorsByRange fixed Blue -> Red deterministic traversal order
+        public static BattleTeam GetWalkRangeFirstTeam(BattleActor self)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                Battle b = (self != null) ? self.OwnerBattle : BattleUitls.CurrentBattle;
+                return (b != null) ? b.BlueTeam : null;
+            }
+            BattleActor local = BattleUitls.GetOwnerControlledActor();
+            return (local != null) ? local.Team : null;
+        }
+
+        public static BattleTeam GetWalkRangeSecondTeam(BattleActor self)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                Battle b = (self != null) ? self.OwnerBattle : BattleUitls.CurrentBattle;
+                return (b != null) ? b.RedTeam : null;
+            }
+            BattleActor local = BattleUitls.GetOwnerControlledActor();
+            if (local == null || local.OwnerBattle == null) return null;
+            return local.OwnerBattle.GetOppositeTeam(local.Team);
+        }
+
+        // B.7: IsActorSameTeam::OnStart maps "Player" to caster online
+        public static BattleActor ResolveIsActorSameTeamPlayer(Moba.Skill.SkillFlow flow)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                if (flow != null && flow.actor != null)
+                {
+                    return flow.actor.battleActor;
+                }
+                return null;
+            }
+            return BattleUitls.GetOwnerControlledActor();
+        }
+
+        // B.8: BevHeroCondFollowTarget::ExternalCondition type 0 deterministic nearest alive ally
+        public static BattleActor ResolveFollowTargetType0(BattleActor owner)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return BattleUitls.GetOwnerControlledActor();
+            }
+            if (owner == null || owner.Team == null || owner.Team.Members == null || owner.actorInfo == null)
+            {
+                return null;
+            }
+            LogicVector3 myPos = owner.actorInfo.Position;
+            BattleActor best = null;
+            int bestDist = int.MaxValue;
+            List<BattleActor> members = owner.Team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor ally = members[i];
+                if (ally == null || ally == owner || ally.IsInvalid || ally.ActorType != 0 || ally.actorInfo == null || ally.actorInfo.IsDead())
+                {
+                    continue;
+                }
+                LogicVector3 d = ally.actorInfo.Position - myPos;
+                d.y = 0;
+                int dist = d.magnitudeD4;
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    best = ally;
+                }
+            }
+            return best;
+        }
+
+        // B.9: HideController::GetHideState(BattleTeam) bypass view-dependent 0.5s isFading in online logic
+        public static bool ShouldIgnoreHideFadeInLogic(bool isFading)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            return isFading;
+        }
+
+        // C.11: Guard GodxBotRoster::Result from leaking offline bot names into online 10-player settlement
+        public static bool ShouldSkipOfflineBotRosterResult()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
         public static void ResetOnlineBattleHooksState()
         {
             _lastShopBuyArmId = 0u;
@@ -1340,10 +1740,16 @@ namespace WemobaLan
             _quadRangeScratch.Clear();
             _actorOwnerTraversalDepth = 0;
             _actorOwnerVisitedScratch.Clear();
+            _onlineFountainDoors.Clear();
+            _onlineDoorOpened = false;
+            _fountainDoorsScanned = false;
+            _logicArrowTickDepth = 0;
+            _activeOnlineFlyBackArrows.Clear();
             WemobaLanSession.OnlineChatMaskedRoleIds.Clear();
             try
             {
                 BattleServerLogicCtrl.PVPResult = null;
+                BattleServerLogicCtrl.Default = true;
             }
             catch
             {
@@ -1380,9 +1786,18 @@ namespace WemobaLan
                 return;
             }
             // Eliminate local touchscreen / UI preference divergence across all 10 phones:
-            // SelectCurAim (isAutoCast == false) never reads local BattleActorPicker.IsJoystickInUse.
+            // - AutoCastAim (isAutoCast == true) runs deterministic MultiSearch (with ResetTargetList)
+            //   for non-normal skills and whenever curAim is null, fixing both un-targeted skill/attack
+            //   casts and AreaOperation's non-PVE iMoveType > 0 early return.
+            // - For normal skills when curAim is already valid, keep isAutoCast == false so
+            //   AutoSelectAim never reads local BattleActorPicker.IsJoystickInUse.
+            bool isNormalSkillWithAim = (op.skill != null &&
+                                         op.skill.IsNormalSkill() &&
+                                         op.owner != null &&
+                                         op.owner.curAim != null &&
+                                         !op.owner.curAim.IsInvalid);
             op.canSeekTarget = true;
-            op.isAutoCast = false;
+            op.isAutoCast = !isNormalSkillWithAim;
             op.isLunPan = true;
             op.isDragSpellMode = false;
         }
@@ -1548,9 +1963,19 @@ namespace WemobaLan
             {
                 timer.GO();
             }
+            if (!_fountainDoorsScanned && frameNo >= 0)
+            {
+                ScanAndDisableOnlineFountainDoors();
+            }
+            TickOnlineFlyBackArrows();
             if (tsec >= (int)timer._openDoorTime && !timer.openDoor)
             {
                 timer.OpenDoor();
+                OnOpenDoorEvent();
+            }
+            else if (timer.openDoor && !_onlineDoorOpened)
+            {
+                OnOpenDoorEvent();
             }
 
             if (timer.lasttsec < 0)
@@ -2191,11 +2616,12 @@ namespace WemobaLan
                     int atkRangeTol = atkRange + 5000;
                     bool curAimValid = WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, myActor.curAim);
                     int curAimDist = curAimValid ? GetEdgeDistanceD4(myActor, myActor.curAim) : int.MaxValue;
+                    bool explicitTargetIsBuilding = myActor.curAim != null && IsTowerOrBaseType(myActor.curAim.ActorType);
                     bool keepExplicitUserLock = myActor.curAim != null &&
                                                 _explicitUserLockedTargetId > 0 &&
                                                 myActor.curAim.ActorId == _explicitUserLockedTargetId &&
                                                 curAimValid &&
-                                                curAimDist <= visRange;
+                                                (curAimDist <= atkRangeTol || (explicitTargetIsBuilding && curAimDist <= visRange));
                     if (!keepExplicitUserLock && _explicitUserLockedTargetId > 0)
                     {
                         _explicitUserLockedTargetId = 0;
@@ -2432,6 +2858,7 @@ namespace WemobaLan
                 try
                 {
                     BattleServerLogicCtrl.PVPResult = null;
+                BattleServerLogicCtrl.Default = true;
                 }
                 catch
                 {
@@ -2998,7 +3425,9 @@ namespace WemobaLan
                 BattleActor actor = team.Members[i];
                 if (actor != null)
                 {
-                    actor.EnableAutoAI(WemobaLanSession.ShouldActorUseAutoAI(actor));
+                    bool useAuto = WemobaLanSession.ShouldActorUseAutoAI(actor);
+                    actor.EnableAutoAI(useAuto);
+                    actor.SetPVPMobaHostAI(useAuto);
                 }
             }
         }
@@ -3052,8 +3481,10 @@ namespace WemobaLan
             }
             if (actor.ActorType == 0)
             {
+                bool useAuto = WemobaLanSession.ShouldActorUseAutoAI(actor);
                 actor.EnableAI(true);
-                actor.EnableAutoAI(WemobaLanSession.ShouldActorUseAutoAI(actor));
+                actor.EnableAutoAI(useAuto);
+                actor.SetPVPMobaHostAI(useAuto);
             }
         }
 
@@ -3081,9 +3512,9 @@ namespace WemobaLan
                 ActorInfo ai = a.actorInfo;
                 if (at == 0)
                 {
-                    if (ai != null && ai.KillingTimes > 0)
+                    if (ai != null && ai.RoleData != null && ai.RoleData.KillHeroNum > 0u)
                     {
-                        heroKills += ai.KillingTimes;
+                        heroKills += (int)ai.RoleData.KillHeroNum;
                     }
                     continue;
                 }
@@ -3308,6 +3739,20 @@ namespace WemobaLan
                         }
                     }
 
+                    // Ensure online 10-player slot RoleIDs and names are aligned before stats generation
+                    if (WemobaLanSession.IsOnlineGame && BattleServerLogicCtrl.matchNameDict != null)
+                    {
+                        string[] names = WemobaLanSession.OnlineSlotNames;
+                        for (int s = 0; s < 10; s++)
+                        {
+                            ulong rid = WemobaLanSession.GetOnlineSlotRoleId(s);
+                            if (rid != 0UL && names != null && s < names.Length && !string.IsNullOrEmpty(names[s]))
+                            {
+                                BattleServerLogicCtrl.matchNameDict[rid] = names[s];
+                            }
+                        }
+                    }
+
                     BattlePvcMobaResultEvaluator pvcEval = battle.mResultEvaluator as BattlePvcMobaResultEvaluator;
                     if (pvcEval != null)
                     {
@@ -3316,6 +3761,43 @@ namespace WemobaLan
                         pvcEval.CalcKDA();
                         pvcEval.SetMVP(ref heroSoul);
                         pvcEval.SetPVCBattleStatistic(heroSoul);
+                    }
+
+                    // Normalize PvpBattleStatistic ullRoleID so ResultFrame highlights the actual local slot
+                    // instead of blindly mapping Blue Slot 0 to the local player.
+                    if (WemobaLanSession.IsOnlineGame)
+                    {
+                        MOBAProtocol.PvpBattleStatistic stat = bInfo.GetPVCBattleStatistic();
+                        if (stat != null && stat.astCampStatistic != null)
+                        {
+                            ulong localRid = WemobaLanNativeRoomUI.GetLocalRoleId();
+                            ulong myRoleId = (localRid != 0UL)
+                                ? localRid
+                                : WemobaLanSession.GetOnlineSlotRoleId(WemobaLanSession.MySlot);
+                            for (int c = 0; c < stat.astCampStatistic.Length; c++)
+                            {
+                                MOBAProtocol.PvpCampStatistic camp = stat.astCampStatistic[c];
+                                if (camp == null || camp.astPlayerStatistic == null) continue;
+                                if (camp.iCampID != 1 && camp.iCampID != 2) continue;
+                                int teamBase = (camp.iCampID == 1) ? 0 : 5;
+                                for (int p = 0; p < camp.astPlayerStatistic.Length; p++)
+                                {
+                                    MOBAProtocol.PvpPlayerStatistic ps = camp.astPlayerStatistic[p];
+                                    if (ps == null) continue;
+                                    int slotIdx = teamBase + p;
+                                    if (slotIdx == WemobaLanSession.MySlot && myRoleId != 0UL)
+                                    {
+                                        ps.ullRoleID = myRoleId;
+                                    }
+                                    else
+                                    {
+                                        ulong slotRid = WemobaLanSession.GetOnlineSlotRoleId(slotIdx);
+                                        if (slotRid == myRoleId) slotRid = 910000UL + (ulong)(slotIdx + 100);
+                                        ps.ullRoleID = (slotRid != 0UL) ? slotRid : (910000UL + (ulong)(slotIdx + 1));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4958,8 +5440,9 @@ namespace WemobaLan
                     cfg.LoadAiConfig(24);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                Debug.LogWarning("[WemobaLan] InterceptNonLocalSetJoystickParamNode warning: " + ex.Message);
             }
             return true;
         }
@@ -5688,6 +6171,10 @@ namespace WemobaLan
             // Exact presentation/UI/pass-through SkillNode whitelist (never fuzzy-match "Effect" so HurtNode/AddBuffExNode/BuffEffect stay excluded!)
             switch (tname)
             {
+                case "SetJoystickParamNode":
+                case "BattleDialogNode":
+                case "BattlePauseNode":
+                case "ShowImageGuideNode":
                 case "DelayNode":
                 case "EndNode":
                 case "BlackFlash":
@@ -6139,6 +6626,49 @@ namespace WemobaLan
             _lastRequestedOnlineLockTargetId = target.ActorId;
             _lastRequestedOnlineLockTime = Time.realtimeSinceStartup;
             V.M.CreatePickInput(target.ActorId);
+            return true;
+        }
+
+        public static bool ShouldSkipOnlineRockerGraphicUpdate()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static void OnOnlineRockerProcessFrameUpdate(Moba.Skill.RockerProcess rp, long lLogicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame || rp == null || rp.mCmdProxy == null)
+            {
+                return;
+            }
+            float stepSec = (lLogicDeltaTime > 0L)
+                ? ((float)lLogicDeltaTime / 10000.0f)
+                : (1.0f / 15.0f);
+            rp.mCmdProxy.OnUpdate(stepSec);
+        }
+
+        public static bool InterceptNonLocalSetJoystickParamNode(Moba.Skill.SetJoystickParamNode node, Moba.Skill.SkillFlow flow)
+        {
+            if (!WemobaLanSession.IsOnlineGame || node == null)
+            {
+                return false;
+            }
+            BattleActor caster = (flow != null && flow.actor != null) ? flow.actor.battleActor : null;
+            if (caster != null && BattleUitls.isPlayer(caster))
+            {
+                return false;
+            }
+            try
+            {
+                node.SetFinished();
+                if (node.output != null)
+                {
+                    node.output.Go(node, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] InterceptNonLocalSetJoystickParamNode warning: " + ex.Message);
+            }
             return true;
         }
     }

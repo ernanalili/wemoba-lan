@@ -123,7 +123,7 @@ export function loadConfigFromEnv(
     allowHumanAutoAiTakeover: env.ALLOW_HUMAN_AUTO_AI_TAKEOVER === '1',
     maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
     createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
-    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 5, 0, 1000000),
+    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 6, 0, 1000000),
     maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 36, 1, 1000),
     maxRooms: parseIntInRange(env.MAX_ROOMS, 30, 1, 5000),
     authFailWindowMs: parseIntInRange(
@@ -148,13 +148,13 @@ export function loadConfigFromEnv(
     maxReplayChunkBytes: 512 * 1024, // 512 KB chunk cap (< 1 MB outer frame cap)
     maxFrameHistoryBytes: parseIntInRange(
       env.MAX_FRAME_HISTORY_BYTES,
-      3 * 1024 * 1024,
+      12 * 1024 * 1024,
       64 * 1024,
       64 * 1024 * 1024,
     ),
     maxFrameHistoryFrames: parseIntInRange(
       env.MAX_FRAME_HISTORY_FRAMES,
-      9000,
+      22000,
       100,
       54000,
     ),

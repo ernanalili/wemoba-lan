@@ -39,12 +39,13 @@ namespace WemobaLan
         public const byte REPLAY_REQ = 0x32;
         public const byte REPLAY_RESP = 0x33;
         public const byte FRAME_STATE_HASH = 0x34;
+        public const byte FRAME_DESYNC_DIAG = 0x35;
     }
 
     public static class LanBuildInfo
     {
         // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
-        public const int CLIENT_BUILD_VERSION = 5;
+        public const int CLIENT_BUILD_VERSION = 6;
     }
 
     public static class ExtCmdId
@@ -383,6 +384,13 @@ namespace WemobaLan
         // 0x33 MSG_REPLAY_RESP Payload Decoder
         public static List<ServerFrameBroadcast> DecodeReplayRespPayload(byte[] buf, out uint latestServerFrame, out bool hasMore)
         {
+            uint fromFrame;
+            return DecodeReplayRespPayload(buf, out fromFrame, out latestServerFrame, out hasMore);
+        }
+
+        public static List<ServerFrameBroadcast> DecodeReplayRespPayload(byte[] buf, out uint fromFrame, out uint latestServerFrame, out bool hasMore)
+        {
+            fromFrame = 0;
             latestServerFrame = 0;
             hasMore = false;
             List<ServerFrameBroadcast> list = new List<ServerFrameBroadcast>();
@@ -390,6 +398,7 @@ namespace WemobaLan
             {
                 return list;
             }
+            fromFrame = ReadUInt32BE(buf, 0);
             latestServerFrame = ReadUInt32BE(buf, 4);
             ushort frameCount = ReadUInt16BE(buf, 8);
             hasMore = buf[10] != 0;
