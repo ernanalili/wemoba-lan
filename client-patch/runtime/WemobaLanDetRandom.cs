@@ -25,6 +25,12 @@ namespace WemobaLan
     {
         private const int LEGACY_HIJACK_SKIN_ID = 65500;
 
+        // Stage B [Batch H1]: Exclude skins missing H_R_/H_T_ portrait assets in APK (#28:10283, #39:10391)
+        public static bool IsBlacklistedSkinId(int skinId)
+        {
+            return skinId == LEGACY_HIJACK_SKIN_ID || skinId == 10283 || skinId == 10391;
+        }
+
         private static uint _baseSeed = 1u;
         private static uint _detRandomCounter = 0u;
         private static readonly RandSeq _auxLogicRand = new RandSeq();
@@ -198,7 +204,7 @@ namespace WemobaLan
                 {
                     int pick = UnityEngine.Random.Range(0, ownedList.Count);
                     int sid = ownedList[pick];
-                    if (sid > 0 && sid != defSkinId && sid != LEGACY_HIJACK_SKIN_ID)
+                    if (sid > 0 && sid != defSkinId && !IsBlacklistedSkinId(sid))
                     {
                         return sid;
                     }
@@ -289,7 +295,7 @@ namespace WemobaLan
                     for (int i = 0; i < ownSkins.Count; i++)
                     {
                         int skinId = ownSkins[i];
-                        if (skinId <= 0 || skinId == LEGACY_HIJACK_SKIN_ID) continue;
+                        if (skinId <= 0 || IsBlacklistedSkinId(skinId)) continue;
                         int hId = HeroSkinMgr.GetHeroIdBySkinId(skinId);
                         if (hId <= 0) continue;
                         int defId = GetDefaultSkinIdForHero(hId);
@@ -383,7 +389,7 @@ namespace WemobaLan
         public static bool IsValidSkinForHero(int heroId, int skinId)
         {
             if (skinId == 0) return true;
-            if (skinId < 0 || skinId == LEGACY_HIJACK_SKIN_ID) return false;
+            if (skinId < 0 || IsBlacklistedSkinId(skinId)) return false;
             try
             {
                 HeroDescCompress cfg = GetCanonicalHeroConfig(heroId);
@@ -456,7 +462,7 @@ namespace WemobaLan
                     for (int i = 0; i < cfg.astSkinList.Length; i++)
                     {
                         SkinInfo si = cfg.astSkinList[i];
-                        if (si == null || si.iSkinID <= 0 || si.iSkinID == defId || si.iSkinID == LEGACY_HIJACK_SKIN_ID)
+                        if (si == null || si.iSkinID <= 0 || si.iSkinID == defId || IsBlacklistedSkinId(si.iSkinID))
                         {
                             continue;
                         }

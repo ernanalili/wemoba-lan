@@ -5324,5 +5324,29 @@ namespace WemobaLan
             }
             return !BattleUitls.isPlayer(controlActorInfo.battleActor);
         }
+
+        // =========================================================================
+        // Stage B [Batch H1 + H4]: Deterministic Hero Skill / Buff / Skin Fixes
+        // =========================================================================
+
+        public static void OnPostAddNewBuffOneShot(AddNewBuffOneShotLocal effect, ActorInfo target)
+        {
+            WemobaHeroFixes.OnPostAddNewBuffOneShot(effect, target);
+        }
+
+        public static bool ShouldAbortSkillAfterCastingTrigger(Moba.Skill.MobaSkill skill, SkillInfoCarrier carrier)
+        {
+            return WemobaHeroFixes.ShouldAbortSkillAfterCastingTrigger(skill, carrier);
+        }
+
+        public static string ResolveValidSkinBuffActionPath(string replacedPath, string defaultPath)
+        {
+            return WemobaHeroFixes.ResolveValidSkinBuffActionPath(replacedPath, defaultPath);
+        }
+
+        public static void OnPostLoadSkillDataPhases(Moba.Skill.MobaSkillData data)
+        {
+            WemobaHeroFixes.ApplySkillDataHotfixes(data);
+        }
     }
 }

@@ -447,7 +447,16 @@ namespace WemobaPatcher
                 "EnemyListCtrl",
                 "MAMI.NetDelayInfo",
                 "PVPHeroTalentSkillChooseCtrl",
-                "PauseEffect"
+                "PauseEffect",
+                "MAMI_Logic.AddNewBuffOneShotLocal",
+                "MAMI_Logic.BuffEffect",
+                "MAMI_Logic.Buff",
+                "MAMI_Logic.SkillInfoCarrier",
+                "Moba.Skill.SkillFlowMgr",
+                "Moba.Skill.MobaSkillData/SkillPhase",
+                "Moba.Skill.MobaSkillData/SkillEffect",
+                "Moba.Skill.MobaSkillData/DamageType",
+                "ActorDisplayCtrl"
             };
 
             foreach (string typeName in fullTypePromotions)
@@ -592,6 +601,7 @@ namespace WemobaPatcher
                 // 15. Package 1 Online Lockstep Desync Root Elimination (ROOT-1..7), Target/Tower Switch & Settlement Null-Safety
                 ApplyOnlineLockstepDesyncAndTargetFixes(mod, hooksType);
                 ApplyStageAZeroDesyncRootFixes(mod, hooksType);
+                ApplyStageBHeroFixesBatchH1(mod, hooksType);
 
                 // Verify AssemblyNameReferences never pulled .NET 4.x
                 foreach (AssemblyNameReference aref in mod.AssemblyReferences)
@@ -3710,6 +3720,124 @@ namespace WemobaPatcher
             );
 
             Console.WriteLine("[WemobaPatcher] Applied Stage A Zero-Desync Root Fixes (P0-1..P0-5, DeterministicMoveAgent, LockMoveDir, 99901 JiaXue, LogicTime Record, Symmetric ActorIsOwner/HideController, Target HUD Isolation).");
+        }
+
+        private static void ApplyStageBHeroFixesBatchH1(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            // 1. P0 #90 吞神童子 Buff 190200 single-shot consumption after Addbuff(190201)
+            MethodDefinition applyNewBuffMd = RequireMethod(RequireType(mod, "MAMI_Logic.AddNewBuffOneShotLocal"), "ApplyNewBuff", 2);
+            ExpandShortBranches(applyNewBuffMd.Body);
+            {
+                MethodReference postAddBuffHook = ImportHook(mod, hooksType, "OnPostAddNewBuffOneShot", 2);
+                ILProcessor il = applyNewBuffMd.Body.GetILProcessor();
+                var ins = applyNewBuffMd.Body.Instructions;
+                int patched = 0;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    if (ins[i].OpCode == OpCodes.Callvirt)
+                    {
+                        MethodReference mr = ins[i].Operand as MethodReference;
+                        if (mr != null &&
+                            mr.Name == "Addbuff" &&
+                            mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName == "MAMI_Logic.ActorBehavior")
+                        {
+                            Instruction addBuffIns = ins[i];
+                            Instruction n1 = il.Create(OpCodes.Ldarg_0);
+                            Instruction n2 = il.Create(OpCodes.Ldloc_0);
+                            Instruction n3 = il.Create(OpCodes.Call, postAddBuffHook);
+                            il.InsertAfter(addBuffIns, n1);
+                            il.InsertAfter(n1, n2);
+                            il.InsertAfter(n2, n3);
+                            patched++;
+                            break;
+                        }
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 ActorBehavior::Addbuff in AddNewBuffOneShotLocal::ApplyNewBuff, patched " + patched);
+                }
+            }
+
+            // 2. P0 #90 吞神童子: Abort non-cleanse PlaySkill if TriggerSkillCasting just stunned/silenced caster
+            MethodDefinition playSkillMd = RequireMethod(RequireType(mod, "Moba.Skill.MobaSkill"), "PlaySkill", 2);
+            ExpandShortBranches(playSkillMd.Body);
+            {
+                MethodReference abortHook = ImportHook(mod, hooksType, "ShouldAbortSkillAfterCastingTrigger", 2);
+                ILProcessor il = playSkillMd.Body.GetILProcessor();
+                var ins = playSkillMd.Body.Instructions;
+                int patched = 0;
+                for (int i = 0; i < ins.Count - 1; i++)
+                {
+                    if (ins[i].OpCode == OpCodes.Callvirt)
+                    {
+                        MethodReference mr = ins[i].Operand as MethodReference;
+                        if (mr != null &&
+                            mr.Name == "TriggerSkillCasting" &&
+                            mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName == "MAMI_Logic.ActorBehavior")
+                        {
+                            Instruction afterTrigger = ins[i + 1];
+                            il.InsertBefore(afterTrigger, il.Create(OpCodes.Ldarg_0));
+                            il.InsertBefore(afterTrigger, il.Create(OpCodes.Ldloc_0));
+                            il.InsertBefore(afterTrigger, il.Create(OpCodes.Call, abortHook));
+                            il.InsertBefore(afterTrigger, il.Create(OpCodes.Brfalse, afterTrigger));
+                            il.InsertBefore(afterTrigger, il.Create(OpCodes.Ret));
+                            patched++;
+                            break;
+                        }
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 TriggerSkillCasting in MobaSkill::PlaySkill, patched " + patched);
+                }
+            }
+
+            // 3. P1 #39 风暴天使 10392/10393: Fallback to default buff SkillFlow when skin-replaced XML is missing
+            MethodDefinition getSkinBuffPathMd = RequireMethod(RequireType(mod, "ActorDisplayCtrl"), "GetReplaceSkinBuffActionPath", 3);
+            ExpandShortBranches(getSkinBuffPathMd.Body);
+            {
+                MethodReference validatePathHook = ImportHook(mod, hooksType, "ResolveValidSkinBuffActionPath", 2);
+                ILProcessor il = getSkinBuffPathMd.Body.GetILProcessor();
+                var ins = getSkinBuffPathMd.Body.Instructions;
+                int patched = 0;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    if (ins[i].OpCode == OpCodes.Callvirt)
+                    {
+                        MethodReference mr = ins[i].Operand as MethodReference;
+                        if (mr != null &&
+                            mr.Name == "GetString" &&
+                            mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName == "MobaResDBMeta.SkinBuffReplaceDescCompress")
+                        {
+                            Instruction getStrIns = ins[i];
+                            Instruction n1 = il.Create(OpCodes.Ldarg_2);
+                            Instruction n2 = il.Create(OpCodes.Call, validatePathHook);
+                            il.InsertAfter(getStrIns, n1);
+                            il.InsertAfter(n1, n2);
+                            patched++;
+                            break;
+                        }
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 SkinBuffReplaceDescCompress::GetString in GetReplaceSkinBuffActionPath, patched " + patched);
+                }
+            }
+
+            // 4. Batch H1 + H4: Deterministic MobaSkillData memory hotfixes right after all phases load
+            MethodDefinition loadFinishMd = RequireMethod(RequireType(mod, "Moba.Skill.MobaSkillData"), "LoadPhaseFinishCheck", 0);
+            InsertBeforeEveryRet(
+                loadFinishMd,
+                ImportHook(mod, hooksType, "OnPostLoadSkillDataPhases", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+
+            Console.WriteLine("[WemobaPatcher] Applied Stage B Batch H1 + H4 Hero Fixes (#90 P0 seal/abort, #28/#39 skin blacklist & buff fallback, #40/#98/#27/#48/#90/#91/#62/#41/#76 + death-recap headers).");
         }
     }
 }
