@@ -16,6 +16,7 @@ import {
   type CreateRoomReq,
   type CreateRoomResp,
   decodeFrameInputPayload,
+  decodeFrameStateHashPayload,
   decodeReplayReqPayload,
   encodeCommSyncAutoAiCmd,
   encodeFrameBroadcastPayload,
@@ -330,6 +331,17 @@ interface PendingInputItem {
   rawCmd: Buffer;
 }
 
+interface FrameHashSample {
+  slot: number;
+  playerId: string;
+  nickname: string;
+  totalHex: string;
+  posHex: string;
+  hpHex: string;
+  goldHex: string;
+  rngHex: string;
+}
+
 interface Room {
   readonly roomCode: string;
   readonly mode: MatchMode;
@@ -360,6 +372,10 @@ interface Room {
   frameHistoryBytes: number;
   earliestBufferedFrame: number;
   battleStartedAtMs: number | null;
+  frameHashBuckets: Map<number, Map<number, FrameHashSample>>;
+  firstDesyncFrame: number | null;
+  desyncReportCount: number;
+  lastSyncedOkLogFrame: number;
 
   // Timers
   loadTimeoutTimer: NodeJS.Timeout | null;
@@ -574,6 +590,9 @@ export class RoomManager {
           return;
         case MsgType.REPLAY_REQ:
           this.handleReplayReq(session, payload);
+          return;
+        case MsgType.FRAME_STATE_HASH:
+          this.handleFrameStateHash(session, payload);
           return;
         default: {
           const msg = `Unsupported MsgType 0x${msgType.toString(16).padStart(2, '0')}`;
@@ -1007,6 +1026,10 @@ export class RoomManager {
       frameHistoryBytes: 0,
       earliestBufferedFrame: 1,
       battleStartedAtMs: null,
+      frameHashBuckets: new Map<number, Map<number, FrameHashSample>>(),
+      firstDesyncFrame: null,
+      desyncReportCount: 0,
+      lastSyncedOkLogFrame: 0,
       loadTimeoutTimer: null,
       tickTimer: null,
       nextTickDeadlinePerf: 0,
@@ -1180,6 +1203,12 @@ export class RoomManager {
 
     room.joinSeqCounter += 1;
     room.lastActivityAtMs = nowMs;
+    let initHeroId = sanitizeNonNegInt(req.hero_id, 0);
+    let initSkinId = sanitizeNonNegInt(req.skin_id, 0);
+    if (this.isHeroTakenOnTeam(room, team, initHeroId, playerId)) {
+      initHeroId = 0;
+      initSkinId = 0;
+    }
     const player: RoomPlayer = {
       slot: freeSlot,
       team,
@@ -1187,8 +1216,8 @@ export class RoomManager {
       nickname,
       isAi: false,
       aiDifficulty: 0,
-      heroId: sanitizeNonNegInt(req.hero_id, 0),
-      skinId: sanitizeNonNegInt(req.skin_id, 0),
+      heroId: initHeroId,
+      skinId: initSkinId,
       summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 1),
       summonerSkill2: sanitizeNonNegInt(req.summoner_skill_2, 0),
       stoneIds: normalizeStoneIds(req.stone_ids),
@@ -1336,6 +1365,11 @@ export class RoomManager {
     room.slots.delete(player.slot);
     player.slot = targetSlot;
     player.team = targetSlot < room.teamSize ? 1 : 2;
+    if (this.isHeroTakenOnTeam(room, player.team, player.heroId, player.playerId)) {
+      player.heroId = 0;
+      player.skinId = 0;
+      player.ready = false;
+    }
     room.slots.set(targetSlot, player);
     room.lastActivityAtMs = Date.now();
 
@@ -1385,29 +1419,27 @@ export class RoomManager {
     if (req.hero_id !== undefined) {
       candidateHeroId = sanitizeNonNegInt(req.hero_id, player.heroId);
       // Clone mode (mapId === 1914) explicitly allows duplicate heroes on the same team.
-      if (room.mapId !== 1914 && candidateHeroId > 0) {
-        for (const other of room.slots.values()) {
-          if (
-            other.playerId !== player.playerId &&
-            other.team === player.team &&
-            other.heroId === candidateHeroId
-          ) {
-            this.rejectWithLog(
-              session,
-              MsgType.SELECT_HERO_REQ,
-              payload.length,
-              'HERO_ALREADY_PICKED',
-              '队友已选择该英雄，请更换其他英雄',
-              {
-                team: player.team,
-                heroId: candidateHeroId,
-                conflictSlot: other.slot,
-                conflictPlayerId: other.playerId,
-              },
-            );
-            return;
-          }
-        }
+      if (this.isHeroTakenOnTeam(room, player.team, candidateHeroId, player.playerId)) {
+        const conflict = this.findTeamHeroConflict(
+          room,
+          player.team,
+          candidateHeroId,
+          player.playerId,
+        );
+        this.rejectWithLog(
+          session,
+          MsgType.SELECT_HERO_REQ,
+          payload.length,
+          'HERO_ALREADY_PICKED',
+          '队友已选择该英雄，请更换其他英雄',
+          {
+            team: player.team,
+            heroId: candidateHeroId,
+            conflictSlot: conflict?.slot ?? -1,
+            conflictPlayerId: conflict?.playerId ?? '',
+          },
+        );
+        return;
       }
       player.heroId = candidateHeroId;
     }
@@ -1650,21 +1682,37 @@ export class RoomManager {
     const matchId = `m_${nowMs}_${room.roomCode}_${crypto.randomBytes(4).toString('hex')}`;
     const rng = mulberry32(randomSeed);
 
-    // Track used heroes globally across the entire match AND per team so AI bots avoid duplicates globally first
+    // Track used heroes globally across the entire match AND per team so AI bots avoid duplicates globally first.
+    // Stage A-5 [BUG-P1-01]: Also deduplicate same-team human heroes in non-clone / non-ARAM modes
+    // (prioritizing ready players & earlier joinedOrder) before bot fill.
     const globalUsedHeroes = new Set<number>();
     const teamUsedHeroes: Record<TeamId, Set<number>> = {
       1: new Set<number>(),
       2: new Set<number>(),
     };
+    const enforceTeamUnique = room.mapId !== 1914 && room.mapId !== 1908;
+    const humansOrdered = Array.from(room.slots.values())
+      .filter((p) => !p.isAi)
+      .sort((a, b) => {
+        if (a.ready !== b.ready) return a.ready ? -1 : 1;
+        return a.joinedOrder - b.joinedOrder;
+      });
 
     for (const p of room.slots.values()) {
       p.loaded = false;
       p.leftExplicitly = false;
       p.autoAiHosted = false;
       p.pendingAutoAiRestore = false;
+    }
+    for (const p of humansOrdered) {
       if (p.heroId > 0) {
-        globalUsedHeroes.add(p.heroId);
-        teamUsedHeroes[p.team].add(p.heroId);
+        if (enforceTeamUnique && teamUsedHeroes[p.team].has(p.heroId)) {
+          p.heroId = 0;
+          p.skinId = 0;
+        } else {
+          globalUsedHeroes.add(p.heroId);
+          teamUsedHeroes[p.team].add(p.heroId);
+        }
       }
     }
 
@@ -1818,6 +1866,10 @@ export class RoomManager {
     room.frameHistoryBytes = 0;
     room.earliestBufferedFrame = 1;
     room.battleStartedAtMs = null;
+    room.frameHashBuckets.clear();
+    room.firstDesyncFrame = null;
+    room.desyncReportCount = 0;
+    room.lastSyncedOkLogFrame = 0;
 
     const matchInit: MatchInitPayload = {
       room_code: room.roomCode,
@@ -2411,6 +2463,10 @@ export class RoomManager {
     room.frameHistory = [];
     room.frameHistoryBytes = 0;
     room.earliestBufferedFrame = 1;
+    room.frameHashBuckets.clear();
+    room.firstDesyncFrame = null;
+    room.desyncReportCount = 0;
+    room.lastSyncedOkLogFrame = 0;
 
     logger.info('MATCH', 'battle_started', {
       roomCode: room.roomCode,
@@ -2465,13 +2521,14 @@ export class RoomManager {
     room.pendingInputs = [];
     room.pendingCmdCountBySlot.clear();
 
-    // Check human slots for disconnect Auto-AI takeover (t1=1 after autoAiGraceMs)
-    // and reconnect manual control restoration (t1=0 on next tick after reconnect)
+    // Stage A-4: Human disconnect Auto-AI takeover is disabled by default (allowHumanAutoAiTakeover=false).
+    // Disconnected human heroes stand idle waiting for reconnect; only initial bot-filled slots run AI.
     for (const p of room.slots.values()) {
       if (p.isAi) {
         continue;
       }
       if (
+        this.config.allowHumanAutoAiTakeover &&
         !p.connected &&
         !p.autoAiHosted &&
         p.disconnectedAtMs !== null &&
@@ -2632,6 +2689,10 @@ export class RoomManager {
     room.frameHistoryBytes = 0;
     room.earliestBufferedFrame = 1;
     room.battleStartedAtMs = null;
+    room.frameHashBuckets.clear();
+    room.firstDesyncFrame = null;
+    room.desyncReportCount = 0;
+    room.lastSyncedOkLogFrame = 0;
 
     if (remainingConnected === 0) {
       this.destroyRoom(room, 'no_connected_humans_post_match');
@@ -3157,6 +3218,151 @@ export class RoomManager {
     this.clearAbandonTimer(room);
   }
 
+  private findTeamHeroConflict(
+    room: Room,
+    team: TeamId,
+    heroId: number,
+    excludePlayerId: string,
+  ): RoomPlayer | null {
+    if (room.mapId === 1914 || room.mapId === 1908 || heroId <= 0) {
+      return null;
+    }
+    for (const other of room.slots.values()) {
+      if (
+        other.playerId !== excludePlayerId &&
+        other.team === team &&
+        other.heroId === heroId
+      ) {
+        return other;
+      }
+    }
+    return null;
+  }
+
+  private isHeroTakenOnTeam(
+    room: Room,
+    team: TeamId,
+    heroId: number,
+    excludePlayerId: string,
+  ): boolean {
+    return this.findTeamHeroConflict(room, team, heroId, excludePlayerId) !== null;
+  }
+
+  private handleFrameStateHash(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.FRAME_STATE_HASH,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+    if (room.state !== 'IN_BATTLE') {
+      return;
+    }
+
+    const decoded = decodeFrameStateHashPayload(payload);
+    const frameNo = decoded.frameNo;
+    if (frameNo <= 0) {
+      return;
+    }
+
+    let bucket = room.frameHashBuckets.get(frameNo);
+    if (!bucket) {
+      bucket = new Map<number, FrameHashSample>();
+      room.frameHashBuckets.set(frameNo, bucket);
+    }
+
+    const sample: FrameHashSample = {
+      slot: player.slot,
+      playerId: player.playerId,
+      nickname: player.nickname,
+      totalHex: decoded.totalHex,
+      posHex: decoded.posHex,
+      hpHex: decoded.hpHex,
+      goldHex: decoded.goldHex,
+      rngHex: decoded.rngHex,
+    };
+    bucket.set(player.slot, sample);
+
+    // Compare against first recorded slot in the same frame bucket
+    if (bucket.size >= 2) {
+      let baseline: FrameHashSample | null = null;
+      let allMatch = true;
+      for (const entry of bucket.values()) {
+        if (!baseline) {
+          baseline = entry;
+          continue;
+        }
+        if (entry.totalHex !== baseline.totalHex) {
+          allMatch = false;
+          const diffFields: string[] = [];
+          if (entry.posHex !== baseline.posHex) diffFields.push('pos');
+          if (entry.hpHex !== baseline.hpHex) diffFields.push('hp');
+          if (entry.goldHex !== baseline.goldHex) diffFields.push('gold');
+          if (entry.rngHex !== baseline.rngHex) diffFields.push('rng');
+          if (diffFields.length === 0) diffFields.push('other');
+
+          const isFirst = room.firstDesyncFrame === null;
+          if (isFirst) {
+            room.firstDesyncFrame = frameNo;
+          }
+          if (room.desyncReportCount < 30) {
+            room.desyncReportCount += 1;
+            logger.error('MATCH', 'frame_state_hash_mismatch', {
+              roomCode: room.roomCode,
+              matchId: room.matchId,
+              frame: frameNo,
+              firstDesyncFrame: room.firstDesyncFrame,
+              isFirstDesync: isFirst,
+              diffFields: diffFields.join(','),
+              baseSlot: baseline.slot,
+              basePlayer: sanitizeLogString(baseline.nickname, 18),
+              baseTotal: baseline.totalHex,
+              basePos: baseline.posHex,
+              baseHp: baseline.hpHex,
+              baseGold: baseline.goldHex,
+              baseRng: baseline.rngHex,
+              diffSlot: entry.slot,
+              diffPlayer: sanitizeLogString(entry.nickname, 18),
+              diffTotal: entry.totalHex,
+              diffPos: entry.posHex,
+              diffHp: entry.hpHex,
+              diffGold: entry.goldHex,
+              diffRng: entry.rngHex,
+            });
+          }
+        }
+      }
+
+      if (
+        allMatch &&
+        room.firstDesyncFrame === null &&
+        frameNo >= room.lastSyncedOkLogFrame + 450
+      ) {
+        room.lastSyncedOkLogFrame = frameNo;
+        logger.info('MATCH', 'frame_state_hash_ok', {
+          roomCode: room.roomCode,
+          matchId: room.matchId,
+          frame: frameNo,
+          comparedClients: bucket.size,
+          totalHex: baseline ? baseline.totalHex : '',
+        });
+      }
+    }
+
+    // Prune stale buckets older than 600 frames (~40s) to bound memory
+    if (room.frameHashBuckets.size > 64) {
+      const cutoff = frameNo - 600;
+      for (const oldFrame of room.frameHashBuckets.keys()) {
+        if (oldFrame < cutoff) {
+          room.frameHashBuckets.delete(oldFrame);
+        }
+      }
+    }
+  }
+
   private destroyRoom(room: Room, reason: string): void {
     const prevState = room.state;
     const prevMatchId = room.matchId;
@@ -3166,6 +3372,7 @@ export class RoomManager {
     room.frameHistory = [];
     room.frameHistoryBytes = 0;
     room.earliestBufferedFrame = 1;
+    room.frameHashBuckets.clear();
     room.pendingInputs = [];
     room.pendingCmdCountBySlot.clear();
     room.slots.clear();

@@ -1094,6 +1094,10 @@ namespace WemobaLan
                 if (_closedGetNatureGrowthMethod != null)
                 {
                     PVPNatureGrowthDesc desc = _closedGetNatureGrowthMethod.Invoke(dm, new object[] { mainlandId }) as PVPNatureGrowthDesc;
+                    if (desc == null && mainlandId != _cachedNatureGrowthMainlandId)
+                    {
+                        Debug.LogWarning("[WemobaLan] PVPNatureGrowthDesc missing for mainland=" + mainlandId);
+                    }
                     _cachedNatureGrowthMainlandId = mainlandId;
                     _cachedNatureGrowthDesc = desc;
                     return desc;
@@ -1101,6 +1105,11 @@ namespace WemobaLan
             }
             catch
             {
+            }
+            if (mainlandId != _cachedNatureGrowthMainlandId)
+            {
+                _cachedNatureGrowthMainlandId = mainlandId;
+                Debug.LogWarning("[WemobaLan] PVPNatureGrowthDesc lookup failed for mainland=" + mainlandId);
             }
             return null;
         }
@@ -1142,7 +1151,7 @@ namespace WemobaLan
                     timer.GO();
                 }
             }
-            else
+            else if (timer._elapsedSec > (int)timer._countDown)
             {
                 if (!timer.gaming)
                 {

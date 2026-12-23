@@ -444,7 +444,10 @@ namespace WemobaPatcher
                 "Moba.Skill.EliteSkillMgr/EliteNode",
                 "MAMI_Logic.HideController",
                 "GamePlay",
-                "EnemyListCtrl"
+                "EnemyListCtrl",
+                "MAMI.NetDelayInfo",
+                "PVPHeroTalentSkillChooseCtrl",
+                "PauseEffect"
             };
 
             foreach (string typeName in fullTypePromotions)

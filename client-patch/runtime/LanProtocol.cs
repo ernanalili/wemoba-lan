@@ -38,6 +38,7 @@ namespace WemobaLan
         public const byte FRAME_BROADCAST = 0x31;
         public const byte REPLAY_REQ = 0x32;
         public const byte REPLAY_RESP = 0x33;
+        public const byte FRAME_STATE_HASH = 0x34;
     }
 
     public static class ExtCmdId
@@ -301,6 +302,30 @@ namespace WemobaLan
             WriteUInt32BE(payload, 0, fromFrame);
             WriteUInt32BE(payload, 4, toFrame);
             return EncodeWireFrame(MsgType.REPLAY_REQ, payload);
+        }
+
+        private static void WriteUInt64LE(byte[] buf, int offset, ulong val)
+        {
+            WriteInt32LE(buf, offset, (int)(val & 0xFFFFFFFFUL));
+            WriteInt32LE(buf, offset + 4, (int)(val >> 32));
+        }
+
+        public static byte[] EncodeFrameStateHashWireFrame(
+            uint frameNo,
+            ulong totalHash,
+            ulong posHash,
+            ulong hpHash,
+            ulong goldHash,
+            ulong rngHash)
+        {
+            byte[] payload = new byte[44];
+            WriteInt32LE(payload, 0, (int)frameNo);
+            WriteUInt64LE(payload, 4, totalHash);
+            WriteUInt64LE(payload, 12, posHash);
+            WriteUInt64LE(payload, 20, hpHash);
+            WriteUInt64LE(payload, 28, goldHash);
+            WriteUInt64LE(payload, 36, rngHash);
+            return EncodeWireFrame(MsgType.FRAME_STATE_HASH, payload);
         }
 
         // 0x31 MSG_FRAME_BROADCAST Payload Decoder

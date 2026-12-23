@@ -712,11 +712,16 @@ namespace WemobaLan
                 }
                 if (IsValidPlayableHero(slot.HeroId))
                 {
-                    slot.ResolvedHeroId = slot.HeroId;
                     List<int> teamUsed = (slot.Team == 1) ? usedTeam1 : usedTeam2;
-                    if (!teamUsed.Contains(slot.ResolvedHeroId))
+                    if (!teamUsed.Contains(slot.HeroId))
                     {
+                        slot.ResolvedHeroId = slot.HeroId;
                         teamUsed.Add(slot.ResolvedHeroId);
+                    }
+                    else
+                    {
+                        // Stage A-5 [BUG-P1-01]: Deduplicate same-team human hero collision deterministically in Pass 2
+                        slot.ResolvedHeroId = 0;
                     }
                 }
                 else

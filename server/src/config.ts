@@ -14,6 +14,7 @@ export interface ServerConfig {
   heartbeatSweepMs: number;
   abandonedMatchTtlMs: number;
   autoAiGraceMs: number;
+  allowHumanAutoAiTakeover: boolean;
   maxPacketBytes: number;
   createRoomSecret: string;
   maxConnsPerIp: number;
@@ -89,7 +90,7 @@ export function loadConfigFromEnv(
     tcpAddr: parseListenAddr(env.TCP_ADDR, '0.0.0.0', 19100, 'TCP_ADDR'),
     httpAddr: parseListenAddr(env.HTTP_ADDR, '0.0.0.0', 19101, 'HTTP_ADDR'),
     tickMs: parseIntInRange(env.TICK_MS, 66, 10, 1000),
-    loadTimeoutMs: parseIntInRange(env.LOAD_TIMEOUT_MS, 40000, 500, 180000),
+    loadTimeoutMs: parseIntInRange(env.LOAD_TIMEOUT_MS, 105000, 500, 300000),
     heartbeatTimeoutMs: parseIntInRange(
       env.HEARTBEAT_TIMEOUT_MS,
       75000,
@@ -109,6 +110,9 @@ export function loadConfigFromEnv(
       600000,
     ),
     autoAiGraceMs: parseIntInRange(env.AUTO_AI_GRACE_MS, 2000, 0, 60000),
+    // Stage A-4: Disabled by default — disconnected human heroes stand idle waiting for reconnect;
+    // only initial bot-filled slots run AI. Set ALLOW_HUMAN_AUTO_AI_TAKEOVER=1 to opt in.
+    allowHumanAutoAiTakeover: env.ALLOW_HUMAN_AUTO_AI_TAKEOVER === '1',
     maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
     createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
     maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 10, 1, 1000),

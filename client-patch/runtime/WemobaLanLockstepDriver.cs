@@ -418,6 +418,28 @@ namespace WemobaLan
                     StepLockstepFrames();
                 }
             }
+            else if (WemobaLanSession.MatchEndReported && _forcedResultFrame && !_forcedLobbyExit && !m_bBattleIsFinished)
+            {
+                // Stage A-5 [Review 1 P1-2]: Keep 14.0s fallback lobby exit watchdog alive even after
+                // ForceShowSettlementOrFallbackExit() stopped lockstep ticks, in case ResultFrame fails to open.
+                if (!LanHooks.IsResultFrameOpenOrLoading())
+                {
+                    float nowPost = Time.realtimeSinceStartup;
+                    if (_lastPostMatchWallTime > 0f)
+                    {
+                        float dtPost = nowPost - _lastPostMatchWallTime;
+                        if (dtPost > 0f && dtPost <= 0.5f)
+                        {
+                            _postMatchTotalElapsed += dtPost;
+                        }
+                    }
+                    _lastPostMatchWallTime = nowPost;
+                    if (_postMatchTotalElapsed >= 14.0f)
+                    {
+                        ForceExitBattleToLobby();
+                    }
+                }
+            }
         }
 
         public override void OnFixedUpdate()
@@ -1196,6 +1218,95 @@ namespace WemobaLan
             {
                 ClearAndRecycleInputCollection(_dummyLogicInputCollection);
                 mCurrentInputCollection = savedLocalInputs;
+            }
+
+            // Stage A-3: Report lightweight 64-bit FrameStateHash once per second (every 15 logic frames)
+            if (fb.FrameNo > 0u && (fb.FrameNo % 15u == 0u) && !WemobaLanSession.MatchEndReported && WemobaLanSession.Socket.IsConnected)
+            {
+                ComputeAndSendFrameStateHash(fb.FrameNo);
+            }
+        }
+
+        private const ulong FNV_OFFSET_BASIS_64 = 14695981039346656037UL;
+        private const ulong FNV_PRIME_64 = 1099511628211UL;
+
+        private static ulong FnvMixInt32(ulong h, int v)
+        {
+            uint u = (uint)v;
+            h ^= (u & 0xFFu); h *= FNV_PRIME_64;
+            h ^= ((u >> 8) & 0xFFu); h *= FNV_PRIME_64;
+            h ^= ((u >> 16) & 0xFFu); h *= FNV_PRIME_64;
+            h ^= ((u >> 24) & 0xFFu); h *= FNV_PRIME_64;
+            return h;
+        }
+
+        private static ulong FnvMixUInt64(ulong h, ulong v)
+        {
+            h = FnvMixInt32(h, (int)(v & 0xFFFFFFFFUL));
+            h = FnvMixInt32(h, (int)(v >> 32));
+            return h;
+        }
+
+        private void HashTeamHeroesForSyncProbe(BattleTeam team, ref ulong posH, ref ulong hpH, ref ulong goldH)
+        {
+            if (team == null || team.Members == null) return;
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor a = members[i];
+                if (a == null || a.ActorType != 0) continue;
+                int aid = a.ActorId;
+                ActorInfo ai = a.actorInfo;
+                if (ai == null) continue;
+
+                posH = FnvMixInt32(posH, aid);
+                if (ai.Transform != null)
+                {
+                    posH = FnvMixInt32(posH, ai.Transform.position.x);
+                    posH = FnvMixInt32(posH, ai.Transform.position.z);
+                }
+
+                hpH = FnvMixInt32(hpH, aid);
+                int curHp = (ai.attrib != null) ? ai.attrib.GetAttrValue((MobaResDBMeta.AttrType)1) : 0;
+                int maxHp = (ai.attrib != null) ? ai.attrib.GetAttrValue((MobaResDBMeta.AttrType)0) : 0;
+                int isDead = ai.IsDead() ? 1 : 0;
+                hpH = FnvMixInt32(hpH, curHp);
+                hpH = FnvMixInt32(hpH, maxHp);
+                hpH = FnvMixInt32(hpH, isDead);
+
+                goldH = FnvMixInt32(goldH, aid);
+                goldH = FnvMixInt32(goldH, ai.Money);
+                int lvl = (ai.RoleData != null) ? (int)ai.RoleData.Level : 0;
+                goldH = FnvMixInt32(goldH, lvl);
+                goldH = FnvMixInt32(goldH, ai.AllMoney);
+                goldH = FnvMixInt32(goldH, ai.ConsumeMoney);
+            }
+        }
+
+        private void ComputeAndSendFrameStateHash(uint frameNo)
+        {
+            try
+            {
+                if (CurrentBattle == null) return;
+                ulong posH = FNV_OFFSET_BASIS_64;
+                ulong hpH = FNV_OFFSET_BASIS_64;
+                ulong goldH = FNV_OFFSET_BASIS_64;
+                ulong rngH = FNV_OFFSET_BASIS_64;
+
+                HashTeamHeroesForSyncProbe(CurrentBattle.BlueTeam, ref posH, ref hpH, ref goldH);
+                HashTeamHeroesForSyncProbe(CurrentBattle.RedTeam, ref posH, ref hpH, ref goldH);
+                rngH = FnvMixInt32(rngH, (int)WemobaLanDetRandom.DetRandomCounter);
+
+                ulong totalH = FNV_OFFSET_BASIS_64;
+                totalH = FnvMixUInt64(totalH, posH);
+                totalH = FnvMixUInt64(totalH, hpH);
+                totalH = FnvMixUInt64(totalH, goldH);
+                totalH = FnvMixUInt64(totalH, rngH);
+
+                WemobaLanSession.SendFrameStateHash(frameNo, totalH, posH, hpH, goldH, rngH);
+            }
+            catch
+            {
             }
         }
 

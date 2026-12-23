@@ -2223,12 +2223,21 @@ namespace WemobaLan
                         try
                         {
                             ic.BeOtherSelected(false);
+                            if (ic.selectedObj != null)
+                            {
+                                ic.selectedObj.SetActive(false);
+                            }
                             bool nativelyLockedOrBanned =
                                 (ic.lockObj != null && ic.lockObj.activeSelf) ||
                                 (ic.banObj != null && ic.banObj.activeSelf);
                             if (!nativelyLockedOrBanned)
                             {
                                 ic.SetHeadEnable(false);
+                                // Stage A-5 [BUG-P2-01]: Direct MakeGray(false) bypasses matchType==8 (1914 Clone) ret-guard in SetHeadEnable
+                                if (ic.icon != null && ic.icon.gameObject != null)
+                                {
+                                    PauseEffect.MakeGray(ic.icon.gameObject, false);
+                                }
                             }
                             if (ic.icon != null)
                             {
@@ -2296,12 +2305,20 @@ namespace WemobaLan
                     }
                     else if (_teammateGrayedIconIds.Remove(icKey))
                     {
+                        if (ic.selectedObj != null)
+                        {
+                            ic.selectedObj.SetActive(false);
+                        }
                         bool nativelyLockedOrBanned =
                             (ic.lockObj != null && ic.lockObj.activeSelf) ||
                             (ic.banObj != null && ic.banObj.activeSelf);
                         if (!nativelyLockedOrBanned)
                         {
                             ic.SetHeadEnable(false);
+                            if (ic.icon != null && ic.icon.gameObject != null)
+                            {
+                                PauseEffect.MakeGray(ic.icon.gameObject, false);
+                            }
                         }
                         if (ic.icon != null)
                         {
@@ -2354,8 +2371,43 @@ namespace WemobaLan
             }
         }
 
+        private static void SyncLocalTalentSkillChooseSlots(PVPHeroSelectCtrl ctrl, int teamSize, int roomMapId)
+        {
+            if (ctrl == null || ctrl.TalentSkillChooseCtrl == null)
+            {
+                return;
+            }
+            try
+            {
+                PVPHeroTalentSkillChooseCtrl choose = ctrl.TalentSkillChooseCtrl;
+                if (teamSize < 5)
+                {
+                    if (choose.TalentSkillObj != null)
+                    {
+                        choose.TalentSkillObj.SetActive(false);
+                    }
+                    return;
+                }
+                choose.ShowTalentSkillBaseOnIDIP();
+                if (choose.ItemCtrlList != null && choose.ItemCtrlList.Count > 1 &&
+                    choose.ItemCtrlList[1] != null && choose.ItemCtrlList[1].gameObject != null)
+                {
+                    // Stage A-5 [BUG-P1-05]: Dynamically sync 2nd summoner skill slot across 1901 <-> 1902/1913/1914/1908 switches
+                    bool showSecondSlot = (roomMapId != 1901);
+                    if (choose.ItemCtrlList[1].gameObject.activeSelf != showSecondSlot)
+                    {
+                        choose.ItemCtrlList[1].gameObject.SetActive(showSecondSlot);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private static void SyncOnlineHeroSelectSummonerSkills(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap, int teamSize, int roomMapId)
         {
+            SyncLocalTalentSkillChooseSlots(ctrl, teamSize, roomMapId);
             if (ctrl == null || ctrl.HerosTalentSkillCtrl == null || snap == null)
             {
                 return;
@@ -2579,8 +2631,42 @@ namespace WemobaLan
 
         public static void OnHeroSelectShown(PVPHeroSelectCtrl ctrl)
         {
-            if (ctrl == null || !WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            if (ctrl == null)
             {
+                return;
+            }
+            if (!WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                // Stage A-5 [BUG-P1-05]: Clean up cached online chat controls and refresh 2nd summoner skill slot
+                // when UI_PVPHeroSelect is reused in offline single-player mode after leaving an online room.
+                try
+                {
+                    RestoreAllTeammateGrayedHeroIcons(ctrl);
+                    if (ctrl.chatBtn != null)
+                    {
+                        ctrl.chatBtn.inRoom = false;
+                        ctrl.chatBtn.Hide();
+                    }
+                    if (ctrl.chatView != null)
+                    {
+                        ctrl.chatView.Hide();
+                    }
+                    if (ctrl.fastChat != null)
+                    {
+                        ctrl.fastChat.Hide();
+                    }
+                    if (ctrl.TalentSkillChooseCtrl != null &&
+                        ctrl.TalentSkillChooseCtrl.ItemCtrlList != null &&
+                        ctrl.TalentSkillChooseCtrl.ItemCtrlList.Count > 1 &&
+                        ctrl.TalentSkillChooseCtrl.ItemCtrlList[1] != null &&
+                        ctrl.TalentSkillChooseCtrl.ItemCtrlList[1].gameObject != null)
+                    {
+                        ctrl.TalentSkillChooseCtrl.ItemCtrlList[1].gameObject.SetActive(BattleServerLogicCtrl.iMapID != 1901);
+                    }
+                }
+                catch
+                {
+                }
                 return;
             }
             ActiveHeroSelectPanel = ctrl;
@@ -2686,6 +2772,89 @@ namespace WemobaLan
             }
         }
 
+        public static void ResolveLocalStageHeroConflict()
+        {
+            PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
+            RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+            if (ctrl == null || snap == null || !WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                return;
+            }
+            int roomMapId = ResolveRoomDisplayMapId(snap);
+            if (roomMapId == 1914)
+            {
+                return;
+            }
+            try
+            {
+                RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
+                if (me != null && me.Ready)
+                {
+                    return;
+                }
+                int stageHeroId = (ctrl.heroModel != null) ? ctrl.heroModel.heroId : 0;
+                if (stageHeroId <= 0)
+                {
+                    return;
+                }
+                if (!WemobaLanSession.IsHeroPickedByTeammate(snap, stageHeroId) &&
+                    (me == null || me.HeroId == stageHeroId))
+                {
+                    return;
+                }
+
+                // Prefer rolling back to server snapshot's own hero if valid and uncontested; otherwise first free icon in heroList
+                int fallbackHeroId = (me != null && me.HeroId > 0 && !WemobaLanSession.IsHeroPickedByTeammate(snap, me.HeroId))
+                    ? me.HeroId
+                    : 0;
+
+                PVPHeroIconCtrl chosen = null;
+                if (ctrl.heroList != null)
+                {
+                    if (fallbackHeroId > 0)
+                    {
+                        for (int i = 0; i < ctrl.heroList.Count; i++)
+                        {
+                            PVPHeroIconCtrl ic = ctrl.heroList[i];
+                            if (ic != null && ic.heroID == fallbackHeroId && ic.gameObject != null)
+                            {
+                                chosen = ic;
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen == null)
+                    {
+                        for (int i = 0; i < ctrl.heroList.Count; i++)
+                        {
+                            PVPHeroIconCtrl ic = ctrl.heroList[i];
+                            if (ic != null && ic.heroID > 0 && ic.gameObject != null &&
+                                !WemobaLanSession.IsHeroPickedByTeammate(snap, ic.heroID))
+                            {
+                                chosen = ic;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (chosen != null)
+                {
+                    ctrl.SelectHeroFuc(chosen.gameObject);
+                    int rolledHero = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? ctrl.heroModel.heroId : chosen.heroID;
+                    int rolledSkin = (ctrl.heroModel != null) ? (int)ctrl.heroModel.heroSkin : 0;
+                    _lastObserved3DHeroId = rolledHero;
+                    _lastObserved3DSkinId = rolledSkin;
+                    WemobaLanSession.SelectedHeroId = rolledHero;
+                    WemobaLanSession.SelectedSkinId = rolledSkin;
+                    WemobaLanSession.RequestSelectHero(rolledHero, rolledSkin, false, WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         public static void RefreshHeroSelectStage(PVPHeroSelectCtrl ctrl)
         {
             if (ctrl == null || !WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
@@ -2714,6 +2883,16 @@ namespace WemobaLan
                             if (p.PlayerId == WemobaLanSession.PlayerId && p.Ready) amIReady = true;
                         }
                     }
+                }
+
+                // Stage A-5 [BUG-P1-02]: If simultaneous click lost the race to a teammate, roll back 3D stage model automatically
+                if (!amIReady &&
+                    ResolveRoomDisplayMapId(snap) != 1914 &&
+                    ctrl.heroModel != null &&
+                    ctrl.heroModel.heroId > 0 &&
+                    WemobaLanSession.IsHeroPickedByTeammate(snap, ctrl.heroModel.heroId))
+                {
+                    ResolveLocalStageHeroConflict();
                 }
 
                 // Keep HostWaitingAutoStart synced even if host transferred mid-hero-select after the new host had already locked!

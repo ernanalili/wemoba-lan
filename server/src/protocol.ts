@@ -49,6 +49,7 @@ export const MsgType = {
   FRAME_BROADCAST: 0x31,
   REPLAY_REQ: 0x32,
   REPLAY_RESP: 0x33,
+  FRAME_STATE_HASH: 0x34,
 } as const;
 
 export type MsgTypeCode = (typeof MsgType)[keyof typeof MsgType];
@@ -868,5 +869,37 @@ export function decodeReplayRespPayload(buf: Buffer): DecodedReplayResp {
     frameCount,
     hasMore,
     frames,
+  };
+}
+
+export interface DecodedFrameStateHash {
+  frameNo: number;
+  totalHex: string;
+  posHex: string;
+  hpHex: string;
+  goldHex: string;
+  rngHex: string;
+}
+
+function readUInt64LEHex(buf: Buffer, offset: number): string {
+  const lo = buf.readUInt32LE(offset);
+  const hi = buf.readUInt32LE(offset + 4);
+  return hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
+}
+
+export function decodeFrameStateHashPayload(buf: Buffer): DecodedFrameStateHash {
+  if (buf.length < 44) {
+    throw new ProtocolError(
+      'BAD_FRAME_STATE_HASH',
+      `MSG_FRAME_STATE_HASH too short (${buf.length} < 44)`,
+    );
+  }
+  return {
+    frameNo: buf.readUInt32LE(0),
+    totalHex: readUInt64LEHex(buf, 4),
+    posHex: readUInt64LEHex(buf, 12),
+    hpHex: readUInt64LEHex(buf, 20),
+    goldHex: readUInt64LEHex(buf, 28),
+    rngHex: readUInt64LEHex(buf, 36),
   };
 }
