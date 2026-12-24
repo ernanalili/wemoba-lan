@@ -124,12 +124,12 @@ fi
 CECIL_DIR="$(dirname "${CECIL_GAC}")"
 
 LOCAL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/wemoba_hotfix_pub.XXXXXX")"
-SSH_CTL_SOCKET="${LOCAL_TMP}/ssh_mux.sock"
+SSH_CTL_SOCKET="/tmp/whf_$$.sock"
 cleanup() {
   if [[ -S "${SSH_CTL_SOCKET}" ]]; then
     ssh -S "${SSH_CTL_SOCKET}" -O exit "${REMOTE_HOST}" >/dev/null 2>&1 || true
   fi
-  rm -rf "${LOCAL_TMP}"
+  rm -rf "${LOCAL_TMP}" "${SSH_CTL_SOCKET}"
 }
 trap cleanup EXIT
 
