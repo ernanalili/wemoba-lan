@@ -11,6 +11,9 @@ namespace WemobaLan
     {
         public static WemobaLanRoomOverlay Instance;
         private static float _lastResumeHandledTime = -10f;
+        private static float _lastPingHudTickTime = -10f;
+        private static PingDelay _sanitizedPingDelayInstance = null;
+        private static int _lastPingDisplayedValue = -999;
 
         public static void EnsureAttached()
         {
@@ -43,6 +46,125 @@ namespace WemobaLan
             WemobaLanNativeRoomUI.Tick();
             LanHooks.TickPendingColdStartNotice();
             LanHooks.TickHoldNormalAttack();
+            TickNativeInBattlePingHud();
+        }
+
+        private static void TickNativeInBattlePingHud()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                if (_sanitizedPingDelayInstance != null)
+                {
+                    _sanitizedPingDelayInstance = null;
+                    _lastPingDisplayedValue = -999;
+                }
+                return;
+            }
+
+            float now = Time.realtimeSinceStartup;
+            if (now - _lastPingHudTickTime < 0.5f)
+            {
+                return;
+            }
+            _lastPingHudTickTime = now;
+
+            PingDelay pd = PingDelay.Instance;
+            if (pd == null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (pd.delayPanel != null && !pd.delayPanel.activeSelf)
+                {
+                    pd.delayPanel.SetActive(true);
+                }
+
+                if (pd.delayTime != null && pd.delayTime.gameObject != null && !pd.delayTime.gameObject.activeSelf)
+                {
+                    pd.delayTime.gameObject.SetActive(true);
+                }
+
+                if (pd.delaySprite != null && pd.delaySprite.gameObject != null)
+                {
+                    if (!pd.delaySprite.gameObject.activeSelf)
+                    {
+                        pd.delaySprite.gameObject.SetActive(true);
+                    }
+                    if (_sanitizedPingDelayInstance != pd)
+                    {
+                        Collider col = pd.delaySprite.gameObject.GetComponent(typeof(Collider)) as Collider;
+                        if (col != null)
+                        {
+                            col.enabled = false;
+                        }
+                        UIEventListener listener = UIEventListener.Get(pd.delaySprite.gameObject);
+                        if (listener != null)
+                        {
+                            listener.onClick = null;
+                        }
+                        _sanitizedPingDelayInstance = pd;
+                        _lastPingDisplayedValue = -999;
+                    }
+                }
+                else if (_sanitizedPingDelayInstance != pd)
+                {
+                    _sanitizedPingDelayInstance = pd;
+                    _lastPingDisplayedValue = -999;
+                }
+
+                WemobaLanSocket sock = WemobaLanSession.Socket;
+                bool connected = (sock != null && sock.IsConnected);
+                int displayMs;
+                Color tint;
+                string labelText;
+                if (!connected)
+                {
+                    displayMs = -1;
+                    tint = Color.grey;
+                    labelText = "重连中";
+                }
+                else
+                {
+                    int rawRtt = sock.RttMs;
+                    displayMs = (rawRtt <= 0) ? 1 : ((rawRtt > 4000) ? 4000 : rawRtt);
+                    if (displayMs < 150)
+                    {
+                        tint = Color.green;
+                    }
+                    else if (displayMs < 250)
+                    {
+                        tint = Color.yellow;
+                    }
+                    else if (displayMs < 1000)
+                    {
+                        tint = Color.red;
+                    }
+                    else
+                    {
+                        tint = Color.grey;
+                    }
+                    labelText = displayMs.ToString() + "ms";
+                }
+
+                if (displayMs != _lastPingDisplayedValue)
+                {
+                    _lastPingDisplayedValue = displayMs;
+                    if (pd.delayTime != null)
+                    {
+                        pd.delayTime.text = labelText;
+                        pd.delayTime.color = tint;
+                    }
+                    if (pd.delaySprite != null)
+                    {
+                        pd.delaySprite.color = tint;
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         private void OnApplicationPause(bool paused)
