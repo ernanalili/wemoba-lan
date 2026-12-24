@@ -1652,6 +1652,7 @@ namespace WemobaLan
                 }
 
                 _syncCmd.mSyncCmd.BeforeLogicUpdate();
+                LanHooks.PreSyncOnlineBattleTimerElapsedSec(CurrentBattle, (int)fb.FrameNo);
                 CurrentBattle.OnFixedUpdate((int)_currFrameInterval, 1, mLastInputCollection);
                 _syncCmd.mSyncCmd.AfterLogicUpdate();
                 LanHooks.TickAuthoritativeBattleTimer(CurrentBattle, (int)fb.FrameNo);

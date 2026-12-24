@@ -2494,6 +2494,27 @@ namespace WemobaLan
             return null;
         }
 
+        public static void PreSyncOnlineBattleTimerElapsedSec(Battle battle, int frameNo)
+        {
+            if (!WemobaLanSession.IsOnlineGame || battle == null)
+            {
+                return;
+            }
+            BattleTimer timer = battle.GetBattleTimer();
+            if (timer == null)
+            {
+                timer = battle.m_BattleTimer;
+            }
+            if (timer == null || !timer.mStart)
+            {
+                return;
+            }
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            int frames = (frameNo > 0) ? frameNo : 0;
+            int tsec = frames / fps;
+            timer._elapsedSec = tsec - (int)timer._startCountDown;
+        }
+
         public static void TickAuthoritativeBattleTimer(Battle battle, int frameNo)
         {
             if (!WemobaLanSession.IsOnlineGame || battle == null)
@@ -2630,6 +2651,7 @@ namespace WemobaLan
             float logicElapsedSec = (float)frames / (float)fps;
             int tsec = frames / fps;
             int elapsedSec = tsec - (int)timer._startCountDown;
+            timer._elapsedSec = elapsedSec;
 
             if (elapsedSec >= 0 && elapsedSec < (int)timer._countDown)
             {
@@ -3431,6 +3453,12 @@ namespace WemobaLan
             }
             else if (battle != null && WemobaLanSession.CurrentMatchInit != null)
             {
+                Battle.m_OpenRedTeamLogic = true;
+                Battle.m_OpenBlueTeamLogic = true;
+                if (CoreEntry.gameContext != null)
+                {
+                    CoreEntry.gameContext.isGroupBattleActor = true;
+                }
                 uint seed = WemobaLanSession.CurrentMatchInit.RandomSeed;
                 if (seed == 0u) seed = 1u;
                 if (battle.m_BattleRand != null)
@@ -7761,6 +7789,82 @@ namespace WemobaLan
                 Debug.LogWarning("[WemobaLan] InterceptNonLocalSetJoystickParamNode warning: " + ex.Message);
             }
             return true;
+        }
+
+        // v7.1 Root Fix: Room 165641 Frame 960 BattleHero::GetRecoverTime() -> GetPVCRecoverTime() team-asymmetric respawn duration
+        // Vanilla PVCMobaBattle runs with IsOnlineBattle()==false, routing BattleHero::GetRecoverTime() to GetPVCRecoverTime(),
+        // which checks `if (CoreEntry.gameContext.battleTeamType != this.Team.m_TeamType) goto IL_0233;` and skips BaseConfig(153/154/155)
+        // (6.0s = 90 frames on 1913 lv=1) for non-local-team heroes, leaving them on raw default 12.5s = 188 frames!
+        // Route online GetRecoverTime() to 100% team-symmetric GetPVPRecoverTime() with 15Hz authoritative ElapsedSec pre-synced.
+        public static long TryGetOnlineHeroRecoverTime(BattleHero hero)
+        {
+            if (!WemobaLanSession.IsOnlineGame || hero == null)
+            {
+                return -1L;
+            }
+            Battle battle = hero.OwnerBattle;
+            if (battle != null)
+            {
+                PreSyncOnlineBattleTimerElapsedSec(battle, WemobaLanLockstepDriver.ExecutedAuthoritativeFrames);
+            }
+            long dur = hero.GetPVPRecoverTime();
+            return (dur >= 0L) ? dur : 0L;
+        }
+
+        public static float GetOnlineDeterministicRealtimeSeconds()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return Time.realtimeSinceStartup;
+            }
+            return GetOnlineDeterministicBattleTimeSeconds();
+        }
+
+        public static bool OnOnlineActorSetDeadClearAllAims(ActorBehavior behavior)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            BattleActor deadActor = (behavior != null && behavior.actorInfo != null) ? behavior.actorInfo.battleActor : null;
+            if (deadActor == null)
+            {
+                return true;
+            }
+            Battle battle = (deadActor.OwnerBattle != null) ? deadActor.OwnerBattle : BattleUitls.CurrentBattle;
+            if (battle == null)
+            {
+                return true;
+            }
+            int deadId = deadActor.ActorId;
+            ClearTeamAimOnActorDead(battle.BlueTeam, deadActor, deadId);
+            ClearTeamAimOnActorDead(battle.RedTeam, deadActor, deadId);
+            return true;
+        }
+
+        private static void ClearTeamAimOnActorDead(BattleTeam team, BattleActor deadActor, int deadId)
+        {
+            if (team == null || team.Members == null)
+            {
+                return;
+            }
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor hero = members[i];
+                if (hero == null || hero.ActorType != 0 || hero.curAim == null)
+                {
+                    continue;
+                }
+                int aimId = (hero.curAim.actorInfo != null && hero.curAim.actorInfo.battleActor != null)
+                    ? hero.curAim.actorInfo.battleActor.ActorId
+                    : hero.curAim.ActorId;
+                if (hero.curAim == deadActor || aimId == deadId || hero == deadActor || hero.ActorId == deadId)
+                {
+                    BattleActorPicker.SetTarget(hero, null, true);
+                    BattleActorPicker.ClearSelectedFlag(hero, deadActor);
+                }
+            }
         }
     }
 }

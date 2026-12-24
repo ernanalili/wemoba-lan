@@ -639,6 +639,9 @@ namespace WemobaPatcher
                 // v7 Split Fix #1B: Full base-DLL wall-clock replacement + single-client local-view symmetry + FlyBackArrow/UpDownLock hooks
                 ApplyFeatureV7ClockSymmetryAndArrowHooks(mod, hooksType);
 
+                // v7.1 Room 165641 Frame 960 Root Fix: Team-symmetric 15Hz online hero respawn duration + SetDead/OnDead/HurtCallback determinism
+                ApplyFeatureV71RespawnAndDeathSymmetryFixes(mod, hooksType);
+
                 // Verify AssemblyNameReferences never pulled .NET 4.x
                 foreach (AssemblyNameReference aref in mod.AssemblyReferences)
                 {
@@ -5342,6 +5345,132 @@ namespace WemobaPatcher
             );
 
             Console.WriteLine("[WemobaPatcher] Applied v7 #1B fixes (ServerTime::get_CurrentTime=" + stTotal + ", Time::get_time=" + ttTotal + ", HP-skill 100% symmetry, ActorInfo/HeroData stone-attr symmetry, TargetInfo.bIsUsed & ActorSetTarget symmetry, FlyBackArrow OnEnd/OnReset, UpDownLock.PresNormalSkillTaregt, AdjustDirSpecialHandle OnMove/OnPressUp).");
+        }
+
+        private static void ApplyFeatureV71RespawnAndDeathSymmetryFixes(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            // 1. Moba.BattleHero::GetRecoverTime() -> TryGetOnlineHeroRecoverTime(BattleHero)
+            // Eliminates GetPVCRecoverTime() IL_002d..IL_0042 `battleTeamType != Team.m_TeamType` team asymmetry (6.0s vs 12.5s on Map 1913)
+            // and routes online matches to team-symmetric GetPVPRecoverTime() (covering 1901/1902/1908/1913/1914) with 15Hz BattleTimer.ElapsedSec.
+            TypeDefinition battleHeroType = RequireType(mod, "Moba.BattleHero");
+            MethodDefinition getRecoverTimeMd = RequireMethod(battleHeroType, "GetRecoverTime", 0);
+            if (getRecoverTimeMd.ReturnType.FullName != "System.Int64")
+            {
+                throw new InvalidOperationException("Unexpected return type on Moba.BattleHero::GetRecoverTime: " + getRecoverTimeMd.ReturnType.FullName);
+            }
+            ExpandShortBranches(getRecoverTimeMd.Body);
+            getRecoverTimeMd.Body.InitLocals = true;
+            VariableDefinition vOnlineDur = new VariableDefinition(mod.TypeSystem.Int64);
+            getRecoverTimeMd.Body.Variables.Add(vOnlineDur);
+            MethodReference tryGetOnlineRecoverHook = ImportHook(mod, hooksType, "TryGetOnlineHeroRecoverTime", 1);
+            {
+                ILProcessor il = getRecoverTimeMd.Body.GetILProcessor();
+                Instruction origFirst = getRecoverTimeMd.Body.Instructions[0];
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Call, tryGetOnlineRecoverHook));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Stloc, vOnlineDur));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, vOnlineDur));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldc_I4_0));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Conv_I8));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Blt, origFirst));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, vOnlineDur));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
+            }
+
+            // 2. MAMI_Logic.ActorBehavior::SetDead(MAMI_Logic.ActorInfo):
+            //   (a) Replace UnityEngine.Time::get_realtimeSinceStartup() -> LanHooks::GetOnlineDeterministicRealtimeSeconds() (lastDeadTime)
+            //   (b) Replace local-only BattleUitls::GetOwnerControlledActor() curAim clear with all-hero symmetric OnOnlineActorSetDeadClearAllAims
+            TypeDefinition actorBehaviorType = RequireType(mod, "MAMI_Logic.ActorBehavior");
+            MethodDefinition setDeadMd = RequireMethod(actorBehaviorType, "SetDead", 1);
+            ExpandShortBranches(setDeadMd.Body);
+            MethodReference detRealtimeHook = ImportHook(mod, hooksType, "GetOnlineDeterministicRealtimeSeconds", 0);
+            MethodReference clearAllAimsOnDeadHook = ImportHook(mod, hooksType, "OnOnlineActorSetDeadClearAllAims", 1);
+            int rtReplaced = 0;
+            int aimClearPatched = 0;
+            {
+                var ins = setDeadMd.Body.Instructions;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    if (ins[i].OpCode == OpCodes.Call)
+                    {
+                        MethodReference mr = ins[i].Operand as MethodReference;
+                        if (mr != null &&
+                            mr.Name == "get_realtimeSinceStartup" &&
+                            mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName == "UnityEngine.Time")
+                        {
+                            ins[i].Operand = detRealtimeHook;
+                            rtReplaced++;
+                        }
+                    }
+                }
+                if (rtReplaced != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 Time::get_realtimeSinceStartup in ActorBehavior::SetDead, replaced " + rtReplaced);
+                }
+
+                ILProcessor il = setDeadMd.Body.GetILProcessor();
+                for (int i = 0; i + 1 < ins.Count; i++)
+                {
+                    FieldReference fr = (ins[i].OpCode == OpCodes.Stfld) ? (ins[i].Operand as FieldReference) : null;
+                    MethodReference nextMr = (ins[i + 1].OpCode == OpCodes.Call) ? (ins[i + 1].Operand as MethodReference) : null;
+                    if (fr != null && fr.Name == "lastDeadTime" &&
+                        nextMr != null && nextMr.Name == "GetOwnerControlledActor")
+                    {
+                        Instruction postAimClearTarget = null;
+                        bool sawSetTarget = false;
+                        for (int j = i + 2; j < ins.Count; j++)
+                        {
+                            if (ins[j].OpCode == OpCodes.Call)
+                            {
+                                MethodReference cmr = ins[j].Operand as MethodReference;
+                                if (cmr != null && cmr.Name == "SetTarget" && cmr.DeclaringType != null && cmr.DeclaringType.Name == "BattleActorPicker")
+                                {
+                                    sawSetTarget = true;
+                                }
+                            }
+                            else if (sawSetTarget && ins[j].OpCode == OpCodes.Newobj)
+                            {
+                                MethodReference ctorMr = ins[j].Operand as MethodReference;
+                                if (ctorMr != null && ctorMr.DeclaringType != null && ctorMr.DeclaringType.Name == "EnergyChangeInfo")
+                                {
+                                    postAimClearTarget = ins[j];
+                                    break;
+                                }
+                            }
+                        }
+                        if (postAimClearTarget == null)
+                        {
+                            throw new InvalidOperationException("Failed to locate post-SetTarget EnergyChangeInfo::.ctor target in ActorBehavior::SetDead");
+                        }
+                        Instruction anchor = ins[i + 1];
+                        il.InsertBefore(anchor, il.Create(OpCodes.Ldarg_0));
+                        il.InsertBefore(anchor, il.Create(OpCodes.Call, clearAllAimsOnDeadHook));
+                        il.InsertBefore(anchor, il.Create(OpCodes.Brtrue, postAimClearTarget));
+                        aimClearPatched++;
+                        break;
+                    }
+                }
+                if (aimClearPatched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 lastDeadTime -> GetOwnerControlledActor aim-clear block in ActorBehavior::SetDead, patched " + aimClearPatched);
+                }
+            }
+
+            // 3. Remaining in-logic death/damage wall-clock Time::get_time() sites -> GetOnlineDeterministicBattleTimeSeconds()
+            MethodReference detBattleTimeSec = ImportHook(mod, hooksType, "GetOnlineDeterministicBattleTimeSeconds", 0);
+            int heroOnDeadTt = ReplaceTimeGetTimeCalls(RequireMethod(battleHeroType, "OnDead", 1), detBattleTimeSec);
+            if (heroOnDeadTt != 1)
+            {
+                throw new InvalidOperationException("Expected 1 Time::get_time in Moba.BattleHero::OnDead, replaced " + heroOnDeadTt);
+            }
+            int hurtCallbackTt = ReplaceTimeGetTimeCalls(RequireMethod(actorBehaviorType, "HurtCallback", 9), detBattleTimeSec);
+            if (hurtCallbackTt != 1)
+            {
+                throw new InvalidOperationException("Expected 1 Time::get_time in MAMI_Logic.ActorBehavior::HurtCallback, replaced " + hurtCallbackTt);
+            }
+
+            Console.WriteLine("[WemobaPatcher] Applied v7.1 respawn & death symmetry fixes (BattleHero::GetRecoverTime -> TryGetOnlineHeroRecoverTime, ActorBehavior::SetDead realtimeSinceStartup=" + rtReplaced + " + all-hero aimClear=" + aimClearPatched + ", BattleHero::OnDead Time.time=" + heroOnDeadTt + ", ActorBehavior::HurtCallback Time.time=" + hurtCallbackTt + ").");
         }
 
         private static TypeDefinition FindTypeSupportingNested(ModuleDefinition mod, string typeName)
