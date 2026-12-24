@@ -558,6 +558,7 @@ namespace WemobaPatcher
                 "Moba.Move.PathMgr",
                 "Moba.PVCSpawnMgr",
                 "Moba.AIMapPathSystem",
+                "Moba.BattleIndicator",
                 "Moba.BattleCreator"
             };
 
@@ -6128,7 +6129,69 @@ namespace WemobaPatcher
                 il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
             );
 
-            Console.WriteLine("[WemobaPatcher] Applied v8 ultimate determinism fixes (Items 1..11: 64-bit int grass, HideController::updateView, GetFightMode, outViewRange, MobaSkill::IsHpOk, CreateFlyArrow/VarCtrlFlyEffectNode, SpeedEffect, ColliderCheckNode, HeroTimeMove/MoveP2PNode, EffectRandomPlay, GetPosition/MapBaseY/PathMgr/UpdateHeroPos/MyEnterStory/1913-1914).");
+            // v8.1 Root Fix (Room 407360 single-client splits at F=1680/2205/2220/2295):
+            // Seal all 4 local-only authoritative state mutations inside Moba.BattleIndicator:
+            //   1) ShowDirLightRing(6 args): stop overwriting player.currOperation.skill & mutating mTargetList
+            //   2) ShowFingerDownIndicator(2 args): replace BattleActorPicker::GetNearEnemy with pure read-only scan
+            //   3) UpdateHalo(): keep visual halo only; move dead/outViewRange curAim+ResetAllUsed into symmetric 10-hero loop
+            //   4) AIChangeTargetToUI(): disable unilateral SetTarget online
+            TypeDefinition indicatorType = RequireType(mod, "Moba.BattleIndicator");
+            {
+                MethodDefinition showDirMd = RequireMethod(indicatorType, "ShowDirLightRing", 6);
+                MethodReference tryOnlineShowDirRef = ImportHook(mod, hooksType, "TryOnlineShowDirLightRing", 4);
+                ExpandShortBranches(showDirMd.Body);
+                ILProcessor dil = showDirMd.Body.GetILProcessor();
+                Instruction origFirst = showDirMd.Body.Instructions[0];
+                Instruction first = dil.Create(OpCodes.Ldarg_2); // BattleActor player
+                dil.InsertBefore(origFirst, first);
+                RetargetBranches(showDirMd.Body, origFirst, first);
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Ldarg_3)); // MobaSkill skill
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Ldarg, showDirMd.Parameters[4])); // ref Vector3 _dir
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Ldarg, showDirMd.Parameters[5])); // ref int _dis
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Call, tryOnlineShowDirRef));
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Dup));
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Ldc_I4_0));
+                Instruction popOffline = dil.Create(OpCodes.Pop);
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Blt, popOffline));
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Ldc_I4_0));
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Cgt));
+                dil.InsertBefore(origFirst, dil.Create(OpCodes.Ret));
+                dil.InsertBefore(origFirst, popOffline);
+            }
+            {
+                MethodDefinition showFingerMd = RequireMethod(indicatorType, "ShowFingerDownIndicator", 2);
+                MethodReference getNearEnemyRoRef = ImportHook(mod, hooksType, "GetNearEnemyForIndicator", 2);
+                int replacedNearEnemy = 0;
+                for (int i = 0; i < showFingerMd.Body.Instructions.Count; i++)
+                {
+                    Instruction ci = showFingerMd.Body.Instructions[i];
+                    if (ci.OpCode == OpCodes.Call)
+                    {
+                        MethodReference mr = ci.Operand as MethodReference;
+                        if (mr != null && mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName == "Moba.BattleActorPicker" &&
+                            mr.Name == "GetNearEnemy" && mr.Parameters.Count == 2)
+                        {
+                            ci.Operand = getNearEnemyRoRef;
+                            replacedNearEnemy++;
+                        }
+                    }
+                }
+                if (replacedNearEnemy != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 BattleActorPicker::GetNearEnemy call in BattleIndicator::ShowFingerDownIndicator, replaced " + replacedNearEnemy);
+                }
+            }
+            PrependBoolInterceptVoid(
+                RequireMethod(indicatorType, "UpdateHalo", 0),
+                ImportHook(mod, hooksType, "InterceptOnlineUpdateHalo", 0)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(indicatorType, "AIChangeTargetToUI", 0),
+                ImportHook(mod, hooksType, "IsOnlineMatch", 0)
+            );
+
+            Console.WriteLine("[WemobaPatcher] Applied v8.1 ultimate determinism fixes (Items 1..11 + BattleIndicator 4-site local-state seal: ShowDirLightRing, ShowFingerDownIndicator, UpdateHalo, AIChangeTargetToUI).");
         }
 
         private static TypeDefinition FindTypeSupportingNested(ModuleDefinition mod, string typeName)

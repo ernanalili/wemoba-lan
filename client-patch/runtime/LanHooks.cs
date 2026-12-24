@@ -9221,5 +9221,242 @@ namespace WemobaLan
                 }
             }
         }
+
+        // =========================================================================
+        // v8.1 Root Fix (Room 407360 single-client splits at F=1680/2205/2220/2295):
+        // Pure read-only BattleIndicator preview & visual-only UpdateHalo online
+        // =========================================================================
+
+        private static BattleActor ScanBestReadOnlyEnemyInList(
+            BattleActor owner,
+            List<BattleActor> candidates,
+            int maxDistD4,
+            bool heroesOnly,
+            bool dogsOrMonstersOnly,
+            bool preferLowestHp,
+            BattleActor curBest,
+            ref int curBestMetric,
+            ref int curBestDistD4)
+        {
+            if (candidates == null || owner == null || owner.actorInfo == null || owner.actorInfo.Transform == null)
+            {
+                return curBest;
+            }
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                BattleActor a = candidates[i];
+                if (!WemobaLanLockstepDriver.IsValidEnemyAimTarget(owner, a))
+                {
+                    continue;
+                }
+                if (heroesOnly && !a.IsHero())
+                {
+                    continue;
+                }
+                if (dogsOrMonstersOnly && a.IsHero())
+                {
+                    continue;
+                }
+                if (a.actorInfo == null || a.actorInfo.Transform == null)
+                {
+                    continue;
+                }
+                int distD4 = (a.actorInfo.Transform.position - owner.actorInfo.Transform.position).magnitudeD4;
+                if (maxDistD4 > 0 && distD4 > maxDistD4)
+                {
+                    continue;
+                }
+                int metric = preferLowestHp ? GetActorCurrentHp(a) : distD4;
+                if (curBest == null || metric < curBestMetric || (metric == curBestMetric && distD4 < curBestDistD4))
+                {
+                    curBest = a;
+                    curBestMetric = metric;
+                    curBestDistD4 = distD4;
+                }
+            }
+            return curBest;
+        }
+
+        public static BattleActor GetNearEnemyForIndicator(BattleActor player, bool resetList)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return BattleActorPicker.GetNearEnemy(player, resetList);
+            }
+            if (player == null || player.IsInvalid || player.Team == null)
+            {
+                return null;
+            }
+            Battle battle = (player.OwnerBattle != null) ? player.OwnerBattle : BattleUitls.CurrentBattle;
+            if (battle == null)
+            {
+                return null;
+            }
+            BattleTeam enemyTeam = (player.Team.m_TeamType == BattleTeamType.TeamType_Blue) ? battle.RedTeam : battle.BlueTeam;
+            int maxDistD4 = BattleActorPicker.visualRange;
+            int bestMetric = int.MaxValue;
+            int bestDist = int.MaxValue;
+            BattleActor best = null;
+            if (enemyTeam != null)
+            {
+                best = ScanBestReadOnlyEnemyInList(player, enemyTeam.Members, maxDistD4, false, false, false, best, ref bestMetric, ref bestDist);
+            }
+            if (battle.WhiteTeam != null)
+            {
+                best = ScanBestReadOnlyEnemyInList(player, battle.WhiteTeam.Members, maxDistD4, false, false, false, best, ref bestMetric, ref bestDist);
+            }
+            return best;
+        }
+
+        public static int TryOnlineShowDirLightRing(BattleActor player, Moba.Skill.MobaSkill skill, ref Vector3 _dir, ref int _dis)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return -1;
+            }
+            if (player == null || player.IsInvalid || player.actorInfo == null || player.actorInfo.Transform == null)
+            {
+                return 0;
+            }
+            _dir = player.actorInfo.Transform.faceToD4.ToFloat();
+            if (skill == null || skill.skillData == null)
+            {
+                return 0;
+            }
+            // Pure read-only skill castability check: NEVER mutate player.currOperation.skill or player.mTargetList!
+            if (skill.IsPassive() || skill.IsPlaying() || !skill.CanCast())
+            {
+                return 0;
+            }
+            if (skill.mConsume != null && !skill.mConsume.IsEnough())
+            {
+                return 0;
+            }
+
+            BattleActor search = null;
+            Moba.Skill.MobaSkillData.TargetSubType subType = skill.skillData.tartgetSubType;
+            int maxDistD4 = skill.GetAttackDistance() + 30000;
+            if (maxDistD4 <= 0 || maxDistD4 > BattleActorPicker.visualRange)
+            {
+                maxDistD4 = BattleActorPicker.visualRange;
+            }
+
+            BattleActor curAim = player.curAim;
+            if (curAim != null && WemobaLanLockstepDriver.IsValidEnemyAimTarget(player, curAim) &&
+                curAim.actorInfo != null && curAim.actorInfo.Transform != null)
+            {
+                bool subTypeOk = true;
+                if (subType == Moba.Skill.MobaSkillData.TargetSubType.Hero && !curAim.IsHero()) subTypeOk = false;
+                if (subType == Moba.Skill.MobaSkillData.TargetSubType.BatMan && curAim.IsHero()) subTypeOk = false;
+                int curDist = (curAim.actorInfo.Transform.position - player.actorInfo.Transform.position).magnitudeD4;
+                if (subTypeOk && curDist <= maxDistD4)
+                {
+                    search = curAim;
+                }
+            }
+
+            if (search == null && player.Team != null)
+            {
+                Battle battle = (player.OwnerBattle != null) ? player.OwnerBattle : BattleUitls.CurrentBattle;
+                if (battle != null)
+                {
+                    BattleTeam enemyTeam = (player.Team.m_TeamType == BattleTeamType.TeamType_Blue) ? battle.RedTeam : battle.BlueTeam;
+                    bool preferLowestHp = (SkillHandlerMgr.Instance == null || !SkillHandlerMgr.Instance.isSwitchByDist);
+                    int bestMetric = int.MaxValue;
+                    int bestDist = int.MaxValue;
+                    if (subType != Moba.Skill.MobaSkillData.TargetSubType.BatMan &&
+                        subType != Moba.Skill.MobaSkillData.TargetSubType.Boss &&
+                        enemyTeam != null)
+                    {
+                        search = ScanBestReadOnlyEnemyInList(player, enemyTeam.Members, maxDistD4, true, false, preferLowestHp, null, ref bestMetric, ref bestDist);
+                    }
+                    if (search == null && subType != Moba.Skill.MobaSkillData.TargetSubType.Hero)
+                    {
+                        bestMetric = int.MaxValue;
+                        bestDist = int.MaxValue;
+                        if (enemyTeam != null)
+                        {
+                            search = ScanBestReadOnlyEnemyInList(player, enemyTeam.Members, maxDistD4, false, true, preferLowestHp, search, ref bestMetric, ref bestDist);
+                        }
+                        if (battle.WhiteTeam != null)
+                        {
+                            search = ScanBestReadOnlyEnemyInList(player, battle.WhiteTeam.Members, maxDistD4, false, true, preferLowestHp, search, ref bestMetric, ref bestDist);
+                        }
+                    }
+                }
+            }
+
+            if (search == null || search.actorInfo == null || search.actorInfo.battleActor == null || search.actorInfo.Transform == null)
+            {
+                return 0;
+            }
+            if (skill.skillData.iIsIgnoreAreaTarget == 0)
+            {
+                LogicVector3 delta = search.actorInfo.Transform.position - player.actorInfo.Transform.position;
+                _dis = delta.magnitudeD4;
+                delta.NormalizeD4();
+                _dir = delta.ToFloat();
+            }
+            return 1;
+        }
+
+        public static bool InterceptOnlineUpdateHalo()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            if (owner == null || owner.IsInvalid || owner.actorInfo == null)
+            {
+                return true;
+            }
+            bool isDead = owner.actorInfo.IsDead();
+            if (!isDead && owner.actorInfo.behavior != null &&
+                owner.actorInfo.behavior.logicMovement != null &&
+                owner.actorInfo.behavior.logicMovement.state != null &&
+                owner.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Dead)
+            {
+                isDead = true;
+            }
+            if (isDead)
+            {
+                if (BattleIndicator.mHeroHalo != null && BattleIndicator.mHeroHalo.activeSelf)
+                {
+                    BattleIndicator.mHeroHalo.SetActive(false);
+                }
+                if (BattleIndicator.mFriendHalo != null && BattleIndicator.mFriendHalo.activeSelf)
+                {
+                    BattleIndicator.mFriendHalo.SetActive(false);
+                }
+                if (BattleIndicator.mTargetHalo != null && BattleIndicator.mTargetHalo.activeSelf)
+                {
+                    BattleIndicator.mTargetHalo.SetActive(false);
+                }
+                if (BattleIndicator.mTargetHeroHalo != null)
+                {
+                    BattleIndicator.mTargetHeroHalo.SetActive(false);
+                }
+                BattleIndicator.HideAllIndicator();
+                return true;
+            }
+            if (owner.IsCurAimUnavailable())
+            {
+                if (BattleIndicator.mFriendHalo != null && BattleIndicator.mFriendHalo.activeSelf)
+                {
+                    BattleIndicator.mFriendHalo.SetActive(false);
+                }
+                if (BattleIndicator.mTargetHalo != null && BattleIndicator.mTargetHalo.activeSelf)
+                {
+                    BattleIndicator.mTargetHalo.SetActive(false);
+                }
+                if (BattleIndicator.mTargetHeroHalo != null)
+                {
+                    BattleIndicator.mTargetHeroHalo.SetActive(false);
+                }
+                BattleIndicator.HideHeroIndication();
+            }
+            return true;
+        }
     }
 }

@@ -1757,13 +1757,67 @@ namespace WemobaLan
         private void SanitizeTeamHeroesInvalidAims(BattleTeam team, BattleActor localActor)
         {
             if (team == null || team.Members == null) return;
+            int outViewRangeD4 = BattleActorPicker.outViewRange;
             List<BattleActor> members = team.Members;
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor hero = members[i];
                 if (hero == null || hero.IsInvalid || hero.ActorType != 0) continue;
+
+                // v8.1 Symmetric Replacement for BattleIndicator::UpdateHalo() local-only clearing:
+                // 1) Dead hero clears curAim / LastSelAim symmetrically across all 10 clients.
+                bool heroDead = (hero.actorInfo != null && (hero.actorInfo.IsDead() ||
+                    (hero.actorInfo.behavior != null && hero.actorInfo.behavior.logicMovement != null &&
+                     hero.actorInfo.behavior.logicMovement.state != null &&
+                     hero.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Dead)));
                 BattleActor prevAim = hero.curAim;
-                if (prevAim != null && !IsValidEnemyAimTarget(hero, prevAim))
+                if (heroDead)
+                {
+                    if (prevAim != null || hero.LastSelAim != null)
+                    {
+                        try
+                        {
+                            BattleActorPicker.SetTarget(hero, null, false);
+                        }
+                        catch
+                        {
+                        }
+                        hero.curAim = null;
+                        hero.LastSelAim = null;
+                        if (hero.AIActorAIVisual != null)
+                        {
+                            try
+                            {
+                                hero.AIActorAIVisual.UnLockTarget();
+                                hero.AIActorAIVisual.OnCheckTargetChange();
+                            }
+                            catch
+                            {
+                            }
+                        }
+                        if (hero == localActor && _pendingExplicitPickActorId == 0)
+                        {
+                            _lastSyncedAimActorId = 0;
+                        }
+                    }
+                    continue;
+                }
+
+                if (prevAim == null) continue;
+
+                // 2) Unselectable / dead / stealthed OR outViewRange (>= 26m) target clears symmetrically for all 10 heroes.
+                bool invalidAim = !IsValidEnemyAimTarget(hero, prevAim);
+                bool outOfView = false;
+                if (!invalidAim && hero.actorInfo != null && hero.actorInfo.Transform != null &&
+                    prevAim.actorInfo != null && prevAim.actorInfo.Transform != null)
+                {
+                    int distD4 = (prevAim.actorInfo.Transform.position - hero.actorInfo.Transform.position).magnitudeD4;
+                    if (distD4 >= outViewRangeD4)
+                    {
+                        outOfView = true;
+                    }
+                }
+                if (invalidAim || outOfView)
                 {
                     try
                     {
@@ -1774,7 +1828,14 @@ namespace WemobaLan
                     }
                     try
                     {
-                        BattleActorPicker.ClearSelectedFlag(hero, prevAim);
+                        if (outOfView)
+                        {
+                            BattleActorPicker.ResetAllUsed(hero);
+                        }
+                        else
+                        {
+                            BattleActorPicker.ClearSelectedFlag(hero, prevAim);
+                        }
                     }
                     catch
                     {
