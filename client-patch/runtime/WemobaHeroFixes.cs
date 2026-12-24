@@ -19,9 +19,6 @@ namespace WemobaLan
         // MobaResDBMeta.SkillEffectType.SET_HURT == 0 (verified from SkillPhase/DoHurtEffect)
         private const int SKILL_EFFECT_SET_HURT = 0;
 
-        // Audit #2 [P2-4]: Cache SkillFlow template existence so missing skin buff paths don't repeatedly ParseTemplate
-        private static readonly Dictionary<string, bool> _skinBuffTemplateExistsCache = new Dictionary<string, bool>();
-
         /// <summary>
         /// Batch H1 [P0 #90 吞神童子] + Audit #5 [P1-6]:
         /// When Buff 190200 (5s seal) triggers AddNewBuffOneShotLocal -> Buff 190201 (2s stun),
@@ -106,11 +103,29 @@ namespace WemobaLan
             return true;
         }
 
+        // Verified missing SkinBuffReplaceDesc XMLs in base APK's assets/Res/skillflow.bytes (7 distinct paths / 21 rows).
+        // All other 928 SkinBuffReplaceDesc XMLs exist in skillflow.bytes and MUST NOT be probe-blacklisted during
+        // ResPoolNodeMgr::CollectBuff (before skillflow.bytes TextAssets are loaded into ResourceMgr.m_cachedObjectDic)!
+        private static bool IsKnownMissingSkinBuffXml(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string norm = path.Trim().Replace('\\', '/').ToLowerInvariant();
+            return norm == "skillflow/hero/fengbao/h_fengbao_skilla03_buff01_pifu02" ||
+                   norm == "skillflow/hero/fengbao/h_fengbao_skilla03_buff01_pifu03" ||
+                   norm == "skillflow/buff/h_damolangren_skilla02_buff_pifu02" ||
+                   norm == "skillflow/hero/sibada/h_sibada_skilla03_buff01_pifu01" ||
+                   norm == "skillflow/hero/sibada/h_sibada_skilla03_buff01_pifu02" ||
+                   norm == "skillflow/hero/lianjinhuanghou/h_lianjinhuanghou_skilla01_mfbuff_pifu02" ||
+                   norm == "skillflow/hero/lianjinhuanghou/h_lianjinhuanghou_skilla01_mfbuff_pifu03";
+        }
+
         /// <summary>
-        /// Batch H1 [P1 #39 风暴天使 10392/10393]:
-        /// When SkinBuffReplaceDesc points to a missing skin-specific Buff SkillFlow XML
-        /// (e.g. h_fengbao_skilla03_buff01_pifu02/03), fall back cleanly to the base BuffDesc.szAction
-        /// so authoritative crowd-control nodes (like ActorFace bBackTo="True") are never dropped.
+        /// Batch H1 + v9.2 Skin Buff Effect Restoration:
+        /// - Immediately fall back to base BuffDesc.szAction for the 7 verified missing APK skin buff XMLs
+        ///   (#39 风暴天使 10392/10393, #54 沙漠狼人 10542, #62 斯巴达 10621/10622, #74 炼金皇后 10742/10743).
+        /// - NEVER call SkillFlowMgr.ParseTemplate() during ResPoolNodeMgr::CollectBuff (before skillflow.bytes is loaded
+        ///   into ResourceMgr.m_cachedObjectDic) and NEVER permanently cache false — otherwise all 928 valid skin buff VFX
+        ///   (e.g. Lucifer Ult H_luxifa_skilla03_buff_pifu01..04) get blacklisted and stripped!
         /// </summary>
         public static string ResolveValidSkinBuffActionPath(string replacedPath, string defaultPath)
         {
@@ -118,21 +133,27 @@ namespace WemobaLan
             {
                 return replacedPath;
             }
-            bool exists;
-            if (_skinBuffTemplateExistsCache.TryGetValue(replacedPath, out exists))
+            if (IsKnownMissingSkinBuffXml(replacedPath))
             {
-                return exists ? replacedPath : defaultPath;
+                return defaultPath;
+            }
+            // Only probe SkillFlowMgr at active in-battle runtime after ResCollector has loaded skillflow.bytes.
+            BattleDriver drv = BattleDriver.Instance;
+            if (drv == null || drv.CurrentBattle == null || drv.CurrentBattle.AccuTime <= 0)
+            {
+                return replacedPath;
             }
             try
             {
-                exists = (SkillFlowMgr.ParseTemplate(replacedPath) != null);
+                if (SkillFlowMgr.ParseTemplate(replacedPath) != null)
+                {
+                    return replacedPath;
+                }
             }
             catch
             {
-                exists = false;
             }
-            _skinBuffTemplateExistsCache[replacedPath] = exists;
-            return exists ? replacedPath : defaultPath;
+            return defaultPath;
         }
 
         /// <summary>
