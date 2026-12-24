@@ -46,7 +46,7 @@ namespace WemobaLan
     public static class LanBuildInfo
     {
         // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
-        public const int CLIENT_BUILD_VERSION = 9;
+        public const int CLIENT_BUILD_VERSION = 10;
     }
 
     public static class ExtCmdId
@@ -126,6 +126,16 @@ namespace WemobaLan
         public bool AutoAiEnabled;
     }
 
+    public sealed class ReplayControlData
+    {
+        public bool IsReplay;
+        public string PassLabel = "";
+        public int TargetFps = 60;
+        public int SpeedMult = 1;
+        public int CameraPatrolFrames = 0;
+        public uint StopAtFrame = 0u;
+    }
+
     public sealed class MatchInitData
     {
         public string RoomCode = "";
@@ -136,6 +146,7 @@ namespace WemobaLan
         public uint RandomSeed = 1;
         public int TickMs = 66;
         public int LoadTimeoutMs = 20000;
+        public ReplayControlData ReplayCtrl = null;
         public List<MatchRosterSlot> Roster = new List<MatchRosterSlot>();
     }
 
@@ -602,6 +613,25 @@ namespace WemobaLan
             if (init.RandomSeed == 0) init.RandomSeed = 1u;
             init.TickMs = GetInt(obj, "tick_ms", 66);
             init.LoadTimeoutMs = GetInt(obj, "load_timeout_ms", 20000);
+            if (HasKey(obj, "replay_ctrl"))
+            {
+                JsonData rc = obj["replay_ctrl"];
+                if (rc != null && rc.IsObject)
+                {
+                    ReplayControlData ctrl = new ReplayControlData();
+                    ctrl.IsReplay = GetBool(rc, "is_replay", false);
+                    ctrl.PassLabel = GetString(rc, "pass_label", "");
+                    ctrl.TargetFps = GetInt(rc, "target_fps", 60);
+                    ctrl.SpeedMult = GetInt(rc, "speed_mult", 1);
+                    ctrl.CameraPatrolFrames = GetInt(rc, "camera_patrol_frames", 0);
+                    ctrl.StopAtFrame = GetUInt(rc, "stop_frame", 0u);
+                    if (ctrl.TargetFps < 10) ctrl.TargetFps = 10;
+                    if (ctrl.TargetFps > 120) ctrl.TargetFps = 120;
+                    if (ctrl.SpeedMult < 1) ctrl.SpeedMult = 1;
+                    if (ctrl.SpeedMult > 8) ctrl.SpeedMult = 8;
+                    init.ReplayCtrl = ctrl;
+                }
+            }
 
             if (HasKey(obj, "roster"))
             {

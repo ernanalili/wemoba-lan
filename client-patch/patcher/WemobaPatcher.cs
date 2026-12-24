@@ -557,9 +557,25 @@ namespace WemobaPatcher
                 "Moba.Skill.POS_ROT_INFO",
                 "Moba.Move.PathMgr",
                 "Moba.PVCSpawnMgr",
+                "Moba.PVCSpawnMgr/SpawnGroupInfo",
                 "Moba.AIMapPathSystem",
                 "Moba.BattleIndicator",
-                "Moba.BattleCreator"
+                "Moba.BattleCreator",
+                "ActorState",
+                "BeatBackState",
+                "Moba.Skill.SkillFlowMgr",
+                "Moba.Skill.EffectOnActorNode",
+                "Moba.Skill.EffectOnActorNodeExtend",
+                "Moba.Skill.CameraTweenFollow",
+                "Moba.BevActionFollowTarget",
+                "Moba.Skill.ReboundEffect",
+                "Moba.Skill.BlackFlash",
+                "Moba.Skill.UIInteractiveSliderSkillNode",
+                "Moba.ActorAIEventSystem",
+                "Moba.Skill.RangeHitInterval",
+                "MAMI_Logic.ChangeAttrEffect",
+                "MAMI_Logic.BuffEffect",
+                "Moba.BattleEquipSystem"
             };
 
             foreach (string typeName in fullTypePromotions)
@@ -1625,8 +1641,13 @@ namespace WemobaPatcher
                 il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
             }
 
-            // H-10: Prevent bot auto-buy & auto-skill-point on remote human heroes
+            // H-10: Prevent bot auto-buy & auto-skill-point on human heroes BEFORE EnableAllActorArmAI(true, 0u) runs!
             MethodDefinition equipRun = RequireMethod(RequireType(mod, "Moba.BattlePvcMobaEquipSystem"), "Run", 0);
+            PrependBoolInterceptVoid(
+                equipRun,
+                ImportHook(mod, hooksType, "InterceptOnlineEquipSystemRun", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
             MethodReference filterEquipArmAI = ImportHook(mod, hooksType, "FilterEquipArmAI", 1);
             InsertBeforeEveryRet(equipRun, filterEquipArmAI, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
 
@@ -6191,7 +6212,331 @@ namespace WemobaPatcher
                 ImportHook(mod, hooksType, "IsOnlineMatch", 0)
             );
 
-            Console.WriteLine("[WemobaPatcher] Applied v8.1 ultimate determinism fixes (Items 1..11 + BattleIndicator 4-site local-state seal: ShowDirLightRing, ShowFingerDownIndicator, UpdateHalo, AIChangeTargetToUI).");
+            // =========================================================================
+            // v9 Ultimate Sync Seals + Gameplay Fixes (Dead-Slow, Super-Creep, Auto-Boots)
+            // =========================================================================
+
+            // v9-A1: BattleActor::GetActorGroundPosition() -> pure logic LogicTransform.position online
+            {
+                TypeDefinition actorType = RequireType(mod, "Moba.BattleActor");
+                MethodDefinition getGroundMd = RequireMethod(actorType, "GetActorGroundPosition", 0);
+                MethodReference tryGetGroundRef = ImportHook(mod, hooksType, "TryGetOnlineActorGroundPosition", 2);
+                ExpandShortBranches(getGroundMd.Body);
+                getGroundMd.Body.InitLocals = true;
+                VariableDefinition vRes = new VariableDefinition(getGroundMd.ReturnType);
+                getGroundMd.Body.Variables.Add(vRes);
+                ILProcessor gil = getGroundMd.Body.GetILProcessor();
+                Instruction origFirst = getGroundMd.Body.Instructions[0];
+                Instruction first = gil.Create(OpCodes.Ldarg_0);
+                gil.InsertBefore(origFirst, first);
+                RetargetBranches(getGroundMd.Body, origFirst, first);
+                gil.InsertBefore(origFirst, gil.Create(OpCodes.Ldloca, vRes));
+                gil.InsertBefore(origFirst, gil.Create(OpCodes.Call, tryGetGroundRef));
+                gil.InsertBefore(origFirst, gil.Create(OpCodes.Brfalse, origFirst));
+                gil.InsertBefore(origFirst, gil.Create(OpCodes.Ldloc, vRes));
+                gil.InsertBefore(origFirst, gil.Create(OpCodes.Ret));
+            }
+
+            // v9-P0-1: BeatBackState::Update() & OnStateExit() -> visual-only knockup height online (0 writes to LogicTransform.position)
+            {
+                TypeDefinition beatBackType = RequireType(mod, "BeatBackState");
+                PrependBoolInterceptVoid(
+                    RequireMethod(beatBackType, "Update", 0),
+                    ImportHook(mod, hooksType, "InterceptOnlineBeatBackUpdate", 1),
+                    Instruction.Create(OpCodes.Ldarg_0)
+                );
+                PrependBoolInterceptVoid(
+                    RequireMethod(beatBackType, "OnStateExit", 0),
+                    ImportHook(mod, hooksType, "InterceptOnlineBeatBackOnExit", 1),
+                    Instruction.Create(OpCodes.Ldarg_0)
+                );
+            }
+
+            // v9-P0-2: SkillFlowMgr::GraphicUpdate() -> never ForceFinished() authoritative SkillFlow on render exception
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.Skill.SkillFlowMgr"), "GraphicUpdate", 1),
+                ImportHook(mod, hooksType, "InterceptOnlineSkillFlowGraphicUpdate", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+
+            // v9-P0-3: EffectOnActorNode::OnStart() & EffectOnActorNodeExtend::CreateEffectObject() -> never early SetFinished() on missing bone online
+            {
+                MethodReference isOnlineRef = ImportHook(mod, hooksType, "IsOnlineMatch", 0);
+
+                // EffectOnActorNode::OnStart: when online, redirect the early (mStartOutput.Go; SetFinished; ret) to the main mStartOutput.Go block
+                MethodDefinition effStartMd = RequireMethod(RequireType(mod, "Moba.Skill.EffectOnActorNode"), "OnStart", 1);
+                ExpandShortBranches(effStartMd.Body);
+                var eIns = effStartMd.Body.Instructions;
+                Instruction earlyGoStart = null;
+                Instruction mainGoStart = null;
+                for (int i = 0; i < eIns.Count; i++)
+                {
+                    if (eIns[i].OpCode == OpCodes.Ldfld)
+                    {
+                        FieldReference fr = eIns[i].Operand as FieldReference;
+                        if (fr != null && fr.Name == "mStartOutput" && i >= 1 && eIns[i - 1].OpCode == OpCodes.Ldarg_0)
+                        {
+                            if (earlyGoStart == null) earlyGoStart = eIns[i - 1];
+                            else if (mainGoStart == null) { mainGoStart = eIns[i - 1]; break; }
+                        }
+                    }
+                }
+                if (earlyGoStart == null || mainGoStart == null)
+                {
+                    throw new InvalidOperationException("Failed to locate early/main mStartOutput.Go in Moba.Skill.EffectOnActorNode::OnStart");
+                }
+                ILProcessor eil = effStartMd.Body.GetILProcessor();
+                Instruction eChk = eil.Create(OpCodes.Call, isOnlineRef);
+                eil.InsertBefore(earlyGoStart, eChk);
+                RetargetBranches(effStartMd.Body, earlyGoStart, eChk);
+                eil.InsertBefore(earlyGoStart, eil.Create(OpCodes.Brtrue, mainGoStart));
+
+                // EffectOnActorNodeExtend::CreateEffectObject: when online, return cleanly instead of calling mStartOutput.Go + SetFinished
+                MethodDefinition effExtCreateMd = RequireMethod(RequireType(mod, "Moba.Skill.EffectOnActorNodeExtend"), "CreateEffectObject", 0);
+                ExpandShortBranches(effExtCreateMd.Body);
+                var xIns = effExtCreateMd.Body.Instructions;
+                Instruction extEarlyStart = null;
+                Instruction extEarlyRet = null;
+                for (int i = 0; i < xIns.Count; i++)
+                {
+                    if (xIns[i].OpCode == OpCodes.Ldfld)
+                    {
+                        FieldReference fr = xIns[i].Operand as FieldReference;
+                        if (fr != null && fr.Name == "mStartOutput" && i >= 1 && xIns[i - 1].OpCode == OpCodes.Ldarg_0)
+                        {
+                            extEarlyStart = xIns[i - 1];
+                            for (int k = i; k < xIns.Count && k < i + 12; k++)
+                            {
+                                if (xIns[k].OpCode == OpCodes.Ret) { extEarlyRet = xIns[k]; break; }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (extEarlyStart == null || extEarlyRet == null)
+                {
+                    throw new InvalidOperationException("Failed to locate early mStartOutput.Go/Ret in Moba.Skill.EffectOnActorNodeExtend::CreateEffectObject");
+                }
+                ILProcessor xil = effExtCreateMd.Body.GetILProcessor();
+                Instruction xChk = xil.Create(OpCodes.Call, isOnlineRef);
+                xil.InsertBefore(extEarlyStart, xChk);
+                RetargetBranches(effExtCreateMd.Body, extEarlyStart, xChk);
+                xil.InsertBefore(extEarlyStart, xil.Create(OpCodes.Brtrue, extEarlyRet));
+            }
+
+            // v9-P1-4: CameraTweenFollow::OnStart() -> immediate symmetric SetFinished on all 10 clients online
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.Skill.CameraTweenFollow"), "OnStart", 1),
+                ImportHook(mod, hooksType, "InterceptOnlineCameraTweenFollowStart", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+
+            // v9-P1-5: BevActionFollowTarget::UpdatePosition() -> remove local GetControlPlayer().GetActorList() ±90 deg asymmetry
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.BevActionFollowTarget"), "UpdatePosition", 1),
+                ImportHook(mod, hooksType, "InterceptOnlineBevActionFollowTargetUpdatePosition", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+
+            // v9-P1-6: ReboundEffect::OnGraphicUpate() visual only; fire GraphicEnd deterministically in SetArrive()
+            {
+                TypeDefinition reboundType = RequireType(mod, "Moba.Skill.ReboundEffect");
+                PrependBoolInterceptVoid(
+                    RequireMethod(reboundType, "OnGraphicUpate", 1),
+                    ImportHook(mod, hooksType, "InterceptOnlineReboundEffectGraphicUpdate", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1)
+                );
+                InsertBeforeEveryRet(
+                    RequireMethod(reboundType, "SetArrive", 0),
+                    ImportHook(mod, hooksType, "OnOnlineReboundEffectLogicArrive", 1),
+                    il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+                );
+            }
+
+            // v9-P1-7: BlackFlash & UIInteractiveSliderSkillNode::OnGraphicUpate() -> skip render-driven guide logic online
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.Skill.BlackFlash"), "OnGraphicUpate", 1),
+                ImportHook(mod, hooksType, "IsOnlineMatch", 0)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.Skill.UIInteractiveSliderSkillNode"), "OnGraphicUpate", 1),
+                ImportHook(mod, hooksType, "IsOnlineMatch", 0)
+            );
+
+            // v9-P2-9: DamageCalculator::CalcHitValue() -> ignore local-only BattleUitls::IsPlayer attakPowerMulti online
+            {
+                MethodDefinition calcHitMd = RequireMethod(RequireType(mod, "MAMI_Logic.DamageCalculator"), "CalcHitValue", 0);
+                MethodReference isPlayerDmgRef = ImportHook(mod, hooksType, "IsPlayerForDamageMultiplier", 1);
+                int replacedDmgPlayer = 0;
+                for (int i = 0; i < calcHitMd.Body.Instructions.Count; i++)
+                {
+                    Instruction ci = calcHitMd.Body.Instructions[i];
+                    if (ci.OpCode == OpCodes.Call)
+                    {
+                        MethodReference mr = ci.Operand as MethodReference;
+                        if (mr != null && mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName == "Moba.BattleUitls" &&
+                            mr.Name == "IsPlayer" && mr.Parameters.Count == 1)
+                        {
+                            ci.Operand = isPlayerDmgRef;
+                            replacedDmgPlayer++;
+                        }
+                    }
+                }
+                if (replacedDmgPlayer != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 BattleUitls::IsPlayer in DamageCalculator::CalcHitValue, replaced " + replacedDmgPlayer);
+                }
+            }
+
+            // v9-A2-1/2/3: Deterministic sorted Dictionary traversals in logic ticks
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.ActorAIEventSystem"), "OnFixedUpdate", 0),
+                ImportHook(mod, hooksType, "InterceptOnlineActorAIEventFixedUpdate", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.Skill.RangeHitInterval"), "OnFrameUpdate", 1),
+                ImportHook(mod, hooksType, "InterceptOnlineRangeHitIntervalFrameUpdate", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.PVCSpawnMgr"), "OnFixedUpdate", 0),
+                ImportHook(mod, hooksType, "InterceptOnlinePVCSpawnFixedUpdate", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+
+            // v9-B1: Guard BattleActor::OnFinishQianYao & OnNormalAttackBreakFinishQianYao so non-player actors never clear SkillHandlerMgr.Instance.isDownMoved
+            {
+                TypeDefinition actorType = RequireType(mod, "Moba.BattleActor");
+                MethodReference qyGuardRef = ImportHook(mod, hooksType, "OnActorQianYaoClearDownMovedGuarded", 1);
+                MethodDefinition[] qyMethods = new MethodDefinition[]
+                {
+                    RequireMethod(actorType, "OnFinishQianYao", 1),
+                    RequireMethod(actorType, "OnNormalAttackBreakFinishQianYao", 0)
+                };
+                for (int m = 0; m < qyMethods.Length; m++)
+                {
+                    MethodDefinition qmd = qyMethods[m];
+                    ExpandShortBranches(qmd.Body);
+                    var qIns = qmd.Body.Instructions;
+                    int patchedCount = 0;
+                    for (int i = 0; i < qIns.Count; i++)
+                    {
+                        if (qIns[i].OpCode == OpCodes.Stfld)
+                        {
+                            FieldReference fr = qIns[i].Operand as FieldReference;
+                            if (fr != null && fr.Name == "isDownMoved" && fr.DeclaringType != null &&
+                                (fr.DeclaringType.FullName == "SkillHandlerMgr" || fr.DeclaringType.FullName == "Moba.SkillHandlerMgr"))
+                            {
+                                // Stack before stfld: [mgrInstance, 0(false)]. Pop both and call guarded helper(this).
+                                ILProcessor qil = qmd.Body.GetILProcessor();
+                                Instruction stIns = qIns[i];
+                                Instruction pop1 = qil.Create(OpCodes.Pop);
+                                qil.InsertBefore(stIns, pop1);
+                                RetargetBranches(qmd.Body, stIns, pop1);
+                                qil.InsertBefore(stIns, qil.Create(OpCodes.Pop));
+                                qil.InsertBefore(stIns, qil.Create(OpCodes.Ldarg_0));
+                                stIns.OpCode = OpCodes.Call;
+                                stIns.Operand = qyGuardRef;
+                                patchedCount++;
+                                i += 3;
+                            }
+                        }
+                    }
+                    if (patchedCount != 1)
+                    {
+                        throw new InvalidOperationException("Expected 1 isDownMoved stfld in " + qmd.FullName + ", patched " + patchedCount);
+                    }
+                }
+            }
+
+            // v9-B2: BattleIndicator::ShowCircSpecialAreaLightRing -> replace sceneObjTransform.position with deterministic logic position online
+            {
+                MethodDefinition showCircMd = RequireMethod(indicatorType, "ShowCircSpecialAreaLightRing", 4);
+                MethodReference getActorInfoPosRef = ImportHook(mod, hooksType, "GetActorInfoPositionFloat", 1);
+                ExpandShortBranches(showCircMd.Body);
+                var cIns = showCircMd.Body.Instructions;
+                int replacedPos = 0;
+                for (int i = 0; i + 1 < cIns.Count; i++)
+                {
+                    if (cIns[i + 1].OpCode == OpCodes.Callvirt)
+                    {
+                        bool isSceneObjTrans = false;
+                        if (cIns[i].OpCode == OpCodes.Ldfld)
+                        {
+                            FieldReference fr = cIns[i].Operand as FieldReference;
+                            isSceneObjTrans = fr != null && fr.Name == "sceneObjTransform";
+                        }
+                        else if (cIns[i].OpCode == OpCodes.Callvirt || cIns[i].OpCode == OpCodes.Call)
+                        {
+                            MethodReference trMr = cIns[i].Operand as MethodReference;
+                            isSceneObjTrans = trMr != null && trMr.Name == "get_sceneObjTransform";
+                        }
+                        MethodReference mr = cIns[i + 1].Operand as MethodReference;
+                        if (isSceneObjTrans &&
+                            mr != null && mr.Name == "get_position" && mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName == "UnityEngine.Transform")
+                        {
+                            cIns[i].OpCode = OpCodes.Call;
+                            cIns[i].Operand = getActorInfoPosRef;
+                            cIns[i + 1].OpCode = OpCodes.Nop;
+                            cIns[i + 1].Operand = null;
+                            replacedPos++;
+                        }
+                    }
+                }
+                if (replacedPos < 1)
+                {
+                    throw new InvalidOperationException("Expected >=1 sceneObjTransform.position in ShowCircSpecialAreaLightRing, replaced " + replacedPos);
+                }
+            }
+
+            // v9-B3: BattleActorPicker::PickSrceen(Vector2) -> route taps safely & block unhooked click-move bypass online
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.BattleActorPicker"), "PickSrceen", 1),
+                ImportHook(mod, hooksType, "InterceptOnlinePickScreen", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+
+            // v9-DeadSlow (Online + Offline): Protect iDieRemove == 1 (dieClean == false) buffs in ChangeAttrEffect::OnDie
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "MAMI_Logic.ChangeAttrEffect"), "OnDie", 1),
+                ImportHook(mod, hooksType, "ShouldSkipDieKeepChangeAttrOnDie", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+
+            // v9-RebornBoots (Online + Offline): Restore unique equipment passive buffs on in-place BattleHero::Reborn()
+            InsertBeforeEveryRet(
+                RequireMethod(RequireType(mod, "Moba.BattleHero"), "Reborn", 0),
+                ImportHook(mod, hooksType, "OnHeroRebornRestoreArmBuffs", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+
+            // v9-SuperCreep (Online + Offline): Track high-tower/barracks destruction & spawn super-creeps per lane
+            InsertBeforeEveryRet(
+                RequireMethod(RequireType(mod, "Moba.BattleActor"), "OnDead", 1),
+                ImportHook(mod, hooksType, "OnBuildingOrTowerDeadForSuperCreep", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(RequireType(mod, "Moba.PVCSpawnMgr"), "SpawnGroupBattleActor", 3),
+                ImportHook(mod, hooksType, "OnAfterPVCSpawnGroup", 4),
+                il => new Instruction[]
+                {
+                    il.Create(OpCodes.Ldarg_0),
+                    il.Create(OpCodes.Ldarg_1),
+                    il.Create(OpCodes.Ldarg_2),
+                    il.Create(OpCodes.Ldarg_3)
+                }
+            );
+
+            Console.WriteLine("[WemobaPatcher] Applied v9 ultimate sync seals (13 mines), dead-slow root fix, auto-boots fix, super-creep hooks, and target-switch/blackbox/replay support.");
         }
 
         private static TypeDefinition FindTypeSupportingNested(ModuleDefinition mod, string typeName)

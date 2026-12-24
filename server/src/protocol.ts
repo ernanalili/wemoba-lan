@@ -303,6 +303,17 @@ export interface MatchRosterEntry {
   stone_ids: number[];
 }
 
+export type ReplayPassLabel = 'pass1' | 'pass2' | 'diag_probe';
+
+export interface ReplayControlSpec {
+  is_replay: boolean;
+  pass_label?: ReplayPassLabel;
+  target_fps?: number;
+  speed_mult?: number;
+  camera_patrol_frames?: number;
+  stop_frame?: number;
+}
+
 export interface MatchInitPayload {
   room_code: string;
   match_id: string;
@@ -313,6 +324,7 @@ export interface MatchInitPayload {
   tick_ms: number;
   load_timeout_ms: number;
   roster: MatchRosterEntry[];
+  replay_ctrl?: ReplayControlSpec;
 }
 
 export interface BattleLoadedReq {
@@ -361,6 +373,7 @@ export interface MatchEndedPayload {
   reason: string;
   final_frame: number;
   room: RoomSnapshot;
+  auto_rejoin_room_code?: string;
 }
 
 // ---------------- Binary Framing & Codecs ----------------
@@ -925,6 +938,10 @@ export interface FrameDesyncDiagHeroEntry {
   m?: unknown;
   cm?: unknown;
   lv?: unknown;
+  b?: unknown;
+  cd?: unknown;
+  op?: unknown;
+  ma?: unknown;
 }
 
 export interface FrameDesyncDiagReportPayload {
@@ -932,4 +949,6 @@ export interface FrameDesyncDiagReportPayload {
   actualFrame?: unknown;
   rngCnt?: unknown;
   heroes?: unknown;
+  sc?: unknown;
+  ev?: unknown;
 }

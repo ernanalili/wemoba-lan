@@ -74,6 +74,8 @@ namespace WemobaLan
         private LogicVector3 _preTickLogicPos;
         private long _steppedDxD4;
         private long _steppedDzD4;
+        private int _lastUnexpDxD4;
+        private int _lastUnexpDzD4;
         private Vector3 _visualPos;
         private Vector3 _visualForward;
         private bool _hasVisualState;
@@ -106,6 +108,57 @@ namespace WemobaLan
             }
             sActiveAgents.Clear();
             sReusableNavPath = null;
+        }
+
+        internal static bool TryGetActorMoveDiag(
+            BattleActor actor,
+            out int flags,
+            out int speedD4,
+            out int rem,
+            out int pathIdx,
+            out int pathCnt,
+            out int targetX,
+            out int targetZ,
+            out int unexpDx,
+            out int unexpDz)
+        {
+            flags = 0;
+            speedD4 = 0;
+            rem = 0;
+            pathIdx = 0;
+            pathCnt = 0;
+            targetX = 0;
+            targetZ = 0;
+            unexpDx = 0;
+            unexpDz = 0;
+            if (actor == null) return false;
+            for (int i = 0; i < sActiveAgents.Count; i++)
+            {
+                WemobaLanDeterministicMoveAgent ag = sActiveAgents[i];
+                if (ag != null && ag.mActor == actor)
+                {
+                    int f = 0;
+                    if (ag._enabled) f |= 1;
+                    if (ag._isStopped) f |= 2;
+                    if (ag._hasPendingTarget) f |= 4;
+                    if (ag._hasLastTarget) f |= 8;
+                    f |= ((ag._disableRefCount & 0xF) << 4);
+                    flags = f;
+                    speedD4 = ag._speedD4;
+                    rem = ag._stepRemainder;
+                    pathIdx = ag._pathIndex;
+                    pathCnt = ag._pathCount;
+                    if (ag._hasLastTarget)
+                    {
+                        targetX = ag._lastRequestedTarget.x;
+                        targetZ = ag._lastRequestedTarget.z;
+                    }
+                    unexpDx = ag._lastUnexpDxD4;
+                    unexpDz = ag._lastUnexpDzD4;
+                    return true;
+                }
+            }
+            return false;
         }
 
         public static void SnapAllVisualsToLogicBeforeTick()
@@ -360,6 +413,8 @@ namespace WemobaLan
             long actualDz = (long)finalPos.z - (long)baseLogicPos.z;
             long unexpDx = actualDx - _steppedDxD4;
             long unexpDz = actualDz - _steppedDzD4;
+            _lastUnexpDxD4 = (unexpDx > int.MaxValue) ? int.MaxValue : ((unexpDx < int.MinValue) ? int.MinValue : (int)unexpDx);
+            _lastUnexpDzD4 = (unexpDz > int.MaxValue) ? int.MaxValue : ((unexpDz < int.MinValue) ? int.MinValue : (int)unexpDz);
             bool movedExternally = (unexpDx * unexpDx + unexpDz * unexpDz) > (100L * 100L);
             bool stoppedTurned = false;
             if (_isStopped && _hasLogicFaceDir && _visualForward.sqrMagnitude > 0.0001f)

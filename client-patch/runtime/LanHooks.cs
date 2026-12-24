@@ -110,7 +110,14 @@ namespace WemobaLan
         {
             try
             {
-                Application.targetFrameRate = 60;
+                int wantFps = 60;
+                if (WemobaLanSession.IsReplayMode && WemobaLanSession.ActiveReplayCtrl != null)
+                {
+                    wantFps = WemobaLanSession.ActiveReplayCtrl.TargetFps;
+                    if (wantFps < 10) wantFps = 10;
+                    if (wantFps > 120) wantFps = 120;
+                }
+                Application.targetFrameRate = wantFps;
                 if (!_vsyncProbed)
                 {
                     _vsyncProbed = true;
@@ -2427,21 +2434,60 @@ namespace WemobaLan
                 op.owner.LastSelAim = null;
                 BattleActorPicker.CanAutoCastForJoyStickUesed = false;
             }
-            // Eliminate local touchscreen / UI preference divergence across all 10 phones:
-            // - AutoCastAim (isAutoCast == true) runs deterministic MultiSearch (with ResetTargetList)
-            //   for non-normal skills and whenever curAim is null, fixing both un-targeted skill/attack
-            //   casts and AreaOperation's non-PVE iMoveType > 0 early return.
-            // - For normal skills when curAim is already valid, keep isAutoCast == false so
-            //   AutoSelectAim never reads local BattleActorPicker.IsJoystickInUse.
-            bool isNormalSkillWithAim = (op.skill != null &&
-                                         op.skill.IsNormalSkill() &&
-                                         op.owner != null &&
-                                         op.owner.curAim != null &&
-                                         !op.owner.curAim.IsInvalid);
+            // Eliminate local touchscreen / UI preference divergence across all 10 phones (Target-Switch D1):
+            // - Symmetrically preserve a valid curAim for normal attacks AND compatible targeted/area non-normal skills
+            //   within skill range + seek tolerance so casting a skill never hijacks curAim back to another target.
+            // - When curAim is null, incompatible with the skill's targetSubType/tower flag, or out of chase range,
+            //   allow deterministic AutoCastAim (isAutoCast == true) to select a target identically on all 10 clients.
+            bool keepLockedCurAim = false;
+            if (op.skill != null && op.owner != null && op.owner.curAim != null &&
+                !op.owner.curAim.IsInvalid &&
+                WemobaLanLockstepDriver.IsValidEnemyAimTarget(op.owner, op.owner.curAim))
+            {
+                if (op.skill.IsNormalSkill())
+                {
+                    keepLockedCurAim = true;
+                }
+                else if (op.skill.skillData != null)
+                {
+                    BattleActor aim = op.owner.curAim;
+                    bool typeOk = true;
+                    if (IsTowerOrBaseType(aim.ActorType) && !op.skill.CanAttackTower())
+                    {
+                        typeOk = false;
+                    }
+                    Moba.Skill.MobaSkillData.TargetSubType subType = op.skill.skillData.tartgetSubType;
+                    if (subType == Moba.Skill.MobaSkillData.TargetSubType.Hero && !aim.IsHero())
+                    {
+                        typeOk = false;
+                    }
+                    else if (subType == Moba.Skill.MobaSkillData.TargetSubType.BatMan && !aim.IsDogface())
+                    {
+                        typeOk = false;
+                    }
+                    if (typeOk)
+                    {
+                        int skDist = op.skill.GetAttackDistance(aim);
+                        if (skDist <= 0) skDist = op.skill.skillData.iDist;
+                        if (skDist <= 0) skDist = 60000;
+                        int findExtra = (op.skill.GetAttackDistance() <= 20000) ? op.MeleeFindParam : op.RangedFindParam;
+                        if (findExtra < 30000) findExtra = 30000;
+                        int curCenterDist = GetCenterDistanceD4(op.owner, aim);
+                        if (curCenterDist <= skDist + findExtra)
+                        {
+                            keepLockedCurAim = true;
+                        }
+                    }
+                }
+            }
             op.canSeekTarget = true;
-            op.isAutoCast = !isNormalSkillWithAim;
+            op.isAutoCast = !keepLockedCurAim;
             op.isLunPan = true;
             op.isDragSpellMode = false;
+            if (op.owner != null && op.skill != null && op.skill.skillData != null)
+            {
+                WemobaLanDesyncBlackbox.NotifyHookContext(op.owner.ActorId, 5, op.skill.skillData.iSkillId, 0);
+            }
         }
 
         public static void ShowAimTipForOwnerOnly(string tip, Color col, Vector3 pos, float dur, string icon, BattleActor owner)
@@ -2876,6 +2922,11 @@ namespace WemobaLan
             // Always allow targetInfo == null so curAim & target halo can be cleared cleanly!
             if (targetInfo == null)
             {
+                if (WemobaLanSession.IsOnlineGame && controlActor != null && BattleUitls.isPlayer(controlActor) &&
+                    !WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId))
+                {
+                    _localVisualPreviewTargetId = 0;
+                }
                 return false;
             }
             BattleActor target = targetInfo.battleActor;
@@ -2897,6 +2948,28 @@ namespace WemobaLan
                     controlActor.Team.m_TeamType == target.Team.m_TeamType)
                 {
                     return true;
+                }
+                if (WemobaLanSession.IsOnlineGame)
+                {
+                    WemobaLanDesyncBlackbox.NotifyHookContext(controlActor.ActorId, 4, target.ActorId, 0);
+                    if (BattleUitls.isPlayer(controlActor))
+                    {
+                        if (_localVisualPreviewTargetId == target.ActorId)
+                        {
+                            _localVisualPreviewTargetId = 0;
+                        }
+                        else if (_localVisualPreviewTargetId > 0 &&
+                                 !WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId))
+                        {
+                            Battle battle = (controlActor.OwnerBattle != null) ? controlActor.OwnerBattle : BattleUitls.CurrentBattle;
+                            BattleActor prevPreview = FindBattleActorByIdInBattle(battle, _localVisualPreviewTargetId);
+                            if (prevPreview != null && prevPreview != target && prevPreview.actorInfo != null)
+                            {
+                                try { BattleActorPicker.HighLightTarget(prevPreview.actorInfo, false); } catch { }
+                            }
+                            _localVisualPreviewTargetId = 0;
+                        }
+                    }
                 }
             }
             return false;
@@ -2930,6 +3003,19 @@ namespace WemobaLan
             }
             int hp = actor.actorInfo.attrib.GetAttrValue((AttrType)1);
             return (hp > 0) ? hp : int.MaxValue;
+        }
+
+        private static int GetActorHpPercentD4(BattleActor actor)
+        {
+            if (actor == null || actor.actorInfo == null || actor.actorInfo.attrib == null)
+            {
+                return int.MaxValue;
+            }
+            int hp = actor.actorInfo.attrib.GetAttrValue((AttrType)1);
+            int maxHp = actor.actorInfo.attrib.GetAttrValue((AttrType)0);
+            if (hp <= 0) return int.MaxValue;
+            if (maxHp <= 0) return hp;
+            return (int)(((long)hp * 10000L) / (long)maxHp);
         }
 
         private static int GetNormalAttackRangeD4(BattleActor actor)
@@ -3108,17 +3194,18 @@ namespace WemobaLan
 
         private static void SortCandidatesOriginalRule(List<BattleActor> list, BattleActor self, int attackRangeD4, bool byDist)
         {
-            // Two-segment deterministic insertion sort matching original BattleActorPicker::NormalAttackLockEnemy:
-            //   1. In attack range (edgeDist <= attackRangeD4) comes before out-of-attack-range (attackRangeD4 < edgeDist <= visRange).
+            // Target-Switch D9: Two-segment deterministic insertion sort aligned with BattleActorPicker::MultiSearch:
+            //   1. In attack range (edgeDist <= attackRangeD4) comes before out-of-attack-range.
             //   2. Inside attack range:
-            //        !byDist (HP priority)       -> (curHp ASC, edgeDist ASC, ActorId ASC)
-            //         byDist (Distance priority) -> (edgeDist ASC, curHp ASC, ActorId ASC)
-            //   3. Outside attack range: ALWAYS (edgeDist ASC, curHp ASC, ActorId ASC) regardless of byDist.
+            //        !byDist (HP priority)       -> (hpPctD4 ASC, curHp ASC, edgeDist ASC, ActorId ASC)
+            //         byDist (Distance priority) -> (edgeDist ASC, hpPctD4 ASC, ActorId ASC)
+            //   3. Outside attack range: ALWAYS (edgeDist ASC, hpPctD4 ASC, ActorId ASC) regardless of byDist.
             for (int i = 1; i < list.Count; i++)
             {
                 BattleActor key = list[i];
                 int keyDist = GetEdgeDistanceD4(self, key);
                 bool keyInAtk = (keyDist <= attackRangeD4);
+                int keyHpPct = GetActorHpPercentD4(key);
                 int keyHp = GetActorCurrentHp(key);
 
                 int j = i - 1;
@@ -3127,6 +3214,7 @@ namespace WemobaLan
                     BattleActor cur = list[j];
                     int curDist = GetEdgeDistanceD4(self, cur);
                     bool curInAtk = (curDist <= attackRangeD4);
+                    int curHpPct = GetActorHpPercentD4(cur);
                     int curHp = GetActorCurrentHp(cur);
 
                     bool keyBetter;
@@ -3136,7 +3224,11 @@ namespace WemobaLan
                     }
                     else if (keyInAtk && !byDist)
                     {
-                        if (keyHp != curHp)
+                        if (keyHpPct != curHpPct)
+                        {
+                            keyBetter = (keyHpPct < curHpPct);
+                        }
+                        else if (keyHp != curHp)
                         {
                             keyBetter = (keyHp < curHp);
                         }
@@ -3155,9 +3247,9 @@ namespace WemobaLan
                         {
                             keyBetter = (keyDist < curDist);
                         }
-                        else if (keyHp != curHp)
+                        else if (keyHpPct != curHpPct)
                         {
-                            keyBetter = (keyHp < curHp);
+                            keyBetter = (keyHpPct < curHpPct);
                         }
                         else
                         {
@@ -3286,6 +3378,11 @@ namespace WemobaLan
             return nextCycleChosen;
         }
 
+        private static float _lastOnlinePickInputTime = -10f;
+        private static int _lastOnlinePickInputTargetId = 0;
+        private static float _lastThreeBtnTapTime = -10f;
+        private static int _lastThreeBtnTapType = -1;
+
         private static int ResolveCurrentLocalSwitchAnchorId(BattleActor myActor)
         {
             int anchorId = (myActor != null && myActor.curAim != null && !myActor.curAim.IsInvalid)
@@ -3295,8 +3392,8 @@ namespace WemobaLan
             {
                 float dt = Time.realtimeSinceStartup - _lastRequestedOnlineLockTime;
                 if (dt >= 0f &&
-                    (dt < 0.65f ||
-                     (dt < 1.5f && WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId))))
+                    (dt < 0.12f ||
+                     (dt < 1.2f && WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId))))
                 {
                     anchorId = _lastRequestedOnlineLockTargetId;
                 }
@@ -3336,16 +3433,47 @@ namespace WemobaLan
                 return true;
             }
 
+            float nowPick = Time.realtimeSinceStartup;
+            // Target-Switch D5: Restore offline "single tap on enemy 3D model = Pick + Normal Attack".
+            // TouchDown fires PickSrceen -> CreatePickInput(B), and TouchUp 40..220ms later fires PickSrceen again
+            // before RTT echoes curAim==B. Detect the immediate second call for the same target and fire normal attack!
+            bool isSecondTapSameTarget = (_lastOnlinePickInputTargetId == actorId &&
+                                          nowPick - _lastOnlinePickInputTime >= 0.015f &&
+                                          nowPick - _lastOnlinePickInputTime <= 0.35f);
+            _lastOnlinePickInputTargetId = actorId;
+            _lastOnlinePickInputTime = nowPick;
+
             _explicitUserLockedTargetId = actorId;
             _lastRequestedOnlineLockTargetId = actorId;
-            _lastRequestedOnlineLockTime = Time.realtimeSinceStartup;
+            _lastRequestedOnlineLockTime = nowPick;
             ApplyLocalTargetVisualPreviewOnly(myActor, target.actorInfo);
 
-            BattleInputArgs_Pick pickArgs = new BattleInputArgs_Pick();
-            pickArgs.Init(actorId);
-            BattleInput pickInput = new BattleInput();
-            pickInput.Init(7, drv.GetCurrentFrame(), myPid, pickArgs);
-            drv.CurrentInputCollection.Append(pickInput);
+            int curFrame = drv.GetCurrentFrame();
+            if (!isSecondTapSameTarget)
+            {
+                BattleInputArgs_Pick pickArgs = new BattleInputArgs_Pick();
+                pickArgs.Init(actorId);
+                BattleInput pickInput = new BattleInput();
+                pickInput.Init(7, curFrame, myPid, pickArgs);
+                drv.CurrentInputCollection.Append(pickInput);
+            }
+            else
+            {
+                int normalSkillId = (myActor.behavior != null) ? myActor.behavior.GetNormalSkillID() : 0;
+                if (normalSkillId > 0)
+                {
+                    BattleInput skillInput = mediator.CreateSkillInput(
+                        normalSkillId,
+                        false,
+                        LogicVector3.Zero(),
+                        LogicVector3.Zero(),
+                        curFrame);
+                    if (skillInput != null)
+                    {
+                        drv.CurrentInputCollection.Append(skillInput);
+                    }
+                }
+            }
             drv.ControllerFramTick();
             return true;
         }
@@ -3420,6 +3548,10 @@ namespace WemobaLan
             int lt = (int)lockType;
             BattleActor chosen = null;
             bool preserveRecentPendingLock = false;
+            bool isThreeBtnStyle = (SkillHandlerMgr.Instance != null &&
+                                    SkillHandlerMgr.Instance.isBtnSwitch &&
+                                    SkillHandlerMgr.Instance.btnSwitchStyle == 1);
+            int atkRangeTolGlobal = atkRange + 5000;
 
             if (lt == 1)
             {
@@ -3453,15 +3585,41 @@ namespace WemobaLan
                     }
                 }
                 SortCandidatesOriginalRule(_lockCandidateScratch, myActor, atkRange, byDist);
-                chosen = PickNextUnvisitedTarget(
-                    _lockCandidateScratch,
-                    _onlineVisitedHeroIds,
-                    _onlineVisitedHeroTimes,
-                    ResolveCurrentLocalSwitchAnchorId(myActor));
+                int anchorHeroId = ResolveCurrentLocalSwitchAnchorId(myActor);
+                float nowTap1 = Time.realtimeSinceStartup;
+                bool keepRapidThreeBtnHero = isThreeBtnStyle &&
+                    _lastThreeBtnTapType == 1 && (nowTap1 - _lastThreeBtnTapTime) <= 0.55f &&
+                    anchorHeroId > 0;
+                if (keepRapidThreeBtnHero)
+                {
+                    BattleActor anchorHero = FindBattleActorByIdInBattle(battle, anchorHeroId);
+                    if (anchorHero != null && IsHeroCandidateType(anchorHero.ActorType) &&
+                        WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, anchorHero) &&
+                        GetEdgeDistanceD4(myActor, anchorHero) <= atkRangeTolGlobal)
+                    {
+                        chosen = anchorHero;
+                    }
+                }
+                if (chosen == null)
+                {
+                    chosen = PickNextUnvisitedTarget(
+                        _lockCandidateScratch,
+                        _onlineVisitedHeroIds,
+                        _onlineVisitedHeroTimes,
+                        anchorHeroId);
+                }
+                if (isThreeBtnStyle)
+                {
+                    _lastThreeBtnTapType = 1;
+                    _lastThreeBtnTapTime = nowTap1;
+                }
             }
             else if (lt == 2)
             {
-                // LockDogFace (2): Clear hero visited table; unify Minions/Monsters + Towers/Base into one pool sorted by original rule
+                // LockDogFace (2) [Target-Switch D3]: Stratify Minions/Monsters vs Towers/Base into 4 clean tiers
+                // so standing next to a tower never hijacks last-hitting onto a full-HP tower:
+                //   Tier 1: In-attack-range Minions/Monsters -> Tier 2: In-attack-range Towers/Base
+                //   Tier 3: Out-of-range Minions/Monsters    -> Tier 4: Out-of-range Towers/Base
                 _onlineVisitedHeroIds.Clear();
                 _onlineVisitedHeroTimes.Clear();
 
@@ -3473,9 +3631,13 @@ namespace WemobaLan
                         BattleActor cand = em[i];
                         if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
                         if (GetEdgeDistanceD4(myActor, cand) > visRange) continue;
-                        if (IsTowerOrBaseType(cand.ActorType) || IsMinionOrMonsterType(cand.ActorType))
+                        if (IsTowerOrBaseType(cand.ActorType))
                         {
-                            AddUniqueCandidate(_lockCandidateScratch, cand);
+                            AddUniqueCandidate(_lockBuildingScratch, cand);
+                        }
+                        else if (IsMinionOrMonsterType(cand.ActorType))
+                        {
+                            AddUniqueCandidate(_lockMinionScratch, cand);
                         }
                     }
                 }
@@ -3487,9 +3649,13 @@ namespace WemobaLan
                     bool isNeutral = (cand.Team != null && cand.Team.m_TeamType == BattleTeamType.TeamType_White);
                     int maxR = isNeutral ? whiteLimit : visRange;
                     if (GetEdgeDistanceD4(myActor, cand) > maxR) continue;
-                    if (IsTowerOrBaseType(cand.ActorType) || IsMinionOrMonsterType(cand.ActorType))
+                    if (IsTowerOrBaseType(cand.ActorType))
                     {
-                        AddUniqueCandidate(_lockCandidateScratch, cand);
+                        AddUniqueCandidate(_lockBuildingScratch, cand);
+                    }
+                    else if (IsMinionOrMonsterType(cand.ActorType))
+                    {
+                        AddUniqueCandidate(_lockMinionScratch, cand);
                     }
                 }
                 if (battle.WhiteTeam != null && battle.WhiteTeam.Members != null)
@@ -3502,25 +3668,74 @@ namespace WemobaLan
                         if (GetEdgeDistanceD4(myActor, cand) > whiteLimit) continue;
                         if (IsMinionOrMonsterType(cand.ActorType))
                         {
-                            AddUniqueCandidate(_lockCandidateScratch, cand);
+                            AddUniqueCandidate(_lockMinionScratch, cand);
                         }
                     }
                 }
 
-                SortCandidatesOriginalRule(_lockCandidateScratch, myActor, atkRange, byDist);
-                chosen = PickNextUnvisitedTarget(
-                    _lockCandidateScratch,
-                    _onlineVisitedDogfaceIds,
-                    _onlineVisitedDogfaceTimes,
-                    ResolveCurrentLocalSwitchAnchorId(myActor));
+                SortCandidatesOriginalRule(_lockMinionScratch, myActor, atkRange, byDist);
+                SortCandidatesOriginalRule(_lockBuildingScratch, myActor, atkRange, byDist);
+
+                // Assemble 4-tier ordered pool into _lockCandidateScratch
+                for (int i = 0; i < _lockMinionScratch.Count; i++)
+                {
+                    if (GetEdgeDistanceD4(myActor, _lockMinionScratch[i]) <= atkRangeTolGlobal)
+                        AddUniqueCandidate(_lockCandidateScratch, _lockMinionScratch[i]);
+                }
+                for (int i = 0; i < _lockBuildingScratch.Count; i++)
+                {
+                    if (GetEdgeDistanceD4(myActor, _lockBuildingScratch[i]) <= atkRangeTolGlobal)
+                        AddUniqueCandidate(_lockCandidateScratch, _lockBuildingScratch[i]);
+                }
+                for (int i = 0; i < _lockMinionScratch.Count; i++)
+                {
+                    if (GetEdgeDistanceD4(myActor, _lockMinionScratch[i]) > atkRangeTolGlobal)
+                        AddUniqueCandidate(_lockCandidateScratch, _lockMinionScratch[i]);
+                }
+                for (int i = 0; i < _lockBuildingScratch.Count; i++)
+                {
+                    if (GetEdgeDistanceD4(myActor, _lockBuildingScratch[i]) > atkRangeTolGlobal)
+                        AddUniqueCandidate(_lockCandidateScratch, _lockBuildingScratch[i]);
+                }
+
+                int anchorDfId = ResolveCurrentLocalSwitchAnchorId(myActor);
+                float nowTap2 = Time.realtimeSinceStartup;
+                bool keepRapidThreeBtnDf = isThreeBtnStyle &&
+                    _lastThreeBtnTapType == 2 && (nowTap2 - _lastThreeBtnTapTime) <= 0.55f &&
+                    anchorDfId > 0;
+                if (keepRapidThreeBtnDf)
+                {
+                    BattleActor anchorDf = FindBattleActorByIdInBattle(battle, anchorDfId);
+                    if (anchorDf != null &&
+                        (IsMinionOrMonsterType(anchorDf.ActorType) || IsTowerOrBaseType(anchorDf.ActorType)) &&
+                        WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, anchorDf) &&
+                        GetEdgeDistanceD4(myActor, anchorDf) <= atkRangeTolGlobal)
+                    {
+                        chosen = anchorDf;
+                    }
+                }
+                if (chosen == null)
+                {
+                    chosen = PickNextUnvisitedTarget(
+                        _lockCandidateScratch,
+                        _onlineVisitedDogfaceIds,
+                        _onlineVisitedDogfaceTimes,
+                        anchorDfId);
+                }
+                if (isThreeBtnStyle)
+                {
+                    _lastThreeBtnTapType = 2;
+                    _lastThreeBtnTapTime = nowTap2;
+                }
             }
             else if (lt == 0)
             {
                 float nowLock = Time.realtimeSinceStartup;
                 float lockElapsed = nowLock - _lastRequestedOnlineLockTime;
+                // Target-Switch D8: Tighten blind pending window from 0.65s to 0.12s when Pick already echoed
                 bool withinPendingWindow = lockElapsed >= 0f &&
-                    (lockElapsed < 0.65f ||
-                     (lockElapsed < 1.5f && WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId)));
+                    (lockElapsed < 0.12f ||
+                     (lockElapsed < 1.2f && WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId)));
                 if (withinPendingWindow && _lastRequestedOnlineLockTargetId > 0)
                 {
                     BattleActor pendingTarget = FindBattleActorByIdInBattle(battle, _lastRequestedOnlineLockTargetId);
@@ -3536,27 +3751,27 @@ namespace WemobaLan
                     }
                 }
 
-                // LockAny (0): Honor in-flight explicit pick during RTT, and 100% preserve explicit user lock
-                // OR manual switch-target mode (isAutoCast == false) curAim across ALL unit types (Minion / Monster / Hero / Building)
-                // within maxLockRange without hijacking lock onto a nearby Defense Tower!
+                // Target-Switch D2: Remove 25m permanent isManualAimMode deadlock.
+                // Keep curAim if it is within attack range (+0.5m), OR if explicitly user-locked within atkRange + 3.0m.
+                // If curAim ran far away while enemies/minions/towers are right in front of us (<= atkRangeTol),
+                // re-select the best reachable target in attack range instead of tower-diving 20m across the lane!
                 if (!preserveRecentPendingLock)
                 {
-                    int atkRangeTol = atkRange + 5000;
+                    int atkRangeTol = atkRangeTolGlobal;
                     bool curAimValid = WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, myActor.curAim);
                     int curAimDist = curAimValid ? GetEdgeDistanceD4(myActor, myActor.curAim) : int.MaxValue;
                     int maxLockRange = (myActor.curAim != null && myActor.curAim.Team != null &&
                                         myActor.curAim.Team.m_TeamType == BattleTeamType.TeamType_White)
                         ? whiteLimit : visRange;
-                    bool isManualAimMode = (SkillHandlerMgr.Instance != null && !SkillHandlerMgr.Instance.isAutoCast);
-                    bool keepExplicitUserLock = curAimValid && curAimDist <= maxLockRange &&
-                        ((_explicitUserLockedTargetId > 0 && myActor.curAim != null && myActor.curAim.ActorId == _explicitUserLockedTargetId) ||
-                         isManualAimMode);
-                    if (!keepExplicitUserLock && _explicitUserLockedTargetId > 0)
+                    bool isExplicitUserTarget = curAimValid && _explicitUserLockedTargetId > 0 &&
+                                                myActor.curAim != null && myActor.curAim.ActorId == _explicitUserLockedTargetId;
+                    bool keepExplicitShortChase = isExplicitUserTarget && curAimDist <= Math.Min(maxLockRange, atkRange + 30000);
+                    if (!isExplicitUserTarget || curAimDist > maxLockRange)
                     {
                         _explicitUserLockedTargetId = 0;
                     }
 
-                    if (keepExplicitUserLock || (curAimValid && curAimDist <= atkRangeTol))
+                    if (keepExplicitShortChase || (curAimValid && curAimDist <= atkRangeTol))
                     {
                         chosen = myActor.curAim;
                     }
@@ -3636,6 +3851,10 @@ namespace WemobaLan
                     if (lt == 1 || lt == 2)
                     {
                         _explicitUserLockedTargetId = chosen.ActorId;
+                        ApplyLocalTargetVisualPreviewOnly(myActor, chosen.actorInfo);
+                    }
+                    else if (lt == 0 && chosen != myActor.curAim)
+                    {
                         ApplyLocalTargetVisualPreviewOnly(myActor, chosen.actorInfo);
                     }
                     if (lt != 0 || chosen != myActor.curAim)
@@ -4269,6 +4488,25 @@ namespace WemobaLan
                 return;
             }
             EnsureWideBattleCameraViewRange();
+
+            // Replay Pass-2 Camera Patrol: periodically cycle camera across alive heroes to stress render-culling determinism
+            if (WemobaLanSession.IsReplayMode && WemobaLanSession.ActiveReplayCtrl != null &&
+                WemobaLanSession.ActiveReplayCtrl.CameraPatrolFrames > 0 &&
+                BattleUitls.CurrentBattle != null && !BattleUitls.CurrentBattle.CheckRunningComplete())
+            {
+                int patrolPeriod = WemobaLanSession.ActiveReplayCtrl.CameraPatrolFrames;
+                int patrolIdx = (int)((WemobaLanLockstepDriver.ExecutedAuthoritativeFrames / (long)patrolPeriod) % 10L);
+                BattleActor patrolTarget = FindReplayHeroBySlotIndex(BattleUitls.CurrentBattle, patrolIdx);
+                if (patrolTarget != null && !patrolTarget.IsInvalid)
+                {
+                    cam.LookTarget(patrolTarget);
+                    cam.cameraMoveMode = BattleCamera.eCameraMoveMode.EasyJoysticMoveMode;
+                    cam.isFrozen = false;
+                    cam.transToTarget = false;
+                    return;
+                }
+            }
+
             if (cam._targetActor == null)
             {
                 return;
@@ -4993,6 +5231,50 @@ namespace WemobaLan
         }
 
         // ---------------- Auto-Buy & Auto-Skill-Point Filtering ----------------
+
+        public static bool InterceptOnlineEquipSystemRun(BattleEquipSystem equipSys)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (equipSys == null)
+            {
+                return true;
+            }
+            // Match BattleEquipSystem::Run() without calling EnableAllActorArmAI(true, 0u) on human heroes,
+            // preventing the instant 165-gold auto-buy-boots bug on slots 1..9!
+            equipSys.m_bRunning = true;
+            Battle battle = BattleUitls.CurrentBattle;
+            if (battle != null && equipSys.aiArmShopServerDict != null)
+            {
+                EnableOnlyAiArmAIOnTeam(equipSys, battle.BlueTeam);
+                EnableOnlyAiArmAIOnTeam(equipSys, battle.RedTeam);
+            }
+            return true;
+        }
+
+        private static void EnableOnlyAiArmAIOnTeam(BattleEquipSystem equipSys, BattleTeam team)
+        {
+            if (team == null || team.Members == null) return;
+            for (int i = 0; i < team.Members.Count; i++)
+            {
+                BattleActor actor = team.Members[i];
+                if (actor == null) continue;
+                AIPVPArm armAi;
+                if (equipSys.aiArmShopServerDict.TryGetValue(actor.ActorId, out armAi) && armAi != null)
+                {
+                    if (WemobaLanSession.ShouldActorUseAutoAI(actor))
+                    {
+                        armAi.Enable(0u);
+                    }
+                    else
+                    {
+                        armAi.Disable();
+                    }
+                }
+            }
+        }
 
         public static void FilterEquipArmAI(BattleEquipSystem equipSys)
         {
@@ -7697,10 +7979,7 @@ namespace WemobaLan
             {
                 return true;
             }
-            _explicitUserLockedTargetId = target.ActorId;
-            _lastRequestedOnlineLockTargetId = target.ActorId;
-            _lastRequestedOnlineLockTime = Time.realtimeSinceStartup;
-            ApplyLocalTargetVisualPreviewOnly(myActor, target.actorInfo);
+            _lastOnlinePickInputTargetId = 0;
             V.M.CreatePickInput(target.ActorId);
             return true;
         }
@@ -9361,7 +9640,8 @@ namespace WemobaLan
                 if (battle != null)
                 {
                     BattleTeam enemyTeam = (player.Team.m_TeamType == BattleTeamType.TeamType_Blue) ? battle.RedTeam : battle.BlueTeam;
-                    bool preferLowestHp = (SkillHandlerMgr.Instance == null || !SkillHandlerMgr.Instance.isSwitchByDist);
+                    // Target-Switch D9: Online authoritative MultiSearch uses HP% priority (GetEffectiveIsSwitchByDist==false)
+                    bool preferLowestHp = true;
                     int bestMetric = int.MaxValue;
                     int bestDist = int.MaxValue;
                     if (subType != Moba.Skill.MobaSkillData.TargetSubType.BatMan &&
@@ -9442,21 +9722,628 @@ namespace WemobaLan
             }
             if (owner.IsCurAimUnavailable())
             {
-                if (BattleIndicator.mFriendHalo != null && BattleIndicator.mFriendHalo.activeSelf)
+                // Target-Switch D7: Do NOT extinguish local preview halo on the next render frame while explicit Pick is in flight!
+                bool hasPendingPreview = _localVisualPreviewTargetId > 0 &&
+                    WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId);
+                if (!hasPendingPreview)
                 {
-                    BattleIndicator.mFriendHalo.SetActive(false);
+                    if (BattleIndicator.mFriendHalo != null && BattleIndicator.mFriendHalo.activeSelf)
+                    {
+                        BattleIndicator.mFriendHalo.SetActive(false);
+                    }
+                    if (BattleIndicator.mTargetHalo != null && BattleIndicator.mTargetHalo.activeSelf)
+                    {
+                        BattleIndicator.mTargetHalo.SetActive(false);
+                    }
+                    if (BattleIndicator.mTargetHeroHalo != null)
+                    {
+                        BattleIndicator.mTargetHeroHalo.SetActive(false);
+                    }
+                    BattleIndicator.HideHeroIndication();
                 }
-                if (BattleIndicator.mTargetHalo != null && BattleIndicator.mTargetHalo.activeSelf)
-                {
-                    BattleIndicator.mTargetHalo.SetActive(false);
-                }
-                if (BattleIndicator.mTargetHeroHalo != null)
-                {
-                    BattleIndicator.mTargetHeroHalo.SetActive(false);
-                }
-                BattleIndicator.HideHeroIndication();
             }
             return true;
+        }
+
+        // =========================================================================
+        // v9 Ultimate Determinism Seals + Dead-Slow Fix + Super-Creep Hooks
+        // =========================================================================
+
+        private static BattleActor FindReplayHeroBySlotIndex(Battle battle, int idx)
+        {
+            if (battle == null) return null;
+            int seen = 0;
+            if (battle.BlueTeam != null && battle.BlueTeam.Members != null)
+            {
+                List<BattleActor> bm = battle.BlueTeam.Members;
+                for (int i = 0; i < bm.Count; i++)
+                {
+                    BattleActor a = bm[i];
+                    if (a != null && a.ActorType == 0)
+                    {
+                        if (seen == idx) return a;
+                        seen++;
+                    }
+                }
+            }
+            if (battle.RedTeam != null && battle.RedTeam.Members != null)
+            {
+                List<BattleActor> rm = battle.RedTeam.Members;
+                for (int i = 0; i < rm.Count; i++)
+                {
+                    BattleActor a = rm[i];
+                    if (a != null && a.ActorType == 0)
+                    {
+                        if (seen == idx) return a;
+                        seen++;
+                    }
+                }
+            }
+            return null;
+        }
+
+        // v9-A1: Seal BattleActor::GetActorGroundPosition() from reading render-interpolated Transform & float GetPositionAround
+        public static bool TryGetOnlineActorGroundPosition(BattleActor actor, out Vector3 result)
+        {
+            if (WemobaLanSession.IsOnlineGame && actor != null && actor.actorInfo != null && actor.actorInfo.Transform != null)
+            {
+                LogicVector3 lp = actor.actorInfo.Transform.position;
+                result = lp.ToFloat();
+                return true;
+            }
+            result = Vector3.zero;
+            return false;
+        }
+
+        // v9-P0-1: BeatBackState::Update() visual-only knockup height (NEVER write LogicTransform.position in render Update!)
+        public static bool InterceptOnlineBeatBackUpdate(BeatBackState state)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (state == null || state.owner == null || state.owner.OwnerActor == null)
+            {
+                return true;
+            }
+            float dt = Time.deltaTime;
+            if (dt < 0f) dt = 0f;
+            if (dt > 0.1f) dt = 0.1f;
+            state.fElasped += dt;
+            float fTime = (state.fTime > 0.001f) ? state.fTime : 0.001f;
+            float ratio = state.fElasped / fTime;
+            float h = 0f;
+            if (ratio < 0.45f)
+            {
+                h = state.fHeight * ratio / 0.45f;
+            }
+            else if (ratio <= 0.55f)
+            {
+                h = state.fHeight;
+            }
+            else if (ratio < 1.0f)
+            {
+                h = state.fHeight * (1.0f - ratio) / 0.45f;
+            }
+            if (state.fElasped > state.fTime)
+            {
+                h = 0f;
+                state.FinishState();
+            }
+            BattleActor actor = state.owner.OwnerActor;
+            actor.mActorYOffset = h;
+            Transform tr = state.owner.GetTrans();
+            if (tr != null && actor.actorInfo != null && actor.actorInfo.Transform != null)
+            {
+                Vector3 basePos = tr.position;
+                float baseY = actor.actorInfo.Transform.position.ToFloat().y;
+                tr.position = new Vector3(basePos.x, baseY + h, basePos.z);
+            }
+            return true;
+        }
+
+        public static bool InterceptOnlineBeatBackOnExit(BeatBackState state)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (state != null && state.owner != null && state.owner.OwnerActor != null)
+            {
+                BattleActor actor = state.owner.OwnerActor;
+                actor.mActorYOffset = 0f;
+                Transform tr = state.owner.GetTrans();
+                if (tr != null && actor.actorInfo != null && actor.actorInfo.Transform != null)
+                {
+                    Vector3 cur = tr.position;
+                    tr.position = new Vector3(cur.x, actor.actorInfo.Transform.position.ToFloat().y, cur.z);
+                }
+            }
+            return true;
+        }
+
+        // v9-P0-2: SkillFlowMgr::GraphicUpdate() NEVER kills authoritative SkillFlows on render-frame exception!
+        public static bool InterceptOnlineSkillFlowGraphicUpdate(Moba.Skill.SkillFlowMgr mgr, float fDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (mgr == null || mgr.playingFlow == null)
+            {
+                return true;
+            }
+            List<Moba.Skill.SkillFlow> list = mgr.playingFlow;
+            for (int i = 0; i < list.Count; i++)
+            {
+                Moba.Skill.SkillFlow flow = list[i];
+                if (flow == null) continue;
+                try
+                {
+                    mgr.SF_GraphicUpdate(flow, fDeltaTime);
+                }
+                catch
+                {
+                    // Swallow visual-only render exception without ForceFinished() on authoritative SkillFlow!
+                }
+            }
+            return true;
+        }
+
+        // v9-P0-3: EffectOnActorNode / EffectOnActorNodeExtend symmetric lifecycle online (never early SetFinished on missing bone)
+        public static bool ShouldPreventOnlineEffectEarlyFinish()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        // v9-P1-4: CameraTweenFollow::OnStart() symmetric immediate SetFinished on ALL 10 clients online
+        public static bool InterceptOnlineCameraTweenFollowStart(Moba.Skill.CameraTweenFollow node, Moba.Skill.SkillFlow ownerFlow)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (node == null) return true;
+            node.owner = ownerFlow;
+            node.SetFinished();
+            if (node.mOnOut != null)
+            {
+                node.mOnOut.Go(node);
+            }
+            return true;
+        }
+
+        // v9-P1-6: ReboundEffect::OnGraphicUpate() visual only; fire GraphicEnd deterministically inside SetArrive()
+        public static bool InterceptOnlineReboundEffectGraphicUpdate(Moba.Skill.ReboundEffect node, float fDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (node == null) return true;
+            if (node.graphicEnd)
+            {
+                if (node.mEffectObj != null)
+                {
+                    ResPoolForNc.Resycle(node.mEffectObj);
+                    node.mEffectObj = null;
+                }
+                return true;
+            }
+            if (node.mEffectObj == null)
+            {
+                return true;
+            }
+            Moba.Skill.POS_ROT_INFO toInfo = node.GetUnityToPosRot();
+            Vector3 pos = toInfo.pos;
+            Vector3 vec = pos - node.unityLastPos;
+            if ((double)vec.magnitude <= 1E-08)
+            {
+                return true;
+            }
+            Transform tr = node.mEffectObj.transform;
+            Quaternion rot = Quaternion.LookRotation(vec.normalized);
+            Vector3 nextPos = node.unityLastPos + rot * Vector3.forward * node.speedFloat * fDeltaTime;
+            Vector3 rem = pos - nextPos;
+            Vector3 orig = pos - node.unityLastPos;
+            tr.position = nextPos;
+            float dot = Vector3.Dot(rem.normalized, orig.normalized);
+            if ((double)dot >= 0.001)
+            {
+                tr.rotation = rot;
+                node.unityLastPos = nextPos;
+            }
+            return true;
+        }
+
+        public static void OnOnlineReboundEffectLogicArrive(Moba.Skill.ReboundEffect node)
+        {
+            if (!WemobaLanSession.IsOnlineGame || node == null)
+            {
+                return;
+            }
+            if (node.reboundCntLeft < 0 && node.GraphicEnd != null)
+            {
+                node.GraphicEnd.Go(node);
+            }
+        }
+
+        // v9-A2-1: Deterministic sorted Dictionary traversal for ActorAIEventSystem::OnFixedUpdate
+        private static readonly List<Moba.ActorAIEvent> _sortedAiEventsScratch = new List<Moba.ActorAIEvent>(8);
+
+        public static bool InterceptOnlineActorAIEventFixedUpdate(Moba.ActorAIEventSystem sys)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (sys == null || sys.m_CurEventList == null || sys.m_CurEventList.Count <= 0)
+            {
+                return true;
+            }
+            sys.m_DeleteList.Clear();
+            _sortedAiEventsScratch.Clear();
+            foreach (Moba.ActorAIEvent k in sys.m_CurEventList.Keys)
+            {
+                _sortedAiEventsScratch.Add(k);
+            }
+            for (int i = 1; i < _sortedAiEventsScratch.Count; i++)
+            {
+                Moba.ActorAIEvent key = _sortedAiEventsScratch[i];
+                int j = i - 1;
+                while (j >= 0 && (int)_sortedAiEventsScratch[j] > (int)key)
+                {
+                    _sortedAiEventsScratch[j + 1] = _sortedAiEventsScratch[j];
+                    j--;
+                }
+                _sortedAiEventsScratch[j + 1] = key;
+            }
+            for (int i = 0; i < _sortedAiEventsScratch.Count; i++)
+            {
+                Moba.ActorAIEvent ev = _sortedAiEventsScratch[i];
+                if (ev == Moba.ActorAIEvent.EVENT_NOTICESERVER_PVE_OFF_BATTLE_EXT)
+                {
+                    Moba.ActorEventMsg msg;
+                    if (sys.m_CurEventList.TryGetValue(ev, out msg) && sys.DoPveOffBattleExt(msg))
+                    {
+                        sys.m_DeleteList.Add(ev);
+                    }
+                }
+                else if (ev == Moba.ActorAIEvent.EVENT_KILLHERO_CHANGETARGET)
+                {
+                    Moba.ActorEventMsg msg;
+                    if (sys.m_CurEventList.TryGetValue(ev, out msg) && sys.DoKillHeroChangeTarget(msg))
+                    {
+                        sys.m_DeleteList.Add(ev);
+                        break;
+                    }
+                }
+            }
+            for (int i = 0; i < sys.m_DeleteList.Count; i++)
+            {
+                sys.m_CurEventList.Remove(sys.m_DeleteList[i]);
+            }
+            return true;
+        }
+
+        // v9-A2-2: Deterministic sorted Dictionary traversal for RangeHitInterval::OnFrameUpdate
+        private static readonly List<ActorInfo> _sortedRangeHitKeysScratch = new List<ActorInfo>(32);
+
+        public static bool InterceptOnlineRangeHitIntervalFrameUpdate(Moba.Skill.RangeHitInterval node, long lLogicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (node == null) return true;
+            node.timePassed += (int)lLogicDeltaTime;
+            if (node.timePassed >= node.timeLen)
+            {
+                node.SetFinished();
+                return true;
+            }
+            if (node.mobaTeam == null || node.owner == null)
+            {
+                return true;
+            }
+            int num = node.interval;
+            node.owner.FindTargetCircle(ref node.hitSet, node.hitPos, node.mobaTeam, node.phaseHit.iRange);
+            if (node.collideTimeMap.Count > 0)
+            {
+                _sortedRangeHitKeysScratch.Clear();
+                foreach (ActorInfo k in node.collideTimeMap.Keys)
+                {
+                    if (k != null) _sortedRangeHitKeysScratch.Add(k);
+                }
+                for (int i = 1; i < _sortedRangeHitKeysScratch.Count; i++)
+                {
+                    ActorInfo key = _sortedRangeHitKeysScratch[i];
+                    int keyId = (key.battleActor != null) ? key.battleActor.ActorId : 0;
+                    int j = i - 1;
+                    while (j >= 0)
+                    {
+                        int curId = (_sortedRangeHitKeysScratch[j].battleActor != null) ? _sortedRangeHitKeysScratch[j].battleActor.ActorId : 0;
+                        if (curId <= keyId) break;
+                        _sortedRangeHitKeysScratch[j + 1] = _sortedRangeHitKeysScratch[j];
+                        j--;
+                    }
+                    _sortedRangeHitKeysScratch[j + 1] = key;
+                }
+                node.collideTimeMapSnap.Clear();
+                for (int i = 0; i < _sortedRangeHitKeysScratch.Count; i++)
+                {
+                    ActorInfo k = _sortedRangeHitKeysScratch[i];
+                    int val;
+                    if (node.collideTimeMap.TryGetValue(k, out val) && val < num)
+                    {
+                        val += (int)lLogicDeltaTime;
+                        node.collideTimeMapSnap[k] = val;
+                    }
+                }
+                node.collideTimeMap.Clear();
+                for (int i = 0; i < _sortedRangeHitKeysScratch.Count; i++)
+                {
+                    ActorInfo k = _sortedRangeHitKeysScratch[i];
+                    int val;
+                    if (node.collideTimeMapSnap.TryGetValue(k, out val))
+                    {
+                        node.collideTimeMap[k] = val;
+                    }
+                }
+                node.collideTimeMapSnap.Clear();
+            }
+            if (node.hitSet != null)
+            {
+                for (int i = 1; i < node.hitSet.Count; i++)
+                {
+                    ActorInfo key = node.hitSet[i];
+                    int keyId = (key != null && key.battleActor != null) ? key.battleActor.ActorId : int.MaxValue;
+                    int j = i - 1;
+                    while (j >= 0)
+                    {
+                        ActorInfo cur = node.hitSet[j];
+                        int curId = (cur != null && cur.battleActor != null) ? cur.battleActor.ActorId : int.MaxValue;
+                        if (curId <= keyId) break;
+                        node.hitSet[j + 1] = cur;
+                        j--;
+                    }
+                    node.hitSet[j + 1] = key;
+                }
+                for (int i = 0; i < node.hitSet.Count; i++)
+                {
+                    ActorInfo item = node.hitSet[i];
+                    if (item == null) continue;
+                    int val;
+                    if (node.collideTimeMap.TryGetValue(item, out val))
+                    {
+                        while (num > 0 && val >= num)
+                        {
+                            val -= num;
+                            node.TriggerHit(item.battleActor);
+                            node.hit = true;
+                        }
+                        node.collideTimeMap[item] = val;
+                    }
+                    else
+                    {
+                        node.collideTimeMap.Add(item, 0);
+                        node.TriggerHit(item.battleActor);
+                        node.hit = true;
+                    }
+                }
+            }
+            return true;
+        }
+
+        // v9-A2-3 + Super-Creep Hook: Deterministic sorted Dictionary traversal for PVCSpawnMgr::OnFixedUpdate
+        private static readonly List<int> _sortedSpawnGroupKeysScratch = new List<int>(64);
+
+        public static bool InterceptOnlinePVCSpawnFixedUpdate(Moba.PVCSpawnMgr mgr)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (mgr == null || mgr.m_Battle == null || mgr.m_CurGourpList == null)
+            {
+                return true;
+            }
+            int accuTime = mgr.m_Battle.AccuTime;
+            _sortedSpawnGroupKeysScratch.Clear();
+            foreach (int k in mgr.m_CurGourpList.Keys)
+            {
+                _sortedSpawnGroupKeysScratch.Add(k);
+            }
+            for (int i = 1; i < _sortedSpawnGroupKeysScratch.Count; i++)
+            {
+                int key = _sortedSpawnGroupKeysScratch[i];
+                int j = i - 1;
+                while (j >= 0 && _sortedSpawnGroupKeysScratch[j] > key)
+                {
+                    _sortedSpawnGroupKeysScratch[j + 1] = _sortedSpawnGroupKeysScratch[j];
+                    j--;
+                }
+                _sortedSpawnGroupKeysScratch[j + 1] = key;
+            }
+            for (int i = 0; i < _sortedSpawnGroupKeysScratch.Count; i++)
+            {
+                int gKey = _sortedSpawnGroupKeysScratch[i];
+                Moba.PVCSpawnMgr.SpawnGroupInfo value;
+                if (!mgr.m_CurGourpList.TryGetValue(gKey, out value) || value == null) continue;
+                if (!value.hasBirth)
+                {
+                    if (accuTime >= value.birthTime && CoreEntry.gameContext.isGroupBattleActor)
+                    {
+                        value.hasBirth = true;
+                        value.lastRefreshTime = accuTime;
+                        mgr.SpawnGroupBattleActor(value, value.groupSpawnOne, gKey);
+                    }
+                    continue;
+                }
+                if (mgr.isDebugMode)
+                {
+                    break;
+                }
+                if (value.refreshType == 1)
+                {
+                    if (accuTime - value.lastRefreshTime >= value.refreshInterval && value.refreshInterval > 0)
+                    {
+                        value.lastRefreshTime = accuTime;
+                        mgr.SpawnGroupBattleActor(value, value.groupSpawnOne, gKey);
+                    }
+                }
+                else if (value.refreshType == 2 && value.curLiveCnt <= 0 &&
+                         accuTime - value.lastRefreshTime >= value.refreshInterval && value.refreshInterval > 0)
+                {
+                    mgr.SpawnGroupBattleActor(value, value.groupSpawnOne, gKey);
+                }
+            }
+            return true;
+        }
+
+        // v9-B1: Only clear local SkillHandlerMgr.Instance.isDownMoved when the local controlled hero finishes QianYao
+        public static void OnActorQianYaoClearDownMovedGuarded(BattleActor actor)
+        {
+            if (SkillHandlerMgr.Instance == null) return;
+            if (!WemobaLanSession.IsOnlineGame || BattleUitls.isPlayer(actor))
+            {
+                SkillHandlerMgr.Instance.isDownMoved = false;
+            }
+        }
+
+        // v9-B3: Online PickSrceen - route 3D model taps through CreatePickInput/CreateLockInput and block direct click-move bypass
+        public static bool InterceptOnlinePickScreen(Vector2 postion)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (WemobaLanSession.MatchEndReported || WemobaLanSession.IsReplayMode ||
+                BattleCamera.Instance == null || BattleCamera.Instance.camera == null || V.M == null)
+            {
+                return true;
+            }
+            BattleActor picked = BattleActorPicker.PickCharacter(BattleCamera.Instance.camera, postion);
+            if (picked != null)
+            {
+                BattleActor owner = BattleUitls.GetOwnerControlledActor();
+                if (owner != null && !owner.IsInvalid && owner.curAim == picked)
+                {
+                    V.M.CreateLockInput(BattleInputArgs_Lock.LockType.LockAny);
+                }
+                else
+                {
+                    V.M.CreatePickInput(picked.ActorId);
+                }
+            }
+            return true;
+        }
+
+        // v9 Dead-Slow Root Fix (Online + Offline): Protect iDieRemove == 1 (dieClean == false) buffs in ChangeAttrEffect::OnDie
+        public static bool ShouldSkipDieKeepChangeAttrOnDie(MAMI_Logic.ChangeAttrEffect eff)
+        {
+            return eff != null && eff.ownerBuff != null && !eff.ownerBuff.dieClean;
+        }
+
+        // v9 Reborn Boots Fix (Online + Offline): Restore unique equipment passive buffs on in-place BattleHero::Reborn()
+        public static void OnHeroRebornRestoreArmBuffs(BattleHero hero)
+        {
+            if (hero != null && hero.mArmMgr != null)
+            {
+                try
+                {
+                    hero.mArmMgr.OnRespawn();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        // v9 Super-Creep Hooks (Online + Offline symmetric deterministic 5v5 high-tower -> super-minion spawning)
+        public static void OnBuildingOrTowerDeadForSuperCreep(BattleActor deadActor)
+        {
+            if (deadActor == null) return;
+            Battle battle = (deadActor.OwnerBattle != null) ? deadActor.OwnerBattle : BattleUitls.CurrentBattle;
+            WemobaSuperCreepSystem.OnBuildingOrTowerDead(battle, deadActor);
+        }
+
+        public static void OnAfterPVCSpawnGroup(
+            Moba.PVCSpawnMgr mgr,
+            Moba.PVCSpawnMgr.SpawnGroupInfo groupInfo,
+            MobaResDBMeta.GroupSpawnOne groupSpawnOne,
+            int groupIndex)
+        {
+            if (mgr == null || mgr.m_Battle == null) return;
+            WemobaSuperCreepSystem.OnAfterSpawnCreepGroup(mgr, mgr.m_Battle, groupInfo, groupSpawnOne, groupIndex);
+        }
+
+        // v9-B2: Pure logic position helper for BattleIndicator::ShowCircSpecialAreaLightRing
+        public static Vector3 GetActorInfoPositionFloat(ActorInfo info)
+        {
+            if (info == null) return Vector3.zero;
+            if (WemobaLanSession.IsOnlineGame && info.Transform != null)
+            {
+                return info.Transform.position.ToFloat();
+            }
+            if (info.sceneObjTransform != null)
+            {
+                return info.sceneObjTransform.position;
+            }
+            return (info.Transform != null) ? info.Transform.position.ToFloat() : Vector3.zero;
+        }
+
+        // v9-P1-5: Symmetric BevActionFollowTarget::UpdatePosition online (never reads local GetControlPlayer().GetActorList())
+        public static bool InterceptOnlineBevActionFollowTargetUpdatePosition(Moba.BevActionFollowTarget node, Moba.BevNodeInputParam input)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (node == null || input == null) return true;
+            BattleActor owner = input.owner;
+            BattleActor target = (input.followTargetParam != null) ? input.followTargetParam.target : null;
+            if (owner == null || target == null || target.actorInfo == null || target.actorInfo.IsDead())
+            {
+                node.m_RunningStatus = Moba.BevRunningStatus.k_BRS_Finish;
+                return true;
+            }
+            int num = (int)(target.radius * 4u);
+            LogicVector3 faceToD = target.actorInfo.Transform.faceToD4;
+            faceToD.y = 0;
+            faceToD.NormalizeD4();
+            LogicVector3 logicVector;
+            LogicVector3 logicVector2;
+            if (node.m_Bev_HeroFollowType == Moba.Bev_HeroFollowType.BEVFOLLOW_FRONT)
+            {
+                logicVector = faceToD * (num / 10000);
+                logicVector2 = faceToD * ((int)(target.radius * 2u) / 10000);
+            }
+            else
+            {
+                logicVector = faceToD * (-num / 10000);
+                logicVector2 = faceToD * ((int)target.radius / 10000);
+                logicVector2 *= 3;
+                logicVector2 /= 2;
+            }
+            node.m_TargetPos = target.actorInfo.Position + logicVector + logicVector2;
+            node.m_PathNodes.Clear();
+            node.m_PathNodes.Add(node.m_TargetPos);
+            if (owner.behavior != null && owner.behavior.logicMovement != null)
+            {
+                owner.behavior.logicMovement.MoveByPath(node.m_PathNodes, node.OnLeaveFinished);
+            }
+            return true;
+        }
+
+        // v9-P2-9: Symmetric DamageCalculator::CalcHitValue online (ignore local-only attakPowerMulti branch)
+        public static bool IsPlayerForDamageMultiplier(BattleActor actor)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            return BattleUitls.IsPlayer(actor);
         }
     }
 }

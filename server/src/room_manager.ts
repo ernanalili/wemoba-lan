@@ -24,8 +24,6 @@ import {
   encodePacket,
   encodeReplayRespPayload,
   type EndMatchReq,
-  type FrameDesyncDiagHeroEntry,
-  type FrameDesyncDiagReportPayload,
   isValidMatchMode,
   type JoinRoomReq,
   type JoinRoomResp,
@@ -55,6 +53,15 @@ import {
   type TeamId,
   parseJsonPayload,
 } from './protocol.ts';
+import {
+  logFrameDesyncDiagPayload,
+  MAX_DESYNC_DIAG_PAYLOAD_BYTES,
+  ReplayRunner,
+} from './replay_runner.ts';
+import {
+  ReplayStore,
+  type WmrRecordedHashEntry,
+} from './replay_store.ts';
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -189,7 +196,9 @@ function sanitizePositiveInt(
   return raw;
 }
 
-const BLACKLISTED_SKIN_IDS = new Set<number>([65500, 10283, 10391]);
+const BLACKLISTED_SKIN_IDS = new Set<number>([
+  65500, 1101, 10283, 10391, 10521,
+]);
 
 const VALID_MAP_IDS_BY_MODE: Record<MatchMode, ReadonlySet<number>> = {
   '1v1': new Set<number>([1]),
@@ -444,6 +453,8 @@ interface Room {
   earliestBufferedFrame: number;
   battleStartedAtMs: number | null;
   frameHashBuckets: Map<number, Map<number, FrameHashSample>>;
+  recordedHashHistory: Map<number, WmrRecordedHashEntry>;
+  mustPersistReplay: boolean;
   firstDesyncFrame: number | null;
   desyncReportCount: number;
   reportedDesyncKeys: Set<string>;
@@ -478,6 +489,8 @@ export interface RoomObservabilitySummary {
 
 export class RoomManager {
   private readonly config: ServerConfig;
+  readonly replayStore: ReplayStore;
+  readonly replayRunner: ReplayRunner;
   private readonly rooms = new Map<string, Room>();
   private readonly sessions = new Set<ClientSession>();
   // Strictly tracks INVALID_CREATE_SECRET attempts so room-code typos or reconnects to expired rooms
@@ -489,6 +502,24 @@ export class RoomManager {
 
   constructor(config: ServerConfig) {
     this.config = config;
+    this.replayStore = new ReplayStore(config);
+    this.replayRunner = new ReplayRunner(config, this.replayStore, {
+      isRoomCodeInUse: (roomCode: string): boolean => this.rooms.has(roomCode),
+      evictOriginLobbyForVirtualLaunch: (
+        originRoomCode: string,
+        hostSession: ClientSession,
+        reason: string,
+      ): void => {
+        const originRoom = this.rooms.get(originRoomCode);
+        if (originRoom && originRoom.state === 'LOBBY') {
+          if (hostSession.roomCode === originRoomCode) {
+            hostSession.roomCode = null;
+            hostSession.playerId = null;
+          }
+          this.destroyRoom(originRoom, reason);
+        }
+      },
+    });
   }
 
   registerSession(session: ClientSession): void {
@@ -612,6 +643,7 @@ export class RoomManager {
 
   shutdownAll(): void {
     this.shuttingDown = true;
+    this.replayRunner.shutdownAll();
     for (const room of Array.from(this.rooms.values())) {
       this.destroyRoom(room, 'server_shutdown');
     }
@@ -726,6 +758,12 @@ export class RoomManager {
     this.sessions.delete(session);
     const roomCode = session.roomCode;
     const playerId = session.playerId;
+    if (roomCode && this.replayRunner.hasVirtualRoom(roomCode)) {
+      this.replayRunner.handleVirtualDisconnect(session, reason);
+      session.roomCode = null;
+      session.playerId = null;
+      return;
+    }
     session.roomCode = null;
     session.playerId = null;
 
@@ -1208,6 +1246,8 @@ export class RoomManager {
       earliestBufferedFrame: 1,
       battleStartedAtMs: null,
       frameHashBuckets: new Map<number, Map<number, FrameHashSample>>(),
+      recordedHashHistory: new Map<number, WmrRecordedHashEntry>(),
+      mustPersistReplay: false,
       firstDesyncFrame: null,
       desyncReportCount: 0,
       reportedDesyncKeys: new Set<string>(),
@@ -1293,6 +1333,14 @@ export class RoomManager {
         'room_code must be a 6-digit numeric string',
         { requestedCode: sanitizeLogString(roomCode, 16) },
       );
+      return;
+    }
+
+    if (this.replayRunner.hasVirtualRoom(roomCode)) {
+      if (session.roomCode && session.roomCode !== roomCode) {
+        this.detachSessionExplicitly(session, 'switch_to_virtual_replay_room');
+      }
+      this.replayRunner.handleJoinVirtualRoom(session, req, payload.length);
       return;
     }
 
@@ -1491,6 +1539,10 @@ export class RoomManager {
         'NOT_IN_ROOM',
         'Current session is not in any room',
       );
+      return;
+    }
+    if (this.replayRunner.hasVirtualRoom(prevRoomCode)) {
+      this.replayRunner.handleVirtualLeave(session);
       return;
     }
     this.detachSessionExplicitly(session, 'explicit_leave');
@@ -1896,6 +1948,12 @@ export class RoomManager {
   }
 
   private handleRoomChat(session: ClientSession, payload: Buffer): void {
+    if (
+      session.roomCode &&
+      this.replayRunner.hasVirtualRoom(session.roomCode)
+    ) {
+      return;
+    }
     const ctx = this.requireBoundPlayer(
       session,
       MsgType.ROOM_CHAT_REQ,
@@ -1954,6 +2012,24 @@ export class RoomManager {
     recent.push(nowMs);
     session.chatTimestampsMs = recent;
     room.lastActivityAtMs = nowMs;
+
+    if (
+      room.state === 'LOBBY' &&
+      scope === 'room' &&
+      text.startsWith('!') &&
+      this.replayRunner.tryHandleLobbyChatCommand(
+        session,
+        room.roomCode,
+        room.hostPlayerId === player.playerId,
+        this.countHumans(room),
+        room.clientBuild > 0 ? room.clientBuild : this.config.minClientBuild,
+        player.playerId,
+        player.nickname,
+        text,
+      )
+    ) {
+      return;
+    }
 
     const charCount = Array.from(text).length;
     const utf8Bytes = Buffer.byteLength(text, 'utf8');
@@ -2318,6 +2394,8 @@ export class RoomManager {
     room.earliestBufferedFrame = 1;
     room.battleStartedAtMs = null;
     room.frameHashBuckets.clear();
+    room.recordedHashHistory.clear();
+    room.mustPersistReplay = false;
     room.firstDesyncFrame = null;
     room.desyncReportCount = 0;
     room.reportedDesyncKeys.clear();
@@ -2400,6 +2478,13 @@ export class RoomManager {
   }
 
   private handleBattleLoaded(session: ClientSession, payload: Buffer): void {
+    if (
+      session.roomCode &&
+      this.replayRunner.hasVirtualRoom(session.roomCode)
+    ) {
+      this.replayRunner.handleVirtualBattleLoaded(session, payload);
+      return;
+    }
     const ctx = this.requireBoundPlayer(
       session,
       MsgType.BATTLE_LOADED,
@@ -2548,6 +2633,17 @@ export class RoomManager {
       return;
     }
 
+    if (this.replayRunner.hasVirtualRoom(roomCode)) {
+      if (session.roomCode && session.roomCode !== roomCode) {
+        this.detachSessionExplicitly(
+          session,
+          'switch_to_reconnect_virtual_room',
+        );
+      }
+      this.replayRunner.handleVirtualReconnect(session, req);
+      return;
+    }
+
     const room = this.rooms.get(roomCode);
     if (!room) {
       // Do NOT record into authFailuresByIp: reconnecting to an already-ended/expired room
@@ -2636,6 +2732,12 @@ export class RoomManager {
   }
 
   private handleFrameInput(session: ClientSession, payload: Buffer): void {
+    if (
+      session.roomCode &&
+      this.replayRunner.hasVirtualRoom(session.roomCode)
+    ) {
+      return;
+    }
     const ctx = this.requireBoundPlayer(
       session,
       MsgType.FRAME_INPUT,
@@ -2699,6 +2801,13 @@ export class RoomManager {
   }
 
   private handleReplayReq(session: ClientSession, payload: Buffer): void {
+    if (
+      session.roomCode &&
+      this.replayRunner.hasVirtualRoom(session.roomCode)
+    ) {
+      this.replayRunner.handleVirtualReplayReq(session, payload);
+      return;
+    }
     const ctx = this.requireBoundPlayer(
       session,
       MsgType.REPLAY_REQ,
@@ -2821,6 +2930,13 @@ export class RoomManager {
   }
 
   private handleEndMatch(session: ClientSession, payload: Buffer): void {
+    if (
+      session.roomCode &&
+      this.replayRunner.hasVirtualRoom(session.roomCode)
+    ) {
+      this.replayRunner.handleVirtualEndMatch(session, payload);
+      return;
+    }
     const ctx = this.requireBoundPlayer(
       session,
       MsgType.END_MATCH_REQ,
@@ -3059,6 +3175,8 @@ export class RoomManager {
     room.frameHistoryBytes = 0;
     room.earliestBufferedFrame = 1;
     room.frameHashBuckets.clear();
+    room.recordedHashHistory.clear();
+    room.mustPersistReplay = false;
     room.firstDesyncFrame = null;
     room.desyncReportCount = 0;
     room.reportedDesyncKeys.clear();
@@ -3269,6 +3387,7 @@ export class RoomManager {
         : 0;
 
     this.clearRoomTimers(room);
+    this.persistRoomReplayBeforeClear(room, winningTeam, reason, nowMs);
 
     for (const [slot, p] of Array.from(room.slots.entries())) {
       if (p.isAi || !p.connected || p.leftExplicitly) {
@@ -3312,6 +3431,8 @@ export class RoomManager {
     room.earliestBufferedFrame = 1;
     room.battleStartedAtMs = null;
     room.frameHashBuckets.clear();
+    room.recordedHashHistory.clear();
+    room.mustPersistReplay = false;
     room.firstDesyncFrame = null;
     room.desyncReportCount = 0;
     room.reportedDesyncKeys.clear();
@@ -3426,6 +3547,12 @@ export class RoomManager {
   ): void {
     const roomCode = session.roomCode;
     const playerId = session.playerId;
+    if (roomCode && this.replayRunner.hasVirtualRoom(roomCode)) {
+      this.replayRunner.handleVirtualDisconnect(session, reason);
+      session.roomCode = null;
+      session.playerId = null;
+      return;
+    }
     session.roomCode = null;
     session.playerId = null;
 
@@ -3525,6 +3652,16 @@ export class RoomManager {
         payloadBytes,
         'NOT_IN_ROOM',
         'Session has not joined a room yet',
+      );
+      return null;
+    }
+    if (this.replayRunner.hasVirtualRoom(session.roomCode)) {
+      this.rejectWithLog(
+        session,
+        reqMsgType,
+        payloadBytes,
+        'INVALID_ROOM_STATE',
+        'Operation not permitted inside virtual replay room',
       );
       return null;
     }
@@ -3717,7 +3854,10 @@ export class RoomManager {
     for (let attempt = 0; attempt < 1000; attempt++) {
       const num = crypto.randomInt(100000, 1000000);
       const code = String(num);
-      if (!this.rooms.has(code)) {
+      if (
+        !this.rooms.has(code) &&
+        !this.replayRunner.hasVirtualRoom(code)
+      ) {
         return code;
       }
     }
@@ -3984,6 +4124,13 @@ export class RoomManager {
   }
 
   private handleFrameStateHash(session: ClientSession, payload: Buffer): void {
+    if (
+      session.roomCode &&
+      this.replayRunner.hasVirtualRoom(session.roomCode)
+    ) {
+      this.replayRunner.handleVirtualFrameStateHash(session, payload);
+      return;
+    }
     const ctx = this.requireBoundPlayer(
       session,
       MsgType.FRAME_STATE_HASH,
@@ -4003,6 +4150,20 @@ export class RoomManager {
     const minAcceptedFrame = Math.max(1, room.currentFrame - 600);
     if (frameNo < minAcceptedFrame || frameNo > room.currentFrame + 15) {
       return;
+    }
+
+    if (
+      !room.recordedHashHistory.has(frameNo) &&
+      room.recordedHashHistory.size < 4096
+    ) {
+      room.recordedHashHistory.set(frameNo, {
+        frame: frameNo,
+        totalHex: decoded.totalHex,
+        posHex: decoded.posHex,
+        hpHex: decoded.hpHex,
+        goldHex: decoded.goldHex,
+        rngHex: decoded.rngHex,
+      });
     }
 
     let bucket = room.frameHashBuckets.get(frameNo);
@@ -4044,6 +4205,7 @@ export class RoomManager {
           const isFirst = room.firstDesyncFrame === null;
           if (isFirst) {
             room.firstDesyncFrame = frameNo;
+            room.mustPersistReplay = true;
           }
           if (!room.desyncDiagRequested) {
             room.desyncDiagRequested = true;
@@ -4122,6 +4284,13 @@ export class RoomManager {
   }
 
   private handleFrameDesyncDiag(session: ClientSession, payload: Buffer): void {
+    if (
+      session.roomCode &&
+      this.replayRunner.hasVirtualRoom(session.roomCode)
+    ) {
+      this.replayRunner.handleVirtualFrameDesyncDiag(session, payload);
+      return;
+    }
     const ctx = this.requireBoundPlayer(
       session,
       MsgType.FRAME_DESYNC_DIAG,
@@ -4134,105 +4303,74 @@ export class RoomManager {
     if (room.state !== 'IN_BATTLE') {
       return;
     }
-    if (payload.length === 0 || payload.length > 4096) {
+    if (payload.length === 0 || payload.length > MAX_DESYNC_DIAG_PAYLOAD_BYTES) {
       return;
     }
     if (room.desyncDiagLoggedSlots.has(player.slot)) {
       return;
     }
-    room.desyncDiagLoggedSlots.add(player.slot);
-
-    let diagFrame = 0;
-    const fields: LogFields = {
-      roomCode: room.roomCode,
-      matchId: room.matchId,
-      slot: player.slot,
-      player: sanitizeLogString(player.nickname, 18),
-      firstDesyncFrame: room.firstDesyncFrame,
-    };
-    try {
-      const parsed = JSON.parse(
-        payload.toString('utf8'),
-      ) as FrameDesyncDiagReportPayload;
-      if (typeof parsed.frame === 'number' && Number.isFinite(parsed.frame)) {
-        diagFrame = Math.trunc(parsed.frame);
-      }
-      const actualFrame =
-        typeof parsed.actualFrame === 'number' &&
-        Number.isFinite(parsed.actualFrame)
-          ? Math.trunc(parsed.actualFrame)
-          : diagFrame;
-      const rngCnt =
-        typeof parsed.rngCnt === 'number' && Number.isFinite(parsed.rngCnt)
-          ? Math.trunc(parsed.rngCnt)
-          : 0;
-      fields.diagFrame = diagFrame;
-      fields.actualFrame = actualFrame;
-      fields.rngCnt = rngCnt;
-      if (Array.isArray(parsed.heroes)) {
-        const maxHeroes = Math.min(parsed.heroes.length, 12);
-        for (let i = 0; i < maxHeroes; i++) {
-          const h = parsed.heroes[i] as FrameDesyncDiagHeroEntry | null;
-          if (!h || typeof h !== 'object') continue;
-          const id =
-            typeof h.id === 'number' && Number.isFinite(h.id)
-              ? Math.trunc(h.id)
-              : 0;
-          const x =
-            typeof h.x === 'number' && Number.isFinite(h.x)
-              ? Math.trunc(h.x)
-              : 0;
-          const z =
-            typeof h.z === 'number' && Number.isFinite(h.z)
-              ? Math.trunc(h.z)
-              : 0;
-          const hp =
-            typeof h.hp === 'number' && Number.isFinite(h.hp)
-              ? Math.trunc(h.hp)
-              : 0;
-          const st =
-            typeof h.st === 'number' && Number.isFinite(h.st)
-              ? Math.trunc(h.st)
-              : -1;
-          const aim =
-            typeof h.aim === 'number' && Number.isFinite(h.aim)
-              ? Math.trunc(h.aim)
-              : 0;
-          const d =
-            typeof h.d === 'number' && Number.isFinite(h.d)
-              ? Math.trunc(h.d)
-              : 0;
-          const m =
-            typeof h.m === 'number' && Number.isFinite(h.m)
-              ? Math.trunc(h.m)
-              : 0;
-          const cm =
-            typeof h.cm === 'number' && Number.isFinite(h.cm)
-              ? Math.trunc(h.cm)
-              : 0;
-          const lv =
-            typeof h.lv === 'number' && Number.isFinite(h.lv)
-              ? Math.trunc(h.lv)
-              : 0;
-          fields[`h${i}`] =
-            `id=${id},x=${x},z=${z},hp=${hp},st=${st},aim=${aim},d=${d},m=${m},cm=${cm},lv=${lv}`;
-        }
-      } else {
-        fields.raw = sanitizeLogString(payload.toString('utf8'), 150);
-      }
-    } catch {
-      fields.raw = sanitizeLogString(payload.toString('utf8'), 150);
+    const logged = logFrameDesyncDiagPayload(
+      {
+        roomCode: room.roomCode,
+        matchId: room.matchId,
+        slot: player.slot,
+        playerNickname: player.nickname,
+        firstDesyncFrame: room.firstDesyncFrame,
+      },
+      payload,
+    );
+    if (logged) {
+      room.desyncDiagLoggedSlots.add(player.slot);
     }
+  }
 
-    logger.error('MATCH', 'frame_desync_diag', fields);
+  private persistRoomReplayBeforeClear(
+    room: Room,
+    winningTeam: number,
+    endReason: string,
+    endedAtMs: number,
+  ): void {
+    if (
+      room.matchId === null ||
+      room.matchInit === null ||
+      room.frameHistory.length === 0
+    ) {
+      return;
+    }
+    const recordedHashes =
+      room.recordedHashHistory.size > 0
+        ? Array.from(room.recordedHashHistory.values()).sort(
+            (a, b) => a.frame - b.frame,
+          )
+        : undefined;
+    this.replayStore.persistIfEligibleFireAndForget({
+      matchId: room.matchId,
+      roomCode: room.roomCode,
+      clientBuild:
+        room.clientBuild > 0 ? room.clientBuild : this.config.minClientBuild,
+      createdAtMs: room.createdAtMs,
+      battleStartedAtMs: room.battleStartedAtMs,
+      endedAtMs,
+      earliestBufferedFrame: room.earliestBufferedFrame,
+      finalFrame: room.currentFrame,
+      winningTeam,
+      endReason,
+      firstDesyncFrame: room.firstDesyncFrame,
+      mustPersistReplay: room.mustPersistReplay,
+      matchInit: room.matchInit,
+      frameHistory: room.frameHistory,
+      recordedHashes,
+    });
   }
 
   private destroyRoom(room: Room, reason: string): void {
     const prevState = room.state;
     const prevMatchId = room.matchId;
-    const ageSec = Number(((Date.now() - room.createdAtMs) / 1000).toFixed(1));
+    const nowMs = Date.now();
+    const ageSec = Number(((nowMs - room.createdAtMs) / 1000).toFixed(1));
 
     this.clearRoomTimers(room);
+    this.persistRoomReplayBeforeClear(room, 0, reason, nowMs);
     for (const p of room.slots.values()) {
       this.clearPlayerLobbyGraceTimer(p);
     }
@@ -4240,6 +4378,8 @@ export class RoomManager {
     room.frameHistoryBytes = 0;
     room.earliestBufferedFrame = 1;
     room.frameHashBuckets.clear();
+    room.recordedHashHistory.clear();
+    room.mustPersistReplay = false;
     room.reportedDesyncKeys.clear();
     room.desyncDiagLoggedSlots.clear();
     room.pendingEndMatchVotes.clear();

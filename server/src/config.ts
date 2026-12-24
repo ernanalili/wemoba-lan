@@ -5,6 +5,8 @@ export interface ListenEndpoint {
   port: number;
 }
 
+export type ReplaySaveMode = 'desync_only' | 'all' | 'off';
+
 export interface ServerConfig {
   tcpAddr: ListenEndpoint;
   httpAddr: ListenEndpoint;
@@ -29,6 +31,11 @@ export interface ServerConfig {
   maxFrameHistoryBytes: number;
   maxFrameHistoryFrames: number;
   maxReplayFramesPerResp: number;
+  replayDir: string;
+  replaySaveMode: ReplaySaveMode;
+  replayRetentionDays: number;
+  replayMaxNormalFiles: number;
+  replayMaxDesyncFiles: number;
 }
 
 const FORBIDDEN_HOST_PORTS = new Set<number>([80, 443]);
@@ -92,6 +99,26 @@ function parseIntInRange(
   return val;
 }
 
+function parseReplaySaveMode(
+  raw: string | undefined,
+  fallback: ReplaySaveMode,
+): ReplaySaveMode {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (
+    normalized === 'desync_only' ||
+    normalized === 'all' ||
+    normalized === 'off'
+  ) {
+    return normalized;
+  }
+  return fallback;
+}
+
+function parseReplayDir(raw: string | undefined, fallback: string): string {
+  const trimmed = (raw ?? '').trim();
+  return trimmed.length > 0 ? trimmed : fallback;
+}
+
 export function loadConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): ServerConfig {
@@ -130,7 +157,7 @@ export function loadConfigFromEnv(
     allowHumanAutoAiTakeover: env.ALLOW_HUMAN_AUTO_AI_TAKEOVER === '1',
     maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
     createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
-    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 9, 0, 1000000),
+    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 10, 0, 1000000),
     maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 36, 1, 1000),
     maxRooms: parseIntInRange(env.MAX_ROOMS, 30, 1, 5000),
     authFailWindowMs: parseIntInRange(
@@ -170,6 +197,26 @@ export function loadConfigFromEnv(
       900,
       10,
       5000,
+    ),
+    replayDir: parseReplayDir(env.REPLAY_DIR, './replays'),
+    replaySaveMode: parseReplaySaveMode(env.REPLAY_SAVE_MODE, 'desync_only'),
+    replayRetentionDays: parseIntInRange(
+      env.REPLAY_RETENTION_DAYS,
+      7,
+      1,
+      3650,
+    ),
+    replayMaxNormalFiles: parseIntInRange(
+      env.REPLAY_MAX_NORMAL_FILES,
+      200,
+      1,
+      100000,
+    ),
+    replayMaxDesyncFiles: parseIntInRange(
+      env.REPLAY_MAX_DESYNC_FILES,
+      100,
+      1,
+      100000,
     ),
   };
 }

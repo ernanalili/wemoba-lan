@@ -50,6 +50,14 @@ namespace WemobaLan
         public static int MyTeam = 1; // 1 = Blue, 2 = Red
         public static RoomSnapshotData CurrentRoom = null;
         public static MatchInitData CurrentMatchInit = null;
+        public static ReplayControlData ActiveReplayCtrl = null;
+        public static string PendingAutoRejoinRoomCode = "";
+        private static float _pendingAutoRejoinReadyAt = 0f;
+
+        public static bool IsReplayMode
+        {
+            get { return ActiveReplayCtrl != null && ActiveReplayCtrl.IsReplay; }
+        }
 
         // Self-managed online slot roster (replaces base.apk.1 GodxBotRoster completely)
         public static int OnlineTeamSize = 5;
@@ -1181,6 +1189,7 @@ namespace WemobaLan
             }
             ResetReplayTracking();
             _desyncDiagSentThisMatch = false;
+            ActiveReplayCtrl = null;
             IsOnlineRoom = false;
             IsOnlineGame = false;
             IsBattleStarted = false;
@@ -1291,6 +1300,20 @@ namespace WemobaLan
         {
             LoadPrefsIfNeeded();
             Socket.SetFastBattleWatchdog(IsOnlineGame && IsBattleStarted && !MatchEndReported);
+
+            if (!IsOnlineGame && !IsOnlineRoom && !string.IsNullOrEmpty(PendingAutoRejoinRoomCode) &&
+                Time.realtimeSinceStartup >= _pendingAutoRejoinReadyAt)
+            {
+                string loadedScene = Application.loadedLevelName;
+                if (!string.IsNullOrEmpty(loadedScene) &&
+                    string.Equals(loadedScene, "mainmenu", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rejoinCode = PendingAutoRejoinRoomCode;
+                    PendingAutoRejoinRoomCode = "";
+                    _pendingAutoRejoinReadyAt = 0f;
+                    RequestJoinRoom(rejoinCode);
+                }
+            }
 
             if (_hasPendingEndMatch && Time.realtimeSinceStartup >= _pendingEndMatchDeadline)
             {
@@ -2072,6 +2095,12 @@ namespace WemobaLan
                             JsonData jd = LanProtocol.ParseJson(pkt.Payload);
                             LastMatchWinningTeam = LanProtocol.GetInt(jd, "winning_team", 0);
                             LastMatchEndReason = LanProtocol.GetString(jd, "reason", "");
+                            string autoRejoin = LanProtocol.GetString(jd, "auto_rejoin_room_code", "");
+                            if (!string.IsNullOrEmpty(autoRejoin))
+                            {
+                                PendingAutoRejoinRoomCode = autoRejoin;
+                                _pendingAutoRejoinReadyAt = Time.realtimeSinceStartup + 1.5f;
+                            }
                         }
                         catch
                         {
@@ -2099,7 +2128,7 @@ namespace WemobaLan
                     }
                     case MsgType.FRAME_DESYNC_DIAG:
                     {
-                        if (!IsOnlineGame || MatchEndReported || _desyncDiagSentThisMatch || !Socket.IsConnected)
+                        if (!IsOnlineGame || MatchEndReported || (!IsReplayMode && _desyncDiagSentThisMatch) || !Socket.IsConnected)
                         {
                             break;
                         }
@@ -2128,7 +2157,7 @@ namespace WemobaLan
                             if (!string.IsNullOrEmpty(diagJson))
                             {
                                 byte[] raw = Encoding.UTF8.GetBytes(diagJson);
-                                if (raw.Length <= 4096)
+                                if (raw.Length <= 15360)
                                 {
                                     Socket.SendRawFrame(LanProtocol.EncodeWireFrame(MsgType.FRAME_DESYNC_DIAG, raw));
                                 }
@@ -2455,6 +2484,8 @@ namespace WemobaLan
                     RoomCode = init.RoomCode;
                 }
                 CurrentMatchInit = init;
+                ActiveReplayCtrl = init.ReplayCtrl;
+                LanHooks.ApplyFrameRateAndVSync();
                 IsOnlineRoom = true;
                 IsOnlineGame = true;
                 IsBattleStarted = false;
