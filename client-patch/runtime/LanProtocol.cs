@@ -20,6 +20,7 @@ namespace WemobaLan
         public const byte LEAVE_ROOM_REQ = 0x14;
         public const byte LEAVE_ROOM_RESP = 0x15;
         public const byte SWITCH_TEAM_REQ = 0x16;
+        public const byte KICK_PLAYER_REQ = 0x17;
         public const byte SELECT_HERO_REQ = 0x18;
         public const byte ROOM_CHAT_REQ = 0x19;
         public const byte ROOM_STATE = 0x1A;
@@ -45,7 +46,7 @@ namespace WemobaLan
     public static class LanBuildInfo
     {
         // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
-        public const int CLIENT_BUILD_VERSION = 7;
+        public const int CLIENT_BUILD_VERSION = 8;
     }
 
     public static class ExtCmdId
@@ -88,6 +89,7 @@ namespace WemobaLan
         public bool Loaded;
         public bool Connected;
         public int RttMs;
+        public long DisconnectDeadlineMs;
     }
 
     public sealed class RoomSnapshotData
@@ -577,6 +579,7 @@ namespace WemobaLan
                         pv.Loaded = GetBool(p, "loaded", false);
                         pv.Connected = GetBool(p, "connected", true);
                         pv.RttMs = GetInt(p, "rtt_ms", 0);
+                        pv.DisconnectDeadlineMs = GetLong(p, "disconnect_deadline_ms", 0L);
                         snap.Players.Add(pv);
                     }
                 }

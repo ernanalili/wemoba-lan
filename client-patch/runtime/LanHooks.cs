@@ -1872,7 +1872,16 @@ namespace WemobaLan
 
         public static void OnCreateFlyArrowFrameTickDelta(Moba.Skill.CreateFlyArrow arrow, long lLogicDeltaTime)
         {
-            if (!WemobaLanSession.IsOnlineGame || arrow == null || (int)arrow.mState != 3)
+            if (!WemobaLanSession.IsOnlineGame || arrow == null)
+            {
+                return;
+            }
+            if ((int)arrow.mState == 1)
+            {
+                arrow.mCurrentPos = arrow.mPos;
+                return;
+            }
+            if ((int)arrow.mState != 3)
             {
                 return;
             }
@@ -2360,6 +2369,9 @@ namespace WemobaLan
             _onlineFountainDoors.Clear();
             _onlineDoorOpened = false;
             _fountainDoorsScanned = false;
+            _onlineGrassZones.Clear();
+            _onlineGrassZonesScanned = false;
+            _onlineActorGrassRadiusCache.Clear();
             _activeOnlineFlyBackArrows.Clear();
             _onlineFlyBackStates.Clear();
             ClearHoldNormalAttackState();
@@ -3811,6 +3823,7 @@ namespace WemobaLan
                     battle.m_BattleRand.BeginRandom((long)seed);
                 }
                 WemobaLanDetRandom.SeedAll(seed);
+                EnsureOnlineGrassZonesScanned();
             }
         }
 
@@ -8238,6 +8251,973 @@ namespace WemobaLan
                 {
                     BattleActorPicker.SetTarget(hero, null, true);
                     BattleActorPicker.ClearSelectedFlag(hero, deadActor);
+                }
+            }
+        }
+
+        // =========================================================================
+        // v8 Ultimate Determinism Fixes (Items 1..11)
+        // =========================================================================
+
+        // --- Item 1: Pure 64-bit Integer 15Hz Authoritative Grass Geometry ---
+        private struct OnlineGrassZone
+        {
+            public int TriggerId;
+            public int ShapeType; // 0 = 2D OBB, 1 = 2D Circle, 2 = 2D Horizontal Capsule
+            public int CenterX;
+            public int CenterZ;
+            public int AxisUX;
+            public int AxisUZ;
+            public int AxisVX;
+            public int AxisVZ;
+            public int HalfExtU;
+            public int HalfExtV;
+            public int RadiusD4;
+            public int SegAX;
+            public int SegAZ;
+            public int SegBX;
+            public int SegBZ;
+        }
+
+        private static readonly List<OnlineGrassZone> _onlineGrassZones = new List<OnlineGrassZone>(128);
+        private static bool _onlineGrassZonesScanned = false;
+        private static readonly Dictionary<int, int> _onlineActorGrassRadiusCache = new Dictionary<int, int>(64);
+
+        private static int CompareOnlineGrassZone(OnlineGrassZone a, OnlineGrassZone b)
+        {
+            if (a.TriggerId != b.TriggerId) return (a.TriggerId < b.TriggerId) ? -1 : 1;
+            if (a.CenterX != b.CenterX) return (a.CenterX < b.CenterX) ? -1 : 1;
+            if (a.CenterZ != b.CenterZ) return (a.CenterZ < b.CenterZ) ? -1 : 1;
+            if (a.ShapeType != b.ShapeType) return (a.ShapeType < b.ShapeType) ? -1 : 1;
+            if (a.HalfExtU != b.HalfExtU) return (a.HalfExtU < b.HalfExtU) ? -1 : 1;
+            if (a.HalfExtV != b.HalfExtV) return (a.HalfExtV < b.HalfExtV) ? -1 : 1;
+            if (a.RadiusD4 != b.RadiusD4) return (a.RadiusD4 < b.RadiusD4) ? -1 : 1;
+            return 0;
+        }
+
+        private static void InsertOnlineGrassZoneSortedUnique(OnlineGrassZone zone)
+        {
+            for (int i = 0; i < _onlineGrassZones.Count; i++)
+            {
+                OnlineGrassZone ex = _onlineGrassZones[i];
+                if (ex.TriggerId == zone.TriggerId &&
+                    ex.ShapeType == zone.ShapeType &&
+                    Math.Abs(ex.CenterX - zone.CenterX) <= 20 &&
+                    Math.Abs(ex.CenterZ - zone.CenterZ) <= 20 &&
+                    Math.Abs(ex.HalfExtU - zone.HalfExtU) <= 20 &&
+                    Math.Abs(ex.HalfExtV - zone.HalfExtV) <= 20 &&
+                    Math.Abs(ex.RadiusD4 - zone.RadiusD4) <= 20)
+                {
+                    return;
+                }
+            }
+            int insertIdx = _onlineGrassZones.Count;
+            for (int i = 0; i < _onlineGrassZones.Count; i++)
+            {
+                if (CompareOnlineGrassZone(zone, _onlineGrassZones[i]) < 0)
+                {
+                    insertIdx = i;
+                    break;
+                }
+            }
+            _onlineGrassZones.Insert(insertIdx, zone);
+        }
+
+        private static void TryAddOnlineGrassZoneFromCollider(int triggerId, Collider col)
+        {
+            if (col == null || triggerId <= 0 || triggerId >= 64)
+            {
+                return;
+            }
+            Transform tr = col.transform;
+            if (tr == null)
+            {
+                return;
+            }
+
+            BoxCollider bc = col as BoxCollider;
+            if (bc != null)
+            {
+                Vector3 localCenter = bc.center;
+                Vector3 localHalf = bc.size * 0.5f;
+                Vector3 wc = tr.TransformPoint(localCenter);
+                Vector3 wu = tr.TransformPoint(localCenter + new Vector3(localHalf.x, 0f, 0f)) - wc;
+                Vector3 wv = tr.TransformPoint(localCenter + new Vector3(0f, 0f, localHalf.z)) - wc;
+
+                int cx = (int)Math.Round((double)wc.x * 10000.0);
+                int cz = (int)Math.Round((double)wc.z * 10000.0);
+                long ux = (long)Math.Round((double)wu.x * 10000.0);
+                long uz = (long)Math.Round((double)wu.z * 10000.0);
+                long vx = (long)Math.Round((double)wv.x * 10000.0);
+                long vz = (long)Math.Round((double)wv.z * 10000.0);
+
+                long lenU = ISqrt64Hooks(ux * ux + uz * uz);
+                long lenV = ISqrt64Hooks(vx * vx + vz * vz);
+                if (lenU <= 0L && lenV <= 0L)
+                {
+                    return;
+                }
+                int axisUX;
+                int axisUZ;
+                if (lenU > 0L)
+                {
+                    axisUX = (int)((ux * 10000L) / lenU);
+                    axisUZ = (int)((uz * 10000L) / lenU);
+                }
+                else
+                {
+                    int rawVX = (int)((vx * 10000L) / lenV);
+                    int rawVZ = (int)((vz * 10000L) / lenV);
+                    axisUX = rawVZ;
+                    axisUZ = -rawVX;
+                }
+                int axisVX = -axisUZ;
+                int axisVZ = axisUX;
+
+                int halfU = (int)lenU;
+                long projV = Math.Abs((vx * (long)axisVX + vz * (long)axisVZ) / 10000L);
+                int halfV = (int)((projV > lenV) ? projV : lenV);
+                if (halfU < 100) halfU = 100;
+                if (halfV < 100) halfV = 100;
+
+                OnlineGrassZone z = default(OnlineGrassZone);
+                z.TriggerId = triggerId;
+                z.ShapeType = 0;
+                z.CenterX = cx;
+                z.CenterZ = cz;
+                z.AxisUX = axisUX;
+                z.AxisUZ = axisUZ;
+                z.AxisVX = axisVX;
+                z.AxisVZ = axisVZ;
+                z.HalfExtU = halfU;
+                z.HalfExtV = halfV;
+                InsertOnlineGrassZoneSortedUnique(z);
+                return;
+            }
+
+            if ((col is SphereCollider) || (col is CapsuleCollider))
+            {
+                Bounds b = col.bounds;
+                float ex = Mathf.Abs(b.extents.x);
+                float ez = Mathf.Abs(b.extents.z);
+                int cx = (int)Math.Round((double)b.center.x * 10000.0);
+                int cz = (int)Math.Round((double)b.center.z * 10000.0);
+                if ((col is SphereCollider) || Mathf.Abs(ex - ez) <= 0.05f)
+                {
+                    int radD4 = (int)Math.Round((double)((ex >= ez) ? ex : ez) * 10000.0);
+                    if (radD4 <= 0) return;
+                    OnlineGrassZone z = default(OnlineGrassZone);
+                    z.TriggerId = triggerId;
+                    z.ShapeType = 1;
+                    z.CenterX = cx;
+                    z.CenterZ = cz;
+                    z.RadiusD4 = radD4;
+                    InsertOnlineGrassZoneSortedUnique(z);
+                    return;
+                }
+                float minExt = (ex < ez) ? ex : ez;
+                float maxExt = (ex >= ez) ? ex : ez;
+                int capRadD4 = (int)Math.Round((double)minExt * 10000.0);
+                int halfSegD4 = (int)Math.Round((double)(maxExt - minExt) * 10000.0);
+                if (capRadD4 <= 0) return;
+                OnlineGrassZone zc = default(OnlineGrassZone);
+                zc.TriggerId = triggerId;
+                zc.ShapeType = 2;
+                zc.CenterX = cx;
+                zc.CenterZ = cz;
+                zc.RadiusD4 = capRadD4;
+                if (ex >= ez)
+                {
+                    zc.SegAX = cx - halfSegD4;
+                    zc.SegAZ = cz;
+                    zc.SegBX = cx + halfSegD4;
+                    zc.SegBZ = cz;
+                }
+                else
+                {
+                    zc.SegAX = cx;
+                    zc.SegAZ = cz - halfSegD4;
+                    zc.SegBX = cx;
+                    zc.SegBZ = cz + halfSegD4;
+                }
+                InsertOnlineGrassZoneSortedUnique(zc);
+            }
+        }
+
+        public static void RegisterOnlineGrassTrigger(GrassTriggerObj trigger)
+        {
+            if (trigger == null || trigger.mTriggerId <= 0 || trigger.mTriggerId >= 64)
+            {
+                return;
+            }
+            try
+            {
+                Component[] cols = trigger.GetComponents(typeof(Collider));
+                if (cols != null && cols.Length > 0)
+                {
+                    for (int i = 0; i < cols.Length; i++)
+                    {
+                        Collider c = cols[i] as Collider;
+                        if (c != null)
+                        {
+                            TryAddOnlineGrassZoneFromCollider(trigger.mTriggerId, c);
+                        }
+                    }
+                }
+                else
+                {
+                    Collider single = trigger.GetComponent(typeof(Collider)) as Collider;
+                    if (single != null)
+                    {
+                        TryAddOnlineGrassZoneFromCollider(trigger.mTriggerId, single);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void EnsureOnlineGrassZonesScanned()
+        {
+            if (_onlineGrassZonesScanned)
+            {
+                return;
+            }
+            try
+            {
+                UnityEngine.Object[] objs = UnityEngine.Object.FindObjectsOfType(typeof(GrassTriggerObj));
+                if (objs != null && objs.Length > 0)
+                {
+                    for (int i = 0; i < objs.Length; i++)
+                    {
+                        GrassTriggerObj gt = objs[i] as GrassTriggerObj;
+                        if (gt != null)
+                        {
+                            RegisterOnlineGrassTrigger(gt);
+                        }
+                    }
+                    if (_onlineGrassZones.Count > 0)
+                    {
+                        _onlineGrassZonesScanned = true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static int ResolveOnlineActorGrassTriggerRadiusD4(BattleActor actor)
+        {
+            if (actor == null || actor.IsInvalid || actor.actorInfo == null || actor.IsBuilding())
+            {
+                return -1;
+            }
+            int actorId = actor.ActorId;
+            int cached;
+            if (actorId > 0 && _onlineActorGrassRadiusCache.TryGetValue(actorId, out cached))
+            {
+                return cached;
+            }
+
+            ActorInfo ai = actor.actorInfo;
+            ActorMovement move = (actor.behavior != null) ? actor.behavior.actorMovement : null;
+            if (move != null && move.IsEmptyObject())
+            {
+                if (actorId > 0) _onlineActorGrassRadiusCache[actorId] = -1;
+                return -1;
+            }
+
+            Collider col = (move != null) ? move.mCollider : null;
+            if (col == null && ai.sceneObj != null)
+            {
+                col = ai.sceneObj.GetComponent(typeof(Collider)) as Collider;
+            }
+            if (col == null)
+            {
+                if (ai.sceneObj != null && actorId > 0)
+                {
+                    _onlineActorGrassRadiusCache[actorId] = -1;
+                }
+                return -1;
+            }
+
+            float rawRadius = 0f;
+            BoxCollider bc = col as BoxCollider;
+            if (bc != null)
+            {
+                rawRadius = 0.5f * Mathf.Max(Mathf.Abs(bc.size.x), Mathf.Abs(bc.size.z));
+            }
+            else
+            {
+                Bounds cb = col.bounds;
+                Transform ctr = col.transform;
+                Vector3 ls = (ctr != null) ? ctr.lossyScale : Vector3.one;
+                float sx = Mathf.Abs(ls.x);
+                float sz = Mathf.Abs(ls.z);
+                float rx = (sx > 1e-4f) ? (Mathf.Abs(cb.extents.x) / sx) : Mathf.Abs(cb.extents.x);
+                float rz = (sz > 1e-4f) ? (Mathf.Abs(cb.extents.z) / sz) : Mathf.Abs(cb.extents.z);
+                rawRadius = 0.5f * (rx + rz);
+            }
+
+            int roleId = ai.iRole;
+            if (Battle.IsCopy(roleId))
+            {
+                roleId = Battle.GetCopySrcRoleId(roleId);
+            }
+            int scaleD4 = 10000;
+            try
+            {
+                int cfgScale = ActorDataBase.GetRoleModelScale(roleId);
+                if (cfgScale > 0)
+                {
+                    scaleD4 = cfgScale;
+                }
+            }
+            catch
+            {
+            }
+
+            long rawD4 = (long)Math.Round((double)rawRadius * 1000.0) * 10L;
+            int radiusD4 = (int)((rawD4 * (long)scaleD4) / 10000L);
+            if (radiusD4 < 0) radiusD4 = 0;
+            if (actorId > 0)
+            {
+                _onlineActorGrassRadiusCache[actorId] = radiusD4;
+            }
+            return radiusD4;
+        }
+
+        private static bool DoesActorHitOnlineGrassZone(OnlineGrassZone z, int px, int pz, int actorRadiusD4)
+        {
+            long rActor = (long)actorRadiusD4;
+            if (z.ShapeType == 1)
+            {
+                long dx = (long)px - (long)z.CenterX;
+                long dz = (long)pz - (long)z.CenterZ;
+                long sumR = (long)z.RadiusD4 + rActor;
+                return (dx * dx + dz * dz) <= (sumR * sumR);
+            }
+            if (z.ShapeType == 2)
+            {
+                long abx = (long)z.SegBX - (long)z.SegAX;
+                long abz = (long)z.SegBZ - (long)z.SegAZ;
+                long apx = (long)px - (long)z.SegAX;
+                long apz = (long)pz - (long)z.SegAZ;
+                long abLenSq = abx * abx + abz * abz;
+                long closestX;
+                long closestZ;
+                if (abLenSq <= 0L)
+                {
+                    closestX = (long)z.SegAX;
+                    closestZ = (long)z.SegAZ;
+                }
+                else
+                {
+                    long dot = apx * abx + apz * abz;
+                    if (dot <= 0L)
+                    {
+                        closestX = (long)z.SegAX;
+                        closestZ = (long)z.SegAZ;
+                    }
+                    else if (dot >= abLenSq)
+                    {
+                        closestX = (long)z.SegBX;
+                        closestZ = (long)z.SegBZ;
+                    }
+                    else
+                    {
+                        // Keep pure 64-bit integer projection without float or overflow (coords ~ 5e6 D4 -> abLenSq ~ 1e12)
+                        long tD4 = (dot * 10000L) / abLenSq;
+                        closestX = (long)z.SegAX + (abx * tD4) / 10000L;
+                        closestZ = (long)z.SegAZ + (abz * tD4) / 10000L;
+                    }
+                }
+                long cdx = (long)px - closestX;
+                long cdz = (long)pz - closestZ;
+                long sumR = (long)z.RadiusD4 + rActor;
+                return (cdx * cdx + cdz * cdz) <= (sumR * sumR);
+            }
+
+            // ShapeType == 0: 2D OBB in D4
+            long rdx = (long)px - (long)z.CenterX;
+            long rdz = (long)pz - (long)z.CenterZ;
+            long localU = Math.Abs((rdx * (long)z.AxisUX + rdz * (long)z.AxisUZ) / 10000L);
+            long localV = Math.Abs((rdx * (long)z.AxisVX + rdz * (long)z.AxisVZ) / 10000L);
+            long overU = localU - (long)z.HalfExtU;
+            if (overU < 0L) overU = 0L;
+            long overV = localV - (long)z.HalfExtV;
+            if (overV < 0L) overV = 0L;
+            return (overU * overU + overV * overV) <= (rActor * rActor);
+        }
+
+        public static int TryGetOnlineActorGrassId(Moba.Grass.ActorGrassInfo info)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return -1;
+            }
+            if (info == null || info.mActor == null || info.mActor.IsInvalid || info.mActor.actorInfo == null)
+            {
+                return 0;
+            }
+            if (!_onlineGrassZonesScanned)
+            {
+                EnsureOnlineGrassZonesScanned();
+            }
+            if (_onlineGrassZones.Count == 0)
+            {
+                return 0;
+            }
+            int actorRadiusD4 = ResolveOnlineActorGrassTriggerRadiusD4(info.mActor);
+            if (actorRadiusD4 < 0)
+            {
+                return 0;
+            }
+            LogicTransform lt = info.mActor.actorInfo.Transform;
+            LogicVector3 pos = (lt != null) ? lt.position : info.mActor.actorInfo.Position;
+            int px = pos.x;
+            int pz = pos.z;
+            for (int i = 0; i < _onlineGrassZones.Count; i++)
+            {
+                OnlineGrassZone z = _onlineGrassZones[i];
+                if (DoesActorHitOnlineGrassZone(z, px, pz, actorRadiusD4))
+                {
+                    return z.TriggerId;
+                }
+            }
+            return 0;
+        }
+
+        // --- Item 2: Seal HideController::updateView Unilateral curAim / mTargetList Mutation ---
+        public static void OnHideControllerUpdateViewSetTarget(BattleActor controlActor, ActorInfo targetActor, bool needAiTarget)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return;
+            }
+            BattleActorPicker.SetTarget(controlActor, targetActor, needAiTarget);
+        }
+
+        public static void OnHideControllerUpdateViewClearSelectedFlag(BattleActor controlActor, BattleActor actor)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return;
+            }
+            BattleActorPicker.ClearSelectedFlag(controlActor, actor);
+        }
+
+        // --- Item 3: Seal BattlePvcMobaRecordSystem::GetFightMode() Local Level/Achievement/Mainland Leak ---
+        public static int TryGetOnlineFightMode()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return -1;
+            }
+            if (BattleUitls.IsUNLIMITED() ||
+                BattleServerLogicCtrl.iMapID == 1913 ||
+                (WemobaLanSession.CurrentMatchInit != null && WemobaLanSession.CurrentMatchInit.MapId == 1913))
+            {
+                return 13;
+            }
+            return 0;
+        }
+
+        // --- Item 4: Fixed Deterministic BattleActorPicker.outViewRange Online ---
+        public static int TryGetOnlineOutViewRange()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return -1;
+            }
+            return 260000;
+        }
+
+        // --- Item 6: CreateFlyArrow::OnGraphicUpateFly & VarCtrlFlyEffectNode::OnGraphicUpate ---
+        public static void SyncOnlineFlyArrowCurrentPos(Moba.Skill.CreateFlyArrow arrow)
+        {
+            if (WemobaLanSession.IsOnlineGame && arrow != null)
+            {
+                arrow.mCurrentPos = arrow.mPos;
+            }
+        }
+
+        public static bool InterceptOnlineCreateFlyArrowGraphicUpdateFly(Moba.Skill.CreateFlyArrow arrow, float fGraphicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (arrow == null || arrow.mEffectObj == null || arrow.mArrowActor == null)
+            {
+                return true;
+            }
+            if (arrow.mNowSpeed == arrow.mArrowSpeed)
+            {
+                arrow.mGraphicTime += DecimalMath.FloatD3ToIntD4(fGraphicDeltaTime);
+                long dist = arrow.mArrowSpeed * arrow.mGraphicTime / 10000L + arrow.mAccDistance;
+                LogicVector3 offset = default(LogicVector3);
+                offset.x = (int)((long)arrow.mFace.x * dist / 10000L);
+                offset.y = (int)((long)arrow.mFace.y * dist / 10000L);
+                offset.z = (int)((long)arrow.mFace.z * dist / 10000L);
+                LogicVector3 visualPos = arrow.mArrowActor.mStart + offset;
+                arrow.mEffectObj.transform.position = visualPos.ToFloat();
+            }
+            return true;
+        }
+
+        public static void OnVarCtrlFlyEffectGraphicMarkPos(Moba.Skill.VarCtrlFlyEffectNode node)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return;
+            }
+            if (node != null)
+            {
+                node.MarkCurrentPos();
+            }
+        }
+
+        // --- Item 7: SpeedEffect Render Port GraphicEnd -> 15Hz logicReach ---
+        public static void OnSpeedEffectGraphicEndGo(Moba.Skill.NodeOutPoint graphicEndPort, Moba.Skill.SkillNode self, Moba.Skill.SkillVarDomain localDomain)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return;
+            }
+            if (graphicEndPort != null)
+            {
+                graphicEndPort.Go(self, localDomain);
+            }
+        }
+
+        public static void OnSpeedEffectLogicReachGo(Moba.Skill.NodeOutPoint logicReachPort, Moba.Skill.SkillNode self, Moba.Skill.SkillVarDomain localDomain)
+        {
+            if (logicReachPort != null)
+            {
+                logicReachPort.Go(self, localDomain);
+            }
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                Moba.Skill.SpeedEffect se = self as Moba.Skill.SpeedEffect;
+                if (se != null && se.GraphicEnd != null)
+                {
+                    se.GraphicEnd.Go(se, localDomain);
+                }
+            }
+        }
+
+        // --- Item 8: ColliderCheckNode 15Hz Logic Sweep & Authoritative LogicTransform Position ---
+        public static void OnOnlineColliderCheckFrameUpdate(Moba.Skill.ColliderCheckNode node, long lLogicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame || node == null)
+            {
+                return;
+            }
+            node.OnCheckUpdate((float)lLogicDeltaTime / 10000f);
+        }
+
+        public static Vector3 GetColliderCheckActorPosition(BattleActor actor)
+        {
+            if (actor == null)
+            {
+                return Vector3.zero;
+            }
+            if (WemobaLanSession.IsOnlineGame && actor.actorInfo != null)
+            {
+                LogicTransform lt = actor.actorInfo.Transform;
+                if (lt != null)
+                {
+                    return lt.position.ToFloat();
+                }
+                return actor.actorInfo.Position.ToFloat();
+            }
+            return actor.GetActorPosition();
+        }
+
+        // --- Item 9: HeroTimeMove::FlyStateGraphicUpdate & MoveP2PNode::OnGraphicUpate (logicTransform == null) ---
+        public static bool InterceptOnlineHeroTimeMoveFlyGraphicUpdate(Moba.Skill.HeroTimeMove node, float fDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (node != null && node.graphicTransform != null)
+            {
+                node.fTimePass += fDeltaTime;
+                float denom = DecimalMath.IntD4ToFloatD3((int)node.mMovingTime);
+                long num = (denom > 1e-6f) ? DecimalMath.FloatD3ToIntD4(node.fTimePass / denom) : 10000L;
+                node.graphicTransform.position = node.GetPos(num).ToFloat();
+            }
+            return true;
+        }
+
+        public static bool InterceptOnlineHeroTimeMoveFlyFrameUpdate(Moba.Skill.HeroTimeMove node, long lLogicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame || node == null || node.logicTransform != null)
+            {
+                return false;
+            }
+            node.timePass += lLogicDeltaTime;
+            long denom = (node.mMovingTime > 0L) ? node.mMovingTime : 1000L;
+            long num = node.timePass * 10000L / denom;
+            if (num >= 10000L)
+            {
+                if (node.graphicTransform != null)
+                {
+                    node.graphicTransform.position = node.GetPos(10000L).ToFloat();
+                }
+                node.FlyLogicFinished();
+            }
+            return true;
+        }
+
+        public static bool InterceptOnlineMoveP2PGraphicUpdate(Moba.Skill.MoveP2PNode node, float fDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (node != null && node.graphicTransform != null)
+            {
+                node.fTimePass += fDeltaTime;
+                float denom = DecimalMath.IntD4ToFloatD3((int)node.movingTimeLen);
+                long num = (denom > 1e-6f) ? DecimalMath.FloatD3ToIntD4(node.fTimePass / denom) : 10000L;
+                node.graphicTransform.position = node.GetPos(num).ToFloat();
+            }
+            return true;
+        }
+
+        public static bool InterceptOnlineMoveP2PFrameUpdate(Moba.Skill.MoveP2PNode node, long lLogicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame || node == null || node.logicTransform != null)
+            {
+                return false;
+            }
+            node.timePass += lLogicDeltaTime;
+            long denom = (node.movingTimeLen > 0L) ? node.movingTimeLen : 1000L;
+            long num = node.timePass * 10000L / denom;
+            if (num >= 10000L)
+            {
+                if (node.graphicTransform != null)
+                {
+                    node.graphicTransform.position = node.GetPos(10000L).ToFloat();
+                }
+                if (node.output != null)
+                {
+                    node.output.Go(node, node.localDomain);
+                }
+                node.SetFinished();
+            }
+            return true;
+        }
+
+        // --- Item 10: EffectRandomPlay::RandomCircle & OnFrameUpdate Authoritative LogicTransform ---
+        public static LogicVector3 EvalEffectRandomPlayRandomCircle(int radius)
+        {
+            LogicVector3 result = default(LogicVector3);
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                int numOrig = NGUITools.RandomRange(0, radius * 2);
+                int xOrig = numOrig - radius;
+                int maxZOrig = (int)Mathf.Sqrt((float)((long)radius * (long)radius - (long)xOrig * (long)xOrig));
+                int zOrig = NGUITools.RandomRange(0, maxZOrig * 2) - maxZOrig;
+                result.x = xOrig;
+                result.y = 0;
+                result.z = zOrig;
+                return result;
+            }
+            if (radius <= 0)
+            {
+                return result;
+            }
+            Battle battle = (BattleDriver.Instance != null) ? BattleDriver.Instance.CurrentBattle : BattleUitls.CurrentBattle;
+            RandSeq rand = (battle != null) ? battle.Rand : null;
+            int spanX = radius * 2 + 1;
+            int num = (rand != null) ? rand.NextRange(0, spanX) : radius;
+            int x = num - radius;
+            long remSq = (long)radius * (long)radius - (long)x * (long)x;
+            int maxZ = (remSq > 0L) ? (int)ISqrt64Hooks(remSq) : 0;
+            int z = 0;
+            if (maxZ > 0)
+            {
+                int spanZ = maxZ * 2 + 1;
+                z = ((rand != null) ? rand.NextRange(0, spanZ) : maxZ) - maxZ;
+            }
+            result.x = x;
+            result.y = 0;
+            result.z = z;
+            return result;
+        }
+
+        public static bool InterceptOnlineEffectRandomPlayFrameUpdate(Moba.Skill.EffectRandomPlay node, long lLogicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (node == null)
+            {
+                return true;
+            }
+            node.passTime += lLogicDeltaTime;
+            LogicTransform firstLt = node.GetFirstLogicTrans();
+            LogicVector3 baseLogicPos = (firstLt != null)
+                ? firstLt.position
+                : ((node.owner != null && node.owner.actor != null) ? node.owner.actor.Position : default(LogicVector3));
+
+            if (string.IsNullOrEmpty(node.mEffectPath))
+            {
+                for (int idx = node.randomVoList.Count - 1; idx >= 0; idx--)
+                {
+                    Moba.Skill.EffectRandomPlay.randomVo vo = node.randomVoList[idx];
+                    if (node.passTime - (long)vo.time >= 0L)
+                    {
+                        if (!string.IsNullOrEmpty(node.outPosVarName) && node.owner != null && node.outPos != null)
+                        {
+                            Moba.Skill.SkillVarDomain dom = node.owner.RequestNewDomain(node.GetDomain());
+                            LogicTransform lt = new LogicTransform();
+                            lt.position = baseLogicPos + vo.dtPosition;
+                            dom.SetVar(node.outPosVarName, Moba.Skill.SkillVar.New().Construct(lt));
+                            node.outPos.Go(node, dom);
+                        }
+                        node.randomVoList.RemoveAt(idx);
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < node.randomVoList.Count; i++)
+                {
+                    Moba.Skill.EffectRandomPlay.randomVo vo = node.randomVoList[i];
+                    long elapsed = node.passTime - (long)vo.time;
+                    if (elapsed >= (long)node.unitTime)
+                    {
+                        if (vo.effect != null)
+                        {
+                            ResPoolForNc.Resycle(vo.effect);
+                            vo.effect = null;
+                        }
+                    }
+                    else if (elapsed >= 0L && !vo.hasStart)
+                    {
+                        vo.hasStart = true;
+                        Moba.Skill.POS_ROT_INFO firstPosRot = node.GetFirstPosRot();
+                        firstPosRot.pos += vo.dtPosition.ToFloat();
+                        firstPosRot.rot.eulerAngles = vo.eulerAngles;
+                        if (V.M != null && V.M.IsVisible(firstPosRot.pos))
+                        {
+                            Moba.Skill.SkillVar firstPosVar = node.GetFirstPosVar();
+                            float playSpd = (node.owner != null) ? node.owner.PlaySpeedFloat : 1f;
+                            ActorEffectCtrl effCtrl = (firstPosVar != null) ? firstPosVar.GetActorEffectCtrl() : null;
+                            vo.effect = ResPoolForNc.MobaTryFetchForActor(
+                                node.mEffectPath,
+                                firstPosRot.pos,
+                                firstPosRot.rot,
+                                playSpd,
+                                firstPosRot.parent,
+                                effCtrl,
+                                1f);
+                        }
+                        else
+                        {
+                            vo.effect = null;
+                        }
+                        if (!string.IsNullOrEmpty(node.outPosVarName) && node.owner != null && node.outPos != null)
+                        {
+                            Moba.Skill.SkillVarDomain dom = node.owner.RequestNewDomain(node.GetDomain());
+                            LogicTransform lt = new LogicTransform();
+                            lt.position = baseLogicPos + vo.dtPosition;
+                            dom.SetVar(node.outPosVarName, Moba.Skill.SkillVar.New().Construct(lt));
+                            node.outPos.Go(node, dom);
+                        }
+                    }
+                }
+            }
+            if (node.passTime >= (long)node.TotalEffectTime)
+            {
+                node.SetFinished();
+            }
+            return true;
+        }
+
+        // --- Item 11: Remaining 5 Position / MapBaseY / PathMgr / UpdateHeroPos / MyEnterStory / 1913-1914 Closures ---
+        public static LogicVector3 GetBattleActorLogicPosition(BattleActor actor)
+        {
+            if (actor == null || actor.actorInfo == null)
+            {
+                return LogicVector3.Zero();
+            }
+            if (WemobaLanSession.IsOnlineGame && WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
+            {
+                LogicTransform lt = actor.actorInfo.Transform;
+                if (lt != null)
+                {
+                    return lt.position;
+                }
+                return actor.actorInfo.Position;
+            }
+            if (actor.behavior == null || actor.behavior.actorMovement == null)
+            {
+                return (actor.actorInfo.Transform != null) ? actor.actorInfo.Transform.position : LogicVector3.Zero();
+            }
+            Transform tr = actor.behavior.actorMovement.GetTrans();
+            if (tr != null)
+            {
+                return LogicVector3.FromFloat(tr.position);
+            }
+            return (actor.actorInfo.Transform != null) ? actor.actorInfo.Transform.position : LogicVector3.Zero();
+        }
+
+        public static float GetMapBaseYAndAdjust(Moba.MeshMap.MapBaseY self, Vector3 pos)
+        {
+            if (self == null)
+            {
+                return pos.y;
+            }
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                if (self.bHasBaseY)
+                {
+                    return self.baseY;
+                }
+                self.CalcBaseY(pos);
+                return self.baseY;
+            }
+            LogicVector3 qLv = LogicVector3.FromFloat(pos);
+            Vector3 qPos = new Vector3(DecimalMath.IntD4ToFloatD3(qLv.x), 0f, DecimalMath.IntD4ToFloatD3(qLv.z));
+            NavMeshHit hit;
+            if (NavMesh.SamplePosition(qPos, out hit, 1000f, -1))
+            {
+                float qY = DecimalMath.IntD4ToFloatD3(DecimalMath.FloatD3ToIntD4(hit.position.y));
+                if (WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
+                {
+                    self.baseY = qY;
+                    self.bHasBaseY = true;
+                }
+                return qY;
+            }
+            return self.baseY;
+        }
+
+        public static bool InterceptOnlinePathMgrSetPath(Moba.Move.PathMgr mgr, List<LogicVector3> pathList)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (mgr == null || pathList == null)
+            {
+                return true;
+            }
+            mgr.CleanPath();
+            Battle curBattle = BattleUitls.CurrentBattle;
+            for (int i = 0; i < pathList.Count; i++)
+            {
+                Vector3 pos = pathList[i].ToFloat();
+                if (curBattle != null && curBattle.mMeshMap != null)
+                {
+                    curBattle.mMeshMap.GetPositionAround(ref pos, 5f);
+                }
+                pos = LogicVector3.FromFloat(pos).ToFloat();
+                mgr.mPointList.Add(pos);
+            }
+            Vector3 actorPos = (mgr.mActor != null) ? mgr.mActor.GetActorPosition() : Vector3.zero;
+            actorPos = LogicVector3.FromFloat(actorPos).ToFloat();
+            mgr.mStartIndex = mgr.FindNearestPointIndex(actorPos);
+            if (mgr.mStartIndex < pathList.Count - 1)
+            {
+                mgr.mStartIndex++;
+            }
+            mgr.mLastNearNestPointIndex = mgr.mStartIndex;
+            return true;
+        }
+
+        public static uint GetEffectiveUpdateHeroPos5v5Count(PvpAchievementInfoCS info)
+        {
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return 2000u;
+            }
+            return (info != null) ? info.dw5V5Count : 0u;
+        }
+
+        public static int TryGetOnlineMainlandIdByGameType(int gtype, int mtype, int mapid)
+        {
+            if (!WemobaLanSession.IsOnlineGame && !WemobaLanSession.IsOnlineRoom)
+            {
+                return -1;
+            }
+            if (gtype == 11)
+            {
+                if (mapid == 1914 || mtype == 8)
+                {
+                    return 1914;
+                }
+                if (mapid == 1913 || mtype == 9)
+                {
+                    return 1913;
+                }
+                if (mapid == 1908 || mtype == 7)
+                {
+                    return 1908;
+                }
+            }
+            return -1;
+        }
+
+        public static int TryGetOnlineFriendMonsterPathId(BattleTeamType teamType)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return int.MinValue;
+            }
+            int mid = ChapterDataCache.CurMainlandID;
+            if (mid <= 0)
+            {
+                mid = BattleServerLogicCtrl.iMapID;
+            }
+            if (mid == 1901 || mid == 1902 || mid == 1913 || mid == 1914)
+            {
+                if (teamType == BattleTeamType.TeamType_Red)
+                {
+                    return 2;
+                }
+                if (teamType == BattleTeamType.TeamType_Blue)
+                {
+                    return 5;
+                }
+            }
+            return int.MinValue;
+        }
+
+        public static void OnAfterAIMapPathSystemInitMapPathId(AIMapPathSystem sys)
+        {
+            if (!WemobaLanSession.IsOnlineGame || sys == null)
+            {
+                return;
+            }
+            int mid = ChapterDataCache.CurMainlandID;
+            if (mid <= 0)
+            {
+                mid = BattleServerLogicCtrl.iMapID;
+            }
+            if (mid == 1913 || mid == 1914)
+            {
+                sys.iPathCnt = 3;
+                if (sys.RedTeamPathList != null && sys.RedTeamPathList.Length >= 3)
+                {
+                    sys.RedTeamPathList[0] = 3;
+                    sys.RedTeamPathList[1] = 2;
+                    sys.RedTeamPathList[2] = 4;
+                }
+                if (sys.BlueTeamPathList != null && sys.BlueTeamPathList.Length >= 3)
+                {
+                    sys.BlueTeamPathList[0] = 6;
+                    sys.BlueTeamPathList[1] = 5;
+                    sys.BlueTeamPathList[2] = 1;
                 }
             }
         }

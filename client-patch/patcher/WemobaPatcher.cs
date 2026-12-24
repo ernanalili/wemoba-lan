@@ -538,7 +538,27 @@ namespace WemobaPatcher
                 "Moba.Skill.SetJoystickParamNode",
                 "Moba.AdjustDirSpecialHandle",
                 "Moba.SkillHandlerArg",
-                "Moba.Skill.SkillMsgMgr"
+                "Moba.Skill.SkillMsgMgr",
+                "GrassTriggerObj",
+                "Moba.Grass.ActorGrassInfo",
+                "ActorMovement",
+                "ActorEffectCtrl",
+                "ResPoolForNc",
+                "Moba.Skill.VarCtrlFlyEffectNode",
+                "Moba.Skill.SpeedEffect",
+                "Moba.Skill.SNTwoPoint",
+                "Moba.Skill.ColliderCheckNode",
+                "Moba.Skill.HeroTimeMove",
+                "Moba.Skill.MoveP2PNode",
+                "Moba.Skill.EffectRandomPlay",
+                "Moba.Skill.SNOnePoint",
+                "Moba.Skill.SkillVar",
+                "Moba.Skill.SkillVarDomain",
+                "Moba.Skill.POS_ROT_INFO",
+                "Moba.Move.PathMgr",
+                "Moba.PVCSpawnMgr",
+                "Moba.AIMapPathSystem",
+                "Moba.BattleCreator"
             };
 
             foreach (string typeName in fullTypePromotions)
@@ -707,6 +727,9 @@ namespace WemobaPatcher
 
                 // v7.1 Room 165641 Frame 960 Root Fix: Team-symmetric 15Hz online hero respawn duration + SetDead/OnDead/HurtCallback determinism
                 ApplyFeatureV71RespawnAndDeathSymmetryFixes(mod, hooksType);
+
+                // v8 Ultimate Stable Client: 11 deterministic P0/P1 sync fixes (64-bit integer grass, skill graphic->logic migration, FightMode/outViewRange/IsHpOk, 1913/1914 closure)
+                ApplyFeatureV8UltimateDeterminismFixes(mod, hooksType);
 
                 if (!string.IsNullOrEmpty(abiTxtOut) || !string.IsNullOrEmpty(abiSymbolsOut) || devHotfix != null)
                 {
@@ -933,6 +956,50 @@ namespace WemobaPatcher
             il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, vRes));
             il.InsertBefore(origFirst, il.Create(OpCodes.Ldc_I4_0));
             il.InsertBefore(origFirst, il.Create(OpCodes.Cgt_Un));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
+        }
+
+        private static void PrependTriStateIntOverride(ModuleDefinition mod, MethodDefinition md, MethodReference hookRef, params Instruction[] loadArgs)
+        {
+            ExpandShortBranches(md.Body);
+            md.Body.InitLocals = true;
+            VariableDefinition vRes = new VariableDefinition(mod.TypeSystem.Int32);
+            md.Body.Variables.Add(vRes);
+            ILProcessor il = md.Body.GetILProcessor();
+            Instruction origFirst = md.Body.Instructions[0];
+
+            foreach (Instruction argIns in loadArgs)
+            {
+                il.InsertBefore(origFirst, argIns);
+            }
+            il.InsertBefore(origFirst, il.Create(OpCodes.Call, hookRef));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Stloc, vRes));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, vRes));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldc_I4_0));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Blt, origFirst));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, vRes));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
+        }
+
+        private static void PrependSentinelIntOverride(ModuleDefinition mod, MethodDefinition md, int passThroughSentinel, MethodReference hookRef, params Instruction[] loadArgs)
+        {
+            ExpandShortBranches(md.Body);
+            md.Body.InitLocals = true;
+            VariableDefinition vRes = new VariableDefinition(mod.TypeSystem.Int32);
+            md.Body.Variables.Add(vRes);
+            ILProcessor il = md.Body.GetILProcessor();
+            Instruction origFirst = md.Body.Instructions[0];
+
+            foreach (Instruction argIns in loadArgs)
+            {
+                il.InsertBefore(origFirst, argIns);
+            }
+            il.InsertBefore(origFirst, il.Create(OpCodes.Call, hookRef));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Stloc, vRes));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, vRes));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldc_I4, passThroughSentinel));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Beq, origFirst));
+            il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, vRes));
             il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
         }
 
@@ -5668,6 +5735,400 @@ namespace WemobaPatcher
             }
 
             Console.WriteLine("[WemobaPatcher] Applied v7.1 respawn & death symmetry fixes (BattleHero::GetRecoverTime -> TryGetOnlineHeroRecoverTime, ActorBehavior::SetDead realtimeSinceStartup=" + rtReplaced + " + all-hero aimClear=" + aimClearPatched + ", BattleHero::OnDead Time.time=" + heroOnDeadTt + ", ActorBehavior::HurtCallback Time.time=" + hurtCallbackTt + ").");
+        }
+
+        private static void ApplyFeatureV8UltimateDeterminismFixes(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            MethodReference isOnlineMatch = ImportHook(mod, hooksType, "IsOnlineMatch", 0);
+
+            // Item 1: Pure 64-bit integer 15Hz authoritative grass geometry
+            TypeDefinition grassTriggerType = RequireType(mod, "GrassTriggerObj");
+            PrependBoolInterceptVoid(RequireMethod(grassTriggerType, "OnTriggerEnter", 1), isOnlineMatch);
+            PrependBoolInterceptVoid(RequireMethod(grassTriggerType, "OnTriggerExit", 1), isOnlineMatch);
+            InsertBeforeEveryRet(
+                RequireMethod(grassTriggerType, "Awake", 0),
+                ImportHook(mod, hooksType, "RegisterOnlineGrassTrigger", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+            PrependTriStateIntOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.Grass.ActorGrassInfo"), "GetCurrentGrassId", 0),
+                ImportHook(mod, hooksType, "TryGetOnlineActorGrassId", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+
+            // Item 2: Seal HideController::updateView(BattleActor) unilateral curAim / mTargetList mutation
+            {
+                MethodDefinition updateViewMd = RequireMethod(RequireType(mod, "MAMI_Logic.HideController"), "updateView", 1);
+                ExpandShortBranches(updateViewMd.Body);
+                MethodReference hideSetTargetHook = ImportHook(mod, hooksType, "OnHideControllerUpdateViewSetTarget", 3);
+                MethodReference hideClearFlagHook = ImportHook(mod, hooksType, "OnHideControllerUpdateViewClearSelectedFlag", 2);
+                int patchedSetTarget = 0;
+                int patchedClearFlag = 0;
+                var ins = updateViewMd.Body.Instructions;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    if (ins[i].OpCode == OpCodes.Call)
+                    {
+                        MethodReference mr = ins[i].Operand as MethodReference;
+                        if (mr != null && mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.BattleActorPicker")
+                        {
+                            if (mr.Name == "SetTarget" && mr.Parameters.Count == 3)
+                            {
+                                ins[i].Operand = hideSetTargetHook;
+                                patchedSetTarget++;
+                            }
+                            else if (mr.Name == "ClearSelectedFlag" && mr.Parameters.Count == 2)
+                            {
+                                ins[i].Operand = hideClearFlagHook;
+                                patchedClearFlag++;
+                            }
+                        }
+                    }
+                }
+                if (patchedSetTarget != 1 || patchedClearFlag != 1)
+                {
+                    throw new InvalidOperationException("HideController::updateView expected SetTarget=1/ClearSelectedFlag=1, got " + patchedSetTarget + "/" + patchedClearFlag);
+                }
+            }
+
+            // Item 3: Seal BattlePvcMobaRecordSystem::GetFightMode() local level/achievement/mainland leak
+            PrependTriStateIntOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.BattlePvcMobaRecordSystem"), "GetFightMode", 0),
+                ImportHook(mod, hooksType, "TryGetOnlineFightMode", 0)
+            );
+
+            // Item 4: Fixed deterministic BattleActorPicker::get_outViewRange() online (260000)
+            PrependTriStateIntOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.BattleActorPicker"), "get_outViewRange", 0),
+                ImportHook(mod, hooksType, "TryGetOnlineOutViewRange", 0)
+            );
+
+            // Item 5: Apply PatchHpSkillSymmetricThreshold to Moba.Skill.MobaSkill::IsHpOk()
+            PatchHpSkillSymmetricThreshold(
+                RequireMethod(RequireType(mod, "Moba.Skill.MobaSkill"), "IsHpOk", 0),
+                ImportHook(mod, hooksType, "ShouldUseSymmetricHpSkillThreshold", 0)
+            );
+
+            // Item 6: CreateFlyArrow::OnGraphicUpateFly & OnFrameUpdateFly + VarCtrlFlyEffectNode::OnGraphicUpate
+            {
+                TypeDefinition cfaType = RequireType(mod, "Moba.Skill.CreateFlyArrow");
+                PrependBoolInterceptVoid(
+                    RequireMethod(cfaType, "OnGraphicUpateFly", 1),
+                    ImportHook(mod, hooksType, "InterceptOnlineCreateFlyArrowGraphicUpdateFly", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1)
+                );
+
+                MethodDefinition flyFrameMd = RequireMethod(cfaType, "OnFrameUpdateFly", 1);
+                ExpandShortBranches(flyFrameMd.Body);
+                MethodReference syncArrowPosHook = ImportHook(mod, hooksType, "SyncOnlineFlyArrowCurrentPos", 1);
+                ILProcessor flyIl = flyFrameMd.Body.GetILProcessor();
+                var flyIns = flyFrameMd.Body.Instructions;
+                int syncedFlyMpos = 0;
+                for (int i = 0; i < flyIns.Count; i++)
+                {
+                    if (flyIns[i].OpCode == OpCodes.Stfld)
+                    {
+                        FieldReference fr = flyIns[i].Operand as FieldReference;
+                        if (fr != null && fr.Name == "mPos" && fr.DeclaringType != null && fr.DeclaringType.FullName == "Moba.Skill.CreateFlyArrow")
+                        {
+                            Instruction ldThis = flyIl.Create(OpCodes.Ldarg_0);
+                            Instruction callSync = flyIl.Create(OpCodes.Call, syncArrowPosHook);
+                            flyIl.InsertAfter(flyIns[i], ldThis);
+                            flyIl.InsertAfter(ldThis, callSync);
+                            syncedFlyMpos++;
+                            i += 2;
+                        }
+                    }
+                }
+                if (syncedFlyMpos != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 stfld mPos in CreateFlyArrow::OnFrameUpdateFly, patched " + syncedFlyMpos);
+                }
+
+                TypeDefinition vcfeType = RequireType(mod, "Moba.Skill.VarCtrlFlyEffectNode");
+                MethodDefinition vcfeGraphicMd = RequireMethod(vcfeType, "OnGraphicUpate", 1);
+                ExpandShortBranches(vcfeGraphicMd.Body);
+                MethodReference vcfeMarkHook = ImportHook(mod, hooksType, "OnVarCtrlFlyEffectGraphicMarkPos", 1);
+                int patchedVcfeMark = 0;
+                for (int i = 0; i < vcfeGraphicMd.Body.Instructions.Count; i++)
+                {
+                    Instruction ci = vcfeGraphicMd.Body.Instructions[i];
+                    if (ci.OpCode == OpCodes.Call || ci.OpCode == OpCodes.Callvirt)
+                    {
+                        MethodReference mr = ci.Operand as MethodReference;
+                        if (mr != null && mr.Name == "MarkCurrentPos" && mr.Parameters.Count == 0)
+                        {
+                            ci.OpCode = OpCodes.Call;
+                            ci.Operand = vcfeMarkHook;
+                            patchedVcfeMark++;
+                        }
+                    }
+                }
+                if (patchedVcfeMark != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 MarkCurrentPos call in VarCtrlFlyEffectNode::OnGraphicUpate, patched " + patchedVcfeMark);
+                }
+            }
+
+            // Item 7: SpeedEffect render port GraphicEnd -> deterministic 15Hz logicReach
+            {
+                TypeDefinition speedEffType = RequireType(mod, "Moba.Skill.SpeedEffect");
+                MethodDefinition seGraphicMd = RequireMethod(speedEffType, "OnGraphicUpate", 1);
+                ExpandShortBranches(seGraphicMd.Body);
+                MethodReference seGraphicEndHook = ImportHook(mod, hooksType, "OnSpeedEffectGraphicEndGo", 3);
+                int patchedSeGraphic = 0;
+                for (int i = 0; i < seGraphicMd.Body.Instructions.Count; i++)
+                {
+                    Instruction ci = seGraphicMd.Body.Instructions[i];
+                    if (ci.OpCode == OpCodes.Call || ci.OpCode == OpCodes.Callvirt)
+                    {
+                        MethodReference mr = ci.Operand as MethodReference;
+                        if (mr != null && mr.Name == "Go" && mr.Parameters.Count == 2 &&
+                            mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.Skill.NodeOutPoint")
+                        {
+                            ci.OpCode = OpCodes.Call;
+                            ci.Operand = seGraphicEndHook;
+                            patchedSeGraphic++;
+                        }
+                    }
+                }
+                if (patchedSeGraphic != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 GraphicEnd.Go(this) in SpeedEffect::OnGraphicUpate, patched " + patchedSeGraphic);
+                }
+
+                MethodDefinition seFrameMd = RequireMethod(speedEffType, "OnFrameUpdate", 1);
+                ExpandShortBranches(seFrameMd.Body);
+                MethodReference seLogicReachHook = ImportHook(mod, hooksType, "OnSpeedEffectLogicReachGo", 3);
+                int patchedSeLogic = 0;
+                for (int i = 0; i < seFrameMd.Body.Instructions.Count; i++)
+                {
+                    Instruction ci = seFrameMd.Body.Instructions[i];
+                    if (ci.OpCode == OpCodes.Call || ci.OpCode == OpCodes.Callvirt)
+                    {
+                        MethodReference mr = ci.Operand as MethodReference;
+                        if (mr != null && mr.Name == "Go" && mr.Parameters.Count == 2 &&
+                            mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.Skill.NodeOutPoint")
+                        {
+                            ci.OpCode = OpCodes.Call;
+                            ci.Operand = seLogicReachHook;
+                            patchedSeLogic++;
+                        }
+                    }
+                }
+                if (patchedSeLogic != 3)
+                {
+                    throw new InvalidOperationException("Expected 3 logicReach.Go(this) sites in SpeedEffect::OnFrameUpdate, patched " + patchedSeLogic);
+                }
+            }
+
+            // Item 8: ColliderCheckNode 15Hz logic collision sweep & authoritative LogicTransform position
+            {
+                TypeDefinition ccnType = RequireType(mod, "Moba.Skill.ColliderCheckNode");
+                PrependBoolInterceptVoid(RequireMethod(ccnType, "OnGraphicUpate", 1), isOnlineMatch);
+                InsertBeforeEveryRet(
+                    RequireMethod(ccnType, "OnFrameUpdate", 1),
+                    ImportHook(mod, hooksType, "OnOnlineColliderCheckFrameUpdate", 2),
+                    il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
+                );
+                MethodDefinition doCheckMd = RequireMethod(ccnType, "DoCheck", 0);
+                ExpandShortBranches(doCheckMd.Body);
+                MethodReference ccnPosHook = ImportHook(mod, hooksType, "GetColliderCheckActorPosition", 1);
+                int patchedCcnPos = 0;
+                for (int i = 0; i < doCheckMd.Body.Instructions.Count; i++)
+                {
+                    Instruction ci = doCheckMd.Body.Instructions[i];
+                    if (ci.OpCode == OpCodes.Call || ci.OpCode == OpCodes.Callvirt)
+                    {
+                        MethodReference mr = ci.Operand as MethodReference;
+                        if (mr != null && mr.Name == "GetActorPosition" && mr.Parameters.Count == 0 &&
+                            mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.BattleActor")
+                        {
+                            ci.OpCode = OpCodes.Call;
+                            ci.Operand = ccnPosHook;
+                            patchedCcnPos++;
+                        }
+                    }
+                }
+                if (patchedCcnPos != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 GetActorPosition call in ColliderCheckNode::DoCheck, patched " + patchedCcnPos);
+                }
+            }
+
+            // Item 9: HeroTimeMove::FlyStateGraphicUpdate/FlyStateFrameUpdate & MoveP2PNode::OnGraphicUpate/OnFrameUpdate
+            {
+                TypeDefinition htmType = RequireType(mod, "Moba.Skill.HeroTimeMove");
+                PrependBoolInterceptVoid(
+                    RequireMethod(htmType, "FlyStateGraphicUpdate", 1),
+                    ImportHook(mod, hooksType, "InterceptOnlineHeroTimeMoveFlyGraphicUpdate", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1)
+                );
+                PrependBoolInterceptVoid(
+                    RequireMethod(htmType, "FlyStateFrameUpdate", 1),
+                    ImportHook(mod, hooksType, "InterceptOnlineHeroTimeMoveFlyFrameUpdate", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1)
+                );
+
+                TypeDefinition mp2pType = RequireType(mod, "Moba.Skill.MoveP2PNode");
+                PrependBoolInterceptVoid(
+                    RequireMethod(mp2pType, "OnGraphicUpate", 1),
+                    ImportHook(mod, hooksType, "InterceptOnlineMoveP2PGraphicUpdate", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1)
+                );
+                PrependBoolInterceptVoid(
+                    RequireMethod(mp2pType, "OnFrameUpdate", 1),
+                    ImportHook(mod, hooksType, "InterceptOnlineMoveP2PFrameUpdate", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1)
+                );
+            }
+
+            // Item 10: EffectRandomPlay::RandomCircle(int) & OnFrameUpdate(long)
+            {
+                TypeDefinition erpType = RequireType(mod, "Moba.Skill.EffectRandomPlay");
+                MethodDefinition rcMd = RequireMethod(erpType, "RandomCircle", 1);
+                MethodReference rcHook = ImportHook(mod, hooksType, "EvalEffectRandomPlayRandomCircle", 1);
+                rcMd.Body.Variables.Clear();
+                rcMd.Body.ExceptionHandlers.Clear();
+                rcMd.Body.InitLocals = false;
+                rcMd.Body.Instructions.Clear();
+                {
+                    ILProcessor il = rcMd.Body.GetILProcessor();
+                    il.Append(il.Create(OpCodes.Ldarg_1));
+                    il.Append(il.Create(OpCodes.Call, rcHook));
+                    il.Append(il.Create(OpCodes.Ret));
+                }
+
+                PrependBoolInterceptVoid(
+                    RequireMethod(erpType, "OnFrameUpdate", 1),
+                    ImportHook(mod, hooksType, "InterceptOnlineEffectRandomPlayFrameUpdate", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1)
+                );
+            }
+
+            // Item 11a: BattleActor::GetPosition() authoritative LogicVector3 hook
+            {
+                TypeDefinition baType = RequireType(mod, "Moba.BattleActor");
+                MethodDefinition getLogicPosMd = RequireMethod(baType, "GetPosition", 0);
+                MethodReference getLogicPosHook = ImportHook(mod, hooksType, "GetBattleActorLogicPosition", 1);
+                getLogicPosMd.Body.Variables.Clear();
+                getLogicPosMd.Body.ExceptionHandlers.Clear();
+                getLogicPosMd.Body.InitLocals = false;
+                getLogicPosMd.Body.Instructions.Clear();
+                {
+                    ILProcessor il = getLogicPosMd.Body.GetILProcessor();
+                    il.Append(il.Create(OpCodes.Ldarg_0));
+                    il.Append(il.Create(OpCodes.Call, getLogicPosHook));
+                    il.Append(il.Create(OpCodes.Ret));
+                }
+
+                // Item 11d: BattleActor::MyEnterStory(BattleActor) -> IsHumanControlledOperationActor
+                MethodDefinition enterStoryMd = RequireMethod(baType, "MyEnterStory", 1);
+                ExpandShortBranches(enterStoryMd.Body);
+                MethodReference isHumanOpHook = ImportHook(mod, hooksType, "IsHumanControlledOperationActor", 1);
+                int patchedStory = 0;
+                for (int i = 0; i < enterStoryMd.Body.Instructions.Count; i++)
+                {
+                    Instruction ci = enterStoryMd.Body.Instructions[i];
+                    if (ci.OpCode == OpCodes.Call)
+                    {
+                        MethodReference mr = ci.Operand as MethodReference;
+                        if (mr != null && mr.Name == "isPlayer" && mr.Parameters.Count == 1 &&
+                            mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.BattleUitls")
+                        {
+                            ci.Operand = isHumanOpHook;
+                            patchedStory++;
+                        }
+                    }
+                }
+                if (patchedStory != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 BattleUitls::isPlayer call in BattleActor::MyEnterStory, patched " + patchedStory);
+                }
+            }
+
+            // Item 11b: MapBaseY::GetBaseYAndAdjust(Vector3) & PathMgr::SetPath(List<LogicVector3>)
+            {
+                MethodDefinition baseYMd = RequireMethod(RequireType(mod, "Moba.MeshMap.MapBaseY"), "GetBaseYAndAdjust", 1);
+                MethodReference baseYHook = ImportHook(mod, hooksType, "GetMapBaseYAndAdjust", 2);
+                baseYMd.Body.Variables.Clear();
+                baseYMd.Body.ExceptionHandlers.Clear();
+                baseYMd.Body.InitLocals = false;
+                baseYMd.Body.Instructions.Clear();
+                {
+                    ILProcessor il = baseYMd.Body.GetILProcessor();
+                    il.Append(il.Create(OpCodes.Ldarg_0));
+                    il.Append(il.Create(OpCodes.Ldarg_1));
+                    il.Append(il.Create(OpCodes.Call, baseYHook));
+                    il.Append(il.Create(OpCodes.Ret));
+                }
+
+                PrependBoolInterceptVoid(
+                    RequireMethod(RequireType(mod, "Moba.Move.PathMgr"), "SetPath", 1),
+                    ImportHook(mod, hooksType, "InterceptOnlinePathMgrSetPath", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1)
+                );
+            }
+
+            // Item 11c: BattleCreator::UpdateHeroPos(BattleStage) -> fixed symmetric 5v5 blue_HeroSeekPath {7, 6, 1, 6, 1}
+            {
+                MethodDefinition updateHeroPosMd = RequireMethod(RequireType(mod, "Moba.BattleCreator"), "UpdateHeroPos", 1);
+                ExpandShortBranches(updateHeroPosMd.Body);
+                MethodReference eff5v5CntHook = ImportHook(mod, hooksType, "GetEffectiveUpdateHeroPos5v5Count", 1);
+                int patched5v5Cnt = 0;
+                for (int i = 0; i < updateHeroPosMd.Body.Instructions.Count; i++)
+                {
+                    Instruction ci = updateHeroPosMd.Body.Instructions[i];
+                    if (ci.OpCode == OpCodes.Ldfld)
+                    {
+                        FieldReference fr = ci.Operand as FieldReference;
+                        if (fr != null && fr.Name == "dw5V5Count")
+                        {
+                            ci.OpCode = OpCodes.Call;
+                            ci.Operand = eff5v5CntHook;
+                            patched5v5Cnt++;
+                        }
+                    }
+                }
+                if (patched5v5Cnt != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 dw5V5Count read in BattleCreator::UpdateHeroPos, patched " + patched5v5Cnt);
+                }
+            }
+
+            // Item 11e: Clone 1914 & Unlimited 1913 mainland ID closure
+            PrependTriStateIntOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.MobaGameType"), "GetMainlandIDByGameType", 3),
+                ImportHook(mod, hooksType, "TryGetOnlineMainlandIdByGameType", 3),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1),
+                Instruction.Create(OpCodes.Ldarg_2)
+            );
+            PrependSentinelIntOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.PVCSpawnMgr"), "GetFriendMonsterPathID", 1),
+                int.MinValue,
+                ImportHook(mod, hooksType, "TryGetOnlineFriendMonsterPathId", 1),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(RequireType(mod, "Moba.AIMapPathSystem"), "InitMapPathID", 0),
+                ImportHook(mod, hooksType, "OnAfterAIMapPathSystemInitMapPathId", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+
+            Console.WriteLine("[WemobaPatcher] Applied v8 ultimate determinism fixes (Items 1..11: 64-bit int grass, HideController::updateView, GetFightMode, outViewRange, MobaSkill::IsHpOk, CreateFlyArrow/VarCtrlFlyEffectNode, SpeedEffect, ColliderCheckNode, HeroTimeMove/MoveP2PNode, EffectRandomPlay, GetPosition/MapBaseY/PathMgr/UpdateHeroPos/MyEnterStory/1913-1914).");
         }
 
         private static TypeDefinition FindTypeSupportingNested(ModuleDefinition mod, string typeName)

@@ -1762,11 +1762,19 @@ namespace WemobaLan
             {
                 BattleActor hero = members[i];
                 if (hero == null || hero.IsInvalid || hero.ActorType != 0) continue;
-                if (hero.curAim != null && !IsValidEnemyAimTarget(hero, hero.curAim))
+                BattleActor prevAim = hero.curAim;
+                if (prevAim != null && !IsValidEnemyAimTarget(hero, prevAim))
                 {
                     try
                     {
                         BattleActorPicker.SetTarget(hero, null, false);
+                    }
+                    catch
+                    {
+                    }
+                    try
+                    {
+                        BattleActorPicker.ClearSelectedFlag(hero, prevAim);
                     }
                     catch
                     {

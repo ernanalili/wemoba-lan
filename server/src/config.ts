@@ -130,7 +130,7 @@ export function loadConfigFromEnv(
     allowHumanAutoAiTakeover: env.ALLOW_HUMAN_AUTO_AI_TAKEOVER === '1',
     maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
     createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
-    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 7, 0, 1000000),
+    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 8, 0, 1000000),
     maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 36, 1, 1000),
     maxRooms: parseIntInRange(env.MAX_ROOMS, 30, 1, 5000),
     authFailWindowMs: parseIntInRange(

@@ -33,6 +33,7 @@ namespace WemobaLan
         private static bool _pendingReturnToRoomPanel = false;
 
         private static readonly Dictionary<GameObject, int> _emptySlotUiPosMap = new Dictionary<GameObject, int>();
+        private static readonly Dictionary<GameObject, int> _kickBtnServerSlotMap = new Dictionary<GameObject, int>();
         private static readonly Dictionary<int, ulong> _slotHeadSignatureMap = new Dictionary<int, ulong>();
         private static readonly Dictionary<int, Vector3> _roomOrigLocalPosMap = new Dictionary<int, Vector3>();
         private static readonly Dictionary<int, int> _roomOrigWidgetWidthMap = new Dictionary<int, int>();
@@ -1153,6 +1154,7 @@ namespace WemobaLan
             RestoreAllTeammateGrayedHeroIcons(ActiveHeroSelectPanel);
             ClearTeamPanelDragState(ActiveTeamPanel);
             _emptySlotUiPosMap.Clear();
+            _kickBtnServerSlotMap.Clear();
             _slotHeadSignatureMap.Clear();
             _roomOrigLocalPosMap.Clear();
             _roomOrigWidgetWidthMap.Clear();
@@ -1882,10 +1884,6 @@ namespace WemobaLan
                     item.postion = (byte)uiPos;
                     UnbindItemDragGhost(item.darg);
 
-                    if (item.closeBtn != null)
-                    {
-                        item.closeBtn.SetActive(false);
-                    }
                     if (item.callingTag != null)
                     {
                         item.callingTag.SetActive(false);
@@ -1904,6 +1902,11 @@ namespace WemobaLan
                         item.astMember = null;
                         item.simRole = null;
                         UnbindEmptySlotClick(item.noPlayerObj);
+                        if (item.closeBtn != null)
+                        {
+                            UnbindKickSlotClick(item.closeBtn);
+                            item.closeBtn.SetActive(false);
+                        }
                         continue;
                     }
 
@@ -1923,6 +1926,20 @@ namespace WemobaLan
                         bool isSlotHost = (occupant.PlayerId == snap.HostPlayerId);
                         bool isMe = (!occupant.IsAi && occupant.PlayerId == WemobaLanSession.PlayerId);
 
+                        if (item.closeBtn != null)
+                        {
+                            if (isHost && !isMe && !occupant.IsAi)
+                            {
+                                item.closeBtn.SetActive(true);
+                                BindKickSlotClick(item.closeBtn, serverSlot);
+                            }
+                            else
+                            {
+                                UnbindKickSlotClick(item.closeBtn);
+                                item.closeBtn.SetActive(false);
+                            }
+                        }
+
                         if (item.hostTxt != null)
                         {
                             item.hostTxt.gameObject.SetActive(isSlotHost);
@@ -1931,9 +1948,11 @@ namespace WemobaLan
                         if (item.nameTxt != null)
                         {
                             string dispName = string.IsNullOrEmpty(occupant.Nickname) ? ("玩家#" + (serverSlot + 1)) : occupant.Nickname;
-                            string statusSuffix = occupant.Ready
-                                ? " [已就绪]"
-                                : ((occupant.SummonerSkill2 == 1) ? " [选人中]" : string.Empty);
+                            string statusSuffix = !occupant.Connected
+                                ? " [重连中]"
+                                : (occupant.Ready
+                                    ? " [已就绪]"
+                                    : ((occupant.SummonerSkill2 == 1) ? " [选人中]" : string.Empty));
                             item.nameTxt.text = isMe
                                 ? ("[fbc932]" + dispName + statusSuffix + "[-]")
                                 : (dispName + statusSuffix);
@@ -1945,6 +1964,11 @@ namespace WemobaLan
                     {
                         item.astMember = null;
                         item.simRole = null;
+                        if (item.closeBtn != null)
+                        {
+                            UnbindKickSlotClick(item.closeBtn);
+                            item.closeBtn.SetActive(false);
+                        }
                         SyncRoomSlotPlayerHead(item.playerHead, null, serverSlot, false, myRoleId, localLvUint, localLvStr);
 
                         if (item.noPlayerObj != null)
@@ -2041,6 +2065,72 @@ namespace WemobaLan
             int targetSlot;
             UiPositionToServerTarget(uiPos, teamSize, out targetTeam, out targetSlot);
             WemobaLanSession.RequestSwitchSlot(targetTeam, targetSlot);
+        }
+
+        private static void BindKickSlotClick(GameObject kickGo, int serverSlot)
+        {
+            if (kickGo == null) return;
+            _kickBtnServerSlotMap[kickGo] = serverSlot;
+            try
+            {
+                Collider col = kickGo.GetComponent(typeof(Collider)) as Collider;
+                if (col == null)
+                {
+                    NGUITools.AddWidgetCollider(kickGo);
+                }
+                else if (!col.enabled)
+                {
+                    col.enabled = true;
+                }
+                UIEventListener listener = UIEventListener.Get(kickGo);
+                if (listener != null)
+                {
+                    listener.onClick = OnKickSlotClicked;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void UnbindKickSlotClick(GameObject kickGo)
+        {
+            if (kickGo == null) return;
+            bool hadBinding = _kickBtnServerSlotMap.Remove(kickGo);
+            if (!hadBinding) return;
+            try
+            {
+                UIEventListener listener = kickGo.GetComponent(typeof(UIEventListener)) as UIEventListener;
+                if (listener != null)
+                {
+                    listener.onClick = null;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void OnKickSlotClicked(GameObject go)
+        {
+            if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame || !WemobaLanSession.IsHost() ||
+                WemobaLanSession.CurrentRoom == null || go == null)
+            {
+                return;
+            }
+            int serverSlot;
+            if (!_kickBtnServerSlotMap.TryGetValue(go, out serverSlot))
+            {
+                return;
+            }
+            RoomPlayerView target = FindPlayerByServerSlot(WemobaLanSession.CurrentRoom, serverSlot);
+            if (target == null || target.IsAi || target.PlayerId == WemobaLanSession.PlayerId)
+            {
+                return;
+            }
+            string targetName = string.IsNullOrEmpty(target.Nickname) ? ("槽位#" + (serverSlot + 1)) : target.Nickname;
+            WemobaLanSession.RequestKickPlayer(serverSlot, target.PlayerId);
+            ShowToast("已移出玩家 " + targetName, 1.5f);
         }
 
         public static bool HandleTeamPanelAuxiliaryBtn()
@@ -3041,16 +3131,24 @@ namespace WemobaLan
             {
                 int readyHumans = 0;
                 int totalHumans = 0;
+                int reconnectingHumans = 0;
                 bool amIReady = false;
                 if (snap.Players != null)
                 {
                     for (int i = 0; i < snap.Players.Count; i++)
                     {
                         RoomPlayerView p = snap.Players[i];
-                        if (p != null && !p.IsAi && p.Connected)
+                        if (p != null && !p.IsAi)
                         {
                             totalHumans++;
-                            if (p.Ready) readyHumans++;
+                            if (!p.Connected)
+                            {
+                                reconnectingHumans++;
+                            }
+                            else if (p.Ready)
+                            {
+                                readyHumans++;
+                            }
                             if (p.PlayerId == WemobaLanSession.PlayerId && p.Ready) amIReady = true;
                         }
                     }
@@ -3103,6 +3201,10 @@ namespace WemobaLan
                         {
                             btnLbl.text = "锁定出战";
                         }
+                        else if (isHost && reconnectingHumans > 0)
+                        {
+                            btnLbl.text = "等待重连(" + readyHumans + "/" + totalHumans + ")";
+                        }
                         else if (isHost && readyHumans < totalHumans)
                         {
                             btnLbl.text = "强制开局(" + readyHumans + "/" + totalHumans + ")";
@@ -3150,11 +3252,13 @@ namespace WemobaLan
             head.memberData = null;
             if (head.icon != null)
             {
+                head.icon.alpha = 1.0f;
                 head.icon.material = null;
                 head.icon.mainTexture = null;
             }
             if (head.cancelIcon != null)
             {
+                UnbindKickSlotClick(head.cancelIcon);
                 head.cancelIcon.SetActive(false);
             }
             if (head.callingTag != null)
@@ -3171,6 +3275,7 @@ namespace WemobaLan
         private static void UpdateHeroSelectSideHeads(PVPHeroHeadCtrl[] heads, RoomSnapshotData snap, int serverTeam, int teamSize)
         {
             if (heads == null) return;
+            bool isHost = WemobaLanSession.IsHost();
             for (int idx = 0; idx < heads.Length; idx++)
             {
                 PVPHeroHeadCtrl head = heads[idx];
@@ -3178,6 +3283,7 @@ namespace WemobaLan
 
                 if (idx >= teamSize)
                 {
+                    if (head.cancelIcon != null) UnbindKickSlotClick(head.cancelIcon);
                     if (head.gameObject.activeSelf)
                     {
                         head.gameObject.SetActive(false);
@@ -3192,6 +3298,9 @@ namespace WemobaLan
 
                 int serverSlot = (serverTeam == 1) ? idx : (teamSize + idx);
                 RoomPlayerView pv = FindPlayerByServerSlot(snap, serverSlot);
+                bool isDisconnectedHuman = (pv != null && !pv.IsAi && !pv.Connected);
+                bool canHostKickDisconnected = (isHost && isDisconnectedHuman && pv.PlayerId != WemobaLanSession.PlayerId);
+
                 if (pv != null && pv.HeroId > 0 && WemobaLanDetRandom.IsValidPlayableHero(pv.HeroId))
                 {
                     MBHeroData hd = HeroCache.GetHeroDataByID(pv.HeroId, false);
@@ -3200,7 +3309,24 @@ namespace WemobaLan
                     {
                         head.HeroID = pv.HeroId;
                         head.UpdateHead(hd, idx, false);
-                        head.ReadyHero(pv.Ready);
+                        if (head.icon != null)
+                        {
+                            head.icon.alpha = isDisconnectedHuman ? 0.45f : 1.0f;
+                        }
+                        head.ReadyHero(!isDisconnectedHuman && pv.Ready);
+                        if (head.cancelIcon != null)
+                        {
+                            if (canHostKickDisconnected)
+                            {
+                                head.cancelIcon.SetActive(true);
+                                BindKickSlotClick(head.cancelIcon, serverSlot);
+                            }
+                            else
+                            {
+                                UnbindKickSlotClick(head.cancelIcon);
+                                head.cancelIcon.SetActive(false);
+                            }
+                        }
                         if (head.vStateClip != null) head.vStateClip.SetActive(false);
                         if (head.callingTag != null) head.callingTag.SetActive(false);
                         continue;
@@ -3209,13 +3335,19 @@ namespace WemobaLan
 
                 // Vacated slot, unpicked slot, or 1908 ARAM random-pick player (HeroId == 0):
                 // Wipe any stale portrait or native RandomSelectHero fake AI portrait while preserving Ready checkmark for ARAM!
-                ClearHeroHeadSlotVisuals(head, (pv != null && pv.Ready));
+                ClearHeroHeadSlotVisuals(head, (pv != null && !isDisconnectedHuman && pv.Ready));
+                if (canHostKickDisconnected && head.cancelIcon != null)
+                {
+                    head.cancelIcon.SetActive(true);
+                    BindKickSlotClick(head.cancelIcon, serverSlot);
+                }
             }
         }
 
         private static bool NeedsSideHeadsSanitization(PVPHeroHeadCtrl[] heads, RoomSnapshotData snap, int serverTeam, int teamSize)
         {
             if (heads == null) return false;
+            bool isHost = WemobaLanSession.IsHost();
             for (int idx = 0; idx < heads.Length && idx < teamSize; idx++)
             {
                 PVPHeroHeadCtrl head = heads[idx];
@@ -3233,6 +3365,20 @@ namespace WemobaLan
                     }
                 }
                 else if (head.HeroID != expectedHero)
+                {
+                    return true;
+                }
+                bool isDisconnectedHuman = (pv != null && !pv.IsAi && !pv.Connected);
+                if (expectedHero > 0 && head.icon != null)
+                {
+                    float wantAlpha = isDisconnectedHuman ? 0.45f : 1.0f;
+                    if (Mathf.Abs(head.icon.alpha - wantAlpha) > 0.05f)
+                    {
+                        return true;
+                    }
+                }
+                bool wantCancelActive = (isHost && isDisconnectedHuman && pv.PlayerId != WemobaLanSession.PlayerId);
+                if (head.cancelIcon != null && head.cancelIcon.activeSelf != wantCancelActive)
                 {
                     return true;
                 }
