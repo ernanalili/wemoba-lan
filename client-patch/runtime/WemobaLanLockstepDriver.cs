@@ -1730,6 +1730,9 @@ namespace WemobaLan
                 _syncCmd.mSyncCmd.BeforeLogicUpdate();
                 LanHooks.PreSyncOnlineBattleTimerElapsedSec(CurrentBattle, (int)fb.FrameNo);
                 CurrentBattle.OnFixedUpdate((int)_currFrameInterval, 1, mLastInputCollection);
+                // v9.6: Immediately disable async C++ NavMeshObstacle carving on any BattleObstruct (LvBu 2000 / Frostwolf 2001)
+                // spawned during this tick BEFORE Unity's render Update() can carve, and refresh pure-D4 deterministic wall colliders.
+                LanHooks.ScanAndSanitizeActiveBattleObstructs(CurrentBattle);
 
                 // Target-Switch D6 symmetric post-pick auto-attack preservation
                 if (CurrentBattle != null && CurrentBattle.PlayerManager != null)

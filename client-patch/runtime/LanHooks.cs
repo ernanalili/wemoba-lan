@@ -1452,6 +1452,16 @@ namespace WemobaLan
             public int HalfExtV;
         }
 
+        private struct OnlineDynamicObstruct
+        {
+            public bool IsRing;
+            public int CenterX;
+            public int CenterZ;
+            public int InnerR;
+            public int OuterR;
+            public OnlineDoorObb Obb;
+        }
+
         private sealed class OnlineFlyBackState
         {
             public long ElapsedD4;
@@ -1460,6 +1470,8 @@ namespace WemobaLan
         }
 
         private static readonly List<OnlineDoorObb> _onlineFountainDoors = new List<OnlineDoorObb>(8);
+        private static readonly List<OnlineDynamicObstruct> _activeOnlineObstructs = new List<OnlineDynamicObstruct>(8);
+        private static readonly Dictionary<int, bool> _sanitizedObstructInstanceIds = new Dictionary<int, bool>();
         private static bool _onlineDoorOpened = false;
         private static bool _fountainDoorsScanned = false;
         private static readonly List<Moba.Skill.FlyBackArrow> _activeOnlineFlyBackArrows = new List<Moba.Skill.FlyBackArrow>(8);
@@ -1733,72 +1745,118 @@ namespace WemobaLan
             return true;
         }
 
+        private static LogicVector3 ClampMoveAgainstObb2D(OnlineDoorObb obb, LogicVector3 prevPos, LogicVector3 curNext)
+        {
+            long halfU = (long)obb.HalfExtU;
+            long halfV = (long)obb.HalfExtV;
+
+            long pDx = (long)prevPos.x - (long)obb.CenterX;
+            long pDz = (long)prevPos.z - (long)obb.CenterZ;
+            long prevU = (pDx * (long)obb.AxisUX + pDz * (long)obb.AxisUZ) / 10000L;
+            long prevV = (pDx * (long)obb.AxisVX + pDz * (long)obb.AxisVZ) / 10000L;
+            if (Math.Abs(prevU) <= halfU && Math.Abs(prevV) <= halfV)
+            {
+                return curNext;
+            }
+
+            long nDx = (long)curNext.x - (long)obb.CenterX;
+            long nDz = (long)curNext.z - (long)obb.CenterZ;
+            long nextU = (nDx * (long)obb.AxisUX + nDz * (long)obb.AxisUZ) / 10000L;
+            long nextV = (nDx * (long)obb.AxisVX + nDz * (long)obb.AxisVZ) / 10000L;
+            if (!SegmentIntersectsObb2D(prevU, prevV, nextU, nextV, halfU, halfV))
+            {
+                return curNext;
+            }
+
+            // Clamp in 2D OBB local space to permit smooth diagonal sliding parallel to angled walls/doors
+            bool outsideU = Math.Abs(prevU) > halfU;
+            bool outsideV = Math.Abs(prevV) > halfV;
+            long clampedU = nextU;
+            long clampedV = nextV;
+            if (outsideV && !outsideU)
+            {
+                clampedV = (prevV > 0L) ? (halfV + 10L) : -(halfV + 10L);
+            }
+            else if (outsideU && !outsideV)
+            {
+                clampedU = (prevU > 0L) ? (halfU + 10L) : -(halfU + 10L);
+            }
+            else
+            {
+                long penU = Math.Abs(prevU) - halfU;
+                long penV = Math.Abs(prevV) - halfV;
+                if (penV >= penU)
+                {
+                    clampedV = (prevV > 0L) ? (halfV + 10L) : -(halfV + 10L);
+                }
+                else
+                {
+                    clampedU = (prevU > 0L) ? (halfU + 10L) : -(halfU + 10L);
+                }
+            }
+
+            int wx = obb.CenterX + (int)((clampedU * (long)obb.AxisUX + clampedV * (long)obb.AxisVX) / 10000L);
+            int wz = obb.CenterZ + (int)((clampedU * (long)obb.AxisUZ + clampedV * (long)obb.AxisVZ) / 10000L);
+            return new LogicVector3(wx, curNext.y, wz);
+        }
+
+        private static LogicVector3 ClampMoveAgainstRing2D(OnlineDynamicObstruct ring, LogicVector3 prevPos, LogicVector3 curNext)
+        {
+            long pDx = (long)prevPos.x - (long)ring.CenterX;
+            long pDz = (long)prevPos.z - (long)ring.CenterZ;
+            long prevDist = ISqrt64Hooks(pDx * pDx + pDz * pDz);
+
+            long nDx = (long)curNext.x - (long)ring.CenterX;
+            long nDz = (long)curNext.z - (long)ring.CenterZ;
+            long nextDist = ISqrt64Hooks(nDx * nDx + nDz * nDz);
+
+            long innerR = (long)ring.InnerR;
+            long outerR = (long)ring.OuterR;
+
+            if (prevDist <= innerR && nextDist > innerR)
+            {
+                long targetR = (innerR > 10L) ? (innerR - 10L) : 0L;
+                int wx = ring.CenterX + (int)((nDx * targetR) / nextDist);
+                int wz = ring.CenterZ + (int)((nDz * targetR) / nextDist);
+                return new LogicVector3(wx, curNext.y, wz);
+            }
+            if (prevDist >= outerR && nextDist < outerR && nextDist > 0L)
+            {
+                long targetR = outerR + 10L;
+                int wx = ring.CenterX + (int)((nDx * targetR) / nextDist);
+                int wz = ring.CenterZ + (int)((nDz * targetR) / nextDist);
+                return new LogicVector3(wx, curNext.y, wz);
+            }
+            return curNext;
+        }
+
         public static LogicVector3 ClampOnlineFountainDoorMove(BattleActor actor, LogicVector3 prevPos, LogicVector3 nextPos)
         {
-            if (!WemobaLanSession.IsOnlineGame || actor == null || actor.ActorType != 0 || _onlineDoorOpened)
-            {
-                return nextPos;
-            }
-            int count = _onlineFountainDoors.Count;
-            if (count == 0)
+            if (!WemobaLanSession.IsOnlineGame || actor == null || actor.ActorType != 0)
             {
                 return nextPos;
             }
             LogicVector3 curNext = nextPos;
-            for (int i = 0; i < count; i++)
+            if (!_onlineDoorOpened)
             {
-                OnlineDoorObb obb = _onlineFountainDoors[i];
-                long halfU = (long)obb.HalfExtU;
-                long halfV = (long)obb.HalfExtV;
-
-                long pDx = (long)prevPos.x - (long)obb.CenterX;
-                long pDz = (long)prevPos.z - (long)obb.CenterZ;
-                long prevU = (pDx * (long)obb.AxisUX + pDz * (long)obb.AxisUZ) / 10000L;
-                long prevV = (pDx * (long)obb.AxisVX + pDz * (long)obb.AxisVZ) / 10000L;
-                if (Math.Abs(prevU) <= halfU && Math.Abs(prevV) <= halfV)
+                int doorCount = _onlineFountainDoors.Count;
+                for (int i = 0; i < doorCount; i++)
                 {
-                    continue;
+                    curNext = ClampMoveAgainstObb2D(_onlineFountainDoors[i], prevPos, curNext);
                 }
-
-                long nDx = (long)curNext.x - (long)obb.CenterX;
-                long nDz = (long)curNext.z - (long)obb.CenterZ;
-                long nextU = (nDx * (long)obb.AxisUX + nDz * (long)obb.AxisUZ) / 10000L;
-                long nextV = (nDx * (long)obb.AxisVX + nDz * (long)obb.AxisVZ) / 10000L;
-                if (!SegmentIntersectsObb2D(prevU, prevV, nextU, nextV, halfU, halfV))
+            }
+            int obsCount = _activeOnlineObstructs.Count;
+            for (int i = 0; i < obsCount; i++)
+            {
+                OnlineDynamicObstruct dynObs = _activeOnlineObstructs[i];
+                if (dynObs.IsRing)
                 {
-                    continue;
-                }
-
-                // Clamp in 2D OBB local space to permit smooth diagonal sliding parallel to 45-deg fountain doors
-                bool outsideU = Math.Abs(prevU) > halfU;
-                bool outsideV = Math.Abs(prevV) > halfV;
-                long clampedU = nextU;
-                long clampedV = nextV;
-                if (outsideV && !outsideU)
-                {
-                    clampedV = (prevV > 0L) ? (halfV + 10L) : -(halfV + 10L);
-                }
-                else if (outsideU && !outsideV)
-                {
-                    clampedU = (prevU > 0L) ? (halfU + 10L) : -(halfU + 10L);
+                    curNext = ClampMoveAgainstRing2D(dynObs, prevPos, curNext);
                 }
                 else
                 {
-                    long penU = Math.Abs(prevU) - halfU;
-                    long penV = Math.Abs(prevV) - halfV;
-                    if (penV >= penU)
-                    {
-                        clampedV = (prevV > 0L) ? (halfV + 10L) : -(halfV + 10L);
-                    }
-                    else
-                    {
-                        clampedU = (prevU > 0L) ? (halfU + 10L) : -(halfU + 10L);
-                    }
+                    curNext = ClampMoveAgainstObb2D(dynObs.Obb, prevPos, curNext);
                 }
-
-                int wx = obb.CenterX + (int)((clampedU * (long)obb.AxisUX + clampedV * (long)obb.AxisVX) / 10000L);
-                int wz = obb.CenterZ + (int)((clampedU * (long)obb.AxisUZ + clampedV * (long)obb.AxisVZ) / 10000L);
-                curNext = new LogicVector3(wx, curNext.y, wz);
             }
             return curNext;
         }
@@ -1846,10 +1904,130 @@ namespace WemobaLan
             return BattleUitls.GetOwnerControlledActor() != owner;
         }
 
-        // A.3b: BattleObstruct::Update -> FrameTick deterministic notify
+        // A.3b: BattleObstruct::Update -> FrameTick deterministic notify + disable async C++ NavMeshObstacle carving
+        // (v9.6: LvBu Ult 2000 & Frostwolf Ult 2001 prefabs embed 10~16 carving NavMeshObstacle cubes whose
+        // async render-frame DetourTileCache carving caused pos desyncs across phones with different FPS!)
         public static bool ShouldSkipBattleObstructRenderNotify()
         {
             return WemobaLanSession.IsOnlineGame;
+        }
+
+        private static void DisableObstructNavMeshCarving(BattleObstruct obs)
+        {
+            if (obs == null || obs.actorInfo == null || obs.actorInfo.sceneObj == null)
+            {
+                return;
+            }
+            GameObject go = obs.actorInfo.sceneObj;
+            int instId = go.GetInstanceID();
+            if (_sanitizedObstructInstanceIds.ContainsKey(instId))
+            {
+                return;
+            }
+            try
+            {
+                Component[] nmos = go.GetComponentsInChildren(typeof(NavMeshObstacle), true);
+                if (nmos != null)
+                {
+                    for (int i = 0; i < nmos.Length; i++)
+                    {
+                        Behaviour b = nmos[i] as Behaviour;
+                        if (b != null)
+                        {
+                            b.enabled = false;
+                        }
+                    }
+                }
+                _sanitizedObstructInstanceIds[instId] = true;
+            }
+            catch
+            {
+            }
+        }
+
+        private static void CollectTeamActiveBattleObstructs(BattleTeam team)
+        {
+            if (team == null || team.Members == null)
+            {
+                return;
+            }
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor a = members[i];
+                if (a == null || a.IsInvalid || a.ActorType != 17)
+                {
+                    continue;
+                }
+                BattleObstruct obs = a as BattleObstruct;
+                if (obs == null || obs.actorInfo == null || obs.actorInfo.IsDead())
+                {
+                    continue;
+                }
+                DisableObstructNavMeshCarving(obs);
+
+                LogicTransform lt = obs.actorInfo.Transform;
+                if (lt == null)
+                {
+                    continue;
+                }
+                LogicVector3 pos = lt.position;
+                OnlineDynamicObstruct entry = default(OnlineDynamicObstruct);
+                if (obs.roleID == 2000)
+                {
+                    // LvBu Ult (LvBu_skilla03_state): 16 cubes forming R=5.4m ring wall
+                    entry.IsRing = true;
+                    entry.CenterX = pos.x;
+                    entry.CenterZ = pos.z;
+                    entry.InnerR = 46000;
+                    entry.OuterR = 62000;
+                }
+                else
+                {
+                    // Frostwolf Ult (2001 weijingnvhanzi_skilla03_shiqiang) & generic BattleObstruct:
+                    // 10 cubes forming an 8.4m x 2.4m curved wall oriented by pure integer D4 faceToD4
+                    long fx = (long)lt.faceToD4.x;
+                    long fz = (long)lt.faceToD4.z;
+                    long flen = ISqrt64Hooks(fx * fx + fz * fz);
+                    int vx;
+                    int vz;
+                    if (flen > 0L)
+                    {
+                        vx = (int)((fx * 10000L) / flen);
+                        vz = (int)((fz * 10000L) / flen);
+                    }
+                    else
+                    {
+                        vx = 0;
+                        vz = 10000;
+                    }
+                    int ux = vz;
+                    int uz = -vx;
+                    OnlineDoorObb obb;
+                    obb.CenterX = pos.x - (int)((5000L * (long)vx) / 10000L);
+                    obb.CenterZ = pos.z - (int)((5000L * (long)vz) / 10000L);
+                    obb.AxisUX = ux;
+                    obb.AxisUZ = uz;
+                    obb.AxisVX = vx;
+                    obb.AxisVZ = vz;
+                    obb.HalfExtU = 42000;
+                    obb.HalfExtV = 12000;
+                    entry.IsRing = false;
+                    entry.Obb = obb;
+                }
+                _activeOnlineObstructs.Add(entry);
+            }
+        }
+
+        public static void ScanAndSanitizeActiveBattleObstructs(Battle battle)
+        {
+            _activeOnlineObstructs.Clear();
+            if (!WemobaLanSession.IsOnlineGame || battle == null)
+            {
+                return;
+            }
+            CollectTeamActiveBattleObstructs(battle.BlueTeam);
+            CollectTeamActiveBattleObstructs(battle.RedTeam);
         }
 
         public static void OnBattleObstructFrameTick(BattleObstruct obs)
@@ -1858,6 +2036,7 @@ namespace WemobaLan
             {
                 return;
             }
+            DisableObstructNavMeshCarving(obs);
             if (obs.mNotifyCount < 1)
             {
                 obs.mNotifyCount++;
@@ -2374,6 +2553,8 @@ namespace WemobaLan
             _actorOwnerTraversalDepth = 0;
             _actorOwnerVisitedScratch.Clear();
             _onlineFountainDoors.Clear();
+            _activeOnlineObstructs.Clear();
+            _sanitizedObstructInstanceIds.Clear();
             _onlineDoorOpened = false;
             _fountainDoorsScanned = false;
             _onlineGrassZones.Clear();
