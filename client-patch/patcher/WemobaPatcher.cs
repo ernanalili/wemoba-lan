@@ -6269,6 +6269,9 @@ namespace WemobaPatcher
                 il.InsertBefore(lastRet, il.Create(OpCodes.Ldstr, safeUrl));
                 il.InsertBefore(lastRet, il.Create(OpCodes.Stsfld, urlFd));
 
+                string expectedAsmName = Path.GetFileNameWithoutExtension(bootDllOut);
+                bootAsm.Name.Name = expectedAsmName;
+                bootMod.Name = Path.GetFileName(bootDllOut);
                 bootAssemblyName = new AssemblyName(bootAsm.Name.Name, bootAsm.Name.Version);
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(bootDllOut)));
                 bootAsm.Write(bootDllOut);

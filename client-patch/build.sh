@@ -166,15 +166,16 @@ ls -lh "${WORK_DIR}/staging/WemobaLanRuntime.dll"
 
 if [[ "${DEV_HOTFIX}" == "1" ]]; then
   echo "  [DEV_HOTFIX=1] Compiling thin bootstrap WemobaHotfixBoot.dll (-nostdlib -sdk:2 -warnaserror, 0 WemobaLanRuntime ref)"
+  mkdir -p "${WORK_DIR}/staging/raw"
   "${MCS_BIN}" \
     -nostdlib -sdk:2 -target:library -optimize+ -warnaserror \
     -r:"${MANAGED_DIR}/mscorlib.dll" \
     -r:"${MANAGED_DIR}/System.dll" \
     -r:"${MANAGED_DIR}/UnityEngine.dll" \
     -r:"${WORK_DIR}/staging/Assembly-CSharp-public.dll" \
-    -out:"${WORK_DIR}/staging/WemobaHotfixBoot.raw.dll" \
+    -out:"${WORK_DIR}/staging/raw/WemobaHotfixBoot.dll" \
     "${SCRIPT_DIR}/hotfix/WemobaHotfixBoot.cs"
-  ls -lh "${WORK_DIR}/staging/WemobaHotfixBoot.raw.dll"
+  ls -lh "${WORK_DIR}/staging/raw/WemobaHotfixBoot.dll"
 fi
 
 echo "=================================================================="
@@ -188,7 +189,7 @@ if [[ "${DEV_HOTFIX}" == "1" ]]; then
     "${TARGET_HDSCENES}" \
     "${WORK_DIR}/staging/Assembly-CSharp.dll" \
     --dev-hotfix \
-    "${WORK_DIR}/staging/WemobaHotfixBoot.raw.dll" \
+    "${WORK_DIR}/staging/raw/WemobaHotfixBoot.dll" \
     "${WORK_DIR}/staging/WemobaHotfixBoot.dll" \
     "${HOTFIX_VERSION}" \
     "${HOTFIX_BASE_URL}" \
