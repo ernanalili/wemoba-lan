@@ -7,6 +7,13 @@
 #       精确大小 54153897 字节，SHA-256 afc8dab5df4a6319cb3c6556f773cc57a7001ffb0e2820142098fe04de956435
 #   - [已移除默认启用] HD_MAP_MODE=etc2_2x: 旧版 UnityPy 重打包产物存在 215 字节未对齐偏移及 LZMA 头 size=-1 问题，
 #       真机 Unity 4.7.1f1 加载失败导致战斗蓝屏无地形，默认已回退为官方原版 orig。
+# 热更测试底包模式（环境变量 DEV_HOTFIX，默认 0）：
+#   - DEV_HOTFIX=0 (默认) : 正式包构建，与历史行为 100% 一致，不包含任何热更引导或请求逻辑。
+#   - DEV_HOTFIX=1        : 编译薄引导 WemobaHotfixBoot.dll，将兜底 WemobaLanRuntime.dll 内嵌为
+#                           Assembly-CSharp.dll 的 .mresource (WemobaLanRuntime.fallback.dll)，
+#                           不把 WemobaLanRuntime.dll 放入 Managed/，输出并归档：
+#                           out/wemoba-lan-dev-hotfix-${HOTFIX_VERSION}-signed.apk
+#                           out/hotfix-abi.txt + out/hotfix-abi-symbols.txt
 # ==============================================================================
 set -euo pipefail
 
@@ -15,6 +22,21 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 BASE_APK="${BASE_APK:-/Users/xianjuchuxiawushuiqi/全民超神/game-adventure-v55-merged-a16.apk}"
 V54_APK="${V54_APK:-/Users/xianjuchuxiawushuiqi/全民超神/game-adventure-v54-android15.apk}"
+
+DEV_HOTFIX="${DEV_HOTFIX:-0}"
+HOTFIX_VERSION="${HOTFIX_VERSION:-v7.2}"
+HOTFIX_BASE_URL="${HOTFIX_BASE_URL:-}"
+
+if [[ "${DEV_HOTFIX}" != "0" && "${DEV_HOTFIX}" != "1" ]]; then
+  echo "[ERROR] Unsupported DEV_HOTFIX='${DEV_HOTFIX}' (expected '0' or '1')" >&2
+  exit 1
+fi
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  if [[ ! "${HOTFIX_VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+    echo "[ERROR] Invalid HOTFIX_VERSION='${HOTFIX_VERSION}': must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" >&2
+    exit 1
+  fi
+fi
 
 HD_MAP_MODE="${HD_MAP_MODE:-orig}"
 if [[ "${HD_MAP_MODE}" == "orig" ]]; then
@@ -50,18 +72,25 @@ if [[ -z "${CECIL_GAC}" || ! -f "${CECIL_GAC}" ]]; then
 fi
 CECIL_DIR="$(dirname "${CECIL_GAC}")"
 
-OUT_DIR="${SCRIPT_DIR}/out"
-UNSIGNED_APK="${OUT_DIR}/wemoba-lan-v1-unsigned.apk"
-SIGNED_APK="${OUT_DIR}/wemoba-lan-v1-signed.apk"
-
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wemoba_client_patch.XXXXXX")"
 cleanup() {
   rm -rf "${WORK_DIR}"
 }
 trap cleanup EXIT
 
+OUT_DIR="${SCRIPT_DIR}/out"
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  UNSIGNED_APK="${WORK_DIR}/wemoba-lan-dev-hotfix-${HOTFIX_VERSION}-unsigned.apk"
+  SIGNED_APK="${OUT_DIR}/wemoba-lan-dev-hotfix-${HOTFIX_VERSION}-signed.apk"
+  ABI_TXT_OUT="${OUT_DIR}/hotfix-abi.txt"
+  ABI_SYMBOLS_OUT="${OUT_DIR}/hotfix-abi-symbols.txt"
+else
+  UNSIGNED_APK="${OUT_DIR}/wemoba-lan-v1-unsigned.apk"
+  SIGNED_APK="${OUT_DIR}/wemoba-lan-v1-signed.apk"
+fi
+
 echo "=================================================================="
-echo "[1/7] Checking read-only v55-merged chassis, official V54 home & HD map (HD_MAP_MODE=${HD_MAP_MODE})"
+echo "[1/7] Checking read-only v55-merged chassis, official V54 home & HD map (HD_MAP_MODE=${HD_MAP_MODE}, DEV_HOTFIX=${DEV_HOTFIX})"
 echo "=================================================================="
 [[ -f "${BASE_APK}" ]] || { echo "[ERROR] v55-merged chassis APK missing: ${BASE_APK}" >&2; exit 1; }
 [[ -f "${V54_APK}" ]] || { echo "[ERROR] Official V54 APK missing: ${V54_APK}" >&2; exit 1; }
@@ -135,15 +164,44 @@ echo "=================================================================="
 
 ls -lh "${WORK_DIR}/staging/WemobaLanRuntime.dll"
 
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  echo "  [DEV_HOTFIX=1] Compiling thin bootstrap WemobaHotfixBoot.dll (-nostdlib -sdk:2 -warnaserror, 0 WemobaLanRuntime ref)"
+  "${MCS_BIN}" \
+    -nostdlib -sdk:2 -target:library -optimize+ -warnaserror \
+    -r:"${MANAGED_DIR}/mscorlib.dll" \
+    -r:"${MANAGED_DIR}/System.dll" \
+    -r:"${MANAGED_DIR}/UnityEngine.dll" \
+    -r:"${WORK_DIR}/staging/Assembly-CSharp-public.dll" \
+    -out:"${WORK_DIR}/staging/WemobaHotfixBoot.raw.dll" \
+    "${SCRIPT_DIR}/hotfix/WemobaHotfixBoot.cs"
+  ls -lh "${WORK_DIR}/staging/WemobaHotfixBoot.raw.dll"
+fi
+
 echo "=================================================================="
-echo "[4/7] Applying v55-merged IL patches (8 fixes + HD_MAP_MODE=${HD_MAP_MODE})"
+echo "[4/7] Applying v55-merged IL patches (8 fixes + HD_MAP_MODE=${HD_MAP_MODE}, DEV_HOTFIX=${DEV_HOTFIX})"
 echo "=================================================================="
-MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${WORK_DIR}/staging/WemobaPatcher.exe" \
-  --apply \
-  "${MANAGED_DIR}" \
-  "${WORK_DIR}/staging/WemobaLanRuntime.dll" \
-  "${TARGET_HDSCENES}" \
-  "${WORK_DIR}/staging/Assembly-CSharp.dll"
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${WORK_DIR}/staging/WemobaPatcher.exe" \
+    --apply \
+    "${MANAGED_DIR}" \
+    "${WORK_DIR}/staging/WemobaLanRuntime.dll" \
+    "${TARGET_HDSCENES}" \
+    "${WORK_DIR}/staging/Assembly-CSharp.dll" \
+    --dev-hotfix \
+    "${WORK_DIR}/staging/WemobaHotfixBoot.raw.dll" \
+    "${WORK_DIR}/staging/WemobaHotfixBoot.dll" \
+    "${HOTFIX_VERSION}" \
+    "${HOTFIX_BASE_URL}" \
+    "${ABI_TXT_OUT}" \
+    "${ABI_SYMBOLS_OUT}"
+else
+  MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${WORK_DIR}/staging/WemobaPatcher.exe" \
+    --apply \
+    "${MANAGED_DIR}" \
+    "${WORK_DIR}/staging/WemobaLanRuntime.dll" \
+    "${TARGET_HDSCENES}" \
+    "${WORK_DIR}/staging/Assembly-CSharp.dll"
+fi
 
 "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/patch_maindata.py" \
   "${WORK_DIR}/base/assets/bin/Data/mainData" \
@@ -171,6 +229,9 @@ for dll in "${MANAGED_DIR}"/*.dll; do
 done
 cp "${WORK_DIR}/staging/WemobaLanRuntime.dll" "${WORK_DIR}/monopath/WemobaLanRuntime.dll"
 cp "${WORK_DIR}/staging/Assembly-CSharp.dll" "${WORK_DIR}/monopath/Assembly-CSharp.dll"
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  cp "${WORK_DIR}/staging/WemobaHotfixBoot.dll" "${WORK_DIR}/monopath/WemobaHotfixBoot.dll"
+fi
 
 # Gate 1b: Verify mscorlib 2.0.5.0 / System 2.0.5.0, NO .NET 4.x / System.Core reference
 RUNTIME_AREF="$(MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --assemblyref "${WORK_DIR}/monopath/WemobaLanRuntime.dll")"
@@ -184,15 +245,32 @@ if echo "${RUNTIME_AREF}" | grep -qi "System\.Core"; then
   exit 1
 fi
 
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  BOOT_AREF="$(MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --assemblyref "${WORK_DIR}/monopath/WemobaHotfixBoot.dll")"
+  echo "${BOOT_AREF}"
+  if echo "${BOOT_AREF}" | grep -q "Version=4\."; then
+    echo "[GATE 1b FAILED] WemobaHotfixBoot.dll references .NET 4.x assembly!" >&2
+    exit 1
+  fi
+  if echo "${BOOT_AREF}" | grep -qi "System\.Core"; then
+    echo "[GATE 1b FAILED] WemobaHotfixBoot.dll references System.Core!" >&2
+    exit 1
+  fi
+  if echo "${BOOT_AREF}" | grep -qi "WemobaLanRuntime"; then
+    echo "[GATE 1b FAILED] WemobaHotfixBoot.dll MUST NOT reference WemobaLanRuntime!" >&2
+    exit 1
+  fi
+fi
+
 AC_AREF="$(MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --assemblyref "${WORK_DIR}/monopath/Assembly-CSharp.dll")"
 if echo "${AC_AREF}" | grep -q "Version=4\."; then
   echo "[GATE 1b FAILED] Patched Assembly-CSharp.dll references .NET 4.x assembly!" >&2
   exit 1
 fi
 
-# Gate 1c: Verify ZERO cross-module generic MethodSpec on both Assembly-CSharp.dll and WemobaLanRuntime.dll
-if MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --methodspec "${WORK_DIR}/monopath/Assembly-CSharp.dll" | grep -qi "WemobaLan"; then
-  echo "[GATE 1c FAILED] Cross-module generic MethodSpec to WemobaLanRuntime detected in Assembly-CSharp.dll!" >&2
+# Gate 1c: Verify ZERO cross-module generic MethodSpec on Assembly-CSharp.dll, WemobaLanRuntime.dll (and WemobaHotfixBoot.dll)
+if MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --methodspec "${WORK_DIR}/monopath/Assembly-CSharp.dll" | grep -Eqi "WemobaLan|WemobaHotfix"; then
+  echo "[GATE 1c FAILED] Cross-module generic MethodSpec to WemobaLanRuntime/WemobaHotfixBoot detected in Assembly-CSharp.dll!" >&2
   exit 1
 fi
 if MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --methodspec "${WORK_DIR}/monopath/WemobaLanRuntime.dll" | grep -Eq "^[0-9]+:"; then
@@ -200,9 +278,16 @@ if MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --methodspec "${WORK_DIR}/m
   MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --methodspec "${WORK_DIR}/monopath/WemobaLanRuntime.dll" >&2
   exit 1
 fi
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  if MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --methodspec "${WORK_DIR}/monopath/WemobaHotfixBoot.dll" | grep -Eq "^[0-9]+:"; then
+    echo "[GATE 1c FAILED] Generic MethodSpec detected in WemobaHotfixBoot.dll!" >&2
+    MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" --methodspec "${WORK_DIR}/monopath/WemobaHotfixBoot.dll" >&2
+    exit 1
+  fi
+fi
 echo "  [GATE 1a/1b/1c PASSED] IsNotSerialized safety, Unity 2.0 AssemblyRef & 0 cross-module MethodSpec verified."
 
-# Gate 2: Full monodis CIL disassembly on both WemobaLanRuntime.dll and Assembly-CSharp.dll + GodxLocalSkin 0 Debug::Log check
+# Gate 2: Full monodis CIL disassembly on WemobaLanRuntime.dll, (WemobaHotfixBoot.dll), and Assembly-CSharp.dll + GodxLocalSkin 0 Debug::Log check
 MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" "${WORK_DIR}/monopath/WemobaLanRuntime.dll" \
   > "${WORK_DIR}/runtime.il" 2> "${WORK_DIR}/runtime.err"
 if [[ -s "${WORK_DIR}/runtime.err" ]]; then
@@ -213,6 +298,23 @@ fi
 if grep -q "BROKEN" "${WORK_DIR}/runtime.il"; then
   echo "[GATE 2 FAILED] BROKEN token found in WemobaLanRuntime.il!" >&2
   exit 1
+fi
+
+BOOT_LINES_SUMMARY=""
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" "${WORK_DIR}/monopath/WemobaHotfixBoot.dll" \
+    > "${WORK_DIR}/boot.il" 2> "${WORK_DIR}/boot.err"
+  if [[ -s "${WORK_DIR}/boot.err" ]]; then
+    echo "[GATE 2 FAILED] monodis stderr non-empty on WemobaHotfixBoot.dll:" >&2
+    cat "${WORK_DIR}/boot.err" >&2
+    exit 1
+  fi
+  if grep -q "BROKEN" "${WORK_DIR}/boot.il"; then
+    echo "[GATE 2 FAILED] BROKEN token found in WemobaHotfixBoot.il!" >&2
+    exit 1
+  fi
+  BOOT_LINES="$(wc -l < "${WORK_DIR}/boot.il" | tr -d ' ')"
+  BOOT_LINES_SUMMARY="WemobaHotfixBoot=${BOOT_LINES} lines, "
 fi
 
 MONO_PATH="${WORK_DIR}/monopath" "${MONODIS_BIN}" "${WORK_DIR}/monopath/Assembly-CSharp.dll" \
@@ -245,21 +347,34 @@ fi
 
 RUNTIME_LINES="$(wc -l < "${WORK_DIR}/runtime.il" | tr -d ' ')"
 AC_LINES="$(wc -l < "${WORK_DIR}/ac.il" | tr -d ' ')"
-echo "  [GATE 2 PASSED] Full monodis disassembly clean (WemobaLanRuntime=${RUNTIME_LINES} lines, Assembly-CSharp=${AC_LINES} lines, 0 errors, 0 BROKEN, GodxLocalSkin Debug::Log=${GODX_SKIN_LOGS})."
+echo "  [GATE 2 PASSED] Full monodis disassembly clean (${BOOT_LINES_SUMMARY}WemobaLanRuntime=${RUNTIME_LINES} lines, Assembly-CSharp=${AC_LINES} lines, 0 errors, 0 BROKEN, GodxLocalSkin Debug::Log=${GODX_SKIN_LOGS})."
 
 echo "=================================================================="
-echo "[6/7] Repackaging wemoba-lan-v1-unsigned.apk from v55-merged chassis & signing v1+v2 APK"
+echo "[6/7] Repackaging $(basename "${UNSIGNED_APK}") from v55-merged chassis & signing v1+v2 APK"
 echo "=================================================================="
-"${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/repack_apk.py" \
-  "${BASE_APK}" \
-  "${UNSIGNED_APK}" \
-  "AndroidManifest.xml=${WORK_DIR}/staging/AndroidManifest.xml" \
-  "assets/bin/Data/Managed/Assembly-CSharp.dll=${WORK_DIR}/staging/Assembly-CSharp.dll" \
-  "assets/bin/Data/Managed/WemobaLanRuntime.dll=${WORK_DIR}/staging/WemobaLanRuntime.dll" \
-  "assets/bin/Data/mainData=${WORK_DIR}/staging/mainData" \
-  "assets/Res/HDScenes.unity3d=${TARGET_HDSCENES}" \
-  "assets/bin/Data/sharedassets4.assets.split0=${V54_SA4_SPLIT0}" \
-  "assets/bin/Data/sharedassets4.assets.split1=${V54_SA4_SPLIT1}"
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/repack_apk.py" \
+    "${BASE_APK}" \
+    "${UNSIGNED_APK}" \
+    "AndroidManifest.xml=${WORK_DIR}/staging/AndroidManifest.xml" \
+    "assets/bin/Data/Managed/Assembly-CSharp.dll=${WORK_DIR}/staging/Assembly-CSharp.dll" \
+    "assets/bin/Data/Managed/WemobaHotfixBoot.dll=${WORK_DIR}/staging/WemobaHotfixBoot.dll" \
+    "assets/bin/Data/mainData=${WORK_DIR}/staging/mainData" \
+    "assets/Res/HDScenes.unity3d=${TARGET_HDSCENES}" \
+    "assets/bin/Data/sharedassets4.assets.split0=${V54_SA4_SPLIT0}" \
+    "assets/bin/Data/sharedassets4.assets.split1=${V54_SA4_SPLIT1}"
+else
+  "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/repack_apk.py" \
+    "${BASE_APK}" \
+    "${UNSIGNED_APK}" \
+    "AndroidManifest.xml=${WORK_DIR}/staging/AndroidManifest.xml" \
+    "assets/bin/Data/Managed/Assembly-CSharp.dll=${WORK_DIR}/staging/Assembly-CSharp.dll" \
+    "assets/bin/Data/Managed/WemobaLanRuntime.dll=${WORK_DIR}/staging/WemobaLanRuntime.dll" \
+    "assets/bin/Data/mainData=${WORK_DIR}/staging/mainData" \
+    "assets/Res/HDScenes.unity3d=${TARGET_HDSCENES}" \
+    "assets/bin/Data/sharedassets4.assets.split0=${V54_SA4_SPLIT0}" \
+    "assets/bin/Data/sharedassets4.assets.split1=${V54_SA4_SPLIT1}"
+fi
 
 if ! command -v openssl >/dev/null 2>&1; then
   echo "[ERROR] openssl is required to sign the APK!" >&2
@@ -273,30 +388,63 @@ fi
 echo "=================================================================="
 echo "[7/7] Running Static Gate Check 3 on final signed APK & runtime sources"
 echo "=================================================================="
-if grep -rn "OnGUI(" "${SCRIPT_DIR}/runtime/" >/dev/null 2>&1; then
-  echo "[GATE 3 FAILED] Forbidden OnGUI( found in runtime/*.cs!" >&2
-  grep -rn "OnGUI(" "${SCRIPT_DIR}/runtime/" >&2
+SCAN_CS_DIRS=("${SCRIPT_DIR}/runtime/")
+if [[ -d "${SCRIPT_DIR}/hotfix" ]]; then
+  SCAN_CS_DIRS+=("${SCRIPT_DIR}/hotfix/")
+fi
+
+if grep -rn "OnGUI(" "${SCAN_CS_DIRS[@]}" >/dev/null 2>&1; then
+  echo "[GATE 3 FAILED] Forbidden OnGUI( found in C# sources!" >&2
+  grep -rn "OnGUI(" "${SCAN_CS_DIRS[@]}" >&2
   exit 1
 fi
 FORBIDDEN_SECRET="chuxia""0621"
-if grep -rn "${FORBIDDEN_SECRET}" "${SCRIPT_DIR}/runtime/" "${SCRIPT_DIR}/patcher/" >/dev/null 2>&1; then
+if grep -rn "${FORBIDDEN_SECRET}" "${SCAN_CS_DIRS[@]}" "${SCRIPT_DIR}/patcher/" >/dev/null 2>&1; then
   echo "[GATE 3 FAILED] Forbidden plaintext secret found in client-patch!" >&2
   exit 1
 fi
 
 mkdir -p "${WORK_DIR}/apk_verify"
-unzip -q "${SIGNED_APK}" \
-  "AndroidManifest.xml" \
-  "META-INF/MANIFEST.MF" \
-  "META-INF/CERT.SF" \
-  "META-INF/CERT.RSA" \
-  "assets/Res/HDScenes.unity3d" \
-  "assets/bin/Data/sharedassets4.assets.split0" \
-  "assets/bin/Data/sharedassets4.assets.split1" \
-  "assets/bin/Data/Managed/Assembly-CSharp.dll" \
-  "assets/bin/Data/Managed/WemobaLanRuntime.dll" \
-  "assets/bin/Data/mainData" \
-  -d "${WORK_DIR}/apk_verify"
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  # Assert Managed/WemobaLanRuntime.dll is strictly ABSENT and Managed/WemobaHotfixBoot.dll is PRESENT
+  "${PYTHON_BIN}" - "${SIGNED_APK}" << 'PY'
+import sys, zipfile
+apk_path = sys.argv[1]
+with zipfile.ZipFile(apk_path, "r") as zf:
+    names = set(zf.namelist())
+if "assets/bin/Data/Managed/WemobaLanRuntime.dll" in names:
+    raise SystemExit("[GATE 3 FAILED] DEV_HOTFIX=1 APK MUST NOT contain assets/bin/Data/Managed/WemobaLanRuntime.dll!")
+if "assets/bin/Data/Managed/WemobaHotfixBoot.dll" not in names:
+    raise SystemExit("[GATE 3 FAILED] DEV_HOTFIX=1 APK missing assets/bin/Data/Managed/WemobaHotfixBoot.dll!")
+print("  [GATE 3] DEV_HOTFIX=1 Managed layout verified: WemobaLanRuntime.dll ABSENT, WemobaHotfixBoot.dll PRESENT.")
+PY
+
+  unzip -q "${SIGNED_APK}" \
+    "AndroidManifest.xml" \
+    "META-INF/MANIFEST.MF" \
+    "META-INF/CERT.SF" \
+    "META-INF/CERT.RSA" \
+    "assets/Res/HDScenes.unity3d" \
+    "assets/bin/Data/sharedassets4.assets.split0" \
+    "assets/bin/Data/sharedassets4.assets.split1" \
+    "assets/bin/Data/Managed/Assembly-CSharp.dll" \
+    "assets/bin/Data/Managed/WemobaHotfixBoot.dll" \
+    "assets/bin/Data/mainData" \
+    -d "${WORK_DIR}/apk_verify"
+else
+  unzip -q "${SIGNED_APK}" \
+    "AndroidManifest.xml" \
+    "META-INF/MANIFEST.MF" \
+    "META-INF/CERT.SF" \
+    "META-INF/CERT.RSA" \
+    "assets/Res/HDScenes.unity3d" \
+    "assets/bin/Data/sharedassets4.assets.split0" \
+    "assets/bin/Data/sharedassets4.assets.split1" \
+    "assets/bin/Data/Managed/Assembly-CSharp.dll" \
+    "assets/bin/Data/Managed/WemobaLanRuntime.dll" \
+    "assets/bin/Data/mainData" \
+    -d "${WORK_DIR}/apk_verify"
+fi
 
 "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/patch_manifest.py" --verify \
   "${WORK_DIR}/apk_verify/AndroidManifest.xml"
@@ -339,6 +487,33 @@ MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${WORK_DIR}/staging/WemobaPatcher.exe" \
   "qmcs.hd.HDScenes.unity3d" \
   "${WORK_DIR}/apk_verify/embedded_qmcs.hd.HDScenes.unity3d"
 
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${WORK_DIR}/staging/WemobaPatcher.exe" \
+    --dump-mresource \
+    "${WORK_DIR}/apk_verify/assets/bin/Data/Managed/Assembly-CSharp.dll" \
+    "WemobaLanRuntime.fallback.dll" \
+    "${WORK_DIR}/apk_verify/embedded_WemobaLanRuntime.fallback.dll"
+
+  EXPECTED_RT_SHA="$(shasum -a 256 "${WORK_DIR}/staging/WemobaLanRuntime.dll" | awk '{print $1}')"
+  EMBEDDED_RT_SHA="$(shasum -a 256 "${WORK_DIR}/apk_verify/embedded_WemobaLanRuntime.fallback.dll" | awk '{print $1}')"
+  if [[ "${EMBEDDED_RT_SHA}" != "${EXPECTED_RT_SHA}" ]]; then
+    echo "[GATE 3 FAILED] Embedded WemobaLanRuntime.fallback.dll SHA-256 (${EMBEDDED_RT_SHA}) != built WemobaLanRuntime.dll (${EXPECTED_RT_SHA})!" >&2
+    exit 1
+  fi
+
+  MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${WORK_DIR}/staging/WemobaPatcher.exe" \
+    --verify-hotfix-abi \
+    "${WORK_DIR}/apk_verify/embedded_WemobaLanRuntime.fallback.dll" \
+    "${ABI_SYMBOLS_OUT}"
+
+  PATCHER_ABI_VAL="$(tr -d '\r\n ' < "${ABI_TXT_OUT}")"
+  if [[ ! "${PATCHER_ABI_VAL}" =~ ^[0-9a-f]{16}$ ]]; then
+    echo "[GATE 3 FAILED] Invalid PATCHER_ABI in ${ABI_TXT_OUT}: '${PATCHER_ABI_VAL}'" >&2
+    exit 1
+  fi
+  echo "  [GATE 3] Embedded WemobaLanRuntime.fallback.dll verified (SHA-256=${EMBEDDED_RT_SHA}, PATCHER_ABI=${PATCHER_ABI_VAL})."
+fi
+
 APK_HD_BYTES="$(wc -c < "${WORK_DIR}/apk_verify/assets/Res/HDScenes.unity3d" | tr -d ' ')"
 EMBEDDED_HD_BYTES="$(wc -c < "${WORK_DIR}/apk_verify/embedded_qmcs.hd.HDScenes.unity3d" | tr -d ' ')"
 APK_HD_SHA="$(shasum -a 256 "${WORK_DIR}/apk_verify/assets/Res/HDScenes.unity3d" | awk '{print $1}')"
@@ -365,6 +540,10 @@ if [[ "${APK_SA4_S0_MD5}" != "${EXPECTED_V54_SA4_S0_MD5}" || "${APK_SA4_S1_MD5}"
 fi
 echo "  [GATE 3 PASSED] Final v1+v2 signed APK verified HD_MAP_MODE=${HD_MAP_MODE} (${EXPECTED_HD_BYTES} bytes, ${EXPECTED_HD_SHA256}) in BOTH assets/Res & Assembly-CSharp .mresource, official V54 sharedassets4.split0/1 (dfebde13... / a821b8c2...), 0 OnGUI, 0 secret leak."
 echo "=================================================================="
-echo "BUILD SUCCEEDED (0 errors, 0 warnings, all 5 static gates green, HD_MAP_MODE=${HD_MAP_MODE})!"
-ls -lh "${OUT_DIR}"/wemoba-lan-v1-*.apk
+echo "BUILD SUCCEEDED (0 errors, 0 warnings, all 5 static gates green, HD_MAP_MODE=${HD_MAP_MODE}, DEV_HOTFIX=${DEV_HOTFIX})!"
+if [[ "${DEV_HOTFIX}" == "1" ]]; then
+  ls -lh "${SIGNED_APK}" "${ABI_TXT_OUT}" "${ABI_SYMBOLS_OUT}"
+else
+  ls -lh "${OUT_DIR}"/wemoba-lan-v1-*.apk
+fi
 echo "=================================================================="

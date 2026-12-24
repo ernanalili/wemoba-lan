@@ -10,6 +10,16 @@ namespace WemobaPatcher
 {
     public static class Program
     {
+        private sealed class DevHotfixOptions
+        {
+            public string BootDllIn;
+            public string BootDllOut;
+            public string HotfixVersion;
+            public string HotfixBaseUrl;
+            public string AbiTxtOut;
+            public string AbiSymbolsOut;
+        }
+
         public static int Main(string[] args)
         {
             try
@@ -27,7 +37,48 @@ namespace WemobaPatcher
                     string runtimeDll = args[2];
                     string hdScenesPath = args[3];
                     string outPatchedDll = args[4];
-                    RunApply(managedDir, runtimeDll, hdScenesPath, outPatchedDll);
+                    string abiTxtOut = null;
+                    string abiSymbolsOut = null;
+                    DevHotfixOptions devHotfix = null;
+                    int idx = 5;
+                    while (idx < args.Length)
+                    {
+                        string flag = args[idx];
+                        if (flag == "--abi-out")
+                        {
+                            if (idx + 2 >= args.Length)
+                            {
+                                throw new ArgumentException("--abi-out requires <abiTxtPath> <abiSymbolsPath>");
+                            }
+                            abiTxtOut = args[idx + 1];
+                            abiSymbolsOut = args[idx + 2];
+                            idx += 3;
+                        }
+                        else if (flag == "--dev-hotfix")
+                        {
+                            if (idx + 6 >= args.Length)
+                            {
+                                throw new ArgumentException("--dev-hotfix requires <bootDllIn> <bootDllOut> <hotfixVersion> <hotfixUrl> <abiTxtPath> <abiSymbolsPath>");
+                            }
+                            devHotfix = new DevHotfixOptions
+                            {
+                                BootDllIn = args[idx + 1],
+                                BootDllOut = args[idx + 2],
+                                HotfixVersion = args[idx + 3],
+                                HotfixBaseUrl = args[idx + 4],
+                                AbiTxtOut = args[idx + 5],
+                                AbiSymbolsOut = args[idx + 6]
+                            };
+                            abiTxtOut = devHotfix.AbiTxtOut;
+                            abiSymbolsOut = devHotfix.AbiSymbolsOut;
+                            idx += 7;
+                        }
+                        else
+                        {
+                            throw new ArgumentException("Unknown --apply option: " + flag);
+                        }
+                    }
+                    RunApply(managedDir, runtimeDll, hdScenesPath, outPatchedDll, abiTxtOut, abiSymbolsOut, devHotfix);
                     return 0;
                 }
                 if (args.Length >= 4 && args[0] == "--dump-mresource")
@@ -45,12 +96,20 @@ namespace WemobaPatcher
                     VerifyNotSerializedOnPromotedFields(origDllPath, patchedDllPath);
                     return 0;
                 }
+                if (args.Length >= 3 && args[0] == "--verify-hotfix-abi")
+                {
+                    string runtimeDllPath = args[1];
+                    string abiSymbolsPath = args[2];
+                    VerifyHotfixAbiCli(runtimeDllPath, abiSymbolsPath);
+                    return 0;
+                }
 
                 Console.Error.WriteLine("Usage:");
                 Console.Error.WriteLine("  WemobaPatcher.exe --prepare <managedDir> <outPublicDll>");
-                Console.Error.WriteLine("  WemobaPatcher.exe --apply <managedDir> <runtimeDll> <hdScenesPath> <outPatchedDll>");
+                Console.Error.WriteLine("  WemobaPatcher.exe --apply <managedDir> <runtimeDll> <hdScenesPath> <outPatchedDll> [--abi-out <abiTxt> <abiSyms>] [--dev-hotfix <bootIn> <bootOut> <ver> <url> <abiTxt> <abiSyms>]");
                 Console.Error.WriteLine("  WemobaPatcher.exe --dump-mresource <dllPath> <resName> <outPath>");
                 Console.Error.WriteLine("  WemobaPatcher.exe --verify-notserialized <origDllPath> <patchedDllPath>");
+                Console.Error.WriteLine("  WemobaPatcher.exe --verify-hotfix-abi <runtimeDllPath> <abiSymbolsPath>");
                 return 2;
             }
             catch (Exception ex)
@@ -556,7 +615,14 @@ namespace WemobaPatcher
             }
         }
 
-        private static void RunApply(string managedDir, string runtimeDllPath, string hdScenesPath, string outPatchedDll)
+        private static void RunApply(
+            string managedDir,
+            string runtimeDllPath,
+            string hdScenesPath,
+            string outPatchedDll,
+            string abiTxtOut,
+            string abiSymbolsOut,
+            DevHotfixOptions devHotfix)
         {
             string srcDll = Path.Combine(managedDir, "Assembly-CSharp.dll");
             string runtimeDir = Path.GetDirectoryName(Path.GetFullPath(runtimeDllPath));
@@ -641,6 +707,36 @@ namespace WemobaPatcher
 
                 // v7.1 Room 165641 Frame 960 Root Fix: Team-symmetric 15Hz online hero respawn duration + SetDead/OnDead/HurtCallback determinism
                 ApplyFeatureV71RespawnAndDeathSymmetryFixes(mod, hooksType);
+
+                if (!string.IsNullOrEmpty(abiTxtOut) || !string.IsNullOrEmpty(abiSymbolsOut) || devHotfix != null)
+                {
+                    List<string> abiSymbols;
+                    string patcherAbi = CollectPatcherAbiAndSymbols(mod, out abiSymbols);
+                    VerifyHotfixAbiAgainstRuntimeModule(runtimeAsm.MainModule, abiSymbols);
+
+                    if (!string.IsNullOrEmpty(abiTxtOut))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(abiTxtOut)));
+                        File.WriteAllText(abiTxtOut, patcherAbi + "\n", new UTF8Encoding(false));
+                    }
+                    if (!string.IsNullOrEmpty(abiSymbolsOut))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(abiSymbolsOut)));
+                        File.WriteAllText(abiSymbolsOut, string.Join("\n", abiSymbols.ToArray()) + "\n", new UTF8Encoding(false));
+                    }
+                    Console.WriteLine("[WemobaPatcher] Computed PATCHER_ABI=" + patcherAbi + " across " + abiSymbols.Count + " WemobaLanRuntime TypeRef/MemberRef signatures.");
+
+                    if (devHotfix != null)
+                    {
+                        ApplyDevHotfixBootstrap(mod, managedDir, runtimeDllPath, patcherAbi, devHotfix);
+                        List<string> postSymbols;
+                        string postAbi = CollectPatcherAbiAndSymbols(mod, out postSymbols);
+                        if (!string.Equals(postAbi, patcherAbi, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException("DEV_HOTFIX ABI drift detected after bootstrap injection: " + patcherAbi + " -> " + postAbi);
+                        }
+                    }
+                }
 
                 // Verify AssemblyNameReferences never pulled .NET 4.x
                 foreach (AssemblyNameReference aref in mod.AssemblyReferences)
@@ -5577,6 +5673,785 @@ namespace WemobaPatcher
         private static TypeDefinition FindTypeSupportingNested(ModuleDefinition mod, string typeName)
         {
             return ResolveTypeSupportingNested(mod, typeName);
+        }
+
+        // =========================================================================
+        // DEV_HOTFIX=1 Automatic PATCHER_ABI Calculation, ABI Verification & Zero-Crash Bootstrap
+        // =========================================================================
+
+        private const string RuntimeAssemblyNameConst = "WemobaLanRuntime";
+        private const string FallbackRuntimeResourceName = "WemobaLanRuntime.fallback.dll";
+
+        private static bool IsWemobaLanRuntimeScope(IMetadataScope scope)
+        {
+            if (scope == null)
+            {
+                return false;
+            }
+            AssemblyNameReference anr = scope as AssemblyNameReference;
+            if (anr != null)
+            {
+                return string.Equals(anr.Name, RuntimeAssemblyNameConst, StringComparison.Ordinal);
+            }
+            ModuleDefinition md = scope as ModuleDefinition;
+            if (md != null && md.Assembly != null && md.Assembly.Name != null)
+            {
+                return string.Equals(md.Assembly.Name.Name, RuntimeAssemblyNameConst, StringComparison.Ordinal);
+            }
+            return string.Equals(scope.Name, RuntimeAssemblyNameConst, StringComparison.Ordinal) ||
+                   string.Equals(scope.Name, RuntimeAssemblyNameConst + ".dll", StringComparison.Ordinal);
+        }
+
+        private static bool TypeReferencesWemobaLanRuntime(TypeReference tr)
+        {
+            if (tr == null)
+            {
+                return false;
+            }
+            GenericInstanceType git = tr as GenericInstanceType;
+            if (git != null)
+            {
+                if (TypeReferencesWemobaLanRuntime(git.ElementType))
+                {
+                    return true;
+                }
+                for (int i = 0; i < git.GenericArguments.Count; i++)
+                {
+                    if (TypeReferencesWemobaLanRuntime(git.GenericArguments[i]))
+                    {
+                        return true;
+                    }
+                }
+            }
+            TypeSpecification ts = tr as TypeSpecification;
+            if (ts != null)
+            {
+                return TypeReferencesWemobaLanRuntime(ts.ElementType);
+            }
+            if (IsWemobaLanRuntimeScope(tr.Scope))
+            {
+                return true;
+            }
+            if (tr.DeclaringType != null && TypeReferencesWemobaLanRuntime(tr.DeclaringType))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool MemberReferencesWemobaLanRuntime(MemberReference mr)
+        {
+            if (mr == null)
+            {
+                return false;
+            }
+            if (TypeReferencesWemobaLanRuntime(mr.DeclaringType))
+            {
+                return true;
+            }
+            MethodReference meth = mr as MethodReference;
+            if (meth != null)
+            {
+                if (TypeReferencesWemobaLanRuntime(meth.ReturnType))
+                {
+                    return true;
+                }
+                for (int i = 0; i < meth.Parameters.Count; i++)
+                {
+                    if (TypeReferencesWemobaLanRuntime(meth.Parameters[i].ParameterType))
+                    {
+                        return true;
+                    }
+                }
+                GenericInstanceMethod gim = meth as GenericInstanceMethod;
+                if (gim != null)
+                {
+                    for (int i = 0; i < gim.GenericArguments.Count; i++)
+                    {
+                        if (TypeReferencesWemobaLanRuntime(gim.GenericArguments[i]))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            FieldReference fld = mr as FieldReference;
+            if (fld != null && TypeReferencesWemobaLanRuntime(fld.FieldType))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool MethodReferencesWemobaLanRuntime(MethodDefinition md)
+        {
+            if (md == null)
+            {
+                return false;
+            }
+            if (TypeReferencesWemobaLanRuntime(md.ReturnType))
+            {
+                return true;
+            }
+            for (int i = 0; i < md.Parameters.Count; i++)
+            {
+                if (TypeReferencesWemobaLanRuntime(md.Parameters[i].ParameterType))
+                {
+                    return true;
+                }
+            }
+            if (!md.HasBody)
+            {
+                return false;
+            }
+            if (md.Body.HasVariables)
+            {
+                for (int i = 0; i < md.Body.Variables.Count; i++)
+                {
+                    if (TypeReferencesWemobaLanRuntime(md.Body.Variables[i].VariableType))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if (md.Body.HasExceptionHandlers)
+            {
+                for (int i = 0; i < md.Body.ExceptionHandlers.Count; i++)
+                {
+                    if (TypeReferencesWemobaLanRuntime(md.Body.ExceptionHandlers[i].CatchType))
+                    {
+                        return true;
+                    }
+                }
+            }
+            var ins = md.Body.Instructions;
+            for (int i = 0; i < ins.Count; i++)
+            {
+                object op = ins[i].Operand;
+                if (op == null)
+                {
+                    continue;
+                }
+                TypeReference tr = op as TypeReference;
+                if (tr != null && TypeReferencesWemobaLanRuntime(tr))
+                {
+                    return true;
+                }
+                MemberReference mr = op as MemberReference;
+                if (mr != null && MemberReferencesWemobaLanRuntime(mr))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string FormatCanonicalMethodAbiEntry(MethodReference mr)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("METHOD|");
+            sb.Append(mr.HasThis ? "instance" : "static");
+            sb.Append('|');
+            sb.Append(mr.ReturnType.FullName);
+            sb.Append('|');
+            sb.Append(mr.DeclaringType.FullName);
+            sb.Append("::");
+            sb.Append(mr.Name);
+            sb.Append('(');
+            for (int i = 0; i < mr.Parameters.Count; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(',');
+                }
+                sb.Append(mr.Parameters[i].ParameterType.FullName);
+            }
+            sb.Append(')');
+            return sb.ToString();
+        }
+
+        private static string FormatCanonicalFieldAbiEntry(FieldReference fr)
+        {
+            return "FIELD|" + fr.FieldType.FullName + "|" + fr.DeclaringType.FullName + "::" + fr.Name;
+        }
+
+        private static void RecordRuntimeTypeRef(HashSet<string> set, TypeReference tr)
+        {
+            if (tr == null)
+            {
+                return;
+            }
+            TypeReference elem = tr.GetElementType();
+            if (elem != null && IsWemobaLanRuntimeScope(elem.Scope))
+            {
+                set.Add("TYPE|" + elem.FullName);
+            }
+        }
+
+        private static void RecordRuntimeMemberRef(HashSet<string> set, MemberReference mr)
+        {
+            if (mr == null || mr.DeclaringType == null)
+            {
+                return;
+            }
+            RecordRuntimeTypeRef(set, mr.DeclaringType);
+            TypeReference declElem = mr.DeclaringType.GetElementType();
+            if (declElem == null || !IsWemobaLanRuntimeScope(declElem.Scope))
+            {
+                return;
+            }
+            MethodReference meth = mr as MethodReference;
+            if (meth != null)
+            {
+                MethodReference elemMeth = meth.GetElementMethod();
+                set.Add(FormatCanonicalMethodAbiEntry(elemMeth));
+                return;
+            }
+            FieldReference fld = mr as FieldReference;
+            if (fld != null)
+            {
+                set.Add(FormatCanonicalFieldAbiEntry(fld));
+            }
+        }
+
+        private static void ScanTypeInstructionsForRuntimeSymbols(TypeDefinition td, HashSet<string> set)
+        {
+            foreach (FieldDefinition fd in td.Fields)
+            {
+                RecordRuntimeTypeRef(set, fd.FieldType);
+            }
+            foreach (MethodDefinition md in td.Methods)
+            {
+                RecordRuntimeTypeRef(set, md.ReturnType);
+                for (int i = 0; i < md.Parameters.Count; i++)
+                {
+                    RecordRuntimeTypeRef(set, md.Parameters[i].ParameterType);
+                }
+                if (md.HasBody)
+                {
+                    if (md.Body.HasVariables)
+                    {
+                        for (int i = 0; i < md.Body.Variables.Count; i++)
+                        {
+                            RecordRuntimeTypeRef(set, md.Body.Variables[i].VariableType);
+                        }
+                    }
+                    var ins = md.Body.Instructions;
+                    for (int i = 0; i < ins.Count; i++)
+                    {
+                        object op = ins[i].Operand;
+                        if (op == null) continue;
+                        TypeReference tr = op as TypeReference;
+                        if (tr != null)
+                        {
+                            RecordRuntimeTypeRef(set, tr);
+                            continue;
+                        }
+                        MemberReference mr = op as MemberReference;
+                        if (mr != null)
+                        {
+                            RecordRuntimeMemberRef(set, mr);
+                        }
+                    }
+                }
+            }
+            if (td.HasNestedTypes)
+            {
+                foreach (TypeDefinition nt in td.NestedTypes)
+                {
+                    ScanTypeInstructionsForRuntimeSymbols(nt, set);
+                }
+            }
+        }
+
+        private static string CollectPatcherAbiAndSymbols(ModuleDefinition mod, out List<string> sortedSymbols)
+        {
+            HashSet<string> symbolSet = new HashSet<string>(StringComparer.Ordinal);
+            foreach (TypeReference tr in mod.GetTypeReferences())
+            {
+                RecordRuntimeTypeRef(symbolSet, tr);
+            }
+            foreach (MemberReference mr in mod.GetMemberReferences())
+            {
+                RecordRuntimeMemberRef(symbolSet, mr);
+            }
+            foreach (TypeDefinition td in mod.Types)
+            {
+                ScanTypeInstructionsForRuntimeSymbols(td, symbolSet);
+            }
+
+            sortedSymbols = new List<string>(symbolSet);
+            sortedSymbols.Sort(StringComparer.Ordinal);
+            if (sortedSymbols.Count == 0)
+            {
+                throw new InvalidOperationException("CollectPatcherAbiAndSymbols found 0 WemobaLanRuntime references in Assembly-CSharp.dll!");
+            }
+
+            string canonical = string.Join("\n", sortedSymbols.ToArray()) + "\n";
+            string fullSha = ComputeSha256Hex(Encoding.UTF8.GetBytes(canonical)).ToLowerInvariant();
+            return fullSha.Substring(0, 16);
+        }
+
+        private static bool IsTypePublicChain(TypeDefinition td)
+        {
+            TypeDefinition cur = td;
+            while (cur != null)
+            {
+                if (cur.IsNested)
+                {
+                    if (!cur.IsNestedPublic)
+                    {
+                        return false;
+                    }
+                }
+                else if (!cur.IsPublic)
+                {
+                    return false;
+                }
+                cur = cur.DeclaringType;
+            }
+            return td != null;
+        }
+
+        private static TypeDefinition ResolveRuntimeTypeDef(ModuleDefinition rtMod, string fullName)
+        {
+            if (fullName.IndexOf('/') < 0)
+            {
+                return rtMod.GetType(fullName);
+            }
+            string[] parts = fullName.Split('/');
+            TypeDefinition cur = rtMod.GetType(parts[0]);
+            for (int i = 1; i < parts.Length && cur != null; i++)
+            {
+                TypeDefinition found = null;
+                foreach (TypeDefinition nt in cur.NestedTypes)
+                {
+                    if (nt.Name == parts[i])
+                    {
+                        found = nt;
+                        break;
+                    }
+                }
+                cur = found;
+            }
+            return cur;
+        }
+
+        private static void VerifyHotfixAbiAgainstRuntimeModule(ModuleDefinition rtMod, IList<string> symbols)
+        {
+            List<string> missing = new List<string>();
+            for (int i = 0; i < symbols.Count; i++)
+            {
+                string entry = symbols[i].Trim();
+                if (entry.Length == 0 || entry[0] == '#')
+                {
+                    continue;
+                }
+                if (entry.StartsWith("TYPE|", StringComparison.Ordinal))
+                {
+                    string tName = entry.Substring(5);
+                    TypeDefinition td = ResolveRuntimeTypeDef(rtMod, tName);
+                    if (td == null || !IsTypePublicChain(td))
+                    {
+                        missing.Add(entry);
+                    }
+                }
+                else if (entry.StartsWith("METHOD|", StringComparison.Ordinal))
+                {
+                    // METHOD|static|RetType|DeclType::Name(P1,P2)
+                    string body = entry.Substring(7);
+                    int p1 = body.IndexOf('|');
+                    int p2 = (p1 >= 0) ? body.IndexOf('|', p1 + 1) : -1;
+                    if (p1 <= 0 || p2 <= p1)
+                    {
+                        throw new InvalidOperationException("Malformed METHOD ABI symbol line: " + entry);
+                    }
+                    string kind = body.Substring(0, p1);
+                    string rest = body.Substring(p2 + 1);
+                    int sep = rest.IndexOf("::", StringComparison.Ordinal);
+                    int lp = (sep > 0) ? rest.IndexOf('(', sep + 2) : -1;
+                    if (sep <= 0 || lp <= sep)
+                    {
+                        throw new InvalidOperationException("Malformed METHOD target in ABI line: " + entry);
+                    }
+                    string declName = rest.Substring(0, sep);
+                    TypeDefinition td = ResolveRuntimeTypeDef(rtMod, declName);
+                    bool matched = false;
+                    if (td != null && IsTypePublicChain(td))
+                    {
+                        foreach (MethodDefinition md in td.Methods)
+                        {
+                            if (!md.IsPublic)
+                            {
+                                continue;
+                            }
+                            string candKind = md.HasThis ? "instance" : "static";
+                            if (candKind != kind)
+                            {
+                                continue;
+                            }
+                            if (string.Equals(FormatCanonicalMethodAbiEntry(md), entry, StringComparison.Ordinal))
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched)
+                    {
+                        missing.Add(entry);
+                    }
+                }
+                else if (entry.StartsWith("FIELD|", StringComparison.Ordinal))
+                {
+                    string body = entry.Substring(6);
+                    int p1 = body.IndexOf('|');
+                    int sep = (p1 > 0) ? body.IndexOf("::", p1 + 1, StringComparison.Ordinal) : -1;
+                    if (p1 <= 0 || sep <= p1)
+                    {
+                        throw new InvalidOperationException("Malformed FIELD ABI symbol line: " + entry);
+                    }
+                    string declName = body.Substring(p1 + 1, sep - (p1 + 1));
+                    TypeDefinition td = ResolveRuntimeTypeDef(rtMod, declName);
+                    bool matched = false;
+                    if (td != null && IsTypePublicChain(td))
+                    {
+                        foreach (FieldDefinition fd in td.Fields)
+                        {
+                            if (fd.IsPublic && string.Equals(FormatCanonicalFieldAbiEntry(fd), entry, StringComparison.Ordinal))
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched)
+                    {
+                        missing.Add(entry);
+                    }
+                }
+                else
+                {
+                    throw new InvalidOperationException("Unrecognized ABI symbol entry: " + entry);
+                }
+            }
+
+            if (missing.Count > 0)
+            {
+                StringBuilder err = new StringBuilder();
+                err.AppendLine("Hotfix ABI symbol verification FAILED! Missing or altered symbols in WemobaLanRuntime.dll (" + missing.Count + "):");
+                for (int i = 0; i < missing.Count; i++)
+                {
+                    err.AppendLine("  - " + missing[i]);
+                }
+                throw new InvalidOperationException(err.ToString());
+            }
+        }
+
+        private static void VerifyHotfixAbiCli(string runtimeDllPath, string abiSymbolsPath)
+        {
+            if (!File.Exists(runtimeDllPath))
+            {
+                throw new FileNotFoundException("Runtime DLL not found: " + runtimeDllPath);
+            }
+            if (!File.Exists(abiSymbolsPath))
+            {
+                throw new FileNotFoundException("ABI symbols file not found: " + abiSymbolsPath);
+            }
+            string[] rawLines = File.ReadAllLines(abiSymbolsPath, Encoding.UTF8);
+            List<string> symbols = new List<string>();
+            for (int i = 0; i < rawLines.Length; i++)
+            {
+                string s = rawLines[i].Trim();
+                if (s.Length > 0 && s[0] != '#')
+                {
+                    symbols.Add(s);
+                }
+            }
+            if (symbols.Count == 0)
+            {
+                throw new InvalidOperationException("ABI symbols file is empty: " + abiSymbolsPath);
+            }
+            using (AssemblyDefinition rtAsm = AssemblyDefinition.ReadAssembly(runtimeDllPath, new ReaderParameters { InMemory = true }))
+            {
+                VerifyHotfixAbiAgainstRuntimeModule(rtAsm.MainModule, symbols);
+            }
+            string canonical = string.Join("\n", symbols.ToArray()) + "\n";
+            string expectedAbi = ComputeSha256Hex(Encoding.UTF8.GetBytes(canonical)).ToLowerInvariant().Substring(0, 16);
+            Console.WriteLine("[WemobaPatcher] Verified all " + symbols.Count + " base-APK hook symbols exist & are public in " + runtimeDllPath + " (PATCHER_ABI=" + expectedAbi + ").");
+        }
+
+        private static int MarkRuntimeReferencingMethodsNoInlining(TypeDefinition td)
+        {
+            int count = 0;
+            foreach (MethodDefinition md in td.Methods)
+            {
+                if (md.HasBody && MethodReferencesWemobaLanRuntime(md))
+                {
+                    md.NoInlining = true;
+                    count++;
+                }
+            }
+            if (td.HasNestedTypes)
+            {
+                foreach (TypeDefinition nt in td.NestedTypes)
+                {
+                    count += MarkRuntimeReferencingMethodsNoInlining(nt);
+                }
+            }
+            return count;
+        }
+
+        private static void BakeHotfixBootConstants(
+            string managedDir,
+            string bootDllIn,
+            string bootDllOut,
+            string patcherAbi,
+            string hotfixVersion,
+            string hotfixBaseUrl,
+            out AssemblyName bootAssemblyName)
+        {
+            DefaultAssemblyResolver resolver = CreateUnity20Resolver(managedDir, Path.GetDirectoryName(Path.GetFullPath(bootDllIn)));
+            ReaderParameters rp = new ReaderParameters
+            {
+                AssemblyResolver = resolver,
+                ReadWrite = false,
+                InMemory = true
+            };
+
+            using (AssemblyDefinition bootAsm = AssemblyDefinition.ReadAssembly(bootDllIn, rp))
+            {
+                ModuleDefinition bootMod = bootAsm.MainModule;
+                for (int i = 0; i < bootMod.AssemblyReferences.Count; i++)
+                {
+                    if (string.Equals(bootMod.AssemblyReferences[i].Name, RuntimeAssemblyNameConst, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("FORBIDDEN reference from WemobaHotfixBoot.dll to WemobaLanRuntime!");
+                    }
+                }
+
+                TypeDefinition bootType = bootMod.GetType("WemobaHotfix.WemobaHotfixBoot");
+                if (bootType == null)
+                {
+                    throw new InvalidOperationException("WemobaHotfix.WemobaHotfixBoot not found in " + bootDllIn);
+                }
+
+                FieldDefinition abiFd = RequireField(bootType, "BakedPatcherAbi");
+                FieldDefinition verFd = RequireField(bootType, "BakedFallbackVersion");
+                FieldDefinition urlFd = RequireField(bootType, "BakedHotfixBaseUrl");
+                MethodDefinition cctor = FindMethod(bootType, ".cctor", 0);
+                if (cctor == null)
+                {
+                    cctor = new MethodDefinition(
+                        ".cctor",
+                        MethodAttributes.Private | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName | MethodAttributes.Static,
+                        bootMod.TypeSystem.Void);
+                    cctor.Body.GetILProcessor().Append(Instruction.Create(OpCodes.Ret));
+                    bootType.Methods.Add(cctor);
+                }
+
+                ExpandShortBranches(cctor.Body);
+                ILProcessor il = cctor.Body.GetILProcessor();
+                Instruction lastRet = cctor.Body.Instructions[cctor.Body.Instructions.Count - 1];
+                if (lastRet.OpCode != OpCodes.Ret)
+                {
+                    throw new InvalidOperationException("Expected trailing ret in WemobaHotfixBoot::.cctor");
+                }
+
+                string safeAbi = patcherAbi ?? string.Empty;
+                string safeVer = string.IsNullOrEmpty(hotfixVersion) ? "base" : hotfixVersion.Trim();
+                string safeUrl = string.IsNullOrEmpty(hotfixBaseUrl) ? string.Empty : hotfixBaseUrl.Trim();
+
+                il.InsertBefore(lastRet, il.Create(OpCodes.Ldstr, safeAbi));
+                il.InsertBefore(lastRet, il.Create(OpCodes.Stsfld, abiFd));
+                il.InsertBefore(lastRet, il.Create(OpCodes.Ldstr, safeVer));
+                il.InsertBefore(lastRet, il.Create(OpCodes.Stsfld, verFd));
+                il.InsertBefore(lastRet, il.Create(OpCodes.Ldstr, safeUrl));
+                il.InsertBefore(lastRet, il.Create(OpCodes.Stsfld, urlFd));
+
+                bootAssemblyName = new AssemblyName(bootAsm.Name.Name, bootAsm.Name.Version);
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(bootDllOut)));
+                bootAsm.Write(bootDllOut);
+            }
+        }
+
+        private sealed class AssemblyName
+        {
+            public readonly string Name;
+            public readonly Version Version;
+            public AssemblyName(string name, Version version)
+            {
+                Name = name;
+                Version = version;
+            }
+        }
+
+        private static void ApplyDevHotfixBootstrap(
+            ModuleDefinition mod,
+            string managedDir,
+            string runtimeDllPath,
+            string patcherAbi,
+            DevHotfixOptions opts)
+        {
+            // 1. Bake PATCHER_ABI, fallback version tag, and build-time HOTFIX_BASE_URL into WemobaHotfixBoot.dll
+            AssemblyName bootName;
+            BakeHotfixBootConstants(
+                managedDir,
+                opts.BootDllIn,
+                opts.BootDllOut,
+                patcherAbi,
+                opts.HotfixVersion,
+                opts.HotfixBaseUrl,
+                out bootName);
+
+            // 2. Embed WemobaLanRuntime.dll as ECMA-335 .mresource 'WemobaLanRuntime.fallback.dll' inside Assembly-CSharp.dll
+            byte[] fallbackRuntimeBytes = File.ReadAllBytes(runtimeDllPath);
+            for (int i = mod.Resources.Count - 1; i >= 0; i--)
+            {
+                if (mod.Resources[i].Name == FallbackRuntimeResourceName)
+                {
+                    mod.Resources.RemoveAt(i);
+                }
+            }
+            mod.Resources.Add(new EmbeddedResource(FallbackRuntimeResourceName, ManifestResourceAttributes.Public, fallbackRuntimeBytes));
+
+            // 3. Mark EVERY method in Assembly-CSharp.dll referencing WemobaLanRuntime with MethodImplAttributes.NoInlining
+            int noInlineCount = 0;
+            foreach (TypeDefinition td in mod.Types)
+            {
+                noInlineCount += MarkRuntimeReferencingMethodsNoInlining(td);
+            }
+
+            // 4. Construct clean non-generic MethodReferences to [WemobaHotfixBoot]WemobaHotfix.WemobaHotfixBoot
+            //    using local TypeDefinitions (LoginCtrl, MessageBox) so Assembly-CSharp never adds a self-AssemblyRef
+            AssemblyNameReference bootAsmRef = null;
+            foreach (AssemblyNameReference existing in mod.AssemblyReferences)
+            {
+                if (existing.Name == bootName.Name)
+                {
+                    bootAsmRef = existing;
+                    break;
+                }
+            }
+            if (bootAsmRef == null)
+            {
+                bootAsmRef = new AssemblyNameReference(bootName.Name, bootName.Version);
+                mod.AssemblyReferences.Add(bootAsmRef);
+            }
+
+            TypeReference bootTypeRef = new TypeReference("WemobaHotfix", "WemobaHotfixBoot", mod, bootAsmRef);
+            MethodReference registerResolverOnlyRef = new MethodReference("RegisterResolverOnly", mod.TypeSystem.Void, bootTypeRef)
+            {
+                HasThis = false
+            };
+            MethodReference ensureRuntimeRef = new MethodReference("EnsureRuntimeLoaded", mod.TypeSystem.Void, bootTypeRef)
+            {
+                HasThis = false
+            };
+            MethodReference onLoginShownRef = new MethodReference("OnLoginCtrlShown", mod.TypeSystem.Void, bootTypeRef)
+            {
+                HasThis = false
+            };
+            onLoginShownRef.Parameters.Add(new ParameterDefinition(RequireType(mod, "LoginCtrl")));
+            MethodReference ensureMsgLayoutRef = new MethodReference("EnsureHotfixMessageBoxLayout", mod.TypeSystem.Void, bootTypeRef)
+            {
+                HasThis = false
+            };
+            ensureMsgLayoutRef.Parameters.Add(new ParameterDefinition(RequireType(mod, "MessageBox")));
+
+            // 5a. Ultra-early zero-IO <Module>::.cctor() resolver registration
+            TypeDefinition moduleTd = RequireType(mod, "<Module>");
+            MethodDefinition modCctor = FindMethod(moduleTd, ".cctor", 0);
+            if (modCctor == null)
+            {
+                modCctor = new MethodDefinition(
+                    ".cctor",
+                    MethodAttributes.Private | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName | MethodAttributes.Static,
+                    mod.TypeSystem.Void);
+                modCctor.Body.GetILProcessor().Append(Instruction.Create(OpCodes.Ret));
+                moduleTd.Methods.Add(modCctor);
+            }
+            if (MethodReferencesWemobaLanRuntime(modCctor))
+            {
+                throw new InvalidOperationException("JIT SAFETY VIOLATION: <Module>::.cctor references WemobaLanRuntime!");
+            }
+            PrependVoidCall(modCctor, registerResolverOnlyRef);
+
+            // 5b. Earliest main-thread Scene 0 & StartScene zero-WemobaLanRuntime lifecycle roots
+            string[][] earlyRoots = new string[][]
+            {
+                new string[] { "Launch", "Awake", "0" },
+                new string[] { "CLogoSeqframeUICtrl", "Start", "0" },
+                new string[] { "UIRoot", "Awake", "0" },
+                new string[] { "UICamera", "Awake", "0" },
+                new string[] { "UIRect", "OnEnable", "0" },
+                new string[] { "UIWidget", "OnStart", "0" },
+                new string[] { "NGUITools", "GetSides", "3" },
+                new string[] { "UIAnchor", "Awake", "0" },
+                new string[] { "UIStretch", "Awake", "0" },
+                new string[] { "MAMI.CoreEntry", ".cctor", "0" },
+                new string[] { "MAMI.CoreEntry", "Awake", "0" },
+                new string[] { "IIPSVersionUpdate", "Start", "0" }
+            };
+
+            for (int i = 0; i < earlyRoots.Length; i++)
+            {
+                string tName = earlyRoots[i][0];
+                string mName = earlyRoots[i][1];
+                int pCount = int.Parse(earlyRoots[i][2]);
+                TypeDefinition td = RequireType(mod, tName);
+                MethodDefinition targetMd;
+                if (tName == "NGUITools" && mName == "GetSides" && pCount == 3)
+                {
+                    targetMd = null;
+                    foreach (MethodDefinition cand in td.Methods)
+                    {
+                        if (cand.Name == "GetSides" && cand.Parameters.Count == 3 &&
+                            cand.Parameters[0].ParameterType.FullName == "UnityEngine.Camera" &&
+                            cand.Parameters[1].ParameterType.FullName == "System.Single" &&
+                            cand.Parameters[2].ParameterType.FullName == "UnityEngine.Transform")
+                        {
+                            targetMd = cand;
+                            break;
+                        }
+                    }
+                    if (targetMd == null)
+                    {
+                        throw new InvalidOperationException("Required overload NGUITools::GetSides(Camera,Single,Transform) not found!");
+                    }
+                }
+                else
+                {
+                    targetMd = RequireMethod(td, mName, pCount);
+                }
+
+                // Mono JIT Iron Law: NEVER inject EnsureRuntimeLoaded into a method that itself references WemobaLanRuntime!
+                if (MethodReferencesWemobaLanRuntime(targetMd))
+                {
+                    throw new InvalidOperationException("JIT SAFETY VIOLATION: Early bootstrap root already references WemobaLanRuntime: " + targetMd.FullName);
+                }
+                PrependVoidCall(targetMd, ensureRuntimeRef);
+                targetMd.NoInlining = true;
+                if (MethodReferencesWemobaLanRuntime(targetMd))
+                {
+                    throw new InvalidOperationException("JIT SAFETY VIOLATION: Post-injection root references WemobaLanRuntime: " + targetMd.FullName);
+                }
+            }
+
+            // 6. Hook LoginCtrl::Awake/OnShow/returnToLoginUI & MessageBox::OnShow for native login version badge + 2.8s hotfix check
+            TypeDefinition loginTd = RequireType(mod, "LoginCtrl");
+            InsertBeforeEveryRet(RequireMethod(loginTd, "Awake", 0), onLoginShownRef, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            InsertBeforeEveryRet(RequireMethod(loginTd, "OnShow", 1), onLoginShownRef, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            InsertBeforeEveryRet(RequireMethod(loginTd, "returnToLoginUI", 0), onLoginShownRef, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+
+            TypeDefinition msgBoxTd = RequireType(mod, "MessageBox");
+            InsertBeforeEveryRet(RequireMethod(msgBoxTd, "OnShow", 1), ensureMsgLayoutRef, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+
+            Console.WriteLine(
+                "[WemobaPatcher] Applied DEV_HOTFIX=1 bootstrap: embedded '" + FallbackRuntimeResourceName + "' (" +
+                fallbackRuntimeBytes.Length + " bytes, SHA-256=" + ComputeSha256Hex(fallbackRuntimeBytes) +
+                "), NoInlining on " + noInlineCount + " runtime-calling methods, armed <Module>::.cctor + " +
+                earlyRoots.Length + " zero-Runtime startup roots, baked version='" + (opts.HotfixVersion ?? "") + "'.");
         }
     }
 }

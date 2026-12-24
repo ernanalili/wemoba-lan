@@ -29,7 +29,11 @@ from typing import Optional, Tuple
 
 CHUNK_SIZE = 256 * 1024
 APK_MIME = "application/vnd.android.package-archive"
+JSON_MIME = "application/json; charset=utf-8"
+DLL_MIME = "application/octet-stream"
+HOTFIX_META_NAME = "hotfix-meta.json"
 SAFE_APK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.apk$")
+SAFE_HOTFIX_DLL_RE = re.compile(r"^WemobaLanRuntime[A-Za-z0-9._-]{0,112}\.dll$")
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~-]{8,256}$")
 FORBIDDEN_RAW_ESCAPES = ("%2f", "%5c", "%00")
 
@@ -194,7 +198,7 @@ class APKDownloadHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return False
 
-    def _resolve_authorized_apk(self) -> Optional[Tuple[str, str]]:
+    def _resolve_authorized_apk(self) -> Optional[Tuple[str, str, str, str, bool]]:
         raw_path = urllib.parse.urlsplit(self.path).path
         lower_raw = raw_path.lower()
         for esc in FORBIDDEN_RAW_ESCAPES:
@@ -202,7 +206,7 @@ class APKDownloadHandler(BaseHTTPRequestHandler):
                 return None
 
         parts = raw_path.split("/")
-        # Strict match: /dl/<token>/<filename>.apk
+        # Strict match: /dl/<token>/<whitelisted_filename>
         if len(parts) != 4 or parts[0] != "" or parts[1] != "dl":
             return None
 
@@ -218,7 +222,20 @@ class APKDownloadHandler(BaseHTTPRequestHandler):
 
         if ".." in filename or "/" in filename or "\\" in filename:
             return None
-        if not SAFE_APK_NAME_RE.match(filename):
+
+        if filename == HOTFIX_META_NAME:
+            mime_type = JSON_MIME
+            cache_ctl = "no-store"
+            send_attachment = False
+        elif SAFE_HOTFIX_DLL_RE.match(filename):
+            mime_type = DLL_MIME
+            cache_ctl = "no-store"
+            send_attachment = True
+        elif SAFE_APK_NAME_RE.match(filename):
+            mime_type = APK_MIME
+            cache_ctl = "private, no-transform, max-age=3600"
+            send_attachment = True
+        else:
             return None
 
         root_dir: str = self.server.root_dir  # type: ignore[attr-defined]
@@ -237,7 +254,7 @@ class APKDownloadHandler(BaseHTTPRequestHandler):
         if not os.path.isfile(real_target):
             return None
 
-        return real_target, filename
+        return real_target, filename, mime_type, cache_ctl, send_attachment
 
     def _handle_download(self, head_only: bool) -> None:
         resolved = self._resolve_authorized_apk()
@@ -245,7 +262,7 @@ class APKDownloadHandler(BaseHTTPRequestHandler):
             self._send_404(head_only=head_only)
             return
 
-        real_target, filename = resolved
+        real_target, filename, mime_type, cache_ctl, send_attachment = resolved
         try:
             fp = open(real_target, "rb")
         except OSError:
@@ -286,15 +303,16 @@ class APKDownloadHandler(BaseHTTPRequestHandler):
             else:
                 self.send_response(HTTPStatus.OK)
 
-            self.send_header("Content-Type", APK_MIME)
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Type", mime_type)
+            if send_attachment:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.send_header("Accept-Ranges", "bytes")
             if is_partial:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
             self.send_header("Content-Length", str(content_length))
             self.send_header("ETag", etag)
             self.send_header("Last-Modified", last_modified)
-            self.send_header("Cache-Control", "private, no-transform, max-age=3600")
+            self.send_header("Cache-Control", cache_ctl)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
 
