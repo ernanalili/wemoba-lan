@@ -930,18 +930,17 @@ namespace WemobaLan
                                     bool isNonNormalSkill = (encoded.t1 > 0 && encoded.t1 != normalSkillId);
                                     if (isNonNormalSkill)
                                     {
-                                        if (_hasPendingMoveForward &&
-                                            (now - _lastLocalNonNormalSkillSendTime >= 0.095f || now < _lastLocalNonNormalSkillSendTime))
-                                        {
-                                            FlushPendingMoveForwardToBatch(now);
-                                        }
+                                        // v9.3: NEVER flush _pendingMoveForward into the same lockstep frame as a non-normal PlaySkill!
+                                        // Putting [MoveForward(2), PlaySkill(4)] in the same frame sets BEVCMD_MOVEPOS on the cast tick,
+                                        // causing BevActionSkill::_DoExecute (invoked in the same BevNodeTerminal::_DoTick right after _DoEnter)
+                                        // to immediately abort and cancel HeroTimeMove dash skills (e.g. #54 灵狐公主 Skill 2) before they move.
                                         if (_hasPendingMoveForward)
                                         {
                                             _lastMoveForwardDirX = _pendingMoveForward.t5;
                                             _lastMoveForwardDirZ = _pendingMoveForward.t6;
                                         }
                                         // Keep _hasPendingMoveForward intact so a held joystick vector flushes right after
-                                        // the 95ms debounce window instead of being permanently lost (cleared only on MoveEnd).
+                                        // the 95ms debounce window (where AISystem::CmdPre protects active skill QianYao).
                                         _lastLocalNonNormalSkillSendTime = now;
                                         _lastLocalNonNormalSkillFrame = _currFrame;
                                     }

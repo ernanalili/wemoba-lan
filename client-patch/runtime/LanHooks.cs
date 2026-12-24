@@ -10282,11 +10282,14 @@ namespace WemobaLan
             WemobaSuperCreepSystem.OnAfterSpawnCreepGroup(mgr, mgr.m_Battle, groupInfo, groupSpawnOne, groupIndex);
         }
 
-        // v9-B2: Pure logic position helper for BattleIndicator::ShowCircSpecialAreaLightRing
+        // v9-B2 + v9.3: Return pure logic position ONLY inside 15Hz authoritative logic ticks; during 60fps UI skill-drag
+        // (BattleIndicator::ShowCircSpecialAreaLightRing), use smooth 60fps sceneObjTransform.position so the ring never stutters.
         public static Vector3 GetActorInfoPositionFloat(ActorInfo info)
         {
             if (info == null) return Vector3.zero;
-            if (WemobaLanSession.IsOnlineGame && info.Transform != null)
+            if (WemobaLanSession.IsOnlineGame &&
+                WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame &&
+                info.Transform != null)
             {
                 return info.Transform.position.ToFloat();
             }
