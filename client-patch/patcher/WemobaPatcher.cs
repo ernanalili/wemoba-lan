@@ -1244,6 +1244,11 @@ namespace WemobaPatcher
                             RequireMethod(RequireType(mod, "Moba.GamePlay5V5"), "ShowFastChat", 0),
                             overrideShowFastChat
                         );
+                        PrependTriStateBoolOverride(
+                            mod,
+                            RequireMethod(RequireType(mod, "Moba.SkillListCtrl"), "ShowFastChatBtn", 0),
+                            overrideShowFastChat
+                        );
                         TypeDefinition gamePlayDldType = RequireType(mod, "Moba.GamePlayDLD");
                         PrependTriStateBoolOverride(
                             mod,
@@ -1259,6 +1264,31 @@ namespace WemobaPatcher
                             ImportHook(mod, hooksType, "InterceptOnlineDldUIModeChanged", 1),
                             Instruction.Create(OpCodes.Ldarg_0)
                         );
+                        {
+                            MethodDefinition miniMapUiModeMd = RequireMethod(RequireType(mod, "Moba.MobaMiniMap"), "UIModeSettingChanged", 0);
+                            MethodReference isOffline5v5PvcHook = ImportHook(mod, hooksType, "IsOffline5V5PvcForMiniMapLayout", 0);
+                            int miniMapPvcReplaced = 0;
+                            foreach (Instruction ins in miniMapUiModeMd.Body.Instructions)
+                            {
+                                if (ins.OpCode == OpCodes.Call)
+                                {
+                                    MethodReference mr = ins.Operand as MethodReference;
+                                    if (mr != null &&
+                                        mr.Name == "Is5V5PVCMode" &&
+                                        mr.Parameters.Count == 0 &&
+                                        mr.DeclaringType != null &&
+                                        mr.DeclaringType.FullName == "Moba.BattleUitls")
+                                    {
+                                        ins.Operand = isOffline5v5PvcHook;
+                                        miniMapPvcReplaced++;
+                                    }
+                                }
+                            }
+                            if (miniMapPvcReplaced != 1)
+                            {
+                                throw new InvalidOperationException("Expected 1 BattleUitls::Is5V5PVCMode call in Moba.MobaMiniMap::UIModeSettingChanged, replaced " + miniMapPvcReplaced);
+                            }
+                        }
 
                         InsertBeforeEveryRet(
                             RequireMethod(RequireType(mod, "UnitHeadInfo"), "InitFastChatBubble", 0),
@@ -3435,6 +3465,31 @@ namespace WemobaPatcher
             {
                 throw new InvalidOperationException("Expected 1 ShowTransParentTips in Moba.AreaOperation::SetCurAim");
             }
+            MethodDefinition playerAutoCastAim = RequireMethod(playerOpType, "AutoCastAim", 0);
+            MethodDefinition playerTargetPrecond = RequireMethod(playerOpType, "TargetPreconditon", 0);
+            if (GuardAimNoTargetTipsInOperationMethod(playerAutoCastAim, opOwnerFd, showAimTipOwnerOnly) != 1)
+            {
+                throw new InvalidOperationException("Expected 1 ShowTransParentTips in Moba.PlayerOperation::AutoCastAim");
+            }
+            if (GuardAimNoTargetTipsInOperationMethod(playerTargetPrecond, opOwnerFd, showAimTipOwnerOnly) != 2)
+            {
+                throw new InvalidOperationException("Expected 2 ShowTransParentTips in Moba.PlayerOperation::TargetPreconditon");
+            }
+
+            TypeDefinition hudRootType = RequireType(mod, "HUDRoot");
+            MethodReference skipNonOwnerBuffPopup25 = ImportHook(mod, hooksType, "ShouldSkipNonOwnerBuffPopup25", 2);
+            PrependBoolInterceptVoid(
+                RequireMethod(hudRootType, "ShowBuffTypeInteval", 3),
+                skipNonOwnerBuffPopup25,
+                Instruction.Create(OpCodes.Ldarg_1),
+                Instruction.Create(OpCodes.Ldarg_2)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(hudRootType, "ShowBuffType", 2),
+                skipNonOwnerBuffPopup25,
+                Instruction.Create(OpCodes.Ldarg_1),
+                Instruction.Create(OpCodes.Ldarg_2)
+            );
 
             TypeDefinition pickerType = RequireType(mod, "Moba.BattleActorPicker");
             int opSwitchReads = ReplaceIsSwitchByDistFieldReadsInType(playerOpType, getSwitchByDist);
@@ -3543,6 +3598,12 @@ namespace WemobaPatcher
                 Instruction.Create(OpCodes.Ldarg_0),
                 Instruction.Create(OpCodes.Ldarg_1)
             );
+            PrependBoolInterceptVoid(
+                RequireMethod(mediatorType, "CreatePickInput", 1),
+                ImportHook(mod, hooksType, "InterceptOnlineCreatePickInput", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
 
             MethodDefinition convertTargetTypeMd = RequireMethod(pickerType, "ConvertActorType2TargetType", 1);
             MethodReference convertHookRef = ImportHook(mod, hooksType, "ConvertActorTypeToTargetSelectType", 1);
@@ -3621,6 +3682,46 @@ namespace WemobaPatcher
                 if (!patchedHandlePick)
                 {
                     throw new InvalidOperationException("Expected BattleActorPicker::SetTarget call block not found in Moba.BattleInputHander::HandlePick");
+                }
+            }
+
+            MethodDefinition handleLockMd = RequireMethod(RequireType(mod, "Moba.BattleInputHander"), "HandleLock", 2);
+            ExpandShortBranches(handleLockMd.Body);
+            {
+                MethodReference showNoNormalAttHook = ImportHook(mod, hooksType, "ShowNoNormalAttDebuffTipForOwnerOnly", 2);
+                MethodReference getCtrlActorRef = RequireMethod(RequireType(mod, "Moba.BattlePlayer"), "GetControlledActor", 0);
+                var hIns = handleLockMd.Body.Instructions;
+                int patchedHandleLock = 0;
+                for (int i = 11; i + 4 < hIns.Count; i++)
+                {
+                    MethodReference tipMr = hIns[i].Operand as MethodReference;
+                    MethodReference sndMr = hIns[i + 4].Operand as MethodReference;
+                    if (hIns[i].OpCode == OpCodes.Call &&
+                        tipMr != null && tipMr.Name == "ShowTransParentTips" &&
+                        tipMr.DeclaringType != null && tipMr.DeclaringType.Name == "TipsMgr" &&
+                        hIns[i - 11].OpCode == OpCodes.Ldloc_3 &&
+                        hIns[i + 2].OpCode == OpCodes.Ldstr && (hIns[i + 2].Operand as string) == "AudioEvent/General/Warn_4" &&
+                        (hIns[i + 4].OpCode == OpCodes.Callvirt || hIns[i + 4].OpCode == OpCodes.Call) &&
+                        sndMr != null && sndMr.Name == "OneSoundPlay")
+                    {
+                        AssertNoExternalBranchTargetsRange(handleLockMd, i - 10, i + 4);
+                        hIns[i - 10].OpCode = OpCodes.Ldloc_0;
+                        hIns[i - 10].Operand = null;
+                        hIns[i - 9].OpCode = OpCodes.Callvirt;
+                        hIns[i - 9].Operand = getCtrlActorRef;
+                        hIns[i - 8].OpCode = OpCodes.Call;
+                        hIns[i - 8].Operand = showNoNormalAttHook;
+                        for (int k = i - 7; k <= i + 4; k++)
+                        {
+                            hIns[k].OpCode = OpCodes.Nop;
+                            hIns[k].Operand = null;
+                        }
+                        patchedHandleLock++;
+                    }
+                }
+                if (patchedHandleLock != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 ShowTransParentTips + Warn_4 block in Moba.BattleInputHander::HandleLock, patched " + patchedHandleLock);
                 }
             }
 

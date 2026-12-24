@@ -42,6 +42,12 @@ namespace WemobaLan
             }
         }
 
+        public static bool HasInFlightExplicitPick(int actorId)
+        {
+            WemobaLanLockstepDriver inst = _activeInstance;
+            return inst != null && actorId > 0 && inst._pendingExplicitPickActorId == actorId;
+        }
+
         private static readonly SlotSyncCommand[] EmptyCommands = new SlotSyncCommand[0];
 
         private long _currFrame = 0L;

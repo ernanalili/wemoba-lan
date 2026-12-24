@@ -17,6 +17,9 @@ client-patch/out/
 *.exe
 *.dll
 hd-map/etc2_hd/
+ref-decompiled-cs/
+ref-xref.sqlite
+ref-assets-dump/
 
 # Node.js server
 server/node_modules/
