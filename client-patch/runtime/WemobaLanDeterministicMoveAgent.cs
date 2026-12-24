@@ -78,6 +78,8 @@ namespace WemobaLan
         private Vector3 _visualForward;
         private bool _hasVisualState;
         private bool _visualGlideActive;
+        private bool _hasSavedVisualYBeforeTick;
+        private float _savedVisualYBeforeTick;
 
         public WemobaLanDeterministicMoveAgent(BattleActor actor)
             : base(actor)
@@ -177,11 +179,13 @@ namespace WemobaLan
         private void ClearVar()
         {
             _disableRefCount = 0;
+            _hasPendingSpeed = false;
             _lastSpeed = -1f;
             _isStopped = true;
             _hasPendingTarget = false;
             _pendingRetryTicks = 0;
             _visualGlideActive = false;
+            _hasSavedVisualYBeforeTick = false;
             ClearPath();
         }
 
@@ -227,6 +231,7 @@ namespace WemobaLan
         {
             _steppedDxD4 = 0L;
             _steppedDzD4 = 0L;
+            _hasSavedVisualYBeforeTick = false;
             if (mActor == null || mActor.IsInvalid || mActor.actorInfo == null || mActor.actorInfo.Transform == null)
             {
                 _hasPreTickLogicPos = false;
@@ -242,17 +247,14 @@ namespace WemobaLan
             Transform trans = GetActorTransform();
             if (trans != null)
             {
+                if (!IsEnable())
+                {
+                    _savedVisualYBeforeTick = trans.position.y;
+                    _hasSavedVisualYBeforeTick = true;
+                }
                 Vector3 logicFloat = lt.position.ToFloat();
-                if (IsEnable())
-                {
-                    trans.position = logicFloat;
-                }
-                else
-                {
-                    // Preserve visual airborne Y arc (e.g. knockup BeatFly) while keeping XZ locked to authoritative logic
-                    trans.position = new Vector3(logicFloat.x, trans.position.y, logicFloat.z);
-                }
-                if (!mActor.isLockMoveDir && (lt.faceToD4.x != 0 || lt.faceToD4.z != 0))
+                trans.position = logicFloat;
+                if (lt.faceToD4.x != 0 || lt.faceToD4.z != 0)
                 {
                     _logicFaceDir = lt.faceToD4;
                     _hasLogicFaceDir = true;
@@ -270,6 +272,7 @@ namespace WemobaLan
             if (mActor == null || mActor.IsInvalid || mActor.actorInfo == null || mActor.actorInfo.Transform == null)
             {
                 _visualGlideActive = false;
+                _hasSavedVisualYBeforeTick = false;
                 return;
             }
             LogicTransform lt = mActor.actorInfo.Transform;
@@ -292,12 +295,24 @@ namespace WemobaLan
                 Transform tSnap = GetActorTransform();
                 if (!isEnabled && !isDead && tSnap != null)
                 {
-                    _visualPos = new Vector3(finalFloat.x, tSnap.position.y, finalFloat.z);
+                    float logicStartY = _hasPreTickLogicPos ? _preTickLogicPos.ToFloat().y : finalFloat.y;
+                    bool logicChangedY = Mathf.Abs(finalFloat.y - logicStartY) > 0.0005f;
+                    bool transChangedY = Mathf.Abs(tSnap.position.y - logicStartY) > 0.0005f;
+                    float keepAirborneY = logicChangedY
+                        ? finalFloat.y
+                        : (transChangedY ? tSnap.position.y : (_hasSavedVisualYBeforeTick ? _savedVisualYBeforeTick : tSnap.position.y));
+                    _visualPos = new Vector3(finalFloat.x, keepAirborneY, finalFloat.z);
+                    tSnap.position = _visualPos;
                 }
                 else
                 {
                     _visualPos = finalFloat;
+                    if (isCatchingUp && tSnap != null)
+                    {
+                        tSnap.position = finalFloat;
+                    }
                 }
+                _hasSavedVisualYBeforeTick = false;
                 if (_hasLogicFaceDir)
                 {
                     Vector3 f = _logicFaceDir.ToFloat();
@@ -307,15 +322,6 @@ namespace WemobaLan
                 _visualGlideActive = false;
                 if (isCatchingUp && tSnap != null)
                 {
-                    if (!isEnabled && !isDead)
-                    {
-                        // Knockup / airborne control during catch-up: preserve visual Y arc and only align XZ
-                        tSnap.position = new Vector3(finalFloat.x, tSnap.position.y, finalFloat.z);
-                    }
-                    else
-                    {
-                        tSnap.position = finalFloat;
-                    }
                     if (!mActor.isLockMoveDir && _visualForward.sqrMagnitude > 0.0001f)
                     {
                         tSnap.forward = _visualForward;
@@ -323,6 +329,7 @@ namespace WemobaLan
                 }
                 return;
             }
+            _hasSavedVisualYBeforeTick = false;
 
             // Detect large 3D jump (blink/teleport/respawn/knockup > 2.5m) -> snap position & forward immediately
             Vector3 diff = finalFloat - _visualPos;
@@ -398,6 +405,10 @@ namespace WemobaLan
                     }
                 }
             }
+            else
+            {
+                _visualPos = finalFloat;
+            }
         }
 
         public override void StaticInit()
@@ -431,6 +442,7 @@ namespace WemobaLan
         public override void OnReset()
         {
             ClearVar();
+            _hasPendingSpeed = false;
             SyncVisualBaselineFromLogic();
         }
 
@@ -495,6 +507,8 @@ namespace WemobaLan
             if (_disableRefCount == 0)
             {
                 _isStopped = true;
+                _hasPendingTarget = false;
+                _pendingRetryTicks = 0;
                 _visualGlideActive = false;
                 ClearPath();
             }
@@ -533,6 +547,7 @@ namespace WemobaLan
                 _pendingSpeed = fSpeed;
                 return;
             }
+            _hasPendingSpeed = false;
             if (fSpeed == _lastSpeed)
             {
                 return;
@@ -542,6 +557,7 @@ namespace WemobaLan
 
         private void ApplySpeedFloat(float fSpeed)
         {
+            _hasPendingSpeed = false;
             _lastSpeed = fSpeed;
             int d4 = (int)Math.Round((double)fSpeed * (double)D4_SCALE);
             if (d4 < 0) d4 = 0;
@@ -550,15 +566,16 @@ namespace WemobaLan
 
         public override void StopMove()
         {
-            if (!IsEnable())
-            {
-                return;
-            }
             _isStopped = true;
             _hasPendingTarget = false;
             _pendingRetryTicks = 0;
             _visualGlideActive = false;
             ClearPath();
+
+            if (!IsEnable())
+            {
+                return;
+            }
 
             if (mActor != null && mActor.actorInfo != null && mActor.actorInfo.Transform != null)
             {
@@ -669,24 +686,47 @@ namespace WemobaLan
 
             bool pathOk = NavMesh.CalculatePath(srcVec, dstVec, -1, sReusableNavPath);
             Vector3[] corners = pathOk ? sReusableNavPath.corners : null;
+            NavMeshPathStatus resolvedStatus = pathOk ? sReusableNavPath.status : NavMeshPathStatus.PathInvalid;
 
-            if (!pathOk || corners == null || corners.Length < 2)
+            if (!pathOk || corners == null || corners.Length < 2 || sReusableNavPath.status != NavMeshPathStatus.PathComplete)
             {
                 Battle curBattle = BattleUitls.CurrentBattle;
                 MeshMapMgr meshMap = (curBattle != null) ? curBattle.mMeshMap : null;
                 if (meshMap != null && meshMap.mMapBaseY != null)
                 {
-                    // Quantize MapBaseY via LogicVector3 D4 before NavMesh query (Audit #1 [P1-4])
+                    // Quantize MapBaseY via LogicVector3 D4 before NavMesh query (Audit #1 [P1-4] & Audit #2 [P2-2])
+                    bool hadValidPartial = (pathOk && corners != null && corners.Length >= 2);
                     Vector3 adjSrc = rawSrc;
                     Vector3 adjDst = rawDst;
                     adjSrc.y = meshMap.mMapBaseY.GetBaseYAndAdjust(rawSrc);
                     adjDst.y = meshMap.mMapBaseY.GetBaseYAndAdjust(rawDst);
-                    srcNavLogic = LogicVector3.FromFloat(adjSrc);
-                    dstNavLogic = LogicVector3.FromFloat(adjDst);
-                    srcVec = srcNavLogic.ToFloat();
-                    dstVec = dstNavLogic.ToFloat();
-                    pathOk = NavMesh.CalculatePath(srcVec, dstVec, -1, sReusableNavPath);
-                    corners = pathOk ? sReusableNavPath.corners : null;
+                    LogicVector3 candSrcLogic = LogicVector3.FromFloat(adjSrc);
+                    LogicVector3 candDstLogic = LogicVector3.FromFloat(adjDst);
+                    Vector3 candSrcVec = candSrcLogic.ToFloat();
+                    Vector3 candDstVec = candDstLogic.ToFloat();
+                    bool adjOk = NavMesh.CalculatePath(candSrcVec, candDstVec, -1, sReusableNavPath);
+                    Vector3[] adjCorners = adjOk ? sReusableNavPath.corners : null;
+                    if (adjOk && adjCorners != null && adjCorners.Length >= 2 &&
+                        (!hadValidPartial || sReusableNavPath.status == NavMeshPathStatus.PathComplete || adjCorners.Length >= corners.Length))
+                    {
+                        srcNavLogic = candSrcLogic;
+                        dstNavLogic = candDstLogic;
+                        srcVec = candSrcVec;
+                        dstVec = candDstVec;
+                        pathOk = true;
+                        corners = adjCorners;
+                        resolvedStatus = sReusableNavPath.status;
+                    }
+                    else if (!hadValidPartial)
+                    {
+                        srcNavLogic = candSrcLogic;
+                        dstNavLogic = candDstLogic;
+                        srcVec = candSrcVec;
+                        dstVec = candDstVec;
+                        pathOk = adjOk;
+                        corners = adjCorners;
+                        resolvedStatus = adjOk ? sReusableNavPath.status : NavMeshPathStatus.PathInvalid;
+                    }
                 }
             }
 
@@ -698,6 +738,7 @@ namespace WemobaLan
                     Vector3 snappedDst = LogicVector3.FromFloat(hitDst.position).ToFloat();
                     pathOk = NavMesh.CalculatePath(srcVec, snappedDst, -1, sReusableNavPath);
                     corners = pathOk ? sReusableNavPath.corners : null;
+                    resolvedStatus = pathOk ? sReusableNavPath.status : NavMeshPathStatus.PathInvalid;
                 }
             }
 
@@ -715,6 +756,7 @@ namespace WemobaLan
                     }
                     pathOk = NavMesh.CalculatePath(snappedSrc, useDst, -1, sReusableNavPath);
                     corners = pathOk ? sReusableNavPath.corners : null;
+                    resolvedStatus = pathOk ? sReusableNavPath.status : NavMeshPathStatus.PathInvalid;
                 }
             }
 
@@ -734,7 +776,7 @@ namespace WemobaLan
                     {
                         appendExactDst = (tailDistSq <= 30000L * 30000L);
                     }
-                    else if (tailDistSq <= 12000L * 12000L && sReusableNavPath.status == NavMeshPathStatus.PathComplete)
+                    else if (tailDistSq <= 12000L * 12000L && resolvedStatus == NavMeshPathStatus.PathComplete)
                     {
                         NavMeshHit tailWall;
                         appendExactDst = !NavMesh.Raycast(lastCorner.ToFloat(), dstVec, out tailWall, -1);
@@ -944,6 +986,8 @@ namespace WemobaLan
             LogicVector3 preStepPos = curPos;
             long lastDx = 0L;
             long lastDz = 0L;
+            LogicMovePosFilter posFilter = FilterLogicMovePos;
+            bool clampedByFilter = false;
 
             while (moveD4 > 0L && _pathIndex < _pathCount)
             {
@@ -963,28 +1007,43 @@ namespace WemobaLan
                 lastDx = dx;
                 lastDz = dz;
 
-                if (moveD4 >= segLen)
+                LogicVector3 segBasePos = curPos;
+                LogicVector3 nextSegPos = curPos;
+                bool reachedCorner = (moveD4 >= segLen);
+                if (reachedCorner)
                 {
-                    curPos = corner;
+                    nextSegPos = corner;
+                }
+                else
+                {
+                    nextSegPos.x += (int)((dx * moveD4) / segLen);
+                    nextSegPos.y += (int)((dy * moveD4) / segLen);
+                    nextSegPos.z += (int)((dz * moveD4) / segLen);
+                }
+
+                if (posFilter != null)
+                {
+                    LogicVector3 filteredSegPos = posFilter(mActor, segBasePos, nextSegPos);
+                    if (filteredSegPos.x != nextSegPos.x || filteredSegPos.z != nextSegPos.z)
+                    {
+                        curPos = filteredSegPos;
+                        clampedByFilter = true;
+                        moveD4 = 0L;
+                        break;
+                    }
+                }
+
+                curPos = nextSegPos;
+                if (reachedCorner)
+                {
                     moveD4 -= segLen;
                     _pathIndex++;
                 }
                 else
                 {
-                    curPos.x += (int)((dx * moveD4) / segLen);
-                    curPos.y += (int)((dy * moveD4) / segLen);
-                    curPos.z += (int)((dz * moveD4) / segLen);
                     moveD4 = 0L;
                 }
             }
-
-            LogicVector3 unclampedCurPos = curPos;
-            LogicMovePosFilter posFilter = FilterLogicMovePos;
-            if (posFilter != null)
-            {
-                curPos = posFilter(mActor, preStepPos, curPos);
-            }
-            bool clampedByFilter = (curPos.x != unclampedCurPos.x || curPos.z != unclampedCurPos.z);
 
             // Write deterministic logic truth
             mActor.actorInfo.Transform.position = curPos;
@@ -1028,7 +1087,8 @@ namespace WemobaLan
                     ClearPath();
                     return;
                 }
-                _hasPathAnchorPos = false;
+                _lastPathAnchorPos = curPos;
+                _hasPathAnchorPos = true;
                 _visualGlideActive = true;
                 return;
             }

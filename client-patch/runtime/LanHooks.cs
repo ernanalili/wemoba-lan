@@ -524,10 +524,18 @@ namespace WemobaLan
 
         public static void EnsureOfflineModeClean()
         {
+            ClearHoldNormalAttackState();
             try
             {
+                GodxRankedLocal.Clear();
+            }
+            catch
+            {
+            }
+            try
+            {
+                BattleServerLogicCtrl.Default = false;
                 BattleServerLogicCtrl.PVPResult = null;
-                BattleServerLogicCtrl.Default = true;
                 if (WemobaLanSession.IsOnlineRoom ||
                     WemobaLanSession.IsOnlineGame ||
                     WemobaLanSession.MatchEndReported ||
@@ -979,17 +987,50 @@ namespace WemobaLan
                                    ((WemobaLanSession.CurrentMatchInit.Mode == "3v3") ? 3 : 5);
                     if (slotIndex >= 0 && slotIndex < teamSize)
                     {
-                        if (battle.BlueTeam != null && battle.BlueTeam.Members != null && slotIndex < battle.BlueTeam.Members.Count)
+                        int compactIdx = -1;
+                        int[] blueSlots = WemobaLanSession.OnlineBlueSlots;
+                        if (blueSlots != null && blueSlots.Length > 0)
                         {
-                            return battle.BlueTeam.Members[slotIndex];
+                            for (int i = 0; i < blueSlots.Length; i++)
+                            {
+                                if (blueSlots[i] == slotIndex)
+                                {
+                                    compactIdx = i;
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            compactIdx = slotIndex;
+                        }
+                        if (compactIdx >= 0 && battle.BlueTeam != null && battle.BlueTeam.Members != null && compactIdx < battle.BlueTeam.Members.Count)
+                        {
+                            return battle.BlueTeam.Members[compactIdx];
                         }
                     }
                     else if (slotIndex >= teamSize && slotIndex < teamSize * 2)
                     {
-                        int redIdx = slotIndex - teamSize;
-                        if (battle.RedTeam != null && battle.RedTeam.Members != null && redIdx < battle.RedTeam.Members.Count)
+                        int compactIdx = -1;
+                        int[] redSlots = WemobaLanSession.OnlineRedSlots;
+                        if (redSlots != null && redSlots.Length > 0)
                         {
-                            return battle.RedTeam.Members[redIdx];
+                            for (int i = 0; i < redSlots.Length; i++)
+                            {
+                                if (redSlots[i] == slotIndex)
+                                {
+                                    compactIdx = i;
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            compactIdx = slotIndex - teamSize;
+                        }
+                        if (compactIdx >= 0 && battle.RedTeam != null && battle.RedTeam.Members != null && compactIdx < battle.RedTeam.Members.Count)
+                        {
+                            return battle.RedTeam.Members[compactIdx];
                         }
                     }
                     return null;
@@ -1323,19 +1364,34 @@ namespace WemobaLan
 
         // ---------------- v6 P0/P1 Determinism, Async Doors/Obstruct/Arrows & Vision Hooks ----------------
 
-        public struct OnlineDoorAabb
+        public struct OnlineDoorObb
         {
-            public int MinX;
-            public int MaxX;
-            public int MinZ;
-            public int MaxZ;
+            public int CenterX;
+            public int CenterZ;
+            public int AxisUX;
+            public int AxisUZ;
+            public int AxisVX;
+            public int AxisVZ;
+            public int HalfExtU;
+            public int HalfExtV;
         }
 
-        private static readonly List<OnlineDoorAabb> _onlineFountainDoors = new List<OnlineDoorAabb>(4);
+        private sealed class OnlineFlyBackState
+        {
+            public long ElapsedD4;
+            public long FlyFarD4;
+            public int LastState;
+        }
+
+        private static readonly List<OnlineDoorObb> _onlineFountainDoors = new List<OnlineDoorObb>(8);
         private static bool _onlineDoorOpened = false;
         private static bool _fountainDoorsScanned = false;
-        private static int _logicArrowTickDepth = 0;
         private static readonly List<Moba.Skill.FlyBackArrow> _activeOnlineFlyBackArrows = new List<Moba.Skill.FlyBackArrow>(8);
+        private static readonly Dictionary<Moba.Skill.FlyBackArrow, OnlineFlyBackState> _onlineFlyBackStates = new Dictionary<Moba.Skill.FlyBackArrow, OnlineFlyBackState>();
+        private static bool _isHoldingNormalAttackBtn = false;
+        private static float _nextHoldNormalAttackTime = 0f;
+        private static GameObject _holdingNormalAttackArea = null;
+        private static float _lastOnlineAdjustSkillDirMoveTime = -10f;
 
         public static bool IsOnlineDoorOpened
         {
@@ -1347,9 +1403,83 @@ namespace WemobaLan
             _onlineDoorOpened = true;
         }
 
+        private static bool TryAddOnlineDoorObbFromTransformLocalBox(Transform tr, Vector3 localCenter, Vector3 localHalfSize)
+        {
+            if (tr == null)
+            {
+                return false;
+            }
+            Vector3 wc = tr.TransformPoint(localCenter);
+            Vector3 wu = tr.TransformPoint(localCenter + new Vector3(localHalfSize.x, 0f, 0f)) - wc;
+            Vector3 wv = tr.TransformPoint(localCenter + new Vector3(0f, 0f, localHalfSize.z)) - wc;
+
+            int cx = (int)Math.Round((double)wc.x * 10000.0);
+            int cz = (int)Math.Round((double)wc.z * 10000.0);
+            long ux = (long)Math.Round((double)wu.x * 10000.0);
+            long uz = (long)Math.Round((double)wu.z * 10000.0);
+            long vx = (long)Math.Round((double)wv.x * 10000.0);
+            long vz = (long)Math.Round((double)wv.z * 10000.0);
+
+            long lenU = ISqrt64Hooks(ux * ux + uz * uz);
+            long lenV = ISqrt64Hooks(vx * vx + vz * vz);
+            if (lenU <= 0L && lenV <= 0L)
+            {
+                return false;
+            }
+
+            int axisUX;
+            int axisUZ;
+            if (lenU > 0L)
+            {
+                axisUX = (int)((ux * 10000L) / lenU);
+                axisUZ = (int)((uz * 10000L) / lenU);
+            }
+            else
+            {
+                int rawVX = (int)((vx * 10000L) / lenV);
+                int rawVZ = (int)((vz * 10000L) / lenV);
+                axisUX = rawVZ;
+                axisUZ = -rawVX;
+            }
+            int axisVX = -axisUZ;
+            int axisVZ = axisUX;
+
+            int halfU = (int)lenU;
+            long projV = Math.Abs((vx * (long)axisVX + vz * (long)axisVZ) / 10000L);
+            int halfV = (int)((projV > lenV) ? projV : lenV);
+            if (halfU < 2000) halfU = 2000;
+            if (halfV < 2000) halfV = 2000;
+
+            for (int i = 0; i < _onlineFountainDoors.Count; i++)
+            {
+                OnlineDoorObb ex = _onlineFountainDoors[i];
+                if (Math.Abs(ex.CenterX - cx) < 200 && Math.Abs(ex.CenterZ - cz) < 200 &&
+                    Math.Abs(ex.HalfExtU - halfU) < 200 && Math.Abs(ex.HalfExtV - halfV) < 200)
+                {
+                    return true;
+                }
+            }
+
+            OnlineDoorObb obb;
+            obb.CenterX = cx;
+            obb.CenterZ = cz;
+            obb.AxisUX = axisUX;
+            obb.AxisUZ = axisUZ;
+            obb.AxisVX = axisVX;
+            obb.AxisVZ = axisVZ;
+            obb.HalfExtU = halfU;
+            obb.HalfExtV = halfV;
+            _onlineFountainDoors.Add(obb);
+            return true;
+        }
+
         public static void RegisterOnlineFountainDoor(CtrlElement ctrl)
         {
             if (!WemobaLanSession.IsOnlineGame || ctrl == null)
+            {
+                return;
+            }
+            if ((int)ctrl.behavior != 1)
             {
                 return;
             }
@@ -1369,11 +1499,44 @@ namespace WemobaLan
                         Behaviour ob = obs[i] as Behaviour;
                         if (ob != null)
                         {
-                            // Disable C++ async NavMeshObstacle carving immediately; keep visual door mesh until frame 120 OpenDoor()
+                            // Disable C++ async NavMeshObstacle carving immediately; keep visual door mesh until OpenDoor()
                             ob.enabled = false;
                         }
                     }
                 }
+
+                Component[] boxCols = doorGo.GetComponentsInChildren(typeof(BoxCollider), true);
+                if (boxCols != null)
+                {
+                    for (int i = 0; i < boxCols.Length; i++)
+                    {
+                        BoxCollider bc = boxCols[i] as BoxCollider;
+                        if (bc == null) continue;
+                        if (TryAddOnlineDoorObbFromTransformLocalBox(bc.transform, bc.center, bc.size * 0.5f))
+                        {
+                            recorded = true;
+                        }
+                    }
+                }
+
+                if (!recorded)
+                {
+                    Component[] meshFilters = doorGo.GetComponentsInChildren(typeof(MeshFilter), true);
+                    if (meshFilters != null)
+                    {
+                        for (int i = 0; i < meshFilters.Length; i++)
+                        {
+                            MeshFilter mf = meshFilters[i] as MeshFilter;
+                            if (mf == null || mf.sharedMesh == null) continue;
+                            Bounds lb = mf.sharedMesh.bounds;
+                            if (TryAddOnlineDoorObbFromTransformLocalBox(mf.transform, lb.center, lb.extents))
+                            {
+                                recorded = true;
+                            }
+                        }
+                    }
+                }
+
                 if (!recorded)
                 {
                     Component[] cols = doorGo.GetComponentsInChildren(typeof(Collider), true);
@@ -1383,33 +1546,31 @@ namespace WemobaLan
                         {
                             Collider c = cols[i] as Collider;
                             if (c == null) continue;
-                            Bounds b = c.bounds;
-                            OnlineDoorAabb box;
-                            box.MinX = (int)Math.Round(b.min.x * 10000.0);
-                            box.MaxX = (int)Math.Round(b.max.x * 10000.0);
-                            box.MinZ = (int)Math.Round(b.min.z * 10000.0);
-                            box.MaxZ = (int)Math.Round(b.max.z * 10000.0);
-                            _onlineFountainDoors.Add(box);
+                            Bounds wb = c.bounds;
+                            OnlineDoorObb obb;
+                            obb.CenterX = (int)Math.Round((double)wb.center.x * 10000.0);
+                            obb.CenterZ = (int)Math.Round((double)wb.center.z * 10000.0);
+                            obb.AxisUX = 10000;
+                            obb.AxisUZ = 0;
+                            obb.AxisVX = 0;
+                            obb.AxisVZ = 10000;
+                            obb.HalfExtU = Math.Max(2000, (int)Math.Round((double)wb.extents.x * 10000.0));
+                            obb.HalfExtV = Math.Max(2000, (int)Math.Round((double)wb.extents.z * 10000.0));
+                            _onlineFountainDoors.Add(obb);
                             recorded = true;
                         }
                     }
                 }
-                if (!recorded)
+
+                if (!recorded && obs != null)
                 {
-                    Component[] rends = doorGo.GetComponentsInChildren(typeof(Renderer), true);
-                    if (rends != null)
+                    // Unity 4.7.1f1 stripped UnityEngine.NavMeshObstacle inherits Behaviour with no managed radius/size properties.
+                    for (int i = 0; i < obs.Length; i++)
                     {
-                        for (int i = 0; i < rends.Length; i++)
+                        NavMeshObstacle nmo = obs[i] as NavMeshObstacle;
+                        if (nmo == null) continue;
+                        if (TryAddOnlineDoorObbFromTransformLocalBox(nmo.transform, Vector3.zero, new Vector3(0.5f, 0f, 0.5f)))
                         {
-                            Renderer r = rends[i] as Renderer;
-                            if (r == null) continue;
-                            Bounds b = r.bounds;
-                            OnlineDoorAabb box;
-                            box.MinX = (int)Math.Round(b.min.x * 10000.0);
-                            box.MaxX = (int)Math.Round(b.max.x * 10000.0);
-                            box.MinZ = (int)Math.Round(b.min.z * 10000.0);
-                            box.MaxZ = (int)Math.Round(b.max.z * 10000.0);
-                            _onlineFountainDoors.Add(box);
                             recorded = true;
                         }
                     }
@@ -1430,6 +1591,72 @@ namespace WemobaLan
             // CtrlElement extends System.Object and is hooked directly in CtrlElement::RegisterEvent().
         }
 
+        private static bool SegmentIntersectsObb2D(
+            long prevU, long prevV,
+            long nextU, long nextV,
+            long halfU, long halfV)
+        {
+            if (Math.Abs(nextU) <= halfU && Math.Abs(nextV) <= halfV)
+            {
+                return true;
+            }
+            long minU = (prevU < nextU) ? prevU : nextU;
+            long maxU = (prevU > nextU) ? prevU : nextU;
+            long minV = (prevV < nextV) ? prevV : nextV;
+            long maxV = (prevV > nextV) ? prevV : nextV;
+            if (maxU < -halfU || minU > halfU || maxV < -halfV || minV > halfV)
+            {
+                return false;
+            }
+            long du = nextU - prevU;
+            long dv = nextV - prevV;
+            // Liang-Barsky slab intersection in integer rational form [0, 1]
+            long t0Num = 0L;
+            long t0Den = 1L;
+            long t1Num = 1L;
+            long t1Den = 1L;
+
+            for (int edge = 0; edge < 4; edge++)
+            {
+                long p;
+                long q;
+                if (edge == 0) { p = -du; q = prevU + halfU; }
+                else if (edge == 1) { p = du; q = halfU - prevU; }
+                else if (edge == 2) { p = -dv; q = prevV + halfV; }
+                else { p = dv; q = halfV - prevV; }
+
+                if (p == 0L)
+                {
+                    if (q < 0L) return false;
+                }
+                else if (p < 0L)
+                {
+                    long num = -q;
+                    long den = -p;
+                    if (num * t0Den > t0Num * den)
+                    {
+                        t0Num = num;
+                        t0Den = den;
+                    }
+                }
+                else
+                {
+                    long num = q;
+                    long den = p;
+                    if (num * t1Den < t1Num * den)
+                    {
+                        t1Num = num;
+                        t1Den = den;
+                    }
+                }
+                if (t0Num * t1Den > t1Num * t0Den)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         public static LogicVector3 ClampOnlineFountainDoorMove(BattleActor actor, LogicVector3 prevPos, LogicVector3 nextPos)
         {
             if (!WemobaLanSession.IsOnlineGame || actor == null || actor.ActorType != 0 || _onlineDoorOpened)
@@ -1441,29 +1668,63 @@ namespace WemobaLan
             {
                 return nextPos;
             }
+            LogicVector3 curNext = nextPos;
             for (int i = 0; i < count; i++)
             {
-                OnlineDoorAabb box = _onlineFountainDoors[i];
-                bool prevInside = (prevPos.x >= box.MinX && prevPos.x <= box.MaxX && prevPos.z >= box.MinZ && prevPos.z <= box.MaxZ);
-                if (prevInside) continue;
-                bool nextInside = (nextPos.x >= box.MinX && nextPos.x <= box.MaxX && nextPos.z >= box.MinZ && nextPos.z <= box.MaxZ);
-                if (nextInside)
+                OnlineDoorObb obb = _onlineFountainDoors[i];
+                long halfU = (long)obb.HalfExtU;
+                long halfV = (long)obb.HalfExtV;
+
+                long pDx = (long)prevPos.x - (long)obb.CenterX;
+                long pDz = (long)prevPos.z - (long)obb.CenterZ;
+                long prevU = (pDx * (long)obb.AxisUX + pDz * (long)obb.AxisUZ) / 10000L;
+                long prevV = (pDx * (long)obb.AxisVX + pDz * (long)obb.AxisVZ) / 10000L;
+                if (Math.Abs(prevU) <= halfU && Math.Abs(prevV) <= halfV)
                 {
-                    // Allow axis-aligned sliding outside the door box before blocking completely
-                    bool slideXInside = (nextPos.x >= box.MinX && nextPos.x <= box.MaxX && prevPos.z >= box.MinZ && prevPos.z <= box.MaxZ);
-                    if (!slideXInside)
-                    {
-                        return new LogicVector3(nextPos.x, nextPos.y, prevPos.z);
-                    }
-                    bool slideZInside = (prevPos.x >= box.MinX && prevPos.x <= box.MaxX && nextPos.z >= box.MinZ && nextPos.z <= box.MaxZ);
-                    if (!slideZInside)
-                    {
-                        return new LogicVector3(prevPos.x, nextPos.y, nextPos.z);
-                    }
-                    return prevPos;
+                    continue;
                 }
+
+                long nDx = (long)curNext.x - (long)obb.CenterX;
+                long nDz = (long)curNext.z - (long)obb.CenterZ;
+                long nextU = (nDx * (long)obb.AxisUX + nDz * (long)obb.AxisUZ) / 10000L;
+                long nextV = (nDx * (long)obb.AxisVX + nDz * (long)obb.AxisVZ) / 10000L;
+                if (!SegmentIntersectsObb2D(prevU, prevV, nextU, nextV, halfU, halfV))
+                {
+                    continue;
+                }
+
+                // Clamp in 2D OBB local space to permit smooth diagonal sliding parallel to 45-deg fountain doors
+                bool outsideU = Math.Abs(prevU) > halfU;
+                bool outsideV = Math.Abs(prevV) > halfV;
+                long clampedU = nextU;
+                long clampedV = nextV;
+                if (outsideV && !outsideU)
+                {
+                    clampedV = (prevV > 0L) ? (halfV + 10L) : -(halfV + 10L);
+                }
+                else if (outsideU && !outsideV)
+                {
+                    clampedU = (prevU > 0L) ? (halfU + 10L) : -(halfU + 10L);
+                }
+                else
+                {
+                    long penU = Math.Abs(prevU) - halfU;
+                    long penV = Math.Abs(prevV) - halfV;
+                    if (penV >= penU)
+                    {
+                        clampedV = (prevV > 0L) ? (halfV + 10L) : -(halfV + 10L);
+                    }
+                    else
+                    {
+                        clampedU = (prevU > 0L) ? (halfU + 10L) : -(halfU + 10L);
+                    }
+                }
+
+                int wx = obb.CenterX + (int)((clampedU * (long)obb.AxisUX + clampedV * (long)obb.AxisVX) / 10000L);
+                int wz = obb.CenterZ + (int)((clampedU * (long)obb.AxisUZ + clampedV * (long)obb.AxisVZ) / 10000L);
+                curNext = new LogicVector3(wx, curNext.y, wz);
             }
-            return nextPos;
+            return curNext;
         }
 
         // A.1: BattleAIGankGroupSystem::CheckGankGroupStatus symmetric local-owner & human-member checks
@@ -1528,31 +1789,75 @@ namespace WemobaLan
             }
         }
 
-        // A.3c: Isolate render-frame LogicTransform.position writes in CreateFlyArrow & FlyBackArrow
+        // A.3c / v7 C.1: Pure-LogicVector3 CreateFlyArrow (Back) & FlyBackArrow full state machine (0 mEffectObj dependency)
         public static bool ShouldSkipRenderFrameArrowUpdate()
         {
-            return WemobaLanSession.IsOnlineGame && _logicArrowTickDepth <= 0;
+            return WemobaLanSession.IsOnlineGame;
         }
 
         public static void OnCreateFlyArrowFrameTick(Moba.Skill.CreateFlyArrow arrow)
         {
-            if (!WemobaLanSession.IsOnlineGame || arrow == null)
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            OnCreateFlyArrowFrameTickDelta(arrow, 10000L / (long)fps);
+        }
+
+        public static void OnCreateFlyArrowFrameTickDelta(Moba.Skill.CreateFlyArrow arrow, long lLogicDeltaTime)
+        {
+            if (!WemobaLanSession.IsOnlineGame || arrow == null || (int)arrow.mState != 3)
             {
                 return;
             }
-            if ((int)arrow.mState == 3)
+            BattleActor backActor = arrow.mBackActor;
+            if (backActor == null || backActor.IsInvalid || backActor.actorInfo == null)
+            {
+                arrow.EnterBackFinish();
+                return;
+            }
+            long effDtD4 = lLogicDeltaTime;
+            if (effDtD4 <= 0L)
             {
                 int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
-                float fixedDt = 1f / (float)fps;
-                _logicArrowTickDepth++;
-                try
+                effDtD4 = 10000L / (long)fps;
+            }
+            LogicVector3 curPos = (arrow.mArrowActor != null && arrow.mArrowActor.mTransform != null)
+                ? arrow.mArrowActor.mTransform.position
+                : arrow.mPos;
+            LogicVector3 targetPos = backActor.actorInfo.Position;
+            long dx = (long)targetPos.x - (long)curPos.x;
+            long dz = (long)targetPos.z - (long)curPos.z;
+            long distD4 = ISqrt64Hooks(dx * dx + dz * dz);
+            long stepD4 = (effDtD4 * (long)arrow.mBackSpeed) / 10000L;
+            if (stepD4 <= 0L || distD4 < stepD4)
+            {
+                LogicVector3 finalPos = new LogicVector3(targetPos.x, curPos.y, targetPos.z);
+                arrow.mLastPos = curPos;
+                arrow.mPos = finalPos;
+                arrow.mCurrentPos = finalPos;
+                if (arrow.mArrowActor != null && arrow.mArrowActor.mTransform != null)
                 {
-                    arrow.OnGraphicUpateBack(fixedDt);
+                    arrow.mArrowActor.mTransform.position = finalPos;
                 }
-                finally
+                if (arrow.mEffectObj != null)
                 {
-                    if (_logicArrowTickDepth > 0) _logicArrowTickDepth--;
+                    arrow.mEffectObj.transform.position = finalPos.ToFloat();
                 }
+                arrow.EnterBackFinish();
+                return;
+            }
+
+            int nx = curPos.x + (int)((dx * stepD4) / distD4);
+            int nz = curPos.z + (int)((dz * stepD4) / distD4);
+            LogicVector3 nextPos = new LogicVector3(nx, curPos.y, nz);
+            arrow.mLastPos = curPos;
+            arrow.mPos = nextPos;
+            arrow.mCurrentPos = nextPos;
+            if (arrow.mArrowActor != null && arrow.mArrowActor.mTransform != null)
+            {
+                arrow.mArrowActor.mTransform.position = nextPos;
+            }
+            if (arrow.mEffectObj != null)
+            {
+                arrow.mEffectObj.transform.position = nextPos.ToFloat();
             }
         }
 
@@ -1566,6 +1871,246 @@ namespace WemobaLan
             {
                 _activeOnlineFlyBackArrows.Add(arrow);
             }
+            OnlineFlyBackState st;
+            if (!_onlineFlyBackStates.TryGetValue(arrow, out st) || st == null)
+            {
+                st = new OnlineFlyBackState();
+                _onlineFlyBackStates[arrow] = st;
+            }
+            st.ElapsedD4 = 0L;
+            st.FlyFarD4 = 0L;
+            st.LastState = (int)arrow._State;
+            if (arrow.mArrowActor != null && arrow.mArrowActor.mTransform != null)
+            {
+                arrow.mArrowActor.mTransform.position = arrow._Pos;
+            }
+            if (arrow.mEffectObj != null)
+            {
+                arrow.mEffectObj.transform.position = arrow._Pos.ToFloat();
+            }
+        }
+
+        public static void OnFlyBackArrowEndOrReset(Moba.Skill.FlyBackArrow arrow)
+        {
+            if (arrow == null)
+            {
+                return;
+            }
+            _activeOnlineFlyBackArrows.Remove(arrow);
+            _onlineFlyBackStates.Remove(arrow);
+        }
+
+        private static void TransitionFlyBackArrowToBackStartDeterministic(Moba.Skill.FlyBackArrow a, OnlineFlyBackState st)
+        {
+            if (a.mFloatingTime > 0 && (int)a._State == 1)
+            {
+                a._State = (Moba.Skill.FlyBackArrow.FAState)2;
+                a._GraphicTime = 0f;
+                st.ElapsedD4 = 0L;
+                st.LastState = 2;
+                return;
+            }
+            a._State = (Moba.Skill.FlyBackArrow.FAState)4;
+            a._GraphicTime = 0f;
+            st.ElapsedD4 = 0L;
+            st.LastState = 4;
+            if (a._IntervalTime > 0 && a.mBackSpeed > 0 && a.mArrowSpeed > 0)
+            {
+                a._IntervalTime = (int)(((long)a._IntervalTime * (long)a.mArrowSpeed) / (long)a.mBackSpeed);
+            }
+        }
+
+        private static void TransitionFlyBackArrowFlyFinishDeterministic(Moba.Skill.FlyBackArrow a, OnlineFlyBackState st)
+        {
+            if (a.bFlyFinished)
+            {
+                return;
+            }
+            a.bFlyFinished = true;
+            if (a.mOnFinishOut != null)
+            {
+                a.mOnFinishOut.Go(a, null);
+            }
+            if (a.mBackActor != null)
+            {
+                TransitionFlyBackArrowToBackStartDeterministic(a, st);
+            }
+            else
+            {
+                a.EnterEndWait();
+                st.ElapsedD4 = 0L;
+                st.LastState = (int)a._State;
+            }
+        }
+
+        private static void StepSingleOnlineFlyBackArrow(Moba.Skill.FlyBackArrow a, OnlineFlyBackState st, long dtD4)
+        {
+            int curState = (int)a._State;
+            if (curState != st.LastState)
+            {
+                st.ElapsedD4 = 0L;
+                st.LastState = curState;
+            }
+
+            if (curState == 1)
+            {
+                // 1: Fly
+                st.ElapsedD4 += dtD4;
+                bool reachedEnd = false;
+                long effDtD4 = dtD4;
+                if (a.mMaxFlyTime > 0 && st.ElapsedD4 > (long)a.mMaxFlyTime)
+                {
+                    reachedEnd = true;
+                    long overshoot = st.ElapsedD4 - (long)a.mMaxFlyTime;
+                    effDtD4 = dtD4 - overshoot;
+                    if (effDtD4 < 0L) effDtD4 = 0L;
+                }
+
+                long stepDistD4;
+                if (a._NowSpeed < a.mArrowSpeed)
+                {
+                    int nextSpeed = a._NowSpeed + a._AccPerTick;
+                    if (nextSpeed > a.mArrowSpeed) nextSpeed = a.mArrowSpeed;
+                    long avgSpeed = ((long)a._NowSpeed + (long)nextSpeed) / 2L;
+                    stepDistD4 = (avgSpeed * effDtD4) / 10000L;
+                    a._NowSpeed = nextSpeed;
+                }
+                else
+                {
+                    stepDistD4 = ((long)a.mArrowSpeed * effDtD4) / 10000L;
+                }
+
+                if (a.mMaxDist > 0)
+                {
+                    if (st.FlyFarD4 + stepDistD4 > (long)a.mMaxDist)
+                    {
+                        stepDistD4 = (long)a.mMaxDist - st.FlyFarD4;
+                        if (stepDistD4 < 0L) stepDistD4 = 0L;
+                        st.FlyFarD4 = (long)a.mMaxDist;
+                        reachedEnd = true;
+                    }
+                    else
+                    {
+                        st.FlyFarD4 += stepDistD4;
+                    }
+                }
+
+                if (stepDistD4 > 0L)
+                {
+                    int dx = (int)(((long)a._Face.x * stepDistD4) / 10000L);
+                    int dy = (int)(((long)a._Face.y * stepDistD4) / 10000L);
+                    int dz = (int)(((long)a._Face.z * stepDistD4) / 10000L);
+                    a._Pos = new LogicVector3(a._Pos.x + dx, a._Pos.y + dy, a._Pos.z + dz);
+                }
+                if (a.mArrowActor != null && a.mArrowActor.mTransform != null)
+                {
+                    a.mArrowActor.mTransform.position = a._Pos;
+                }
+                if (a.mEffectObj != null)
+                {
+                    a.mEffectObj.transform.position = a._Pos.ToFloat();
+                }
+                if (reachedEnd)
+                {
+                    TransitionFlyBackArrowFlyFinishDeterministic(a, st);
+                }
+                int stateBeforeHit = (int)a._State;
+                a.FindHitTarget(dtD4);
+                if ((int)a._State != stateBeforeHit)
+                {
+                    if (!a.bFlyFinished && ((int)a._State == 2 || (int)a._State == 4))
+                    {
+                        st.ElapsedD4 = 0L;
+                    }
+                    else if ((int)a._State != stateBeforeHit)
+                    {
+                        st.ElapsedD4 = 0L;
+                    }
+                    st.LastState = (int)a._State;
+                }
+            }
+            else if (curState == 2)
+            {
+                // 2: Float
+                st.ElapsedD4 += dtD4;
+                if (st.ElapsedD4 > (long)a.mFloatingTime)
+                {
+                    TransitionFlyBackArrowToBackStartDeterministic(a, st);
+                }
+                int stateBeforeHit = (int)a._State;
+                a.FindHitTarget(dtD4);
+                if ((int)a._State != stateBeforeHit)
+                {
+                    st.ElapsedD4 = 0L;
+                    st.LastState = (int)a._State;
+                }
+            }
+            else if (curState == 4)
+            {
+                // 4: Back
+                BattleActor backActor = a.mBackActor;
+                if (backActor == null || backActor.IsInvalid || backActor.actorInfo == null)
+                {
+                    a.EnterBackFinish();
+                    st.ElapsedD4 = 0L;
+                    st.LastState = (int)a._State;
+                    return;
+                }
+                LogicVector3 targetPos = backActor.actorInfo.Position;
+                LogicVector3 curPos = a._Pos;
+                long dx = (long)targetPos.x - (long)curPos.x;
+                long dz = (long)targetPos.z - (long)curPos.z;
+                long distD4 = ISqrt64Hooks(dx * dx + dz * dz);
+                long stepD4 = ((long)a.mBackSpeed * dtD4) / 10000L;
+                bool arrived = (stepD4 <= 0L || distD4 < stepD4);
+                LogicVector3 nextPos;
+                if (arrived)
+                {
+                    nextPos = targetPos;
+                }
+                else
+                {
+                    int nx = curPos.x + (int)((dx * stepD4) / distD4);
+                    int nz = curPos.z + (int)((dz * stepD4) / distD4);
+                    nextPos = new LogicVector3(nx, curPos.y, nz);
+                }
+                a._Pos = nextPos;
+                if (a.mArrowActor != null && a.mArrowActor.mTransform != null)
+                {
+                    a.mArrowActor.mTransform.position = nextPos;
+                }
+                if (a.mEffectObj != null)
+                {
+                    a.mEffectObj.transform.position = nextPos.ToFloat();
+                }
+                if (arrived)
+                {
+                    a.EnterBackFinish();
+                    st.ElapsedD4 = 0L;
+                    st.LastState = (int)a._State;
+                    a.FindHitTarget(dtD4 + (long)a._IntervalTime);
+                }
+                else
+                {
+                    a.FindHitTarget(dtD4);
+                }
+                if ((int)a._State != st.LastState)
+                {
+                    st.ElapsedD4 = 0L;
+                    st.LastState = (int)a._State;
+                }
+            }
+            else if (curState == 5 || curState == 3)
+            {
+                // 5 (or 3): EndWait
+                st.ElapsedD4 += dtD4;
+                if (st.ElapsedD4 > (long)a.mEffectDisappearDelay)
+                {
+                    a.EnterFinished();
+                    st.ElapsedD4 = 0L;
+                    st.LastState = (int)a._State;
+                }
+            }
         }
 
         public static void TickOnlineFlyBackArrows()
@@ -1575,24 +2120,29 @@ namespace WemobaLan
                 return;
             }
             int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
-            float fixedDt = 1f / (float)fps;
-            _logicArrowTickDepth++;
-            try
+            long dtD4 = 10000L / (long)fps;
+            for (int i = _activeOnlineFlyBackArrows.Count - 1; i >= 0; i--)
             {
-                for (int i = _activeOnlineFlyBackArrows.Count - 1; i >= 0; i--)
+                Moba.Skill.FlyBackArrow a = _activeOnlineFlyBackArrows[i];
+                if (a == null || a.bIsEnd || a.owner == null || !a.owner.isVaild || (int)a.owner.state != 1 || (int)a._State == 6)
                 {
-                    Moba.Skill.FlyBackArrow a = _activeOnlineFlyBackArrows[i];
-                    if (a == null || a.bIsEnd)
-                    {
-                        _activeOnlineFlyBackArrows.RemoveAt(i);
-                        continue;
-                    }
-                    a.OnGraphicUpate(fixedDt);
+                    if (a != null) _onlineFlyBackStates.Remove(a);
+                    _activeOnlineFlyBackArrows.RemoveAt(i);
+                    continue;
                 }
-            }
-            finally
-            {
-                if (_logicArrowTickDepth > 0) _logicArrowTickDepth--;
+                OnlineFlyBackState st;
+                if (!_onlineFlyBackStates.TryGetValue(a, out st) || st == null)
+                {
+                    st = new OnlineFlyBackState();
+                    st.LastState = (int)a._State;
+                    _onlineFlyBackStates[a] = st;
+                }
+                StepSingleOnlineFlyBackArrow(a, st, dtD4);
+                if (a.bIsEnd || (int)a._State == 6)
+                {
+                    _onlineFlyBackStates.Remove(a);
+                    _activeOnlineFlyBackArrows.RemoveAt(i);
+                }
             }
         }
 
@@ -1743,13 +2293,14 @@ namespace WemobaLan
             _onlineFountainDoors.Clear();
             _onlineDoorOpened = false;
             _fountainDoorsScanned = false;
-            _logicArrowTickDepth = 0;
             _activeOnlineFlyBackArrows.Clear();
+            _onlineFlyBackStates.Clear();
+            ClearHoldNormalAttackState();
+            _lastOnlineAdjustSkillDirMoveTime = -10f;
             WemobaLanSession.OnlineChatMaskedRoleIds.Clear();
             try
             {
                 BattleServerLogicCtrl.PVPResult = null;
-                BattleServerLogicCtrl.Default = true;
             }
             catch
             {
@@ -1784,6 +2335,12 @@ namespace WemobaLan
             if (!WemobaLanSession.IsOnlineGame || op == null)
             {
                 return;
+            }
+            if (op.owner != null && op.owner.curAim != null &&
+                !WemobaLanLockstepDriver.IsValidEnemyAimTarget(op.owner, op.owner.curAim))
+            {
+                op.owner.curAim = null;
+                BattleActorPicker.CanAutoCastForJoyStickUesed = false;
             }
             // Eliminate local touchscreen / UI preference divergence across all 10 phones:
             // - AutoCastAim (isAutoCast == true) runs deterministic MultiSearch (with ResetTargetList)
@@ -2701,11 +3258,13 @@ namespace WemobaLan
             }
 
             int curFrame = drv.GetCurrentFrame();
+            bool hasLockedTarget = preserveRecentPendingLock;
             if (!preserveRecentPendingLock)
             {
                 BattleActor chosen = PickCycledTarget(_lockCandidateScratch, myActor, lt == 1 || lt == 2);
                 if (chosen != null)
                 {
+                    hasLockedTarget = true;
                     if (lt == 1 || lt == 2)
                     {
                         _explicitUserLockedTargetId = chosen.ActorId;
@@ -2748,9 +3307,16 @@ namespace WemobaLan
 
             // Match official BattleInputHander::HandleLock:
             //   - LockAny (0)     : main Attack button -> casts Normal Attack
-            //   - LockHero (1)    : '切英雄' button -> switches/locks target ONLY (no forced auto-attack swing)
-            //   - LockDogFace (2) : '切小兵/推塔' button -> switches/locks target ONLY (no forced auto-attack swing)
-            if (lt == 0)
+            //   - 3-Button Mode (SkillHandlerMgr.isBtnSwitch && btnSwitchStyle == 1): tapping Hero (1) or
+            //     Minion/Tower (2) locks target AND immediately swings Normal Attack (push tower in 1 tap!)
+            //   - 1-Button Switch Mode: LockHero (1) / LockDogFace (2) switches/locks target without forced swing
+            bool threeBtnInstantAttack =
+                (lt == 1 || lt == 2) &&
+                hasLockedTarget &&
+                SkillHandlerMgr.Instance != null &&
+                SkillHandlerMgr.Instance.isBtnSwitch &&
+                SkillHandlerMgr.Instance.btnSwitchStyle == 1;
+            if (lt == 0 || threeBtnInstantAttack)
             {
                 int normalSkillId = (myActor.behavior != null) ? myActor.behavior.GetNormalSkillID() : 0;
                 if (normalSkillId > 0)
@@ -2858,7 +3424,6 @@ namespace WemobaLan
                 try
                 {
                     BattleServerLogicCtrl.PVPResult = null;
-                BattleServerLogicCtrl.Default = true;
                 }
                 catch
                 {
@@ -2901,23 +3466,50 @@ namespace WemobaLan
             {
                 return -1;
             }
-            if (hero == null || hero.IsInvalid)
+            if (hero == null || hero.IsInvalid || position < 0)
             {
                 return 0;
             }
-            int expectedTeamType = (WemobaLanSession.MyTeam == 1) ? 1 : 0;
             int teamSize = (WemobaLanSession.CurrentMatchInit.Mode == "1v1") ? 1 :
                            ((WemobaLanSession.CurrentMatchInit.Mode == "3v3") ? 3 : 5);
-            int expectedPos = (WemobaLanSession.MyTeam == 1)
-                ? WemobaLanSession.MySlot
-                : (WemobaLanSession.MySlot - teamSize);
+            int actualSlot = -1;
+            if (teamTypeInt == (int)BattleTeamType.TeamType_Blue)
+            {
+                int[] blueSlots = WemobaLanSession.OnlineBlueSlots;
+                if (blueSlots != null && blueSlots.Length > 0)
+                {
+                    if (position < blueSlots.Length)
+                    {
+                        actualSlot = blueSlots[position];
+                    }
+                }
+                else if (position < teamSize)
+                {
+                    actualSlot = position;
+                }
+            }
+            else if (teamTypeInt == (int)BattleTeamType.TeamType_Red)
+            {
+                int[] redSlots = WemobaLanSession.OnlineRedSlots;
+                if (redSlots != null && redSlots.Length > 0)
+                {
+                    if (position < redSlots.Length)
+                    {
+                        actualSlot = redSlots[position];
+                    }
+                }
+                else if (position < teamSize)
+                {
+                    actualSlot = teamSize + position;
+                }
+            }
 
-            if (teamTypeInt == expectedTeamType && position == expectedPos)
+            if (actualSlot >= 0 && actualSlot == WemobaLanSession.MySlot)
             {
                 if (CoreEntry.gameContext != null)
                 {
                     CoreEntry.gameContext.OwnerPlayerObjID = hero.ActorId;
-                    CoreEntry.gameContext.battleTeamType = (WemobaLanSession.MyTeam == 1)
+                    CoreEntry.gameContext.battleTeamType = (teamTypeInt == (int)BattleTeamType.TeamType_Blue)
                         ? BattleTeamType.TeamType_Blue
                         : BattleTeamType.TeamType_Red;
                 }
@@ -3285,6 +3877,7 @@ namespace WemobaLan
 
         public static void OnBattleCameraPreLateUpdate(BattleCamera cam)
         {
+            TickHoldNormalAttack();
             if (cam == null)
             {
                 return;
@@ -3349,50 +3942,110 @@ namespace WemobaLan
             {
                 MatchInitData init = WemobaLanSession.CurrentMatchInit;
                 int teamSize = (init.Mode == "1v1") ? 1 : ((init.Mode == "3v3") ? 3 : 5);
+                if (init.Mode != "1v1")
+                {
+                    if (ctrl.pvc1 != null) ctrl.pvc1.SetActive(false);
+                    if (ctrl.pvc3 != null) ctrl.pvc3.SetActive(true);
+                }
+                else
+                {
+                    if (ctrl.pvc1 != null) ctrl.pvc1.SetActive(true);
+                    if (ctrl.pvc3 != null) ctrl.pvc3.SetActive(false);
+                }
 
-                ApplyOnlineLoadingSide(ctrl.myTeam, init, 0, teamSize);
-                ApplyOnlineLoadingSide(ctrl.enemyTeam, init, teamSize, teamSize);
+                int[] blueSlots = WemobaLanSession.OnlineBlueSlots;
+                int[] redSlots = WemobaLanSession.OnlineRedSlots;
+                ApplyOnlineLoadingSide(ctrl.myTeam, init, blueSlots, 0, teamSize);
+                ApplyOnlineLoadingSide(ctrl.enemyTeam, init, redSlots, teamSize, teamSize);
+
+                if (init.Mode == "1v1" && ctrl.pvc1 != null)
+                {
+                    Component[] pvc1Cards = ctrl.pvc1.GetComponentsInChildren(typeof(PVCPlayerItem), true);
+                    if (pvc1Cards != null && pvc1Cards.Length > 0)
+                    {
+                        PVCPlayerItem blueCard = pvc1Cards[0] as PVCPlayerItem;
+                        if (blueCard != null)
+                        {
+                            int bSlot = (blueSlots != null && blueSlots.Length > 0) ? blueSlots[0] : 0;
+                            ApplyOnlineLoadingCard(blueCard, init, bSlot, teamSize);
+                        }
+                        if (pvc1Cards.Length > 1)
+                        {
+                            PVCPlayerItem redCard = pvc1Cards[1] as PVCPlayerItem;
+                            if (redCard != null)
+                            {
+                                int rSlot = (redSlots != null && redSlots.Length > 0) ? redSlots[0] : teamSize;
+                                ApplyOnlineLoadingCard(redCard, init, rSlot, teamSize);
+                            }
+                        }
+                    }
+                }
             }
             catch
             {
             }
         }
 
-        private static void ApplyOnlineLoadingSide(List<PVCPlayerItem> items, MatchInitData init, int slotBase, int teamSize)
+        private static void ApplyOnlineLoadingCard(PVCPlayerItem card, MatchInitData init, int slot, int teamSize)
+        {
+            if (card == null || init == null) return;
+            MatchRosterSlot rs = WemobaLanSession.FindRosterSlot(init, slot, teamSize);
+            if (rs == null) return;
+
+            card.isme = (slot == WemobaLanSession.MySlot);
+            if (card.playerNameTxt != null && !string.IsNullOrEmpty(rs.Nickname))
+            {
+                card.playerNameTxt.text = (slot == WemobaLanSession.MySlot)
+                    ? ("[ffcc33]" + rs.Nickname + "[-]")
+                    : rs.Nickname;
+            }
+            if (rs.ResolvedSkinId > 0)
+            {
+                if (card.heroNameTxt != null)
+                {
+                    HeroSkinDesc desc = HeroSkinMgr.GetSkinDesc(rs.ResolvedSkinId);
+                    if (desc != null && desc.szName != null)
+                    {
+                        string rawName = GameDataMgr.GetDBString(desc.szName);
+                        if (!string.IsNullOrEmpty(rawName))
+                        {
+                            card.heroNameTxt.text = HeroSkinMgr.GetSkinHorizonName(rawName);
+                        }
+                    }
+                }
+                card.ShowSkinLogo(rs.ResolvedSkinId);
+                string midTex = HeroSkinMgr.GetSkinMiddleTextureName(rs.ResolvedHeroId, rs.ResolvedSkinId.ToString());
+                LoadingArtwork.ApplyPvc(card, rs.ResolvedHeroId, rs.ResolvedSkinId, midTex, card.OnLoadFinish);
+            }
+            else
+            {
+                card.ShowSkinLogo(0);
+                if (card.heroNameTxt != null && rs.ResolvedHeroId > 0)
+                {
+                    string defaultRoleName = ActorDataBase.GetRoleName(rs.ResolvedHeroId);
+                    if (!string.IsNullOrEmpty(defaultRoleName))
+                    {
+                        card.heroNameTxt.text = defaultRoleName;
+                    }
+                }
+                if (rs.ResolvedHeroId > 0)
+                {
+                    string defaultMidTex = HeroSkinMgr.GetSkinMiddleTextureName(rs.ResolvedHeroId, "0");
+                    LoadingArtwork.ApplyPvc(card, rs.ResolvedHeroId, 0, defaultMidTex, card.OnLoadFinish);
+                }
+            }
+        }
+
+        private static void ApplyOnlineLoadingSide(List<PVCPlayerItem> items, MatchInitData init, int[] sideSlots, int slotBase, int teamSize)
         {
             if (items == null) return;
-            for (int i = 0; i < items.Count && i < teamSize; i++)
+            int limit = (sideSlots != null && sideSlots.Length > 0) ? sideSlots.Length : teamSize;
+            for (int i = 0; i < items.Count && i < limit; i++)
             {
                 PVCPlayerItem card = items[i];
                 if (card == null) continue;
-                int slot = slotBase + i;
-                MatchRosterSlot rs = WemobaLanSession.FindRosterSlot(init, slot, teamSize);
-                if (rs == null) continue;
-
-                if (card.playerNameTxt != null && !string.IsNullOrEmpty(rs.Nickname))
-                {
-                    card.playerNameTxt.text = (slot == WemobaLanSession.MySlot)
-                        ? ("[ffcc33]" + rs.Nickname + "[-]")
-                        : rs.Nickname;
-                }
-                if (rs.ResolvedSkinId > 0)
-                {
-                    if (card.heroNameTxt != null)
-                    {
-                        HeroSkinDesc desc = HeroSkinMgr.GetSkinDesc(rs.ResolvedSkinId);
-                        if (desc != null && desc.szName != null)
-                        {
-                            string rawName = GameDataMgr.GetDBString(desc.szName);
-                            if (!string.IsNullOrEmpty(rawName))
-                            {
-                                card.heroNameTxt.text = HeroSkinMgr.GetSkinHorizonName(rawName);
-                            }
-                        }
-                    }
-                    card.ShowSkinLogo(rs.ResolvedSkinId);
-                    string midTex = HeroSkinMgr.GetSkinMiddleTextureName(rs.ResolvedHeroId, rs.ResolvedSkinId.ToString());
-                    LoadingArtwork.ApplyPvc(card, rs.ResolvedHeroId, rs.ResolvedSkinId, midTex, card.OnLoadFinish);
-                }
+                int slot = (sideSlots != null && i < sideSlots.Length) ? sideSlots[i] : (slotBase + i);
+                ApplyOnlineLoadingCard(card, init, slot, teamSize);
             }
         }
 
@@ -3591,6 +4244,7 @@ namespace WemobaLan
 
         public static void OnBattleComplete(Battle battle)
         {
+            ClearHoldNormalAttackState();
             _hasSavedCameraMoveMode = false;
             _allyToggledOffThisPress = false;
             _allyPressStartTime = 0f;
@@ -3739,11 +4393,12 @@ namespace WemobaLan
                         }
                     }
 
-                    // Ensure online 10-player slot RoleIDs and names are aligned before stats generation
+                    // Ensure online slot RoleIDs and names are aligned before stats generation
                     if (WemobaLanSession.IsOnlineGame && BattleServerLogicCtrl.matchNameDict != null)
                     {
                         string[] names = WemobaLanSession.OnlineSlotNames;
-                        for (int s = 0; s < 10; s++)
+                        int maxNameSlots = (names != null && names.Length > 10) ? names.Length : 10;
+                        for (int s = 0; s < maxNameSlots; s++)
                         {
                             ulong rid = WemobaLanSession.GetOnlineSlotRoleId(s);
                             if (rid != 0UL && names != null && s < names.Length && !string.IsNullOrEmpty(names[s]))
@@ -3763,28 +4418,46 @@ namespace WemobaLan
                         pvcEval.SetPVCBattleStatistic(heroSoul);
                     }
 
-                    // Normalize PvpBattleStatistic ullRoleID so ResultFrame highlights the actual local slot
-                    // instead of blindly mapping Blue Slot 0 to the local player.
-                    if (WemobaLanSession.IsOnlineGame)
+                    MOBAProtocol.PvpBattleStatistic stat = bInfo.GetPVCBattleStatistic();
+                    if (stat != null && stat.astCampStatistic != null)
                     {
-                        MOBAProtocol.PvpBattleStatistic stat = bInfo.GetPVCBattleStatistic();
-                        if (stat != null && stat.astCampStatistic != null)
+                        int teamSize = (WemobaLanSession.OnlineTeamSize > 0) ? WemobaLanSession.OnlineTeamSize : 5;
+                        if (WemobaLanSession.CurrentMatchInit != null)
                         {
-                            ulong localRid = WemobaLanNativeRoomUI.GetLocalRoleId();
-                            ulong myRoleId = (localRid != 0UL)
-                                ? localRid
-                                : WemobaLanSession.GetOnlineSlotRoleId(WemobaLanSession.MySlot);
-                            for (int c = 0; c < stat.astCampStatistic.Length; c++)
+                            string mode = WemobaLanSession.CurrentMatchInit.Mode;
+                            if (mode == "1v1") teamSize = 1;
+                            else if (mode == "3v3") teamSize = 3;
+                            else if (mode == "5v5") teamSize = 5;
+                        }
+                        ulong localRid = WemobaLanNativeRoomUI.GetLocalRoleId();
+                        ulong myRoleId = (localRid != 0UL)
+                            ? localRid
+                            : WemobaLanSession.GetOnlineSlotRoleId(WemobaLanSession.MySlot);
+
+                        for (int c = 0; c < stat.astCampStatistic.Length; c++)
+                        {
+                            MOBAProtocol.PvpCampStatistic camp = stat.astCampStatistic[c];
+                            if (camp == null || camp.astPlayerStatistic == null) continue;
+                            if (camp.iCampID != 1 && camp.iCampID != 2) continue;
+                            int teamBase = (camp.iCampID == 1) ? 0 : teamSize;
+                            int[] sideSlots = (camp.iCampID == 1)
+                                ? WemobaLanSession.OnlineBlueSlots
+                                : WemobaLanSession.OnlineRedSlots;
+                            List<BattleActor> campHeroes = null;
+                            if (pvcBattle != null)
                             {
-                                MOBAProtocol.PvpCampStatistic camp = stat.astCampStatistic[c];
-                                if (camp == null || camp.astPlayerStatistic == null) continue;
-                                if (camp.iCampID != 1 && camp.iCampID != 2) continue;
-                                int teamBase = (camp.iCampID == 1) ? 0 : 5;
-                                for (int p = 0; p < camp.astPlayerStatistic.Length; p++)
+                                campHeroes = (camp.iCampID == 1) ? pvcBattle.mBlueTeamHeros : pvcBattle.mRedTeamHeros;
+                            }
+
+                            for (int p = 0; p < camp.astPlayerStatistic.Length; p++)
+                            {
+                                MOBAProtocol.PvpPlayerStatistic ps = camp.astPlayerStatistic[p];
+                                if (ps == null) continue;
+                                if (WemobaLanSession.IsOnlineGame)
                                 {
-                                    MOBAProtocol.PvpPlayerStatistic ps = camp.astPlayerStatistic[p];
-                                    if (ps == null) continue;
-                                    int slotIdx = teamBase + p;
+                                    int slotIdx = (sideSlots != null && p < sideSlots.Length)
+                                        ? sideSlots[p]
+                                        : (teamBase + p);
                                     if (slotIdx == WemobaLanSession.MySlot && myRoleId != 0UL)
                                     {
                                         ps.ullRoleID = myRoleId;
@@ -3795,6 +4468,17 @@ namespace WemobaLan
                                         if (slotRid == myRoleId) slotRid = 910000UL + (ulong)(slotIdx + 100);
                                         ps.ullRoleID = (slotRid != 0UL) ? slotRid : (910000UL + (ulong)(slotIdx + 1));
                                     }
+                                }
+
+                                // P2-SETTLE-2: Overwrite 32-bit damage stats in StatisticData2 to fix ushort 65535 truncation
+                                BattleActor heroActor = (campHeroes != null && p < campHeroes.Count) ? campHeroes[p] : null;
+                                if (heroActor != null && heroActor.actorInfo != null &&
+                                    ps.StatisticData2 != null && ps.StatisticData2.Length > 22)
+                                {
+                                    ps.StatisticData2[11] = (int)heroActor.actorInfo.Damage;
+                                    ps.StatisticData2[12] = (int)heroActor.actorInfo.BeDamaged;
+                                    ps.StatisticData2[21] = (int)heroActor.actorInfo.DamageToHero;
+                                    ps.StatisticData2[22] = (int)heroActor.actorInfo.BeDamagedToHero;
                                 }
                             }
                         }
@@ -5442,7 +6126,7 @@ namespace WemobaLan
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[WemobaLan] InterceptNonLocalSetJoystickParamNode warning: " + ex.Message);
+                Debug.LogWarning("[WemobaLan] InterceptOnlineInitModifyAttribute warning: " + ex.Message);
             }
             return true;
         }
@@ -6629,6 +7313,134 @@ namespace WemobaLan
             return true;
         }
 
+        // ---------------- Pure Integer CORDIC Trig & v7 Determinism / Steering / Hold-Attack Hooks ----------------
+
+        private static readonly int[] CordicAtanDegD4 = new int[]
+        {
+            450000, 265651, 140362, 71250, 35763, 17899, 8952, 4476,
+            2238, 1119, 560, 280, 140, 70, 35, 17
+        };
+
+        private static int CordicAtan2DegD4(long y, long x)
+        {
+            if (x == 0L && y == 0L) return 0;
+            long cx = x << 10;
+            long cy = y << 10;
+            int angle = 0;
+            if (cx < 0L)
+            {
+                if (cy >= 0L)
+                {
+                    long nx = cy;
+                    cy = -cx;
+                    cx = nx;
+                    angle = 900000;
+                }
+                else
+                {
+                    long nx = -cy;
+                    cy = cx;
+                    cx = nx;
+                    angle = -900000;
+                }
+            }
+            for (int i = 0; i < 16; i++)
+            {
+                long dx = cy >> i;
+                long dy = cx >> i;
+                if (cy >= 0L)
+                {
+                    cx += dx;
+                    cy -= dy;
+                    angle += CordicAtanDegD4[i];
+                }
+                else
+                {
+                    cx -= dx;
+                    cy += dy;
+                    angle -= CordicAtanDegD4[i];
+                }
+            }
+            return angle;
+        }
+
+        private static void CordicSinCosD4(int angleDegD4, out int sinD4, out int cosD4)
+        {
+            int a = angleDegD4 % 3600000;
+            if (a > 1800000) a -= 3600000;
+            else if (a < -1800000) a += 3600000;
+
+            int sign = 1;
+            if (a > 900000)
+            {
+                a = 1800000 - a;
+                sign = -1;
+            }
+            else if (a < -900000)
+            {
+                a = -1800000 - a;
+                sign = -1;
+            }
+
+            long cx = 607253L; // (1 / 1.646760258) * 1,000,000
+            long cy = 0L;
+            int z = a;
+            for (int i = 0; i < 16; i++)
+            {
+                long dx = cy >> i;
+                long dy = cx >> i;
+                if (z >= 0)
+                {
+                    cx -= dx;
+                    cy += dy;
+                    z -= CordicAtanDegD4[i];
+                }
+                else
+                {
+                    cx += dx;
+                    cy -= dy;
+                    z += CordicAtanDegD4[i];
+                }
+            }
+            cosD4 = (int)(((cx * (long)sign) + (cx * (long)sign >= 0L ? 50L : -50L)) / 100L);
+            sinD4 = (int)((cy + (cy >= 0L ? 50L : -50L)) / 100L);
+        }
+
+        public static uint GetOnlineDeterministicServerTimeUInt()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return MAMI.ServerTime.CurrentTime;
+            }
+            int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            int frames = WemobaLanLockstepDriver.ExecutedAuthoritativeFrames;
+            if (frames < 0) frames = 0;
+            return 1000u + (uint)(frames / fps);
+        }
+
+        public static bool ShouldUseSymmetricHpSkillThreshold()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static bool ShouldForceSymmetricStoneAttr(ActorInfo actorInfo)
+        {
+            return WemobaLanSession.IsOnlineGame &&
+                   actorInfo != null &&
+                   actorInfo.battleActor != null &&
+                   actorInfo.battleActor.ActorType == 0;
+        }
+
+        public static bool ShouldBypassLocalAimTargetUsedCheck()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static bool ShouldForceSymmetricActorSetTarget()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
         public static bool ShouldSkipOnlineRockerGraphicUpdate()
         {
             return WemobaLanSession.IsOnlineGame;
@@ -6636,14 +7448,293 @@ namespace WemobaLan
 
         public static void OnOnlineRockerProcessFrameUpdate(Moba.Skill.RockerProcess rp, long lLogicDeltaTime)
         {
-            if (!WemobaLanSession.IsOnlineGame || rp == null || rp.mCmdProxy == null)
+            if (!WemobaLanSession.IsOnlineGame || rp == null || rp.mActor == null || rp.mActor.IsInvalid)
             {
                 return;
             }
-            float stepSec = (lLogicDeltaTime > 0L)
-                ? ((float)lLogicDeltaTime / 10000.0f)
-                : (1.0f / 15.0f);
-            rp.mCmdProxy.OnUpdate(stepSec);
+            ActorInfo ai = rp.mActor.actorInfo;
+            if (ai == null || ai.Transform == null)
+            {
+                return;
+            }
+
+            bool isTurning = rp.bTurning;
+            Vector3 rawTarget = rp.mTargetPos;
+            if (rp.mCmdProxy != null)
+            {
+                if (rp.mCmdProxy.mLocal != null && rp.mCmdProxy.mLocal.bTurning)
+                {
+                    isTurning = true;
+                    rawTarget = rp.mCmdProxy.mLocal.mTargetPos;
+                }
+                else if (rp.mCmdProxy.mSelf != null && rp.mCmdProxy.mSelf.bTurning)
+                {
+                    isTurning = true;
+                    rawTarget = rp.mCmdProxy.mSelf.mTargetPos;
+                }
+            }
+            if (!isTurning)
+            {
+                return;
+            }
+
+            LogicVector3 p0 = ai.Transform.position;
+            LogicVector3 p1 = LogicVector3.FromFloat(rawTarget);
+            long dx = (long)p1.x - (long)p0.x;
+            long dz = (long)p1.z - (long)p0.z;
+            if (dx == 0L && dz == 0L)
+            {
+                return;
+            }
+            long wantLen = ISqrt64Hooks(dx * dx + dz * dz);
+            if (wantLen <= 0L)
+            {
+                return;
+            }
+            int wantX = (int)((dx * 10000L) / wantLen);
+            int wantZ = (int)((dz * 10000L) / wantLen);
+
+            long effDtD4 = (lLogicDeltaTime > 0L) ? lLogicDeltaTime : 666L;
+            long turnRateD4 = (long)DecimalMath.FloatD3ToIntD4(rp.mTurnSpeed);
+            long tD4 = (turnRateD4 * effDtD4) / 10000L;
+
+            LogicVector3 curFace = ai.Transform.faceToD4;
+            long curLen = ISqrt64Hooks((long)curFace.x * (long)curFace.x + (long)curFace.z * (long)curFace.z);
+            LogicVector3 nextFace;
+            if (curLen <= 0L || turnRateD4 <= 0L || tD4 >= 10000L)
+            {
+                nextFace = new LogicVector3(wantX, 0, wantZ);
+            }
+            else
+            {
+                int curAng = CordicAtan2DegD4((long)curFace.x, (long)curFace.z);
+                int wantAng = CordicAtan2DegD4((long)wantX, (long)wantZ);
+                int deltaAng = wantAng - curAng;
+                while (deltaAng > 1800000) deltaAng -= 3600000;
+                while (deltaAng < -1800000) deltaAng += 3600000;
+                int stepAng = (int)(((long)deltaAng * tD4) / 10000L);
+                int newAng = curAng + stepAng;
+                int fx;
+                int fz;
+                CordicSinCosD4(newAng, out fx, out fz);
+                long nLen = ISqrt64Hooks((long)fx * (long)fx + (long)fz * (long)fz);
+                if (nLen > 0L)
+                {
+                    nextFace = new LogicVector3((int)(((long)fx * 10000L) / nLen), 0, (int)(((long)fz * 10000L) / nLen));
+                }
+                else
+                {
+                    nextFace = new LogicVector3(wantX, 0, wantZ);
+                }
+            }
+
+            ai.Transform.faceToD4 = nextFace;
+            if (ai.behavior != null && ai.behavior.actorMovement != null)
+            {
+                Transform tr = ai.behavior.actorMovement.GetTrans();
+                if (tr != null)
+                {
+                    Vector3 fwd = nextFace.ToFloat();
+                    if (fwd.sqrMagnitude > 0.0001f)
+                    {
+                        tr.forward = fwd;
+                    }
+                }
+            }
+        }
+
+        private static bool IsActorCastingNonNormalSkill(BattleActor actor)
+        {
+            if (actor == null || actor.actorInfo == null || actor.actorInfo.behavior == null)
+            {
+                return false;
+            }
+            List<Moba.Skill.MobaSkill> skills = actor.actorInfo.behavior.mobaSkills;
+            if (skills == null)
+            {
+                return false;
+            }
+            for (int i = 0; i < skills.Count; i++)
+            {
+                Moba.Skill.MobaSkill sk = skills[i];
+                if (sk != null && !sk.IsNormalSkill() && sk.IsPlaying())
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static void ClearHoldNormalAttackState()
+        {
+            _isHoldingNormalAttackBtn = false;
+            _nextHoldNormalAttackTime = 0f;
+            _holdingNormalAttackArea = null;
+        }
+
+        private static bool IsUiInterfaceActiveInHierarchy(UIManager uiMgr, string name)
+        {
+            if (uiMgr == null || string.IsNullOrEmpty(name))
+            {
+                return false;
+            }
+            GameObject go = uiMgr.GetInterface(name);
+            return go != null && go.activeInHierarchy;
+        }
+
+        private static bool IsBattleModalWindowOpenForHoldAttack()
+        {
+            if (UICamera.inputHasFocus)
+            {
+                return true;
+            }
+            if (CoreEntry.gameContext != null &&
+                CoreEntry.gameContext.chatMgr != null &&
+                CoreEntry.gameContext.chatMgr.isOpenChatPanel)
+            {
+                return true;
+            }
+            UIManager uiMgr = UIManager.Instance;
+            if (uiMgr == null)
+            {
+                return false;
+            }
+            return IsUiInterfaceActiveInHierarchy(uiMgr, "ShopingamePanel") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "TZShopPanel") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "ShopPanelDialog") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "ShopBuyTip") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "ShopSellPanel") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "BattleChat") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "ChatPanel") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "pvpSetUp") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "SystemSetting") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "JoystickSettings") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "FastChatSetting") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "KillDamageStatics") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "Surrender") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "TuoguanVote") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "MessageBox") ||
+                   IsUiInterfaceActiveInHierarchy(uiMgr, "ResultFrame");
+        }
+
+        public static void OnUpDownLockPressNormalTarget(GameObject go, bool pressed)
+        {
+            _isHoldingNormalAttackBtn = pressed && (go != null);
+            _holdingNormalAttackArea = (pressed && go != null) ? go : null;
+            if (_isHoldingNormalAttackBtn)
+            {
+                _nextHoldNormalAttackTime = Time.realtimeSinceStartup + 0.25f;
+            }
+            else
+            {
+                _nextHoldNormalAttackTime = 0f;
+            }
+        }
+
+        public static void TickHoldNormalAttack()
+        {
+            if (!_isHoldingNormalAttackBtn)
+            {
+                return;
+            }
+            if (_holdingNormalAttackArea == null || !_holdingNormalAttackArea.activeInHierarchy)
+            {
+                ClearHoldNormalAttackState();
+                return;
+            }
+            if (IsBattleModalWindowOpenForHoldAttack())
+            {
+                ClearHoldNormalAttackState();
+                return;
+            }
+            if (!Input.GetMouseButton(0) && Input.touchCount == 0)
+            {
+                ClearHoldNormalAttackState();
+                return;
+            }
+            Battle battle = BattleUitls.CurrentBattle;
+            if (battle == null || battle.CheckRunningComplete() || WemobaLanSession.MatchEndReported || V.M == null)
+            {
+                ClearHoldNormalAttackState();
+                return;
+            }
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextHoldNormalAttackTime)
+            {
+                return;
+            }
+            BattleActor myActor = BattleUitls.GetOwnerControlledActor();
+            if (myActor == null || myActor.IsInvalid || myActor.actorInfo == null || myActor.actorInfo.IsDead())
+            {
+                return;
+            }
+            if (IsActorCastingNonNormalSkill(myActor))
+            {
+                return;
+            }
+            _nextHoldNormalAttackTime = now + 0.25f;
+            V.M.CreateLockInput((BattleInputArgs_Lock.LockType)0);
+        }
+
+        public static bool InterceptOnlineAdjustSkillDirMove(SkillHandlerArg arg)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            if (WemobaLanSession.MatchEndReported || arg == null)
+            {
+                return true;
+            }
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            if (owner == null || owner.IsInvalid)
+            {
+                return true;
+            }
+            float now = Time.realtimeSinceStartup;
+            if (now >= _lastOnlineAdjustSkillDirMoveTime && (now - _lastOnlineAdjustSkillDirMoveTime) < 0.06f)
+            {
+                return true;
+            }
+            _lastOnlineAdjustSkillDirMoveTime = now;
+            LogicVector3 posD4 = LogicVector3.FromFloat(arg.worldPos);
+            WemobaLanSession.QueueExtCommand(ExtCmdId.ADJUST_SKILL_DIR, posD4.x, posD4.z, 1);
+            return true;
+        }
+
+        public static bool InterceptOnlineAdjustSkillDirPressUp(SkillHandlerArg arg)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            _lastOnlineAdjustSkillDirMoveTime = -10f;
+            if (WemobaLanSession.MatchEndReported)
+            {
+                return true;
+            }
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            if (owner == null || owner.IsInvalid)
+            {
+                return true;
+            }
+            LogicVector3 posD4 = (arg != null) ? LogicVector3.FromFloat(arg.worldPos) : LogicVector3.zero;
+            WemobaLanSession.QueueExtCommand(ExtCmdId.ADJUST_SKILL_DIR, posD4.x, posD4.z, 0);
+            return true;
+        }
+
+        public static void ApplyOnlineAdjustSkillDirCommand(BattleActor actor, int posXD4, int posZD4, int moveType)
+        {
+            if (actor == null || actor.IsInvalid || actor.mSkillMsg == null)
+            {
+                return;
+            }
+            Moba.Skill.SkillMsgMgr.MsgParamEasyJock param = new Moba.Skill.SkillMsgMgr.MsgParamEasyJock();
+            param.mType = (moveType != 0) ? 1 : 0;
+            param.JockType = 1;
+            param.param1 = 0;
+            param.mTargetPos = new LogicVector3(posXD4, 0, posZD4).ToFloat();
+            actor.mSkillMsg.TriggerMessage("EasyJockMessage", param);
         }
 
         public static bool InterceptNonLocalSetJoystickParamNode(Moba.Skill.SetJoystickParamNode node, Moba.Skill.SkillFlow flow)

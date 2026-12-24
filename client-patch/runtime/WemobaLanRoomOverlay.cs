@@ -42,6 +42,7 @@ namespace WemobaLan
             WemobaLanSession.PollNetwork();
             WemobaLanNativeRoomUI.Tick();
             LanHooks.TickPendingColdStartNotice();
+            LanHooks.TickHoldNormalAttack();
         }
 
         private void OnApplicationPause(bool paused)

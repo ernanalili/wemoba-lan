@@ -48,6 +48,7 @@ namespace WemobaLan
         private static bool _guestDismissedHeroSelect = false;
         private static bool _localHeroExplicitlyLocked = false;
         private static string _lastObservedHostPlayerId = "";
+        private static float _lastConflictAutoSelectTime = -10f;
 
         private static readonly Dictionary<int, bool> _teammateGrayedIconIds = new Dictionary<int, bool>();
         private static readonly UIEventListener.VoidDelegate _onlineHeroIconClickDelegate = new UIEventListener.VoidDelegate(OnOnlineHeroIconClicked);
@@ -461,6 +462,7 @@ namespace WemobaLan
                     _activeRoomTips.idTxt.value = string.Empty;
                     _activeRoomTips.idTxt.UpdateLabel();
                 }
+                _activeRoomTips = null;
                 if (UIManager.Instance != null)
                 {
                     GameObject tipsGo = UIManager.Instance.GetInterface("PVPRoomTips");
@@ -479,6 +481,14 @@ namespace WemobaLan
                 // PVPHeroSelectEntryLogic (0x29) does NOT override UIEntryLogic::Hide(), so explicitly clean room/stage UI here.
                 if (WemobaLanSession.IsOnlineGame)
                 {
+                    if (!_hasCapturedOriginForSession && WemobaLanSession.CurrentMatchInit != null)
+                    {
+                        RecordCurrentLobbyOrigin(
+                            WemobaLanSession.CurrentMatchInit.Mode,
+                            WemobaLanSession.CurrentMatchInit.MapId);
+                        _hasCapturedOriginForSession = true;
+                        BattleServerLogicCtrl.pvpModeTypeForJumpEntry = (PVPSystemCtrl.PVPMODE_TYPE)_originPvpModeInt;
+                    }
                     _pendingReturnToRoomPanel = false;
                     _postExitVerifyDeadline = 0f;
                     _localHeroExplicitlyLocked = false;
@@ -493,6 +503,7 @@ namespace WemobaLan
                     BroadcastRegBackImp(null);
                     ActiveTeamPanel = null;
                     ActiveHeroSelectPanel = null;
+                    HideInterfaceIfActiveOnly("PVPSelectPanel");
                     HideInterfaceIfActiveOnly("PVPMapIntroduce");
                     HideInterfaceIfActiveOnly("BattleChat");
                     HideInterfaceIfActiveOnly("UI_PVPHeroSelect");
@@ -1043,13 +1054,13 @@ namespace WemobaLan
             {
                 int backHeroId = (resolvedMapId == 1908) ? 0 : WemobaLanSession.SelectedHeroId;
                 int backSkinId = (resolvedMapId == 1908) ? 0 : WemobaLanSession.SelectedSkinId;
-                if (backHeroId > 0 &&
-                    resolvedMapId != 1908 &&
+                if (resolvedMapId != 1908 &&
                     resolvedMapId != 1914 &&
-                    WemobaLanSession.IsHeroPickedByTeammate(snap, backHeroId))
+                    (backHeroId <= 0 || WemobaLanSession.IsHeroPickedByTeammate(snap, backHeroId)))
                 {
-                    backHeroId = 0;
-                    backSkinId = 0;
+                    WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
+                    backHeroId = WemobaLanSession.SelectedHeroId;
+                    backSkinId = WemobaLanSession.SelectedSkinId;
                 }
                 RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
 
@@ -1066,6 +1077,37 @@ namespace WemobaLan
                 {
                     WemobaLanSession.RoomHeroSelectSignal = 0;
                     WemobaLanSession.RequestSelectHero(backHeroId, backSkinId, false, 0);
+                }
+            }
+
+            if (!WemobaLanSession.IsOnlineGame && snap.State == "LOBBY" && resolvedMapId != 1908)
+            {
+                RoomPlayerView localPv = FindLocalPlayerInSnapshot(snap);
+                if (localPv != null && localPv.HeroId <= 0)
+                {
+                    float nowAuto = Time.realtimeSinceStartup;
+                    if (nowAuto - _lastConflictAutoSelectTime >= 0.5f)
+                    {
+                        _lastConflictAutoSelectTime = nowAuto;
+                        _localHeroExplicitlyLocked = false;
+                        WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
+                        if (WemobaLanSession.SelectedHeroId > 0)
+                        {
+                            if (WemobaLanSession.PickingHeroViaNativeUI && ActiveHeroSelectPanel != null)
+                            {
+                                ResolveLocalStageHeroConflict();
+                            }
+                            else
+                            {
+                                WemobaLanSession.RequestSelectHero(
+                                    WemobaLanSession.SelectedHeroId,
+                                    WemobaLanSession.SelectedSkinId,
+                                    false,
+                                    WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
+                            }
+                            ShowToast("原选英雄与当前阵营队友冲突，已自动切换可用英雄", 2.0f);
+                        }
+                    }
                 }
             }
 
@@ -1118,10 +1160,19 @@ namespace WemobaLan
             _guestDismissedHeroSelect = false;
             _localHeroExplicitlyLocked = false;
             _lastObservedHostPlayerId = "";
+            _lastConflictAutoSelectTime = -10f;
             _pendingReturnToRoomPanel = false;
             WaitingForCreateSecret = false;
+            _activeRoomTips = null;
             ActiveTeamPanel = null;
             ActiveHeroSelectPanel = null;
+            try
+            {
+                BattleServerLogicCtrl.teamInfoData = null;
+            }
+            catch
+            {
+            }
         }
 
         private static RoomPlayerView FindHostPlayer(RoomSnapshotData snap)
@@ -3255,7 +3306,7 @@ namespace WemobaLan
             {
                 return false;
             }
-            if (item.skinId == 65500 || item.skinId == 10283 || item.skinId == 10391 ||
+            if (WemobaLanDetRandom.IsBlacklistedSkinId(item.skinId) ||
                 !WemobaLanDetRandom.IsValidSkinForHero(item.heroId, item.skinId))
             {
                 Debug.LogWarning("[WemobaLan] Blocked invalid or blacklisted skin: hero=" + item.heroId + " skin=" + item.skinId);
@@ -3332,10 +3383,13 @@ namespace WemobaLan
                 {
                     _lastObserved3DHeroId = item.heroId;
                     _lastObserved3DSkinId = item.skinId;
+                    bool preserveReady = WemobaLanSession.PickingHeroViaNativeUI
+                        ? (_localHeroExplicitlyLocked && WemobaLanSession.IsLocalPlayerReadyInSnapshot())
+                        : WemobaLanSession.IsLocalPlayerReadyInSnapshot();
                     WemobaLanSession.RequestSelectHero(
                         item.heroId,
                         item.skinId,
-                        WemobaLanSession.IsLocalPlayerReadyInSnapshot(),
+                        preserveReady,
                         WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
                 }
                 else if (item.heroId > 0 && !WemobaLanDetRandom.IsBlacklistedSkinId(item.skinId))

@@ -16,7 +16,10 @@ namespace WemobaLan
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
-        private const int MAX_FRAME_BUFFER_AHEAD = 1800;
+        private const int MAX_FRAME_BUFFER_AHEAD = 2700;
+        private const int REPLAY_BATCH_FRAMES = 900;
+        private const int REPLAY_PREFETCH_LOW_WATERMARK = 450;
+        private static readonly int[] SafeFallbackHeroes = new int[] { 22, 23, 28, 29, 30, 33, 34, 35, 36, 37 };
 
         public static readonly WemobaLanSocket Socket = new WemobaLanSocket();
 
@@ -53,6 +56,8 @@ namespace WemobaLan
         public static string[] OnlineSlotNames = null;
         public static int[] OnlineSlotHeroes = null;
         public static int[] OnlineSlotSkins = null;
+        public static int[] OnlineBlueSlots = new int[0];
+        public static int[] OnlineRedSlots = new int[0];
 
         public static uint LastExecutedFrame = 0;
         public static uint HighestReceivedFrame = 0;
@@ -83,6 +88,8 @@ namespace WemobaLan
         private static uint _lastReplayReqFromFrame = 0u;
         private static int _replayNoProgressCount = 0;
         private static bool _replayAbortedClipped = false;
+        private static uint _maxBufferedFrame = 0u;
+        private static uint _pendingPrefetchFromFrame = 0u;
 
         private static bool _hasPendingEndMatch = false;
         private static string _pendingEndMatchId = "";
@@ -738,6 +745,7 @@ namespace WemobaLan
             _lastReplayReqFromFrame = 0u;
             _replayNoProgressCount = 0;
             _replayAbortedClipped = false;
+            _pendingPrefetchFromFrame = 0u;
         }
 
         private static void SendEndMatchAndLeavePackets(string matchId, int winningTeam, string reason)
@@ -934,8 +942,9 @@ namespace WemobaLan
         public static void SendReplayReq(uint fromFrame, uint toFrame)
         {
             if (_replayAbortedClipped || !Socket.IsConnected || !IsOnlineGame || MatchEndReported) return;
-            if (Time.realtimeSinceStartup - _lastReplayReqTime < 0.8f) return;
             uint reqFrom = (fromFrame > 0u) ? fromFrame : (LastExecutedFrame + 1u);
+            bool isAdvancingBatch = (reqFrom > _lastReplayReqFromFrame);
+            if (!isAdvancingBatch && (Time.realtimeSinceStartup - _lastReplayReqTime < 0.8f)) return;
             _lastReplayReqTime = Time.realtimeSinceStartup;
             _lastReplayReqFromFrame = reqFrom;
             byte[] wire = LanProtocol.EncodeReplayReqWireFrame(reqFrom, toFrame);
@@ -1133,6 +1142,8 @@ namespace WemobaLan
 
         public static void ResetOnlineState(string msg)
         {
+            LanHooks.ClearHoldNormalAttackState();
+            Socket.SetFastBattleWatchdog(false);
             SetBattleReconnectSpinner(false, null);
             bool keepPendingEnd = _hasPendingEndMatch &&
                                   !string.IsNullOrEmpty(_pendingEndMatchRoomCode) &&
@@ -1147,7 +1158,6 @@ namespace WemobaLan
                 {
                     Socket.Disconnect();
                 }
-                try { BattleServerLogicCtrl.Default = true; } catch { }
             }
             ResetReplayTracking();
             _desyncDiagSentThisMatch = false;
@@ -1164,8 +1174,11 @@ namespace WemobaLan
             OnlineSlotNames = null;
             OnlineSlotHeroes = null;
             OnlineSlotSkins = null;
+            OnlineBlueSlots = new int[0];
+            OnlineRedSlots = new int[0];
             LastExecutedFrame = 0;
             HighestReceivedFrame = 0;
+            _maxBufferedFrame = 0u;
             BattleLoadedSent = false;
             MatchEndReported = false;
             LastMatchWinningTeam = 0;
@@ -1245,6 +1258,7 @@ namespace WemobaLan
         public static void PollNetwork()
         {
             LoadPrefsIfNeeded();
+            Socket.SetFastBattleWatchdog(IsOnlineGame && IsBattleStarted && !MatchEndReported);
 
             if (_hasPendingEndMatch && Time.realtimeSinceStartup >= _pendingEndMatchDeadline)
             {
@@ -1426,6 +1440,10 @@ namespace WemobaLan
                 return;
             }
             _frameBuffer[fb.FrameNo] = fb;
+            if (fb.FrameNo > _maxBufferedFrame)
+            {
+                _maxBufferedFrame = fb.FrameNo;
+            }
             if (fb.FrameNo > HighestReceivedFrame)
             {
                 HighestReceivedFrame = fb.FrameNo;
@@ -1635,6 +1653,13 @@ namespace WemobaLan
                     {
                         ClearPendingEndMatch();
                         _ignoringRoomCode = "";
+                        if (_awaitingRoomJoinResp ||
+                            !string.IsNullOrEmpty(_pendingActionAfterConnect) ||
+                            IsOnlineRoom ||
+                            IsOnlineGame)
+                        {
+                            break;
+                        }
                         if (!MatchEndReported)
                         {
                             ResetOnlineState("LEFT ROOM");
@@ -1781,16 +1806,17 @@ namespace WemobaLan
                             }
                         }
 
-                        if (st != "ENDED")
+                        if (st != "ENDED" && !(IsOnlineGame && st == "LOBBY"))
                         {
                             IsOnlineRoom = true;
                         }
                         _nextAutoReconnectTime = 0f;
-                        if (CurrentMatchInit == null && (st == "LOADING" || st == "IN_BATTLE") &&
+                        if ((st == "LOADING" || st == "IN_BATTLE") &&
                             LanProtocol.HasKey(jd, "match_init") && jd["match_init"] != null && jd["match_init"].IsObject)
                         {
                             MatchInitData recInit = LanProtocol.ParseMatchInit(jd["match_init"]);
-                            if (recInit != null)
+                            if (recInit != null &&
+                                (!IsOnlineGame || CurrentMatchInit == null || CurrentMatchInit.MatchId != recInit.MatchId))
                             {
                                 HandleMatchInit(recInit);
                             }
@@ -1825,7 +1851,7 @@ namespace WemobaLan
                         else if (st == "LOADING")
                         {
                             SetBattleReconnectSpinner(false, null);
-                            bool driverReady = (BattleDriver.Instance is WemobaLanLockstepDriver);
+                            bool driverReady = WemobaLanLockstepDriver.IsActiveDriverSceneReady;
                             if ((BattleLoadedSent || driverReady) && CurrentMatchInit != null)
                             {
                                 BattleLoadedSent = false;
@@ -1836,6 +1862,20 @@ namespace WemobaLan
                         else
                         {
                             SetBattleReconnectSpinner(false, null);
+                            if (IsOnlineGame)
+                            {
+                                WemobaLanNativeRoomUI.ShowToast("该对局已结束", 2.4f);
+                                MatchEndReported = true;
+                                IsOnlineRoom = false;
+                                IsBattleStarted = false;
+                                Socket.SetFastBattleWatchdog(false);
+                                if (Socket.IsConnected)
+                                {
+                                    JsonData leaveReq = new JsonData();
+                                    leaveReq.SetJsonType(JsonType.Object);
+                                    Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
+                                }
+                            }
                         }
                         break;
                     }
@@ -1978,11 +2018,23 @@ namespace WemobaLan
                         {
                             _replayNoProgressCount = 0;
                             // Reserve full 900-frame batch headroom matching server maxReplayFramesPerResp=900
-                            uint safeBufferCapFrame = LastExecutedFrame + (uint)(MAX_FRAME_BUFFER_AHEAD - 900);
-                            if (hasMore && maxGot < latest && (maxGot + 1u) <= safeBufferCapFrame)
+                            uint safeBufferCapFrame = LastExecutedFrame + (uint)(MAX_FRAME_BUFFER_AHEAD - REPLAY_BATCH_FRAMES);
+                            if (hasMore && maxGot < latest)
                             {
-                                _lastReplayReqTime = 0f;
-                                SendReplayReq(maxGot + 1u, 0u);
+                                if ((maxGot + 1u) <= safeBufferCapFrame)
+                                {
+                                    _pendingPrefetchFromFrame = 0u;
+                                    _lastReplayReqTime = 0f;
+                                    SendReplayReq(maxGot + 1u, 0u);
+                                }
+                                else
+                                {
+                                    _pendingPrefetchFromFrame = maxGot + 1u;
+                                }
+                            }
+                            else
+                            {
+                                _pendingPrefetchFromFrame = 0u;
                             }
                         }
                         else
@@ -2027,222 +2079,393 @@ namespace WemobaLan
 
         // ---------------- Authoritative Match Launch (MSG_MATCH_INIT 0x21) ----------------
 
+        private static CSTeamRoleSkill CreateInitializedTeamRoleSkill(int playerCount)
+        {
+            CSTeamRoleSkill skill = new CSTeamRoleSkill();
+            skill.bPlayerNum = (byte)playerCount;
+            int cap = (playerCount > 5) ? playerCount : 5;
+            if (skill.astRoleSkillList == null || skill.astRoleSkillList.Length < cap)
+            {
+                skill.astRoleSkillList = new CSPlayerRoleSkill[cap];
+            }
+            for (int i = 0; i < cap; i++)
+            {
+                if (skill.astRoleSkillList[i] == null)
+                {
+                    skill.astRoleSkillList[i] = new CSPlayerRoleSkill();
+                }
+                if (skill.astRoleSkillList[i].stRoleSkill == null)
+                {
+                    skill.astRoleSkillList[i].stRoleSkill = new RoleSkillUsed();
+                }
+            }
+            return skill;
+        }
+
+        private static void InsertSortedUniqueRosterSlot(List<MatchRosterSlot> list, MatchRosterSlot candidate, int maxCount)
+        {
+            if (list == null || candidate == null) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].Slot == candidate.Slot)
+                {
+                    return;
+                }
+            }
+            int insertIdx = list.Count;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (candidate.Slot < list[i].Slot)
+                {
+                    insertIdx = i;
+                    break;
+                }
+            }
+            list.Insert(insertIdx, candidate);
+            while (list.Count > maxCount)
+            {
+                list.RemoveAt(list.Count - 1);
+            }
+        }
+
+        private static MBHeroData CreateAndPopulateBattleSlotHero(
+            MatchRosterSlot slotEntry,
+            int totalSlots,
+            int skillCntForMap,
+            CSTeamRoleSkill teamSkill,
+            int compactIdx)
+        {
+            int heroId = slotEntry.ResolvedHeroId;
+            int skinId = slotEntry.ResolvedSkinId;
+
+            MBHeroData cachedHd = HeroCache.GetHeroDataByID(heroId, false);
+            if (cachedHd != null && cachedHd.heroSeverData != null)
+            {
+                cachedHd.heroSeverData.wID = (ushort)heroId;
+            }
+
+            HeroDataCS hcs = new HeroDataCS();
+            hcs.wID = (ushort)heroId;
+            hcs.dwUsingSkin = (uint)skinId;
+            MBHeroData mbHero = MBHeroData.CreateHeroDataBySeverData(hcs);
+            if (mbHero != null && mbHero.heroSeverData != null)
+            {
+                mbHero.heroSeverData.wID = (ushort)heroId;
+            }
+
+            int sumSkill0;
+            int sumSkill1;
+            UnpackSummonerSkills(slotEntry.SummonerSkillId, out sumSkill0, out sumSkill1);
+
+            int logicalSlot = slotEntry.Slot;
+            if (logicalSlot >= 0 && logicalSlot < totalSlots)
+            {
+                OnlineSlotNames[logicalSlot] = slotEntry.Nickname;
+                OnlineSlotHeroes[logicalSlot] = heroId;
+                OnlineSlotSkins[logicalSlot] = skinId;
+            }
+
+            if (teamSkill != null &&
+                teamSkill.astRoleSkillList != null &&
+                compactIdx >= 0 &&
+                compactIdx < teamSkill.astRoleSkillList.Length &&
+                teamSkill.astRoleSkillList[compactIdx] != null)
+            {
+                teamSkill.astRoleSkillList[compactIdx].ullRoleID = (ulong)(logicalSlot + 1);
+                RoleSkillUsed rsu = teamSkill.astRoleSkillList[compactIdx].stRoleSkill;
+                if (rsu != null)
+                {
+                    rsu.iSkillCnt = skillCntForMap;
+                    if (rsu.SkillList == null || rsu.SkillList.Length < 2)
+                    {
+                        rsu.SkillList = new int[2];
+                    }
+                    rsu.SkillList[0] = sumSkill0;
+                    rsu.SkillList[1] = (skillCntForMap >= 2) ? sumSkill1 : 0;
+                }
+            }
+            return mbHero;
+        }
+
         private static void HandleMatchInit(MatchInitData init)
         {
-            if (init == null) return;
+            if (init == null || CoreEntry.gameContext == null || CoreEntry.transActionMgr == null)
+            {
+                return;
+            }
             if (IsOnlineGame && !MatchEndReported && CurrentMatchInit != null &&
                 !string.IsNullOrEmpty(init.MatchId) && CurrentMatchInit.MatchId == init.MatchId)
             {
                 return;
             }
-            ClearOfflineGodxStateForOnline();
-            EnsureHeroCacheServerIdsInitialized();
-            ClearPendingEndMatch();
-            ResetReplayTracking();
+
             try
             {
-                if (RoleInfoCache.PvpAchievementInfo != null)
+                if (init.Roster == null)
                 {
-                    // Keep dw5V5Count = 1u (<= 1000u preserves deterministic spawn in BattleCreator::UpdateHeroPos
-                    // while avoiding the dw5V5Count == 0u novice-hide branch on HerosTalentSkillCtrl & loading cards).
-                    RoleInfoCache.PvpAchievementInfo.dw5V5Count = 1u;
-                }
-            }
-            catch
-            {
-            }
-
-            WemobaLanDetRandom.ResolveMatchRosterDeterministically(init);
-            int canonicalMapId = WemobaLanDetRandom.ResolveCanonicalMapId(init.Mode, init.MapId);
-            init.MapId = canonicalMapId;
-
-            CurrentMatchInit = init;
-            IsOnlineRoom = true;
-            IsOnlineGame = true;
-            IsBattleStarted = false;
-            IsExecutingFrameCmd = false;
-            PickingHeroViaNativeUI = false;
-            HostWaitingAutoStart = false;
-            RoomHeroSelectSignal = 0;
-            BattleLoadedSent = false;
-            MatchEndReported = false;
-            LastMatchWinningTeam = 0;
-            LastMatchEndReason = "";
-            LastExecutedFrame = 0;
-            HighestReceivedFrame = 0;
-            _autoReconnectAttempts = 0;
-            _autoReconnectStartTime = 0f;
-            _autoReconnectAbandoned = false;
-            _autoReconnectLowFreqMode = false;
-            _nextAutoReconnectTime = 0f;
-            _lastReplayReqTime = 0f;
-            _frameBuffer.Clear();
-            _pendingExtCmds.Clear();
-            _actorIdToSlot.Clear();
-            OnlineChatMaskedRoleIds.Clear();
-
-            WemobaLanNativeRoomUI.CloseJoinDialogsIfOpen();
-
-            int teamSize = (init.Mode == "1v1") ? 1 : ((init.Mode == "3v3") ? 3 : 5);
-            int totalSlots = teamSize * 2;
-            OnlineTeamSize = teamSize;
-            OnlineSlotNames = new string[totalSlots];
-            OnlineSlotHeroes = new int[totalSlots];
-            OnlineSlotSkins = new int[totalSlots];
-
-            for (int i = 0; i < init.Roster.Count; i++)
-            {
-                if (!init.Roster[i].IsAi && init.Roster[i].PlayerId == PlayerId)
-                {
-                    MySlot = init.Roster[i].Slot;
-                    MyTeam = init.Roster[i].Team;
-                    break;
-                }
-            }
-
-            WemobaLanDetRandom.SeedAll(init.RandomSeed);
-
-            MainlandPlayType playType = (MainlandPlayType)((teamSize == 1) ? 5 : ((teamSize == 3) ? 7 : 11));
-            MobaGameType.mainLandType = playType;
-            MobaGameType.gameType = (GameType)0;
-            BattleServerLogicCtrl.Default = false;
-            if (canonicalMapId == 1908)
-            {
-                BattleServerLogicCtrl.matchType = (MATCH_TYPE)7;
-                BattleServerLogicCtrl.iMapID = 1908;
-                ChapterDataCache.CurEnterMainlandID = 1908;
-            }
-            else if (canonicalMapId == 1914)
-            {
-                BattleServerLogicCtrl.matchType = (MATCH_TYPE)8;
-                BattleServerLogicCtrl.iMapID = 1914;
-                ChapterDataCache.CurEnterMainlandID = 1914;
-            }
-            else if (canonicalMapId == 1913)
-            {
-                BattleServerLogicCtrl.matchType = (MATCH_TYPE)9;
-                BattleServerLogicCtrl.iMapID = 1913;
-                ChapterDataCache.CurEnterMainlandID = 1913;
-            }
-            else
-            {
-                BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
-                BattleServerLogicCtrl.iMapID = canonicalMapId;
-                ChapterDataCache.CurEnterMainlandID = (teamSize == 1) ? 1900 : ((teamSize == 3) ? 2 : ((canonicalMapId == 1901) ? 1903 : 1902));
-            }
-
-            BattleServerLogicCtrl.myTeam = new int[teamSize];
-            BattleServerLogicCtrl.enemyTeam = new int[teamSize];
-
-            CSTeamRoleSkill teamASkill = new CSTeamRoleSkill();
-            teamASkill.bPlayerNum = (byte)teamSize;
-            CSTeamRoleSkill teamBSkill = new CSTeamRoleSkill();
-            teamBSkill.bPlayerNum = (byte)teamSize;
-
-            int skillCntForMap = (canonicalMapId == 1901) ? 1 : 2;
-
-            MBHeroData[] blueHeroes = new MBHeroData[teamSize];
-            MBHeroData[] redHeroes = new MBHeroData[teamSize];
-
-            for (int s = 0; s < totalSlots; s++)
-            {
-                MatchRosterSlot slotEntry = FindRosterSlot(init, s, teamSize);
-                int heroId = slotEntry.ResolvedHeroId;
-                int skinId = slotEntry.ResolvedSkinId;
-
-                MBHeroData cachedHd = HeroCache.GetHeroDataByID(heroId, false);
-                if (cachedHd != null && cachedHd.heroSeverData != null)
-                {
-                    cachedHd.heroSeverData.wID = (ushort)heroId;
+                    init.Roster = new List<MatchRosterSlot>();
                 }
 
-                HeroDataCS hcs = new HeroDataCS();
-                hcs.wID = (ushort)heroId;
-                hcs.dwUsingSkin = (uint)skinId;
-                MBHeroData mbHero = MBHeroData.CreateHeroDataBySeverData(hcs);
-                if (mbHero != null && mbHero.heroSeverData != null)
+                ClearOfflineGodxStateForOnline();
+                EnsureHeroCacheServerIdsInitialized();
+                ClearPendingEndMatch();
+                ResetReplayTracking();
+                Socket.SetFastBattleWatchdog(false);
+
+                try
                 {
-                    mbHero.heroSeverData.wID = (ushort)heroId;
-                }
-
-                int sumSkill0;
-                int sumSkill1;
-                UnpackSummonerSkills(slotEntry.SummonerSkillId, out sumSkill0, out sumSkill1);
-
-                OnlineSlotNames[s] = slotEntry.Nickname;
-                OnlineSlotHeroes[s] = heroId;
-                OnlineSlotSkins[s] = skinId;
-
-                if (s < teamSize)
-                {
-                    BattleServerLogicCtrl.myTeam[s] = heroId;
-                    blueHeroes[s] = mbHero;
-                    if (teamASkill.astRoleSkillList != null && s < teamASkill.astRoleSkillList.Length && teamASkill.astRoleSkillList[s] != null)
+                    if (RoleInfoCache.PvpAchievementInfo != null)
                     {
-                        teamASkill.astRoleSkillList[s].ullRoleID = (ulong)(s + 1);
-                        RoleSkillUsed rsu = teamASkill.astRoleSkillList[s].stRoleSkill;
-                        if (rsu != null)
-                        {
-                            rsu.iSkillCnt = skillCntForMap;
-                            if (rsu.SkillList == null || rsu.SkillList.Length < 2)
-                            {
-                                rsu.SkillList = new int[2];
-                            }
-                            rsu.SkillList[0] = sumSkill0;
-                            rsu.SkillList[1] = (skillCntForMap >= 2) ? sumSkill1 : 0;
-                        }
+                        // Keep dw5V5Count = 1u (<= 1000u preserves deterministic spawn in BattleCreator::UpdateHeroPos
+                        // while avoiding the dw5V5Count == 0u novice-hide branch on HerosTalentSkillCtrl & loading cards).
+                        RoleInfoCache.PvpAchievementInfo.dw5V5Count = 1u;
                     }
+                }
+                catch
+                {
+                }
+
+                int teamSize = (init.Mode == "1v1") ? 1 : ((init.Mode == "3v3") ? 3 : 5);
+                int totalSlots = teamSize * 2;
+                int canonicalMapId = WemobaLanDetRandom.ResolveCanonicalMapId(init.Mode, init.MapId);
+                init.MapId = canonicalMapId;
+
+                int rawBlueCount = 0;
+                int rawRedCount = 0;
+                for (int i = 0; i < init.Roster.Count; i++)
+                {
+                    MatchRosterSlot rs = init.Roster[i];
+                    if (rs == null) continue;
+                    if (rs.Team != 1 && rs.Team != 2)
+                    {
+                        rs.Team = (rs.Slot < teamSize) ? 1 : 2;
+                    }
+                    if (rs.Slot < 0)
+                    {
+                        rs.Slot = (rs.Team == 1) ? 0 : teamSize;
+                    }
+                    else if (rs.Slot >= totalSlots)
+                    {
+                        rs.Slot = (rs.Team == 1) ? (teamSize - 1) : (totalSlots - 1);
+                    }
+                    if (rs.Team == 1) rawBlueCount++;
+                    else if (rs.Team == 2) rawRedCount++;
+                }
+
+                // If FillAiBots is OFF and one side has 0 players, add 1 deterministic guard AI written into init.Roster
+                // so ResolveMatchRosterDeterministically deduplicates/clone-aligns it identically across all clients.
+                if (rawBlueCount == 0)
+                {
+                    MatchRosterSlot guardBlue = new MatchRosterSlot();
+                    guardBlue.Slot = 0;
+                    guardBlue.Team = 1;
+                    guardBlue.PlayerId = "ai_guard_0";
+                    guardBlue.Nickname = "BOT_1";
+                    guardBlue.IsAi = true;
+                    guardBlue.AutoAiEnabled = true;
+                    guardBlue.HeroId = 0;
+                    guardBlue.SkinId = 0;
+                    guardBlue.SummonerSkillId = 101;
+                    init.Roster.Add(guardBlue);
+                }
+                if (rawRedCount == 0)
+                {
+                    MatchRosterSlot guardRed = new MatchRosterSlot();
+                    guardRed.Slot = teamSize;
+                    guardRed.Team = 2;
+                    guardRed.PlayerId = "ai_guard_" + teamSize;
+                    guardRed.Nickname = "BOT_" + (teamSize + 1);
+                    guardRed.IsAi = true;
+                    guardRed.AutoAiEnabled = true;
+                    guardRed.HeroId = 0;
+                    guardRed.SkinId = 0;
+                    guardRed.SummonerSkillId = 101;
+                    init.Roster.Add(guardRed);
+                }
+
+                WemobaLanDetRandom.ResolveMatchRosterDeterministically(init);
+
+                if (!string.IsNullOrEmpty(init.RoomCode))
+                {
+                    RoomCode = init.RoomCode;
+                }
+                CurrentMatchInit = init;
+                IsOnlineRoom = true;
+                IsOnlineGame = true;
+                IsBattleStarted = false;
+                IsExecutingFrameCmd = false;
+                PickingHeroViaNativeUI = false;
+                HostWaitingAutoStart = false;
+                RoomHeroSelectSignal = 0;
+                BattleLoadedSent = false;
+                MatchEndReported = false;
+                LastMatchWinningTeam = 0;
+                LastMatchEndReason = "";
+                LastExecutedFrame = 0;
+                HighestReceivedFrame = 0;
+                _maxBufferedFrame = 0u;
+                _desyncDiagSentThisMatch = false;
+                _autoReconnectAttempts = 0;
+                _autoReconnectStartTime = 0f;
+                _autoReconnectAbandoned = false;
+                _autoReconnectLowFreqMode = false;
+                _nextAutoReconnectTime = 0f;
+                _lastReplayReqTime = 0f;
+                _frameBuffer.Clear();
+                _pendingExtCmds.Clear();
+                _actorIdToSlot.Clear();
+                OnlineChatMaskedRoleIds.Clear();
+
+                WemobaLanNativeRoomUI.CloseJoinDialogsIfOpen();
+
+                OnlineTeamSize = teamSize;
+                OnlineSlotNames = new string[totalSlots];
+                OnlineSlotHeroes = new int[totalSlots];
+                OnlineSlotSkins = new int[totalSlots];
+
+                List<MatchRosterSlot> blueRoster = new List<MatchRosterSlot>(teamSize);
+                List<MatchRosterSlot> redRoster = new List<MatchRosterSlot>(teamSize);
+                for (int i = 0; i < init.Roster.Count; i++)
+                {
+                    MatchRosterSlot rs = init.Roster[i];
+                    if (rs == null) continue;
+                    if (!rs.IsAi && rs.PlayerId == PlayerId)
+                    {
+                        MySlot = rs.Slot;
+                        MyTeam = rs.Team;
+                    }
+                    if (rs.Team == 1)
+                    {
+                        InsertSortedUniqueRosterSlot(blueRoster, rs, teamSize);
+                    }
+                    else
+                    {
+                        InsertSortedUniqueRosterSlot(redRoster, rs, teamSize);
+                    }
+                }
+
+                if (blueRoster.Count == 0)
+                {
+                    blueRoster.Add(FindRosterSlot(init, 0, teamSize));
+                }
+                if (redRoster.Count == 0)
+                {
+                    redRoster.Add(FindRosterSlot(init, teamSize, teamSize));
+                }
+
+                WemobaLanDetRandom.SeedAll(init.RandomSeed);
+
+                int defaultPlayType = (teamSize == 1) ? 5 : ((teamSize == 3) ? 7 : 11);
+                int resolvedPlayType = (init.MainlandPlayType > 0) ? init.MainlandPlayType : defaultPlayType;
+                MobaGameType.mainLandType = (MainlandPlayType)resolvedPlayType;
+                MobaGameType.gameType = (GameType)0;
+                BattleServerLogicCtrl.Default = false;
+                if (canonicalMapId == 1908)
+                {
+                    BattleServerLogicCtrl.matchType = (MATCH_TYPE)7;
+                    BattleServerLogicCtrl.iMapID = 1908;
+                    ChapterDataCache.CurEnterMainlandID = 1908;
+                }
+                else if (canonicalMapId == 1914)
+                {
+                    BattleServerLogicCtrl.matchType = (MATCH_TYPE)8;
+                    BattleServerLogicCtrl.iMapID = 1914;
+                    ChapterDataCache.CurEnterMainlandID = 1914;
+                }
+                else if (canonicalMapId == 1913)
+                {
+                    BattleServerLogicCtrl.matchType = (MATCH_TYPE)9;
+                    BattleServerLogicCtrl.iMapID = 1913;
+                    ChapterDataCache.CurEnterMainlandID = 1913;
                 }
                 else
                 {
-                    int redIdx = s - teamSize;
-                    BattleServerLogicCtrl.enemyTeam[redIdx] = heroId;
-                    redHeroes[redIdx] = mbHero;
-                    if (teamBSkill.astRoleSkillList != null && redIdx < teamBSkill.astRoleSkillList.Length && teamBSkill.astRoleSkillList[redIdx] != null)
-                    {
-                        teamBSkill.astRoleSkillList[redIdx].ullRoleID = (ulong)(s + 1);
-                        RoleSkillUsed rsu = teamBSkill.astRoleSkillList[redIdx].stRoleSkill;
-                        if (rsu != null)
-                        {
-                            rsu.iSkillCnt = skillCntForMap;
-                            if (rsu.SkillList == null || rsu.SkillList.Length < 2)
-                            {
-                                rsu.SkillList = new int[2];
-                            }
-                            rsu.SkillList[0] = sumSkill0;
-                            rsu.SkillList[1] = (skillCntForMap >= 2) ? sumSkill1 : 0;
-                        }
-                    }
+                    BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
+                    BattleServerLogicCtrl.iMapID = canonicalMapId;
+                    ChapterDataCache.CurEnterMainlandID = (teamSize == 1) ? 1900 : ((teamSize == 3) ? 2 : ((canonicalMapId == 1901) ? 1903 : 1902));
+                }
+
+                int blueCount = blueRoster.Count;
+                int redCount = redRoster.Count;
+                OnlineBlueSlots = new int[blueCount];
+                OnlineRedSlots = new int[redCount];
+                BattleServerLogicCtrl.myTeam = new int[blueCount];
+                BattleServerLogicCtrl.enemyTeam = new int[redCount];
+
+                CSTeamRoleSkill teamASkill = CreateInitializedTeamRoleSkill(blueCount);
+                CSTeamRoleSkill teamBSkill = CreateInitializedTeamRoleSkill(redCount);
+                int skillCntForMap = (canonicalMapId == 1901) ? 1 : 2;
+
+                MBHeroData[] blueHeroes = new MBHeroData[blueCount];
+                MBHeroData[] redHeroes = new MBHeroData[redCount];
+
+                for (int i = 0; i < blueCount; i++)
+                {
+                    MatchRosterSlot slotEntry = blueRoster[i];
+                    OnlineBlueSlots[i] = slotEntry.Slot;
+                    BattleServerLogicCtrl.myTeam[i] = slotEntry.ResolvedHeroId;
+                    blueHeroes[i] = CreateAndPopulateBattleSlotHero(slotEntry, totalSlots, skillCntForMap, teamASkill, i);
+                }
+
+                for (int i = 0; i < redCount; i++)
+                {
+                    MatchRosterSlot slotEntry = redRoster[i];
+                    OnlineRedSlots[i] = slotEntry.Slot;
+                    BattleServerLogicCtrl.enemyTeam[i] = slotEntry.ResolvedHeroId;
+                    redHeroes[i] = CreateAndPopulateBattleSlotHero(slotEntry, totalSlots, skillCntForMap, teamBSkill, i);
+                }
+
+                BattleServerLogicCtrl.stTeamASkill = teamASkill;
+                BattleServerLogicCtrl.stTeamBSkill = teamBSkill;
+
+                GameContext ctx = CoreEntry.gameContext;
+                ctx._HalveFramInit = true;
+                ctx._HalveFram = false;
+                ctx.OwnerPlayerObjID = 0;
+                ctx.battleTeamType = (MyTeam == 1) ? BattleTeamType.TeamType_Blue : BattleTeamType.TeamType_Red;
+                ctx.InitLocalTeam(blueHeroes, redHeroes);
+                ctx.InitMap(canonicalMapId);
+                ctx.bcparams.randSeed = (int)init.RandomSeed;
+                ctx.bcparams.framePerSecond = 15;
+                DecimalMath.iFramesPerSecond = 15;
+
+                // Official fair full-IQ AI difficulty (BevAI_MODE_LVL3 = 2):
+                // - Saves hero skills/ultimates strictly for heroes (never wastes skills on minions)
+                // - 3000ms hit aggro teamfocus call
+                // - 100% full gold income & 0% stat cheat
+                AIBattleSetting.SetBevAI_LVL(BevAI_LVL.BevAI_MODE_LVL3);
+
+                StatusMessage = "LOADING MAP #" + canonicalMapId + " (" + init.Mode.ToUpperInvariant() + ")...";
+
+                if (UIEntryMgr.Instance != null)
+                {
+                    try { UIEntryMgr.Instance.Hide(); } catch { }
+                }
+                CoreEntry.transActionMgr.ChangeScene((SceneType)5, "MobaEntry", false, true, null, null, null);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] HandleMatchInit launch error, rolling back state: " + ex);
+                ResetOnlineState("LAUNCH FAILED");
+                WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
+                WemobaLanNativeRoomUI.ShowToast("开局初始化异常，已安全退回大厅", 2.8f);
+            }
+        }
+
+        private static bool IsHeroUsedInRosterScope(MatchInitData init, int heroId, int targetTeam, bool globalScope)
+        {
+            if (heroId <= 0 || init == null || init.Roster == null) return false;
+            for (int i = 0; i < init.Roster.Count; i++)
+            {
+                MatchRosterSlot rs = init.Roster[i];
+                if (rs == null) continue;
+                if (!globalScope && rs.Team != targetTeam) continue;
+                if (rs.ResolvedHeroId == heroId || rs.HeroId == heroId)
+                {
+                    return true;
                 }
             }
-
-            BattleServerLogicCtrl.stTeamASkill = teamASkill;
-            BattleServerLogicCtrl.stTeamBSkill = teamBSkill;
-
-            GameContext ctx = CoreEntry.gameContext;
-            ctx._HalveFramInit = true;
-            ctx._HalveFram = false;
-            ctx.OwnerPlayerObjID = 0;
-            ctx.battleTeamType = (MyTeam == 1) ? BattleTeamType.TeamType_Blue : BattleTeamType.TeamType_Red;
-            ctx.InitLocalTeam(blueHeroes, redHeroes);
-            ctx.InitMap(canonicalMapId);
-            ctx.bcparams.randSeed = (int)init.RandomSeed;
-            ctx.bcparams.framePerSecond = 15;
-            DecimalMath.iFramesPerSecond = 15;
-
-            // Official fair full-IQ AI difficulty (BevAI_MODE_LVL3 = 2):
-            // - Saves hero skills/ultimates strictly for heroes (never wastes skills on minions)
-            // - 3000ms hit aggro teamfocus call
-            // - 100% full gold income & 0% stat cheat
-            AIBattleSetting.SetBevAI_LVL(BevAI_LVL.BevAI_MODE_LVL3);
-
-            StatusMessage = "LOADING MAP #" + canonicalMapId + " (" + init.Mode.ToUpperInvariant() + ")...";
-
-            if (UIEntryMgr.Instance != null)
-            {
-                try { UIEntryMgr.Instance.Hide(); } catch { }
-            }
-            CoreEntry.transActionMgr.ChangeScene((SceneType)5, "MobaEntry", false, true, null, null, null);
+            return false;
         }
 
         public static MatchRosterSlot FindRosterSlot(MatchInitData init, int slotIndex, int teamSize)
@@ -2251,33 +2474,108 @@ namespace WemobaLan
             {
                 for (int i = 0; i < init.Roster.Count; i++)
                 {
-                    if (init.Roster[i].Slot == slotIndex)
+                    MatchRosterSlot existing = init.Roster[i];
+                    if (existing != null && existing.Slot == slotIndex)
                     {
-                        return init.Roster[i];
+                        return existing;
                     }
                 }
             }
-            int[] safeFallbackHeroes = new int[] { 22, 23, 28, 29, 30, 33, 34, 35, 36, 37 };
+
+            int targetTeam = (slotIndex < teamSize) ? 1 : 2;
+            int canonicalMapId = (init != null)
+                ? WemobaLanDetRandom.ResolveCanonicalMapId(init.Mode, init.MapId)
+                : 1902;
+            uint seed = (init != null && init.RandomSeed != 0u) ? init.RandomSeed : 1u;
+
+            int chosenHeroId = 0;
+            if (canonicalMapId == 1914 && init != null && init.Roster != null)
+            {
+                for (int i = 0; i < init.Roster.Count; i++)
+                {
+                    MatchRosterSlot rs = init.Roster[i];
+                    if (rs != null && rs.Team == targetTeam)
+                    {
+                        if (rs.ResolvedHeroId > 0)
+                        {
+                            chosenHeroId = rs.ResolvedHeroId;
+                            break;
+                        }
+                        if (rs.HeroId > 0 && WemobaLanDetRandom.IsValidPlayableHero(rs.HeroId))
+                        {
+                            chosenHeroId = rs.HeroId;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (chosenHeroId <= 0)
+            {
+                bool globalDedupe = (canonicalMapId == 1908 || canonicalMapId == 1914);
+                List<HeroChoiceInfo> catalog = WemobaLanDetRandom.GetValidHeroCatalog();
+                int catalogCount = (catalog != null) ? catalog.Count : 0;
+                uint mix = WemobaLanDetRandom.Mix32(seed ^ ((uint)(slotIndex + 1) * 0x9E3779B9u) ^ ((uint)targetTeam * 0x85EBCA6Bu));
+
+                if (catalogCount > 0)
+                {
+                    int startIdx = (int)(mix % (uint)catalogCount);
+                    for (int step = 0; step < catalogCount; step++)
+                    {
+                        HeroChoiceInfo info = catalog[(startIdx + step) % catalogCount];
+                        if (info != null && info.HeroId > 0 && !IsHeroUsedInRosterScope(init, info.HeroId, targetTeam, globalDedupe))
+                        {
+                            chosenHeroId = info.HeroId;
+                            break;
+                        }
+                    }
+                    if (chosenHeroId <= 0 && catalog[startIdx] != null)
+                    {
+                        chosenHeroId = catalog[startIdx].HeroId;
+                    }
+                }
+
+                if (chosenHeroId <= 0)
+                {
+                    int fbLen = SafeFallbackHeroes.Length;
+                    int startIdx = (int)(mix % (uint)fbLen);
+                    for (int step = 0; step < fbLen; step++)
+                    {
+                        int cand = SafeFallbackHeroes[(startIdx + step) % fbLen];
+                        if (!IsHeroUsedInRosterScope(init, cand, targetTeam, globalDedupe))
+                        {
+                            chosenHeroId = cand;
+                            break;
+                        }
+                    }
+                    if (chosenHeroId <= 0)
+                    {
+                        chosenHeroId = SafeFallbackHeroes[slotIndex >= 0 ? (slotIndex % fbLen) : 0];
+                    }
+                }
+            }
+
             MatchRosterSlot fallback = new MatchRosterSlot();
             fallback.Slot = slotIndex;
-            fallback.Team = (slotIndex < teamSize) ? 1 : 2;
+            fallback.Team = targetTeam;
             fallback.PlayerId = "ai_fallback_" + slotIndex;
             fallback.Nickname = "BOT_" + (slotIndex + 1);
             fallback.IsAi = true;
             fallback.AutoAiEnabled = true;
-            fallback.ResolvedHeroId = safeFallbackHeroes[slotIndex % safeFallbackHeroes.Length];
-            if (init != null && init.MapId == 1914 && init.Roster != null)
-            {
-                for (int i = 0; i < init.Roster.Count; i++)
-                {
-                    if (init.Roster[i].Team == fallback.Team && init.Roster[i].ResolvedHeroId > 0)
-                    {
-                        fallback.ResolvedHeroId = init.Roster[i].ResolvedHeroId;
-                        break;
-                    }
-                }
-            }
+            fallback.HeroId = chosenHeroId;
+            fallback.ResolvedHeroId = chosenHeroId;
+            fallback.SkinId = 0;
             fallback.ResolvedSkinId = 0;
+            fallback.SummonerSkillId = 101;
+
+            if (init != null)
+            {
+                if (init.Roster == null)
+                {
+                    init.Roster = new List<MatchRosterSlot>();
+                }
+                init.Roster.Add(fallback);
+            }
             return fallback;
         }
 
@@ -2304,7 +2602,19 @@ namespace WemobaLan
                 if (idx >= 0)
                 {
                     int ts = (CurrentMatchInit.Mode == "1v1") ? 1 : ((CurrentMatchInit.Mode == "3v3") ? 3 : 5);
-                    int computedSlot = (team.m_TeamType == BattleTeamType.TeamType_Blue) ? idx : (ts + idx);
+                    int computedSlot;
+                    if (team.m_TeamType == BattleTeamType.TeamType_Blue)
+                    {
+                        computedSlot = (OnlineBlueSlots != null && idx < OnlineBlueSlots.Length)
+                            ? OnlineBlueSlots[idx]
+                            : idx;
+                    }
+                    else
+                    {
+                        computedSlot = (OnlineRedSlots != null && idx < OnlineRedSlots.Length)
+                            ? OnlineRedSlots[idx]
+                            : (ts + idx);
+                    }
                     _actorIdToSlot[actor.ActorId] = computedSlot;
                     return FindRosterSlot(CurrentMatchInit, computedSlot, ts);
                 }
@@ -2327,6 +2637,26 @@ namespace WemobaLan
             {
                 _frameBuffer.Remove(expectedFrameNo);
                 _replayNoProgressCount = 0;
+
+                if (!MatchEndReported && !_replayAbortedClipped && Socket.IsConnected)
+                {
+                    uint safeBufferCapFrame = expectedFrameNo + (uint)(MAX_FRAME_BUFFER_AHEAD - REPLAY_BATCH_FRAMES);
+                    if (_pendingPrefetchFromFrame > expectedFrameNo &&
+                        _pendingPrefetchFromFrame <= HighestReceivedFrame &&
+                        _pendingPrefetchFromFrame <= safeBufferCapFrame)
+                    {
+                        uint nextFrom = _pendingPrefetchFromFrame;
+                        _pendingPrefetchFromFrame = 0u;
+                        SendReplayReq(nextFrom, 0u);
+                    }
+                    else if (_frameBuffer.Count < REPLAY_PREFETCH_LOW_WATERMARK &&
+                             HighestReceivedFrame > _maxBufferedFrame &&
+                             _maxBufferedFrame >= expectedFrameNo &&
+                             (_maxBufferedFrame + 1u) <= safeBufferCapFrame)
+                    {
+                        SendReplayReq(_maxBufferedFrame + 1u, 0u);
+                    }
+                }
                 return true;
             }
             frame = null;

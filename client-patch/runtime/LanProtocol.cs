@@ -45,7 +45,7 @@ namespace WemobaLan
     public static class LanBuildInfo
     {
         // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
-        public const int CLIENT_BUILD_VERSION = 6;
+        public const int CLIENT_BUILD_VERSION = 7;
     }
 
     public static class ExtCmdId
@@ -57,6 +57,7 @@ namespace WemobaLan
         public const int MINIMAP_SIGNAL = 20;
         public const int SET_AUTO_AI = 21;
         public const int CAST_JIAXUE = 22;
+        public const int ADJUST_SKILL_DIR = 23;
     }
 
     public sealed class RawWirePacket
@@ -98,6 +99,7 @@ namespace WemobaLan
         public int MaxPlayers = 10;
         public int TeamSize = 5;
         public int MapId = 1902;
+        public int MainlandPlayType = 11;
         public int TickMs = 66;
         public string MatchId = "";
         public uint CurrentFrame;
@@ -128,6 +130,7 @@ namespace WemobaLan
         public string MatchId = "";
         public string Mode = "5v5";
         public int MapId = 1902;
+        public int MainlandPlayType = 11;
         public uint RandomSeed = 1;
         public int TickMs = 66;
         public int LoadTimeoutMs = 20000;
@@ -525,6 +528,13 @@ namespace WemobaLan
             return fallback;
         }
 
+        public static int ResolveDefaultMainlandPlayType(string mode)
+        {
+            if (mode == "1v1") return 5;
+            if (mode == "3v3") return 7;
+            return 11;
+        }
+
         public static RoomSnapshotData ParseRoomSnapshot(JsonData roomObj)
         {
             if (roomObj == null || !roomObj.IsObject) return null;
@@ -536,6 +546,9 @@ namespace WemobaLan
             snap.MaxPlayers = GetInt(roomObj, "max_players", 10);
             snap.TeamSize = GetInt(roomObj, "team_size", 5);
             snap.MapId = GetInt(roomObj, "map_id", 1902);
+            int defaultSnapPt = ResolveDefaultMainlandPlayType(snap.Mode);
+            int parsedSnapPt = GetInt(roomObj, "mainland_play_type", defaultSnapPt);
+            snap.MainlandPlayType = (parsedSnapPt > 0) ? parsedSnapPt : defaultSnapPt;
             snap.TickMs = GetInt(roomObj, "tick_ms", 66);
             snap.MatchId = GetString(roomObj, "match_id", "");
             snap.CurrentFrame = GetUInt(roomObj, "current_frame", 0);
@@ -579,6 +592,9 @@ namespace WemobaLan
             init.MatchId = GetString(obj, "match_id", "");
             init.Mode = GetString(obj, "mode", "5v5");
             init.MapId = GetInt(obj, "map_id", 1902);
+            int defaultInitPt = ResolveDefaultMainlandPlayType(init.Mode);
+            int parsedInitPt = GetInt(obj, "mainland_play_type", defaultInitPt);
+            init.MainlandPlayType = (parsedInitPt > 0) ? parsedInitPt : defaultInitPt;
             init.RandomSeed = GetUInt(obj, "random_seed", 123456789u);
             if (init.RandomSeed == 0) init.RandomSeed = 1u;
             init.TickMs = GetInt(obj, "tick_ms", 66);

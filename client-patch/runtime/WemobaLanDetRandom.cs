@@ -159,10 +159,44 @@ namespace WemobaLan
             }
             GetAroundPosNode.sRand = new System.Random(s2);
             RandomSummonPosNode.sRand = new System.Random(s3);
+            ReseedStaticRandomFields(typeof(RandomValidPosNode), seed, 0x517CC1B7u);
 
             _detRandomCounter = 0u;
             _logicRngDigest = 0UL;
             _visualRandomCounter = 0u;
+        }
+
+        private static void ReseedStaticRandomFields(Type targetType, uint baseSeed, uint saltBase)
+        {
+            if (targetType == null) return;
+            try
+            {
+                System.Reflection.FieldInfo[] fields = targetType.GetFields(
+                    System.Reflection.BindingFlags.Static |
+                    System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.NonPublic);
+                if (fields == null) return;
+                uint saltIdx = 0u;
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    System.Reflection.FieldInfo fi = fields[i];
+                    if (fi != null && !fi.IsLiteral && fi.FieldType == typeof(System.Random))
+                    {
+                        // Touching static field via GetValue/SetValue forces Mono class .cctor initialization before counter reset
+                        object existing = fi.GetValue(null);
+                        int sr = (int)(Mix32(baseSeed ^ (saltBase + (saltIdx * 0x9E3779B9u))) & 0x7FFFFFFFu);
+                        if (sr == 0) sr = 1;
+                        if (existing != null || sr > 0)
+                        {
+                            fi.SetValue(null, new System.Random(sr));
+                        }
+                        saltIdx++;
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         public static uint DetRandomCounter

@@ -50,10 +50,12 @@ namespace WemobaLan
         private const int MAX_OUTBOX_FRAMES = 4096;
         private const int MAX_INBOX_PACKETS = 4096;
         private const int INBOX_CONTROL_RESERVE = 64;
-        private const int INBOX_PONG_RESERVE = 8;
         private const long HEARTBEAT_INTERVAL_MS = 4500L;
         private const long HEARTBEAT_TIMEOUT_MS = 20000L;
         private const long RESUME_PROBE_TIMEOUT_MS = 3500L;
+        private const long FAST_BATTLE_PING_PROBE_MS = 2500L;
+        private const long FAST_BATTLE_BLACKHOLE_TIMEOUT_MS = 6500L;
+        private const long FAST_BATTLE_PING_COOLDOWN_MS = 1200L;
 
         private readonly object _sync = new object();
         private Socket _socket;
@@ -78,6 +80,7 @@ namespace WemobaLan
         private bool _resumeProbePingSent;
         private bool _disconnectNotified;
         private volatile bool _pausedInBackground;
+        private volatile bool _fastBattleWatchdog;
         private long _resumeProbeSentAtMs;
 
         public bool IsConnected { get { return _connected; } }
@@ -88,6 +91,11 @@ namespace WemobaLan
         public int InboxCount
         {
             get { lock (_sync) { return _inbox.Count; } }
+        }
+
+        public void SetFastBattleWatchdog(bool inActiveBattle)
+        {
+            _fastBattleWatchdog = inActiveBattle;
         }
 
         public string GetLastError()
@@ -428,6 +436,10 @@ namespace WemobaLan
                 {
                     if (requireFresh)
                     {
+                        if (_lastResolvedAtMs > 0L && now < _lastResolvedAtMs)
+                        {
+                            _lastResolvedAtMs = now;
+                        }
                         bool withinTtl = _lastResolvedAtMs > 0L && (now - _lastResolvedAtMs) <= DNS_CACHE_TTL_MS;
                         bool forceProbeAfterFailures = (_cachedConnectFailures >= 1);
                         if (!withinTtl || forceProbeAfterFailures)
@@ -684,7 +696,21 @@ namespace WemobaLan
                 {
                     return;
                 }
-                if (_resumePongDeadlineMs > 0)
+                if (_lastPingSentMs > 0L && now < _lastPingSentMs)
+                {
+                    _lastPingSentMs = now - HEARTBEAT_INTERVAL_MS;
+                }
+                if (_lastRecvMs > 0L && now < _lastRecvMs)
+                {
+                    _lastRecvMs = now;
+                }
+                if (_resumePongDeadlineMs > 0L && _resumeProbeSentAtMs > 0L && now < _resumeProbeSentAtMs)
+                {
+                    _resumeProbeSentAtMs = now;
+                    _resumePongDeadlineMs = now + RESUME_PROBE_TIMEOUT_MS;
+                }
+
+                if (_resumePongDeadlineMs > 0L)
                 {
                     if (now > _resumePongDeadlineMs)
                     {
@@ -692,24 +718,40 @@ namespace WemobaLan
                         timeoutReason = "后台恢复连接超时，正在重连";
                     }
                 }
-                else if (_lastRecvMs > 0 && now - _lastRecvMs > HEARTBEAT_TIMEOUT_MS)
+                else if (_lastRecvMs > 0L)
                 {
-                    timeoutSock = _socket;
-                    timeoutReason = "服务器心跳响应超时，正在重连";
+                    long effectiveTimeoutMs = _fastBattleWatchdog
+                        ? FAST_BATTLE_BLACKHOLE_TIMEOUT_MS
+                        : HEARTBEAT_TIMEOUT_MS;
+                    if (now - _lastRecvMs > effectiveTimeoutMs)
+                    {
+                        timeoutSock = _socket;
+                        timeoutReason = _fastBattleWatchdog
+                            ? "局内连接中断，正在快速重连"
+                            : "服务器心跳响应超时，正在重连";
+                    }
                 }
                 if (timeoutSock == null)
                 {
                     bool needImmediateResumeProbe =
-                        _resumePongDeadlineMs > 0 &&
+                        _resumePongDeadlineMs > 0L &&
                         (!_resumeProbePingSent || _lastPingSentMs < (_resumePongDeadlineMs - RESUME_PROBE_TIMEOUT_MS));
-                    if (!needImmediateResumeProbe && (now - _lastPingSentMs < HEARTBEAT_INTERVAL_MS))
+                    bool needFastBattleProbe =
+                        _fastBattleWatchdog &&
+                        _lastRecvMs > 0L &&
+                        (now - _lastRecvMs > FAST_BATTLE_PING_PROBE_MS) &&
+                        (now - _lastPingSentMs >= FAST_BATTLE_PING_COOLDOWN_MS);
+                    if (!needImmediateResumeProbe && !needFastBattleProbe && (now - _lastPingSentMs < HEARTBEAT_INTERVAL_MS))
                     {
                         return;
                     }
-                    if (_resumePongDeadlineMs > 0)
+                    if (_resumePongDeadlineMs > 0L)
                     {
                         _resumeProbePingSent = true;
-                        _resumeProbeSentAtMs = now;
+                        if (_resumeProbeSentAtMs <= 0L)
+                        {
+                            _resumeProbeSentAtMs = now;
+                        }
                     }
                     _lastPingSentMs = now;
                     _pingSeq++;
@@ -878,8 +920,35 @@ namespace WemobaLan
                         payload = EmptyPayload;
                     }
 
-                    bool overflow = false;
                     long recvNow = LanProtocol.NowUnixMs();
+                    if (msgType == MsgType.PONG)
+                    {
+                        long pongClientTs = 0L;
+                        if (payloadLen > 0)
+                        {
+                            try
+                            {
+                                JsonData pongJd = LanProtocol.ParseJson(payload);
+                                pongClientTs = LanProtocol.GetLong(pongJd, "client_ts", 0L);
+                            }
+                            catch
+                            {
+                                pongClientTs = 0L;
+                            }
+                        }
+                        RecordPong(pongClientTs);
+                        lock (_sync)
+                        {
+                            if (!_running || _socket != sock)
+                            {
+                                return;
+                            }
+                            _lastRecvMs = recvNow;
+                        }
+                        continue;
+                    }
+
+                    bool overflow = false;
                     lock (_sync)
                     {
                         if (!_running || _socket != sock)
@@ -890,12 +959,6 @@ namespace WemobaLan
                         if (_pausedInBackground &&
                             msgType == MsgType.FRAME_BROADCAST &&
                             _inbox.Count >= MAX_INBOX_PACKETS - INBOX_CONTROL_RESERVE)
-                        {
-                            continue;
-                        }
-                        if (_pausedInBackground &&
-                            msgType == MsgType.PONG &&
-                            _inbox.Count >= MAX_INBOX_PACKETS - INBOX_PONG_RESERVE)
                         {
                             continue;
                         }

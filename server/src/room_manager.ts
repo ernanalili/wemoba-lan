@@ -24,6 +24,8 @@ import {
   encodePacket,
   encodeReplayRespPayload,
   type EndMatchReq,
+  type FrameDesyncDiagHeroEntry,
+  type FrameDesyncDiagReportPayload,
   isValidMatchMode,
   type JoinRoomReq,
   type JoinRoomResp,
@@ -61,6 +63,19 @@ function mulberry32(seed: number): () => number {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/**
+ * Bit-exact unsigned 32-bit port of client WemobaLanDetRandom.Mix32(uint x).
+ */
+function mix32(raw: number): number {
+  let x = raw >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  x = Math.imul(x, 0x7feb352d) >>> 0;
+  x = (x ^ (x >>> 15)) >>> 0;
+  x = Math.imul(x, 0x846ca68b) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return x;
 }
 
 function sanitizeBoundedSingleLine(
@@ -1906,32 +1921,38 @@ export class RoomManager {
     }
 
     // For 1914 克隆模式 (Clone Mode), align all AI bots on each team to deterministic majority vote
-    // among explicit human picks (ties broken by lowest slot) matching client WemobaLanDetRandom 1:1.
+    // among explicit human picks (ties broken by Mix32(randomSeed ^ (team * 0xC2B2AE35) ^ 0x1914))
+    // matching client WemobaLanDetRandom.ResolveTeamCloneHeroDeterministically 1:1.
     if (room.mapId === 1914) {
       const resolveTeamCloneHero = (team: TeamId): number => {
         const voteCounts = new Map<number, number>();
-        const firstSlotByHero = new Map<number, number>();
         for (let s = 0; s < room.maxPlayers; s++) {
           const p = room.slots.get(s);
           if (!p || p.team !== team || p.isAi || p.heroId <= 0) continue;
           voteCounts.set(p.heroId, (voteCounts.get(p.heroId) ?? 0) + 1);
-          if (!firstSlotByHero.has(p.heroId)) {
-            firstSlotByHero.set(p.heroId, s);
-          }
         }
-        let bestHero = 0;
-        let bestVotes = -1;
-        let bestSlot = Number.MAX_SAFE_INTEGER;
-        for (const [heroId, votes] of voteCounts.entries()) {
-          const firstSlot = firstSlotByHero.get(heroId) ?? Number.MAX_SAFE_INTEGER;
-          if (votes > bestVotes || (votes === bestVotes && firstSlot < bestSlot)) {
-            bestHero = heroId;
-            bestVotes = votes;
-            bestSlot = firstSlot;
+        if (voteCounts.size > 0) {
+          let maxVotes = 0;
+          for (const votes of voteCounts.values()) {
+            if (votes > maxVotes) {
+              maxVotes = votes;
+            }
           }
-        }
-        if (bestHero > 0) {
-          return bestHero;
+          const topTied: number[] = [];
+          for (const [heroId, votes] of voteCounts.entries()) {
+            if (votes === maxVotes) {
+              topTied.push(heroId);
+            }
+          }
+          if (topTied.length === 1) {
+            return topTied[0]!;
+          }
+          if (topTied.length > 1) {
+            const tieSeed =
+              ((randomSeed >>> 0) ^ Math.imul(team, 0xc2b2ae35) ^ 0x1914) >>> 0;
+            const tieMix = mix32(tieSeed);
+            return topTied[tieMix % topTied.length]!;
+          }
         }
         for (let s = 0; s < room.maxPlayers; s++) {
           const p = room.slots.get(s);
@@ -2425,9 +2446,10 @@ export class RoomManager {
 
     const latest = room.currentFrame;
     const earliest = room.earliestBufferedFrame;
-    const start = Math.max(earliest, fromFrame);
+    const effectiveReqFrom = fromFrame > 0 ? fromFrame : 1;
+    const start = Math.max(earliest, effectiveReqFrom);
     const end = toFrame === 0 ? latest : Math.min(toFrame, latest);
-    const historyClipped = fromFrame > 0 && fromFrame < earliest;
+    const historyClipped = effectiveReqFrom < earliest;
 
     if (historyClipped) {
       const emptyEncoded = encodeReplayRespPayload(
@@ -2626,7 +2648,10 @@ export class RoomManager {
       }
 
       const onlineHumans = this.countConnectedHumans(room);
-      if (reason !== 'SURRENDER' && onlineHumans >= 2) {
+      if (
+        reason !== 'SURRENDER' &&
+        (onlineHumans >= 2 || room.pendingEndMatchVotes.size > 0)
+      ) {
         room.pendingEndMatchVotes.set(player.slot, {
           winningTeam,
           reason,
@@ -3790,26 +3815,71 @@ export class RoomManager {
       firstDesyncFrame: room.firstDesyncFrame,
     };
     try {
-      const parsed = JSON.parse(payload.toString('utf8')) as {
-        frame?: unknown;
-        heroes?: unknown;
-      };
+      const parsed = JSON.parse(
+        payload.toString('utf8'),
+      ) as FrameDesyncDiagReportPayload;
       if (typeof parsed.frame === 'number' && Number.isFinite(parsed.frame)) {
         diagFrame = Math.trunc(parsed.frame);
       }
+      const actualFrame =
+        typeof parsed.actualFrame === 'number' &&
+        Number.isFinite(parsed.actualFrame)
+          ? Math.trunc(parsed.actualFrame)
+          : diagFrame;
+      const rngCnt =
+        typeof parsed.rngCnt === 'number' && Number.isFinite(parsed.rngCnt)
+          ? Math.trunc(parsed.rngCnt)
+          : 0;
       fields.diagFrame = diagFrame;
+      fields.actualFrame = actualFrame;
+      fields.rngCnt = rngCnt;
       if (Array.isArray(parsed.heroes)) {
         const maxHeroes = Math.min(parsed.heroes.length, 12);
         for (let i = 0; i < maxHeroes; i++) {
-          const h = parsed.heroes[i] as Record<string, unknown> | null;
+          const h = parsed.heroes[i] as FrameDesyncDiagHeroEntry | null;
           if (!h || typeof h !== 'object') continue;
-          const id = typeof h.id === 'number' ? Math.trunc(h.id) : 0;
-          const x = typeof h.x === 'number' ? Math.trunc(h.x) : 0;
-          const z = typeof h.z === 'number' ? Math.trunc(h.z) : 0;
-          const hp = typeof h.hp === 'number' ? Math.trunc(h.hp) : 0;
-          const st = typeof h.st === 'number' ? Math.trunc(h.st) : -1;
-          const aim = typeof h.aim === 'number' ? Math.trunc(h.aim) : 0;
-          fields[`h${i}`] = `id=${id},x=${x},z=${z},hp=${hp},st=${st},aim=${aim}`;
+          const id =
+            typeof h.id === 'number' && Number.isFinite(h.id)
+              ? Math.trunc(h.id)
+              : 0;
+          const x =
+            typeof h.x === 'number' && Number.isFinite(h.x)
+              ? Math.trunc(h.x)
+              : 0;
+          const z =
+            typeof h.z === 'number' && Number.isFinite(h.z)
+              ? Math.trunc(h.z)
+              : 0;
+          const hp =
+            typeof h.hp === 'number' && Number.isFinite(h.hp)
+              ? Math.trunc(h.hp)
+              : 0;
+          const st =
+            typeof h.st === 'number' && Number.isFinite(h.st)
+              ? Math.trunc(h.st)
+              : -1;
+          const aim =
+            typeof h.aim === 'number' && Number.isFinite(h.aim)
+              ? Math.trunc(h.aim)
+              : 0;
+          const d =
+            typeof h.d === 'number' && Number.isFinite(h.d)
+              ? Math.trunc(h.d)
+              : 0;
+          const m =
+            typeof h.m === 'number' && Number.isFinite(h.m)
+              ? Math.trunc(h.m)
+              : 0;
+          const cm =
+            typeof h.cm === 'number' && Number.isFinite(h.cm)
+              ? Math.trunc(h.cm)
+              : 0;
+          const lv =
+            typeof h.lv === 'number' && Number.isFinite(h.lv)
+              ? Math.trunc(h.lv)
+              : 0;
+          fields[`h${i}`] =
+            `id=${id},x=${x},z=${z},hp=${hp},st=${st},aim=${aim},d=${d},m=${m},cm=${cm},lv=${lv}`;
         }
       } else {
         fields.raw = sanitizeLogString(payload.toString('utf8'), 150);

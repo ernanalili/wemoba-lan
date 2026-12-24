@@ -474,7 +474,12 @@ namespace WemobaPatcher
                 "Moba.Skill.SkillFlow",
                 "Moba.Skill.RockerProcess",
                 "Moba.Skill.TurningCmdProxy",
-                "Moba.Skill.SetJoystickParamNode"
+                "Moba.Skill.TurningCmdLocal",
+                "Moba.Skill.TurningCmdSelf",
+                "Moba.Skill.SetJoystickParamNode",
+                "Moba.AdjustDirSpecialHandle",
+                "Moba.SkillHandlerArg",
+                "Moba.Skill.SkillMsgMgr"
             };
 
             foreach (string typeName in fullTypePromotions)
@@ -630,6 +635,9 @@ namespace WemobaPatcher
 
                 // v6 Parallel Fix #2: P0/P1 Divergence Bosses, Async Door/Obstruct/Arrows & Vision/Settlement Fixes
                 ApplyFeatureV6DeterminismAndAsyncFixes(mod, hooksType);
+
+                // v7 Split Fix #1B: Full base-DLL wall-clock replacement + single-client local-view symmetry + FlyBackArrow/UpDownLock hooks
+                ApplyFeatureV7ClockSymmetryAndArrowHooks(mod, hooksType);
 
                 // Verify AssemblyNameReferences never pulled .NET 4.x
                 foreach (AssemblyNameReference aref in mod.AssemblyReferences)
@@ -4705,13 +4713,18 @@ namespace WemobaPatcher
                 }
                 // BattleActorPicker::TargetSearchByDistance(BattleActor, TargetSelectType, int, int) -> pass ldarg.0
                 TypeDefinition pickerType = RequireType(mod, "Moba.BattleActorPicker");
+                int distPatched = 0;
                 foreach (MethodDefinition m in pickerType.Methods)
                 {
                     if (m.Name == "TargetSearchByDistance" && m.Parameters.Count == 4 &&
                         m.Parameters[1].ParameterType.Name == "TargetSelectType")
                     {
-                        ReplaceNullCanBeSelectWithArg0(m);
+                        distPatched += ReplaceNullCanBeSelectWithArg0(m);
                     }
+                }
+                if (distPatched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 CanBeSelect(null) site in BattleActorPicker::TargetSearchByDistance, patched " + distPatched);
                 }
             }
 
@@ -4962,6 +4975,373 @@ namespace WemobaPatcher
             }
 
             Console.WriteLine("[WemobaPatcher] Applied v6 P0/P1 determinism fixes (CheckGankGroupStatus, PassiveAI, FountainDoor, BattleObstruct, FlyArrows, RockerProcess, SetJoystickParamNode, CanBeSelect, WuDi/XSpace, WalkActorsByRange, IsActorSameTeam, FollowTarget, HideController.isFading, GodxBotRoster).");
+        }
+
+        // ---------------- v7 Split Fix #1B: Full Base-DLL Wall-Clock Replacement + Single-Client Local-View Symmetry + Arrow/Normal-Press Hooks ----------------
+
+        private static int ReplaceServerTimeCurrentTimeCalls(MethodDefinition md, MethodReference detServerTimeHook)
+        {
+            if (md == null || !md.HasBody) return 0;
+            ExpandShortBranches(md.Body);
+            int replaced = 0;
+            var ins = md.Body.Instructions;
+            for (int i = 0; i < ins.Count; i++)
+            {
+                if (ins[i].OpCode == OpCodes.Call)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (mr != null &&
+                        mr.Name == "get_CurrentTime" &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.FullName == "MAMI.ServerTime" &&
+                        mr.Parameters.Count == 0 &&
+                        mr.ReturnType != null &&
+                        mr.ReturnType.FullName == "System.UInt32")
+                    {
+                        ins[i].Operand = detServerTimeHook;
+                        replaced++;
+                    }
+                }
+            }
+            return replaced;
+        }
+
+        private static void PatchHpSkillSymmetricThreshold(MethodDefinition md, MethodReference shouldUseSymHook)
+        {
+            ExpandShortBranches(md.Body);
+            ILProcessor il = md.Body.GetILProcessor();
+            var ins = md.Body.Instructions;
+            int patched = 0;
+            for (int i = 0; i + 1 < ins.Count; i++)
+            {
+                if (ins[i].OpCode == OpCodes.Call && ins[i + 1].OpCode == OpCodes.Beq)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (mr != null &&
+                        mr.Name == "GetOwnerControlledActor" &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.FullName == "Moba.BattleUitls")
+                    {
+                        Instruction skipTarget = (Instruction)ins[i + 1].Operand;
+                        Instruction callSym = il.Create(OpCodes.Call, shouldUseSymHook);
+                        Instruction brTrueSkip = il.Create(OpCodes.Brtrue, skipTarget);
+                        il.InsertAfter(ins[i + 1], callSym);
+                        il.InsertAfter(callSym, brTrueSkip);
+                        patched++;
+                        i += 2;
+                    }
+                }
+            }
+            if (patched != 1)
+            {
+                throw new InvalidOperationException("Expected 1 GetOwnerControlledActor/beq HP-skill threshold branch in " + md.FullName + ", patched " + patched);
+            }
+        }
+
+        private static void ApplyFeatureV7ClockSymmetryAndArrowHooks(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            // 1. Wall-clock ServerTime::get_CurrentTime() (uint) & Time::get_time() (float) deterministic replacement
+            MethodReference detServerTimeUInt = ImportHook(mod, hooksType, "GetOnlineDeterministicServerTimeUInt", 0);
+            MethodReference detBattleTimeSec = ImportHook(mod, hooksType, "GetOnlineDeterministicBattleTimeSeconds", 0);
+
+            int stTotal = 0;
+            int ttTotal = 0;
+
+            // Moba.AIPVPArm (all methods): expected ST=3
+            int aiPvpArmSt = 0;
+            TypeDefinition aiPvpArmType = RequireType(mod, "Moba.AIPVPArm");
+            foreach (MethodDefinition md in aiPvpArmType.Methods)
+            {
+                aiPvpArmSt += ReplaceServerTimeCurrentTimeCalls(md, detServerTimeUInt);
+            }
+            if (aiPvpArmSt != 3)
+            {
+                throw new InvalidOperationException("Expected 3 ServerTime::get_CurrentTime calls in Moba.AIPVPArm, replaced " + aiPvpArmSt);
+            }
+            stTotal += aiPvpArmSt;
+
+            // Single-method ServerTime::get_CurrentTime targets (expected ST=1 each)
+            string[][] singleStTargets = new string[][]
+            {
+                new string[] { "Moba.BattleInfo", "AddArm", "2" },
+                new string[] { "Moba.BattleInfo", "AddAttrArm", "2" },
+                new string[] { "Moba.BattleInfo", "StartPVP", "0" },
+                new string[] { "Moba.BattleUitls", "GetBattleTime", "0" },
+                new string[] { "Moba.GuideBattle", "ReadyStartBattle", "0" },
+                new string[] { "Moba.PVCMobaBattle", "ReadyStartBattle", "0" },
+                new string[] { "Moba.ABMgr.ActorBuffCheckTool", "AddBuff", "2" },
+                new string[] { "Moba.Surrender", "OnSurrenderStatusNotify", "1" },
+                new string[] { "PVPSetingsCtrl", "InSurrenderCD", "0" },
+                new string[] { "PVPSetingsCtrl", "TickSurrenderCD", "0" },
+                new string[] { "Moba.Surrender", "Update", "0" }
+            };
+            foreach (string[] t in singleStTargets)
+            {
+                MethodDefinition md = RequireMethod(RequireType(mod, t[0]), t[1], int.Parse(t[2]));
+                int c = ReplaceServerTimeCurrentTimeCalls(md, detServerTimeUInt);
+                if (c != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 ServerTime::get_CurrentTime call in " + md.FullName + ", replaced " + c);
+                }
+                stTotal += c;
+            }
+
+            // Moba.ABMgr.ActorBuffCheckTool::Update(0): expected ST=2
+            int buffCheckUpdateSt = ReplaceServerTimeCurrentTimeCalls(
+                RequireMethod(RequireType(mod, "Moba.ABMgr.ActorBuffCheckTool"), "Update", 0),
+                detServerTimeUInt);
+            if (buffCheckUpdateSt != 2)
+            {
+                throw new InvalidOperationException("Expected 2 ServerTime::get_CurrentTime calls in Moba.ABMgr.ActorBuffCheckTool::Update, replaced " + buffCheckUpdateSt);
+            }
+            stTotal += buffCheckUpdateSt;
+
+            // SurrenderAI (global namespace, all methods): expected ST=7, TT=3
+            int surrenderAiSt = 0;
+            int surrenderAiTt = 0;
+            TypeDefinition surrenderAiType = RequireType(mod, "SurrenderAI");
+            foreach (MethodDefinition md in surrenderAiType.Methods)
+            {
+                if (!md.HasBody) continue;
+                surrenderAiSt += ReplaceServerTimeCurrentTimeCalls(md, detServerTimeUInt);
+                surrenderAiTt += ReplaceTimeGetTimeCalls(md, detBattleTimeSec);
+            }
+            if (surrenderAiSt != 7 || surrenderAiTt != 3)
+            {
+                throw new InvalidOperationException("Expected SurrenderAI ST=7 / TT=3, replaced ST=" + surrenderAiSt + " / TT=" + surrenderAiTt);
+            }
+            stTotal += surrenderAiSt;
+            ttTotal += surrenderAiTt;
+
+            // Moba.BattleTimer::Start(3): expected TT=1
+            int timerStartTt = ReplaceTimeGetTimeCalls(RequireMethod(RequireType(mod, "Moba.BattleTimer"), "Start", 3), detBattleTimeSec);
+            if (timerStartTt != 1)
+            {
+                throw new InvalidOperationException("Expected 1 Time::get_time call in Moba.BattleTimer::Start/3, replaced " + timerStartTt);
+            }
+            ttTotal += timerStartTt;
+
+            if (stTotal != 23 || ttTotal != 4)
+            {
+                throw new InvalidOperationException("v7 #1B clock replacement total mismatch: ST=" + stTotal + " (expected 23), TT=" + ttTotal + " (expected 4)");
+            }
+
+            // 2. Single-client local-view symmetrization
+            // 2a. MobaSkill::IsSkillAvaliable_ & PreClick (always 100% threshold online, skip *9000)
+            MethodReference shouldUseSymHpHook = ImportHook(mod, hooksType, "ShouldUseSymmetricHpSkillThreshold", 0);
+            PatchHpSkillSymmetricThreshold(RequireMethod(RequireType(mod, "Moba.Skill.MobaSkill"), "IsSkillAvaliable_", 1), shouldUseSymHpHook);
+            PatchHpSkillSymmetricThreshold(RequireMethod(RequireType(mod, "Moba.Skill.MobaSkill"), "PreClick", 2), shouldUseSymHpHook);
+
+            // 2b. MAMI_Logic.ActorInfo::LevelUpAttrInc(int, long) — bypass OwnerPlayerObjID gate online
+            MethodReference shouldForceSymStoneHook = ImportHook(mod, hooksType, "ShouldForceSymmetricStoneAttr", 1);
+            {
+                MethodDefinition lvlMd = RequireMethod(RequireType(mod, "MAMI_Logic.ActorInfo"), "LevelUpAttrInc", 2);
+                ExpandShortBranches(lvlMd.Body);
+                ILProcessor il = lvlMd.Body.GetILProcessor();
+                var ins = lvlMd.Body.Instructions;
+                int patched = 0;
+                for (int i = 1; i + 1 < ins.Count; i++)
+                {
+                    FieldReference fr = ins[i - 1].Operand as FieldReference;
+                    if (ins[i - 1].OpCode == OpCodes.Ldfld &&
+                        fr != null &&
+                        fr.Name == "OwnerPlayerObjID" &&
+                        fr.DeclaringType != null &&
+                        fr.DeclaringType.FullName == "MAMI.GameContext" &&
+                        ins[i].OpCode == OpCodes.Bne_Un)
+                    {
+                        Instruction retTarget = (Instruction)ins[i].Operand;
+                        Instruction proceedTarget = ins[i + 1];
+                        Instruction bneIns = ins[i];
+                        bneIns.OpCode = OpCodes.Ceq;
+                        bneIns.Operand = null;
+                        Instruction brTrueProceed = il.Create(OpCodes.Brtrue, proceedTarget);
+                        Instruction ldThis = il.Create(OpCodes.Ldarg_0);
+                        Instruction callForce = il.Create(OpCodes.Call, shouldForceSymStoneHook);
+                        Instruction brFalseRet = il.Create(OpCodes.Brfalse, retTarget);
+                        il.InsertAfter(bneIns, brTrueProceed);
+                        il.InsertAfter(brTrueProceed, ldThis);
+                        il.InsertAfter(ldThis, callForce);
+                        il.InsertAfter(callForce, brFalseRet);
+                        patched++;
+                        break;
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 OwnerPlayerObjID bne.un gate in ActorInfo::LevelUpAttrInc, patched " + patched);
+                }
+            }
+
+            // 2c. MAMI_Logic.HeroData::InitHeroDataAttibute(ActorInfo, bool, long) — bypass battleTeamType/QueryHeroIndex gates online (2 branches)
+            {
+                MethodDefinition initHdMd = RequireMethod(RequireType(mod, "MAMI_Logic.HeroData"), "InitHeroDataAttibute", 3);
+                ExpandShortBranches(initHdMd.Body);
+                ILProcessor il = initHdMd.Body.GetILProcessor();
+                var ins = initHdMd.Body.Instructions;
+                List<int> blockStarts = new List<int>();
+                for (int i = 0; i + 1 < ins.Count; i++)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    FieldReference fr = ins[i + 1].Operand as FieldReference;
+                    if (ins[i].OpCode == OpCodes.Call &&
+                        mr != null &&
+                        mr.Name == "get_gameContext" &&
+                        ins[i + 1].OpCode == OpCodes.Ldfld &&
+                        fr != null &&
+                        fr.Name == "battleTeamType")
+                    {
+                        blockStarts.Add(i);
+                    }
+                }
+                if (blockStarts.Count != 2)
+                {
+                    throw new InvalidOperationException("Expected 2 battleTeamType gate blocks in HeroData::InitHeroDataAttibute, found " + blockStarts.Count);
+                }
+                // Process from back to front so earlier indices stay stable
+                int hdPatched = 0;
+                for (int b = blockStarts.Count - 1; b >= 0; b--)
+                {
+                    int startIdx = blockStarts[b];
+                    Instruction startIns = ins[startIdx];
+                    Instruction initStoneCallIns = null;
+                    for (int k = startIdx + 1; k < Math.Min(ins.Count, startIdx + 32); k++)
+                    {
+                        MethodReference mr = ins[k].Operand as MethodReference;
+                        if (ins[k].OpCode == OpCodes.Call && mr != null && mr.Name == "InitHeroDataStoneAttibute")
+                        {
+                            // Walk back 4 args (ldarg.0, ldarg.1, ldarg.2, ldarg.3)
+                            if (k >= 4 && ins[k - 4].OpCode == OpCodes.Ldarg_0 && ins[k - 3].OpCode == OpCodes.Ldarg_1)
+                            {
+                                initStoneCallIns = ins[k - 4];
+                                break;
+                            }
+                        }
+                    }
+                    if (initStoneCallIns == null)
+                    {
+                        throw new InvalidOperationException("Could not locate InitHeroDataStoneAttibute call block in HeroData::InitHeroDataAttibute branch " + b);
+                    }
+                    Instruction ldArg1 = il.Create(OpCodes.Ldarg_1);
+                    Instruction callForce = il.Create(OpCodes.Call, shouldForceSymStoneHook);
+                    Instruction brTrueInit = il.Create(OpCodes.Brtrue, initStoneCallIns);
+                    il.InsertBefore(startIns, ldArg1);
+                    RetargetBranches(initHdMd.Body, startIns, ldArg1);
+                    il.InsertAfter(ldArg1, callForce);
+                    il.InsertAfter(callForce, brTrueInit);
+                    hdPatched++;
+                }
+                if (hdPatched != 2)
+                {
+                    throw new InvalidOperationException("Expected 2 patched stone-attr gates in HeroData::InitHeroDataAttibute, patched " + hdPatched);
+                }
+            }
+
+            // 2d. Moba.BattleActor/TargetInfo::get_bIsUsed() — bypass 7000ms local aim check online (always clear _bIsUsed = false)
+            MethodReference shouldBypassTargetUsedHook = ImportHook(mod, hooksType, "ShouldBypassLocalAimTargetUsedCheck", 0);
+            {
+                MethodDefinition targetUsedMd = RequireMethod(RequireType(mod, "Moba.BattleActor/TargetInfo"), "get_bIsUsed", 0);
+                ExpandShortBranches(targetUsedMd.Body);
+                ILProcessor il = targetUsedMd.Body.GetILProcessor();
+                var ins = targetUsedMd.Body.Instructions;
+                int patched = 0;
+                for (int i = 0; i + 3 < ins.Count; i++)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (ins[i].OpCode == OpCodes.Call &&
+                        mr != null &&
+                        mr.Name == "GetOwnerControlledActor" &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.FullName == "Moba.BattleUitls" &&
+                        ins[i + 3].OpCode == OpCodes.Brfalse)
+                    {
+                        Instruction clearTarget = (Instruction)ins[i + 3].Operand;
+                        Instruction callBypass = il.Create(OpCodes.Call, shouldBypassTargetUsedHook);
+                        Instruction brTrueClear = il.Create(OpCodes.Brtrue, clearTarget);
+                        il.InsertBefore(ins[i], callBypass);
+                        RetargetBranches(targetUsedMd.Body, ins[i], callBypass);
+                        il.InsertAfter(callBypass, brTrueClear);
+                        patched++;
+                        break;
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 GetOwnerControlledActor/brfalse timeout check in BattleActor/TargetInfo::get_bIsUsed, patched " + patched);
+                }
+            }
+
+            // 2e. Moba.Skill.ActorSetTarget::OnStart(SkillFlow) — force symmetric SetTarget online
+            MethodReference shouldForceActorSetTargetHook = ImportHook(mod, hooksType, "ShouldForceSymmetricActorSetTarget", 0);
+            {
+                MethodDefinition astMd = RequireMethod(RequireType(mod, "Moba.Skill.ActorSetTarget"), "OnStart", 1);
+                ExpandShortBranches(astMd.Body);
+                ILProcessor il = astMd.Body.GetILProcessor();
+                var ins = astMd.Body.Instructions;
+                int patched = 0;
+                for (int i = 0; i + 3 < ins.Count; i++)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (ins[i].OpCode == OpCodes.Call &&
+                        mr != null &&
+                        mr.Name == "GetOwnerControlledActor" &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.FullName == "Moba.BattleUitls" &&
+                        ins[i + 2].OpCode == OpCodes.Bne_Un)
+                    {
+                        Instruction setTargetStart = ins[i + 3];
+                        Instruction callForce = il.Create(OpCodes.Call, shouldForceActorSetTargetHook);
+                        Instruction brTrueSet = il.Create(OpCodes.Brtrue, setTargetStart);
+                        il.InsertBefore(ins[i], callForce);
+                        RetargetBranches(astMd.Body, ins[i], callForce);
+                        il.InsertAfter(callForce, brTrueSet);
+                        patched++;
+                        break;
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 GetOwnerControlledActor/bne.un gate in ActorSetTarget::OnStart, patched " + patched);
+                }
+            }
+
+            // 3. FlyBackArrow lifecycle & UpDownLock normal-attack long-press hooks
+            MethodReference onFlyBackEndOrResetHook = ImportHook(mod, hooksType, "OnFlyBackArrowEndOrReset", 1);
+            TypeDefinition flyBackArrowType = RequireType(mod, "Moba.Skill.FlyBackArrow");
+            InsertBeforeEveryRet(
+                RequireMethod(flyBackArrowType, "OnEnd", 0),
+                onFlyBackEndOrResetHook,
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(flyBackArrowType, "OnReset", 0),
+                onFlyBackEndOrResetHook,
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+
+            MethodReference onUpDownLockPressHook = ImportHook(mod, hooksType, "OnUpDownLockPressNormalTarget", 2);
+            PrependVoidCall(
+                RequireMethod(RequireType(mod, "UpDownLock"), "PresNormalSkillTaregt", 2),
+                onUpDownLockPressHook,
+                Instruction.Create(OpCodes.Ldarg_1),
+                Instruction.Create(OpCodes.Ldarg_2)
+            );
+
+            TypeDefinition adjustDirType = RequireType(mod, "Moba.AdjustDirSpecialHandle");
+            MethodReference onAdjustDirMoveHook = ImportHook(mod, hooksType, "InterceptOnlineAdjustSkillDirMove", 1);
+            MethodReference onAdjustDirPressUpHook = ImportHook(mod, hooksType, "InterceptOnlineAdjustSkillDirPressUp", 1);
+            PrependBoolInterceptVoid(
+                RequireMethod(adjustDirType, "OnMove", 1),
+                onAdjustDirMoveHook,
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(adjustDirType, "OnPressUp", 1),
+                onAdjustDirPressUpHook,
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+
+            Console.WriteLine("[WemobaPatcher] Applied v7 #1B fixes (ServerTime::get_CurrentTime=" + stTotal + ", Time::get_time=" + ttTotal + ", HP-skill 100% symmetry, ActorInfo/HeroData stone-attr symmetry, TargetInfo.bIsUsed & ActorSetTarget symmetry, FlyBackArrow OnEnd/OnReset, UpDownLock.PresNormalSkillTaregt, AdjustDirSpecialHandle OnMove/OnPressUp).");
         }
 
         private static TypeDefinition FindTypeSupportingNested(ModuleDefinition mod, string typeName)

@@ -45,7 +45,7 @@ export const MsgType = {
   END_MATCH_REQ: 0x26,
   MATCH_ENDED: 0x27,
 
-  // In-Game Lockstep Binary Phase (0x30 - 0x3F, Raw Binary payload)
+  // In-Game Lockstep Phase (0x30 - 0x34 Raw Binary payload; 0x35 UTF-8 JSON diagnostic payload)
   FRAME_INPUT: 0x30,
   FRAME_BROADCAST: 0x31,
   REPLAY_REQ: 0x32,
@@ -901,4 +901,28 @@ export function decodeFrameStateHashPayload(buf: Buffer): DecodedFrameStateHash 
     goldHex: readUInt64LEHex(buf, 28),
     rngHex: readUInt64LEHex(buf, 36),
   };
+}
+
+export interface FrameDesyncDiagReqPayload {
+  frame: number;
+}
+
+export interface FrameDesyncDiagHeroEntry {
+  id?: unknown;
+  x?: unknown;
+  z?: unknown;
+  hp?: unknown;
+  st?: unknown;
+  aim?: unknown;
+  d?: unknown;
+  m?: unknown;
+  cm?: unknown;
+  lv?: unknown;
+}
+
+export interface FrameDesyncDiagReportPayload {
+  frame?: unknown;
+  actualFrame?: unknown;
+  rngCnt?: unknown;
+  heroes?: unknown;
 }
