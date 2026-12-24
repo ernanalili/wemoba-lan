@@ -29,6 +29,7 @@ import {
   isValidMatchMode,
   type JoinRoomReq,
   type JoinRoomResp,
+  type KickPlayerReq,
   type LeaveRoomResp,
   MODE_SPECS,
   type MatchEndedPayload,
@@ -386,6 +387,9 @@ interface RoomPlayer {
   leftExplicitly: boolean;
   joinedOrder: number;
   disconnectedAtMs: number | null;
+  disconnectGraceDeadlineMs: number | null;
+  lobbyGraceTimer: NodeJS.Timeout | null;
+  lastClientIp: string;
   autoAiHosted: boolean;
   pendingAutoAiRestore: boolean;
   session: ClientSession | null;
@@ -640,6 +644,9 @@ export class RoomManager {
         case MsgType.SWITCH_TEAM_REQ:
           this.handleSwitchTeam(session, payload);
           return;
+        case MsgType.KICK_PLAYER_REQ:
+          this.handleKickPlayer(session, payload);
+          return;
         case MsgType.SELECT_HERO_REQ:
           this.handleSelectHero(session, payload);
           return;
@@ -740,26 +747,41 @@ export class RoomManager {
     }
 
     if (room.state === 'LOBBY') {
-      room.slots.delete(player.slot);
-      room.lastActivityAtMs = Date.now();
-      const remainingHumans = this.countHumans(room);
-      logger.info('ROOM', 'room_left', {
+      const nowMs = Date.now();
+      const graceMs = this.config.lobbyDisconnectGraceMs;
+      this.clearPlayerLobbyGraceTimer(player);
+      player.connected = false;
+      player.session = null;
+      player.disconnectedAtMs = nowMs;
+      player.disconnectGraceDeadlineMs = nowMs + graceMs;
+      player.lastClientIp = session.clientIp;
+      room.lastActivityAtMs = nowMs;
+
+      const expectedRoomCode = room.roomCode;
+      const expectedPlayerId = player.playerId;
+      player.lobbyGraceTimer = setTimeout(() => {
+        player.lobbyGraceTimer = null;
+        this.expireLobbyDisconnectedPlayer(expectedRoomCode, expectedPlayerId);
+      }, graceMs);
+      player.lobbyGraceTimer.unref();
+
+      logger.warn('ROOM', 'player_disconnected_lobby_grace', {
         roomCode: room.roomCode,
         state: room.state,
         playerId: player.playerId,
         nickname: player.nickname,
         slot: player.slot,
         team: player.team,
-        reason: `disconnect_lobby(${reason})`,
-        remainingHumans,
+        heroId: player.heroId,
+        skinId: player.skinId,
+        stageSignal: player.summonerSkill2,
+        ready: player.ready,
+        reason,
+        graceMs,
+        disconnectDeadlineMs: player.disconnectGraceDeadlineMs,
+        totalHumans: this.countHumans(room),
+        connectedHumans: this.countConnectedHumans(room),
       });
-      if (remainingHumans === 0) {
-        this.destroyRoom(room, 'last_human_disconnected_lobby');
-        return;
-      }
-      if (room.hostPlayerId === player.playerId) {
-        this.electNewHost(room, 'host_disconnected_lobby');
-      }
       this.broadcastRoomState(room);
       return;
     }
@@ -768,6 +790,7 @@ export class RoomManager {
     player.connected = false;
     player.session = null;
     player.disconnectedAtMs = Date.now();
+    player.lastClientIp = session.clientIp;
     player.pendingAutoAiRestore = false;
 
     const connectedHumans = this.countConnectedHumans(room);
@@ -797,6 +820,58 @@ export class RoomManager {
     } else if (room.state === 'LOADING') {
       this.maybeArmLoadingDisconnectGrace(room);
     }
+  }
+
+  private clearPlayerLobbyGraceTimer(player: RoomPlayer): void {
+    if (player.lobbyGraceTimer !== null) {
+      clearTimeout(player.lobbyGraceTimer);
+      player.lobbyGraceTimer = null;
+    }
+    player.disconnectGraceDeadlineMs = null;
+  }
+
+  private expireLobbyDisconnectedPlayer(
+    roomCode: string,
+    playerId: string,
+  ): void {
+    if (this.shuttingDown) {
+      return;
+    }
+    const room = this.rooms.get(roomCode);
+    if (!room || room.state !== 'LOBBY') {
+      return;
+    }
+    const player = this.findHumanById(room, playerId);
+    if (!player || player.connected || player.session !== null) {
+      return;
+    }
+
+    const prevStageSignal = player.summonerSkill2;
+    this.clearPlayerLobbyGraceTimer(player);
+    room.slots.delete(player.slot);
+    room.lastActivityAtMs = Date.now();
+
+    const remainingHumans = this.countHumans(room);
+    logger.info('ROOM', 'room_left', {
+      roomCode: room.roomCode,
+      state: room.state,
+      playerId: player.playerId,
+      nickname: player.nickname,
+      slot: player.slot,
+      team: player.team,
+      stageSignal: prevStageSignal,
+      reason: 'disconnect_lobby_grace_timeout',
+      remainingHumans,
+    });
+
+    if (remainingHumans === 0) {
+      this.destroyRoom(room, 'last_human_lobby_grace_expired');
+      return;
+    }
+    if (room.hostPlayerId === player.playerId) {
+      this.electNewHost(room, 'host_lobby_grace_expired', prevStageSignal);
+    }
+    this.broadcastRoomState(room);
   }
 
   // ---------------- Handlers ----------------
@@ -931,13 +1006,21 @@ export class RoomManager {
         continue;
       }
       const stale = this.findHumanById(otherRoom, playerId);
-      if (!stale || stale.session === currentSession) {
+      if (
+        !stale ||
+        stale.playerId !== playerId ||
+        stale.session === currentSession
+      ) {
         continue;
       }
-      if (stale.session !== null && stale.session.clientIp !== clientIp) {
+      const staleClientIp =
+        stale.session !== null ? stale.session.clientIp : stale.lastClientIp;
+      if (staleClientIp !== clientIp) {
         continue;
       }
 
+      const prevStageSignal = stale.summonerSkill2;
+      this.clearPlayerLobbyGraceTimer(stale);
       if (stale.session) {
         const ghostSession = stale.session;
         ghostSession.roomCode = null;
@@ -960,7 +1043,11 @@ export class RoomManager {
         this.destroyRoom(otherRoom, 'ghost_player_moved_to_new_room');
       } else {
         if (otherRoom.hostPlayerId === stale.playerId) {
-          this.electNewHost(otherRoom, 'ghost_host_moved_to_new_room');
+          this.electNewHost(
+            otherRoom,
+            'ghost_host_moved_to_new_room',
+            prevStageSignal,
+          );
         }
         this.broadcastRoomState(otherRoom);
       }
@@ -1080,6 +1167,9 @@ export class RoomManager {
       leftExplicitly: false,
       joinedOrder: 1,
       disconnectedAtMs: null,
+      disconnectGraceDeadlineMs: null,
+      lobbyGraceTimer: null,
+      lastClientIp: session.clientIp,
       autoAiHosted: false,
       pendingAutoAiRestore: false,
       session,
@@ -1351,6 +1441,9 @@ export class RoomManager {
       leftExplicitly: false,
       joinedOrder: room.joinSeqCounter,
       disconnectedAtMs: null,
+      disconnectGraceDeadlineMs: null,
+      lobbyGraceTimer: null,
+      lastClientIp: session.clientIp,
       autoAiHosted: false,
       pendingAutoAiRestore: false,
       session,
@@ -1510,6 +1603,164 @@ export class RoomManager {
     this.broadcastRoomState(room);
   }
 
+  private handleKickPlayer(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.KICK_PLAYER_REQ,
+      payload.length,
+    );
+    if (!ctx) {
+      return;
+    }
+    const { room, player } = ctx;
+    if (room.state !== 'LOBBY') {
+      this.rejectWithLog(
+        session,
+        MsgType.KICK_PLAYER_REQ,
+        payload.length,
+        'INVALID_ROOM_STATE',
+        '只能在房间或选人阶段移出玩家',
+        { roomState: room.state },
+      );
+      return;
+    }
+    if (room.hostPlayerId !== player.playerId) {
+      this.rejectWithLog(
+        session,
+        MsgType.KICK_PLAYER_REQ,
+        payload.length,
+        'NOT_HOST',
+        '只有房主可以移出玩家',
+        { hostPlayerId: room.hostPlayerId },
+      );
+      return;
+    }
+
+    const req = parseJsonPayload<KickPlayerReq>(payload);
+    const hasTargetSlot = req.target_slot !== undefined;
+    const rawTargetPlayerId =
+      typeof req.target_player_id === 'string'
+        ? req.target_player_id.trim()
+        : '';
+    const hasTargetPlayerId = rawTargetPlayerId.length > 0;
+
+    if (!hasTargetSlot && !hasTargetPlayerId) {
+      this.rejectWithLog(
+        session,
+        MsgType.KICK_PLAYER_REQ,
+        payload.length,
+        'BAD_KICK_ARGS',
+        '必须指定 target_slot 或 target_player_id',
+      );
+      return;
+    }
+
+    if (
+      hasTargetSlot &&
+      (typeof req.target_slot !== 'number' ||
+        !Number.isInteger(req.target_slot) ||
+        req.target_slot < 0 ||
+        req.target_slot >= room.maxPlayers)
+    ) {
+      this.rejectWithLog(
+        session,
+        MsgType.KICK_PLAYER_REQ,
+        payload.length,
+        'INVALID_SLOT',
+        `Slot must be between 0 and ${room.maxPlayers - 1}`,
+        { targetSlot: String(req.target_slot) },
+      );
+      return;
+    }
+
+    let targetPlayer: RoomPlayer | undefined;
+    if (hasTargetPlayerId) {
+      for (const candidate of room.slots.values()) {
+        if (candidate.playerId === rawTargetPlayerId) {
+          targetPlayer = candidate;
+          break;
+        }
+      }
+    } else if (hasTargetSlot) {
+      targetPlayer = room.slots.get(req.target_slot!);
+    }
+
+    if (!targetPlayer) {
+      this.rejectWithLog(
+        session,
+        MsgType.KICK_PLAYER_REQ,
+        payload.length,
+        'PLAYER_NOT_FOUND',
+        '目标玩家不在房间内',
+        {
+          ...(hasTargetSlot ? { targetSlot: req.target_slot } : {}),
+          ...(hasTargetPlayerId
+            ? { targetPlayerId: sanitizeLogString(rawTargetPlayerId, 64) }
+            : {}),
+        },
+      );
+      return;
+    }
+
+    if (targetPlayer.isAi) {
+      this.rejectWithLog(
+        session,
+        MsgType.KICK_PLAYER_REQ,
+        payload.length,
+        'CANNOT_KICK_AI',
+        '无法移出 AI 槽位',
+        { targetSlot: targetPlayer.slot },
+      );
+      return;
+    }
+
+    if (
+      targetPlayer.playerId === player.playerId ||
+      targetPlayer.playerId === room.hostPlayerId
+    ) {
+      this.rejectWithLog(
+        session,
+        MsgType.KICK_PLAYER_REQ,
+        payload.length,
+        'CANNOT_KICK_SELF',
+        '房主不能移出自己',
+        { targetSlot: targetPlayer.slot },
+      );
+      return;
+    }
+
+    const wasConnected = targetPlayer.connected;
+    this.clearPlayerLobbyGraceTimer(targetPlayer);
+    if (targetPlayer.session) {
+      const kickedSession = targetPlayer.session;
+      targetPlayer.session = null;
+      kickedSession.roomCode = null;
+      kickedSession.playerId = null;
+      kickedSession.sendError('KICKED_BY_HOST', '您已被房主移出房间');
+      const leaveNotice: LeaveRoomResp = {
+        ok: true,
+        room_code: room.roomCode,
+      };
+      kickedSession.sendJson(MsgType.LEAVE_ROOM_RESP, leaveNotice);
+    }
+    targetPlayer.connected = false;
+    room.slots.delete(targetPlayer.slot);
+    room.lastActivityAtMs = Date.now();
+
+    logger.info('ROOM', 'player_kicked_by_host', {
+      roomCode: room.roomCode,
+      hostId: player.playerId,
+      kickedPlayerId: targetPlayer.playerId,
+      kickedNickname: targetPlayer.nickname,
+      kickedSlot: targetPlayer.slot,
+      kickedTeam: targetPlayer.team,
+      wasConnected,
+      remainingHumans: this.countHumans(room),
+    });
+
+    this.broadcastRoomState(room);
+  }
+
   private handleSelectHero(session: ClientSession, payload: Buffer): void {
     const ctx = this.requireBoundPlayer(
       session,
@@ -1610,11 +1861,11 @@ export class RoomManager {
     ) {
       session.lastHeroSelectLogMs = nowMs;
       let readyHumans = 0;
-      let connectedHumans = 0;
+      let totalHumans = 0;
       for (const p of room.slots.values()) {
-        if (!p.isAi && p.connected) {
-          connectedHumans += 1;
-          if (p.ready) {
+        if (!p.isAi) {
+          totalHumans += 1;
+          if (p.connected && p.ready) {
             readyHumans += 1;
           }
         }
@@ -1637,7 +1888,7 @@ export class RoomManager {
         sumSkill1: player.summonerSkillId,
         stageSignal: player.summonerSkill2,
         ready: player.ready,
-        readyProgress: `${readyHumans}/${connectedHumans}`,
+        readyProgress: `${readyHumans}/${totalHumans}`,
       });
     }
 
@@ -1780,6 +2031,42 @@ export class RoomManager {
       return;
     }
 
+    const checkNowMs = Date.now();
+    let maxReconnectRemainMs = 0;
+    let reconnectingSlot = -1;
+    let reconnectingPlayerId = '';
+    for (const p of room.slots.values()) {
+      if (
+        !p.isAi &&
+        !p.connected &&
+        p.disconnectGraceDeadlineMs !== null &&
+        checkNowMs < p.disconnectGraceDeadlineMs
+      ) {
+        const remainMs = p.disconnectGraceDeadlineMs - checkNowMs;
+        if (remainMs > maxReconnectRemainMs) {
+          maxReconnectRemainMs = remainMs;
+          reconnectingSlot = p.slot;
+          reconnectingPlayerId = p.playerId;
+        }
+      }
+    }
+    if (maxReconnectRemainMs > 0) {
+      const remainSec = Math.max(1, Math.ceil(maxReconnectRemainMs / 1000));
+      this.rejectWithLog(
+        session,
+        MsgType.START_MATCH_REQ,
+        payload.length,
+        'PLAYER_RECONNECTING',
+        `队友网络闪断重连中（剩余 ${remainSec} 秒），请稍候或手动移出后再开局`,
+        {
+          reconnectingSlot,
+          reconnectingPlayerId,
+          remainSec,
+        },
+      );
+      return;
+    }
+
     const req = parseJsonPayload<StartMatchReq>(payload);
     if (req.map_id !== undefined) {
       room.mapId = sanitizeMapIdForMode(room.mode, req.map_id, room.mapId);
@@ -1803,6 +2090,16 @@ export class RoomManager {
 
     const nowMs = Date.now();
     room.lastActivityAtMs = nowMs;
+
+    // Clear all lobby disconnect grace timers before transitioning to LOADING;
+    // evict any disconnected lobby slot whose grace deadline already elapsed.
+    for (const [slot, p] of Array.from(room.slots.entries())) {
+      this.clearPlayerLobbyGraceTimer(p);
+      if (!p.isAi && !p.connected) {
+        room.slots.delete(slot);
+      }
+    }
+
     const matchId = `m_${nowMs}_${room.roomCode}_${crypto.randomBytes(4).toString('hex')}`;
     const rng = mulberry32(randomSeed);
 
@@ -1911,6 +2208,9 @@ export class RoomManager {
             leftExplicitly: false,
             joinedOrder: 1000 + slot,
             disconnectedAtMs: null,
+            disconnectGraceDeadlineMs: null,
+            lobbyGraceTimer: null,
+            lastClientIp: '',
             autoAiHosted: false,
             pendingAutoAiRestore: false,
             session: null,
@@ -3060,7 +3360,9 @@ export class RoomManager {
     }
 
     const wasAutoAiHosted = player.autoAiHosted;
+    this.clearPlayerLobbyGraceTimer(player);
     player.session = newSession;
+    player.lastClientIp = newSession.clientIp;
     player.connected = true;
     player.leftExplicitly = false;
     player.disconnectedAtMs = null;
@@ -3092,9 +3394,18 @@ export class RoomManager {
     }
 
     const currentHost = this.findHumanById(room, room.hostPlayerId);
-    if (!currentHost || !currentHost.connected) {
+    const hostInActiveLobbyGrace =
+      room.state === 'LOBBY' &&
+      currentHost !== undefined &&
+      !currentHost.connected &&
+      currentHost.disconnectGraceDeadlineMs !== null &&
+      Date.now() < currentHost.disconnectGraceDeadlineMs;
+    if ((!currentHost || !currentHost.connected) && !hostInActiveLobbyGrace) {
       const oldHostId = room.hostPlayerId;
       room.hostPlayerId = player.playerId;
+      if (room.state === 'LOBBY' && player.summonerSkill2 !== 1) {
+        player.ready = true;
+      }
       if (oldHostId !== player.playerId) {
         logger.info('ROOM', 'host_transferred', {
           roomCode: room.roomCode,
@@ -3130,6 +3441,8 @@ export class RoomManager {
       return;
     }
 
+    const prevStageSignal = player.summonerSkill2;
+    this.clearPlayerLobbyGraceTimer(player);
     room.lastActivityAtMs = Date.now();
 
     if (room.state === 'LOBBY') {
@@ -3150,7 +3463,7 @@ export class RoomManager {
         return;
       }
       if (room.hostPlayerId === player.playerId) {
-        this.electNewHost(room, 'host_left_lobby');
+        this.electNewHost(room, 'host_left_lobby', prevStageSignal);
       }
       this.broadcastRoomState(room);
       return;
@@ -3313,7 +3626,11 @@ export class RoomManager {
     return count;
   }
 
-  private electNewHost(room: Room, reason: string): void {
+  private electNewHost(
+    room: Room,
+    reason: string,
+    prevHostStageSignal = 0,
+  ): void {
     const candidates: RoomPlayer[] = [];
     for (const p of room.slots.values()) {
       if (!p.isAi && !p.leftExplicitly) {
@@ -3327,6 +3644,13 @@ export class RoomManager {
       if (a.connected !== b.connected) {
         return a.connected ? -1 : 1;
       }
+      if (room.state === 'LOBBY' && prevHostStageSignal === 1) {
+        const aInHeroSelect = a.summonerSkill2 === 1;
+        const bInHeroSelect = b.summonerSkill2 === 1;
+        if (aInHeroSelect !== bInHeroSelect) {
+          return aInHeroSelect ? -1 : 1;
+        }
+      }
       if (a.joinedOrder !== b.joinedOrder) {
         return a.joinedOrder - b.joinedOrder;
       }
@@ -3336,7 +3660,11 @@ export class RoomManager {
     const oldHostId = room.hostPlayerId;
     room.hostPlayerId = nextHost.playerId;
     if (room.state === 'LOBBY') {
-      nextHost.ready = true;
+      if (prevHostStageSignal === 1 && nextHost.summonerSkill2 === 1) {
+        nextHost.summonerSkill2 = 1;
+      } else {
+        nextHost.ready = true;
+      }
     }
     if (oldHostId !== nextHost.playerId) {
       logger.info('ROOM', 'host_transferred', {
@@ -3347,6 +3675,7 @@ export class RoomManager {
         newHostName: nextHost.nickname,
         newHostSlot: nextHost.slot,
         newHostConnected: nextHost.connected,
+        newHostStageSignal: nextHost.summonerSkill2,
         reason,
       });
     }
@@ -3413,29 +3742,33 @@ export class RoomManager {
     return `p_${crypto.randomBytes(6).toString('hex')}`;
   }
 
+  private toPlayerPublicView(player: RoomPlayer): PlayerPublicView {
+    return {
+      slot: player.slot,
+      player_num_id: player.slot + 1,
+      team: player.team,
+      player_id: player.playerId,
+      nickname: player.nickname,
+      is_ai: player.isAi,
+      ai_difficulty: player.aiDifficulty,
+      hero_id: player.heroId,
+      skin_id: player.skinId,
+      summoner_skill_id: player.summonerSkillId,
+      summoner_skill_2: player.summonerSkill2,
+      stone_ids: Array.from(player.stoneIds),
+      ready: player.ready,
+      loaded: player.loaded,
+      connected: player.connected,
+      rtt_ms: player.session ? player.session.rttMs : 0,
+      disconnect_deadline_ms: player.disconnectGraceDeadlineMs,
+    };
+  }
+
   private buildOrderedPlayerViews(room: Room): PlayerPublicView[] {
     const orderedSlots = Array.from(room.slots.keys()).sort((a, b) => a - b);
-    return orderedSlots.map((slot) => {
-      const p = room.slots.get(slot)!;
-      return {
-        slot: p.slot,
-        player_num_id: p.slot + 1,
-        team: p.team,
-        player_id: p.playerId,
-        nickname: p.nickname,
-        is_ai: p.isAi,
-        ai_difficulty: p.aiDifficulty,
-        hero_id: p.heroId,
-        skin_id: p.skinId,
-        summoner_skill_id: p.summonerSkillId,
-        summoner_skill_2: p.summonerSkill2,
-        stone_ids: Array.from(p.stoneIds),
-        ready: p.ready,
-        loaded: p.loaded,
-        connected: p.connected,
-        rtt_ms: p.session ? p.session.rttMs : 0,
-      };
-    });
+    return orderedSlots.map((slot) =>
+      this.toPlayerPublicView(room.slots.get(slot)!),
+    );
   }
 
   private buildRoomSnapshot(room: Room): RoomSnapshot {
@@ -3615,6 +3948,9 @@ export class RoomManager {
     this.clearPendingEndMatchTimer(room);
     this.clearTickTimer(room);
     this.clearAbandonTimer(room);
+    for (const p of room.slots.values()) {
+      this.clearPlayerLobbyGraceTimer(p);
+    }
   }
 
   private findTeamHeroConflict(
@@ -3897,6 +4233,9 @@ export class RoomManager {
     const ageSec = Number(((Date.now() - room.createdAtMs) / 1000).toFixed(1));
 
     this.clearRoomTimers(room);
+    for (const p of room.slots.values()) {
+      this.clearPlayerLobbyGraceTimer(p);
+    }
     room.frameHistory = [];
     room.frameHistoryBytes = 0;
     room.earliestBufferedFrame = 1;

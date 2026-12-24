@@ -13,6 +13,7 @@ export interface ServerConfig {
   heartbeatTimeoutMs: number;
   heartbeatSweepMs: number;
   abandonedMatchTtlMs: number;
+  lobbyDisconnectGraceMs: number;
   autoAiGraceMs: number;
   allowHumanAutoAiTakeover: boolean;
   maxPacketBytes: number;
@@ -116,6 +117,12 @@ export function loadConfigFromEnv(
       60000,
       1000,
       600000,
+    ),
+    lobbyDisconnectGraceMs: parseIntInRange(
+      env.LOBBY_DISCONNECT_GRACE_MS,
+      20000,
+      1000,
+      120000,
     ),
     autoAiGraceMs: parseIntInRange(env.AUTO_AI_GRACE_MS, 2000, 0, 60000),
     // Stage A-4: Disabled by default — disconnected human heroes stand idle waiting for reconnect;

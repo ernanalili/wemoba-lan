@@ -30,6 +30,7 @@ export const MsgType = {
   LEAVE_ROOM_REQ: 0x14,
   LEAVE_ROOM_RESP: 0x15,
   SWITCH_TEAM_REQ: 0x16,
+  KICK_PLAYER_REQ: 0x17,
   SELECT_HERO_REQ: 0x18,
   ROOM_CHAT_REQ: 0x19,
   ROOM_STATE: 0x1a,
@@ -167,6 +168,7 @@ export interface PlayerPublicView {
   loaded: boolean;
   connected: boolean;
   rtt_ms: number;
+  disconnect_deadline_ms?: number | null;
 }
 
 export interface RoomSnapshot {
@@ -240,6 +242,11 @@ export interface LeaveRoomResp {
 export interface SwitchTeamReq {
   target_team?: TeamId;
   target_slot?: number;
+}
+
+export interface KickPlayerReq {
+  target_slot?: number;
+  target_player_id?: string;
 }
 
 export interface SelectHeroReq {
