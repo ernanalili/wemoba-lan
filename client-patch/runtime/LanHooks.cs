@@ -9783,9 +9783,13 @@ namespace WemobaLan
         }
 
         // v9-A1: Seal BattleActor::GetActorGroundPosition() from reading render-interpolated Transform & float GetPositionAround
+        // ONLY inside the 15Hz authoritative logic frame (MobaSkill::CastSkill etc.); outside logic frames (BattleCamera 60fps follow),
+        // fall through to smooth 60fps visual position so walking camera never jitters at 15Hz!
         public static bool TryGetOnlineActorGroundPosition(BattleActor actor, out Vector3 result)
         {
-            if (WemobaLanSession.IsOnlineGame && actor != null && actor.actorInfo != null && actor.actorInfo.Transform != null)
+            if (WemobaLanSession.IsOnlineGame &&
+                WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame &&
+                actor != null && actor.actorInfo != null && actor.actorInfo.Transform != null)
             {
                 LogicVector3 lp = actor.actorInfo.Transform.position;
                 result = lp.ToFloat();
