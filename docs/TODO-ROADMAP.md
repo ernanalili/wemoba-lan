@@ -18,3 +18,15 @@
 - **离线自定义人机房间（方案 B 精做版）**：`wemoba-lan/audits/audit-offline-custom-room-b.md`
 - **敌方人机 AI 深度智能化 v2**：`wemoba-lan/audits/audit-smart-ai-v2.md`
 - **全英雄技能修复**：见 `wemoba-lan/audits/review-v1-server-and-heroes-plan.md` 与 `audit-all-heroes-batch-1..4.md`、`audit-tunshen-skills.md`
+
+## 4. 下一版底包（`v10`）待办备忘（2026-12-24 记录）
+- **大厅设置放开 4 档画质切换 + 独立 30/60 帧切换（零串联方案）**（调研详档：`.gemini-task/20261224-214041/result.md`）：
+  - **为何需进底包**：当前 `WemobaPatcher.cs:2242-2251` 将 `SystemSetingsData::get_PictureToggle()` 硬锁为 `3`、`LODManager` 锁死高配、`get_FrameRate()` 锁死 `5`，需重编底包解除并全部转发至 `LanHooks`（之后可 100% 热更调参）。仅大厅设置切换、下一局生效（原版局内 `PVPSetingsCtrl` 无画质选项）。
+  - **严禁直接切换场景文件（二进制已实锤 2 个混排串联雷）**：
+    1. 烘焙 `NavMesh` 不一致：3v3 `moba2`/`moba2_s`（127,792 B）与 `moba_HD`（67,624 B）完全不同；5v5 `moba3_new_s`（180,800 B）与 `moba3_HD`（181,104 B）差 304 字节；
+    2. 5v5 草丛触发盒坐标漂移：`moba3_new`/`moba5` 与 `moba3_HD`/`moba5_HD` 多处 `GrassTriggerObj` Z 轴差 `0.001f`（10 D4 单位）。
+  - **必须修掉的原版隐藏 Bug**：拦截/NOP `HDSceneController::DeleteHDPackage()`，防止切低画质（`PictureToggle == 2`）时物理删除本地 54MB `HDScenes` 包导致切回高清时触发停服 CDN 失败。
+  - **推荐实现（同图底 + 4 档纯渲染降级）**：
+    - 联机 10 台手机强制加载同一份高清场景底座（确保 `NavMesh` / `MapBaseY` / 草丛触发盒 / 泉水门 100% 一致）；
+    - 低（`2`）/ 中（`0`）/ 高（`1`）/ 高清（`3`，新 key `Wemoba_PictureToggle_v1` 默认 `3`）按档位动态切换 `QualitySettings`、`Shader.globalMaximumLOD`、`effect_low.bytes`、`*_pre_low` 低模、`POSTEFFECT`/`DISTORT`、隐藏 `scene/scene_lod0`、关闭地图 `3,454` 个 `TouchBlend`/`T4MPlantObjSC` 动态草脚本；特效池维持安全下限（如 `64/96/16/24`）避免吃掉弹道；
+    - 30/60 帧可独立切换，但必须永久锁死 `HalveFram = false`，不影响 15Hz 逻辑帧同步。
