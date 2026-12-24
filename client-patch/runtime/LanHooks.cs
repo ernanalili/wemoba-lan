@@ -8989,19 +8989,50 @@ namespace WemobaLan
         }
 
         // --- Item 3: Seal BattlePvcMobaRecordSystem::GetFightMode() Local Level/Achievement/Mainland Leak ---
+        // Maps every online mode deterministically to its canonical FightDistributeDesc wFightMode (1..14).
+        // Mode 0 does NOT exist in FightDistributeDesc — returning 0 caused GetTowerHPRatio/GetHomeHPRatio/
+        // GetDogfaceHPRatio to return 0 and wiped Tower/Base/Minion HP & ATK on all non-1913 maps!
         public static int TryGetOnlineFightMode()
         {
             if (!WemobaLanSession.IsOnlineGame)
             {
                 return -1;
             }
-            if (BattleUitls.IsUNLIMITED() ||
-                BattleServerLogicCtrl.iMapID == 1913 ||
-                (WemobaLanSession.CurrentMatchInit != null && WemobaLanSession.CurrentMatchInit.MapId == 1913))
+            MatchInitData init = WemobaLanSession.CurrentMatchInit;
+            int mapId = (init != null && init.MapId > 0) ? init.MapId : BattleServerLogicCtrl.iMapID;
+
+            if (BattleUitls.IsUNLIMITED() || mapId == 1913)
             {
-                return 13;
+                return 13; // 5v5 无限火力 (twrHP=200%, homHP=200%, dogHP=100%, identical to v9.3)
             }
-            return 0;
+            if (BattleUitls.IsCloneMode() || mapId == 1914)
+            {
+                return 12; // 5v5 克隆大作战 (official PVP FightDistributeDesc, all ratios 100%)
+            }
+            if (BattleUitls.IsRANDOMPVP() || mapId == 1908)
+            {
+                return 10; // 5v5 大乱斗 (official PVP FightDistributeDesc, all ratios 100%)
+            }
+            if (mapId == 1902)
+            {
+                return 9;  // 5v5 超神峡谷·大 (official PVP FightDistributeDesc, all ratios 100%)
+            }
+            if (mapId == 1901)
+            {
+                return 7;  // 5v5 超神峡谷·小 (official PVP FightDistributeDesc, all ratios 100%)
+            }
+            string mode = (init != null && init.Mode != null) ? init.Mode : "";
+            if (mode == "1v1" ||
+                MobaGameType.mainLandType == MainlandPlayType.EN_MAINLAND_PLAY_TYPE_PVP_1V1 ||
+                MobaGameType.mainLandType == MainlandPlayType.EN_MAINLAND_PLAY_TYPE_PVP_1V1_PVC)
+            {
+                return 4;  // 1v1 PVP (official FightDistributeDesc, all ratios 100%)
+            }
+            if (mode == "3v3" || BattleUitls.Is3V3Mode())
+            {
+                return 6;  // 3v3 PVP (official FightDistributeDesc, all ratios 100%)
+            }
+            return 2;      // Guaranteed valid fallback (5v5 PVC, all ratios 100%, never 0)
         }
 
         // --- Item 4: Fixed Deterministic BattleActorPicker.outViewRange Online ---
