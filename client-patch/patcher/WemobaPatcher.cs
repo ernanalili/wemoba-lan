@@ -2234,23 +2234,36 @@ namespace WemobaPatcher
             return count;
         }
 
-        // ---------------- Feature B: Max Graphics, Global 60fps + vSyncCount=0 & HalveFram=false ----------------
+        // ---------------- Feature B (v10): 4-Tier Zero-Desync Graphics Quality, Independent 30/60fps & HalveFram=false ----------------
 
         private static void ApplyFeatureBGraphicsAnd60Fps(ModuleDefinition mod, TypeDefinition hooksType)
         {
             TypeDefinition sysSettings = RequireType(mod, "SystemSetingsData");
-            SetReturnConstInt(RequireMethod(sysSettings, "get_PictureToggle", 0), 3);
+            MethodReference getPictureToggle = ImportHook(mod, hooksType, "GetPictureToggle", 0);
+            MethodReference setPictureToggle = ImportHook(mod, hooksType, "SetPictureToggle", 1);
+            MethodReference getDefaultLodLevel = ImportHook(mod, hooksType, "GetDefaultLodLevel", 0);
+            MethodReference applyGraphicsQuality = ImportHook(mod, hooksType, "ApplyGraphicsQuality", 0);
+            MethodReference getFrameRateSetting = ImportHook(mod, hooksType, "GetFrameRateSetting", 0);
+            MethodReference setFrameRateSetting = ImportHook(mod, hooksType, "SetFrameRateSetting", 1);
+            MethodReference applyFpsAndVsync = ImportHook(mod, hooksType, "ApplyFrameRateAndVSync", 0);
+            MethodReference resolveBattleSceneName = ImportHook(mod, hooksType, "ResolveBattleSceneName", 1);
+            MethodReference onDeleteHdBlocked = ImportHook(mod, hooksType, "OnDeleteHDPackageBlocked", 0);
+
+            ReplaceBodyWithStaticCall0(RequireMethod(sysSettings, "get_PictureToggle", 0), getPictureToggle);
+            ReplaceInstanceSetterWithStaticCall1(RequireMethod(sysSettings, "set_PictureToggle", 1), setPictureToggle);
+            ReplaceBodyWithStaticCall0(RequireMethod(sysSettings, "ApplyPictureToggle", 0), applyGraphicsQuality);
 
             TypeDefinition lodMgr = RequireType(mod, "MAMI.LODManager");
-            SetReturnConstInt(RequireMethod(lodMgr, "GetLodLevel", 0), 1);
-            MethodDefinition useHighEff = RequireMethod(lodMgr, "UseHighEff", 0);
-            ForwardInstanceVoidTo(RequireMethod(lodMgr, "UseMiddleEff", 0), useHighEff);
-            ForwardInstanceVoidTo(RequireMethod(lodMgr, "UseLowEff", 0), useHighEff);
-            ForwardInstanceVoidTo(RequireMethod(lodMgr, "AutoLOD", 0), useHighEff);
+            ReplaceBodyWithStaticCall0(RequireMethod(lodMgr, "GetLodLevel", 0), getDefaultLodLevel);
+            ReplaceBodyWithStaticCall0(RequireMethod(lodMgr, "UseHighEff", 0), applyGraphicsQuality);
+            ReplaceBodyWithStaticCall0(RequireMethod(lodMgr, "UseMiddleEff", 0), applyGraphicsQuality);
+            ReplaceBodyWithStaticCall0(RequireMethod(lodMgr, "UseLowEff", 0), applyGraphicsQuality);
+            ReplaceBodyWithStaticCall0(RequireMethod(lodMgr, "AutoLOD", 0), applyGraphicsQuality);
 
-            SetReturnConstInt(RequireMethod(sysSettings, "get_FrameRate", 0), 5);
+            ReplaceBodyWithStaticCall0(RequireMethod(sysSettings, "get_FrameRate", 0), getFrameRateSetting);
+            ReplaceInstanceSetterWithStaticCall1(RequireMethod(sysSettings, "set_FrameRate", 1), setFrameRateSetting);
 
-            // Disable frame halving in ALL modes (offline 5v5/3v3/1v1/Ranked/Arena + online) -> full 60fps logic!
+            // Disable frame halving in ALL modes (offline 5v5/3v3/1v1/Ranked/Arena + online) -> permanent 15Hz lockstep integrity!
             MethodDefinition getHalveFram = RequireMethod(RequireType(mod, "MAMI.GameContext"), "get_HalveFram", 0);
             getHalveFram.Body.Variables.Clear();
             getHalveFram.Body.ExceptionHandlers.Clear();
@@ -2262,16 +2275,101 @@ namespace WemobaPatcher
                 hil.Append(hil.Create(OpCodes.Ret));
             }
 
-            MethodDefinition applySetting = RequireMethod(RequireType(mod, "MAMI.RefreshRateCtrl"), "ApplySetting", 0);
-            MethodReference applyFpsAndVsync = ImportHook(mod, hooksType, "ApplyFrameRateAndVSync", 0);
-            applySetting.Body.Variables.Clear();
-            applySetting.Body.ExceptionHandlers.Clear();
-            applySetting.Body.InitLocals = false;
-            applySetting.Body.Instructions.Clear();
-            ILProcessor il = applySetting.Body.GetILProcessor();
-            il.Append(il.Create(OpCodes.Call, applyFpsAndVsync));
+            ReplaceBodyWithStaticCall0(RequireMethod(RequireType(mod, "MAMI.RefreshRateCtrl"), "ApplySetting", 0), applyFpsAndVsync);
+
+            // Seal original bug: switching to Low quality (PictureToggle == 2) used to physically delete 54MB HDScenes bundle.
+            ReplaceBodyWithStaticCall0(RequireMethod(RequireType(mod, "HDSceneController"), "DeleteHDPackage", 0), onDeleteHdBlocked);
+
+            // Force unified authoritative HD scene geometry across all 4 graphics tiers (eliminates NavMesh & GrassTriggerObj desync).
+            MethodDefinition highSceneMd = RequireMethod(RequireType(mod, "GodxVisuals"), "HighScene", 1);
+            highSceneMd.Body.Variables.Clear();
+            highSceneMd.Body.ExceptionHandlers.Clear();
+            highSceneMd.Body.InitLocals = false;
+            highSceneMd.Body.Instructions.Clear();
+            {
+                ILProcessor hsil = highSceneMd.Body.GetILProcessor();
+                hsil.Append(hsil.Create(OpCodes.Ldarg_0));
+                hsil.Append(hsil.Create(OpCodes.Call, resolveBattleSceneName));
+                hsil.Append(hsil.Create(OpCodes.Ret));
+            }
+
+            // Route LevelDataBase::GetMapFileName(int) return value through ResolveBattleSceneName so stageName stays identical across all 4 tiers.
+            MethodDefinition getMapFileMd = RequireMethod(RequireType(mod, "LevelDataBase"), "GetMapFileName", 1);
+            ExpandShortBranches(getMapFileMd.Body);
+            List<Instruction> mapRetSites = new List<Instruction>();
+            foreach (Instruction ins in getMapFileMd.Body.Instructions)
+            {
+                if (ins.OpCode == OpCodes.Ret)
+                {
+                    mapRetSites.Add(ins);
+                }
+            }
+            if (mapRetSites.Count == 0)
+            {
+                throw new InvalidOperationException("No ret instruction found in LevelDataBase::GetMapFileName");
+            }
+            ILProcessor mfil = getMapFileMd.Body.GetILProcessor();
+            foreach (Instruction retIns in mapRetSites)
+            {
+                Instruction callResolve = mfil.Create(OpCodes.Call, resolveBattleSceneName);
+                mfil.InsertBefore(retIns, callResolve);
+                RetargetBranches(getMapFileMd.Body, retIns, callResolve);
+            }
+
+            // Defense-in-depth: prevent TransAction::ChangeScene from ever routing Low quality into *_s scenes with divergent NavMesh.
+            MethodDefinition changeSceneMd = RequireMethod(RequireType(mod, "MAMI.TransAction"), "ChangeScene", 7);
+            int lowSceneNeutralized = 0;
+            foreach (Instruction ins in changeSceneMd.Body.Instructions)
+            {
+                if (ins.OpCode == OpCodes.Ldstr)
+                {
+                    string s = ins.Operand as string;
+                    if (s == "moba2_s")
+                    {
+                        ins.Operand = "moba2";
+                        lowSceneNeutralized++;
+                    }
+                    else if (s == "moba3_s")
+                    {
+                        ins.Operand = "moba3";
+                        lowSceneNeutralized++;
+                    }
+                    else if (s == "moba3_new_s")
+                    {
+                        ins.Operand = "moba3_new";
+                        lowSceneNeutralized++;
+                    }
+                }
+            }
+            if (lowSceneNeutralized != 3)
+            {
+                throw new InvalidOperationException("Expected 3 *_s scene redirects in MAMI.TransAction::ChangeScene, neutralized " + lowSceneNeutralized);
+            }
+
+            Console.WriteLine("[WemobaPatcher] Applied v10 4-Tier Zero-Desync Graphics Quality, Independent 30/60fps, DeleteHDPackage seal, Unified HD Scene Base (LevelDataBase+GodxVisuals+TransAction) & HalveFram=false IL patches.");
+        }
+
+        private static void ReplaceBodyWithStaticCall0(MethodDefinition md, MethodReference target)
+        {
+            md.Body.Variables.Clear();
+            md.Body.ExceptionHandlers.Clear();
+            md.Body.InitLocals = false;
+            md.Body.Instructions.Clear();
+            ILProcessor il = md.Body.GetILProcessor();
+            il.Append(il.Create(OpCodes.Call, target));
             il.Append(il.Create(OpCodes.Ret));
-            Console.WriteLine("[WemobaPatcher] Applied Max Graphics (PictureToggle=3, HighEff locked), GameContext::get_HalveFram=false & Global 60fps + vSyncCount=0 IL patches.");
+        }
+
+        private static void ReplaceInstanceSetterWithStaticCall1(MethodDefinition md, MethodReference target)
+        {
+            md.Body.Variables.Clear();
+            md.Body.ExceptionHandlers.Clear();
+            md.Body.InitLocals = false;
+            md.Body.Instructions.Clear();
+            ILProcessor il = md.Body.GetILProcessor();
+            il.Append(il.Create(OpCodes.Ldarg_1));
+            il.Append(il.Create(OpCodes.Call, target));
+            il.Append(il.Create(OpCodes.Ret));
         }
 
         private static void SetReturnConstInt(MethodDefinition md, int val)
@@ -2282,18 +2380,6 @@ namespace WemobaPatcher
             md.Body.Instructions.Clear();
             ILProcessor il = md.Body.GetILProcessor();
             il.Append(il.Create(OpCodes.Ldc_I4, val));
-            il.Append(il.Create(OpCodes.Ret));
-        }
-
-        private static void ForwardInstanceVoidTo(MethodDefinition md, MethodDefinition target)
-        {
-            md.Body.Variables.Clear();
-            md.Body.ExceptionHandlers.Clear();
-            md.Body.InitLocals = false;
-            md.Body.Instructions.Clear();
-            ILProcessor il = md.Body.GetILProcessor();
-            il.Append(il.Create(OpCodes.Ldarg_0));
-            il.Append(il.Create(OpCodes.Call, target));
             il.Append(il.Create(OpCodes.Ret));
         }
 

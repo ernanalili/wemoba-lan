@@ -104,19 +104,53 @@ namespace WemobaLan
             }
         }
 
-        // ---------------- Bootstrap, 60fps/vSync=0 & Native Room UI Entry ----------------
+        // ---------------- Bootstrap, Graphics Quality, 30/60fps & Native Room UI Entry ----------------
+
+        public static int GetPictureToggle()
+        {
+            return WemobaGraphicsQuality.GetPictureToggle();
+        }
+
+        public static void SetPictureToggle(int val)
+        {
+            WemobaGraphicsQuality.SetPictureToggle(val);
+        }
+
+        public static int GetDefaultLodLevel()
+        {
+            return WemobaGraphicsQuality.GetDefaultLodLevel();
+        }
+
+        public static void ApplyGraphicsQuality()
+        {
+            WemobaGraphicsQuality.ApplyGraphicsQuality(false);
+        }
+
+        public static SystemSetingsConstant.FrameRateType GetFrameRateSetting()
+        {
+            return WemobaGraphicsQuality.GetFrameRateSetting();
+        }
+
+        public static void SetFrameRateSetting(SystemSetingsConstant.FrameRateType val)
+        {
+            WemobaGraphicsQuality.SetFrameRateSetting(val);
+        }
+
+        public static string ResolveBattleSceneName(string sceneName)
+        {
+            return WemobaGraphicsQuality.ResolveBattleSceneName(sceneName);
+        }
+
+        public static void OnDeleteHDPackageBlocked()
+        {
+            // Intentionally no-op: never physically delete local 54MB HDScenes bundle on Low quality switch.
+        }
 
         public static void ApplyFrameRateAndVSync()
         {
             try
             {
-                int wantFps = 60;
-                if (WemobaLanSession.IsReplayMode && WemobaLanSession.ActiveReplayCtrl != null)
-                {
-                    wantFps = WemobaLanSession.ActiveReplayCtrl.TargetFps;
-                    if (wantFps < 10) wantFps = 10;
-                    if (wantFps > 120) wantFps = 120;
-                }
+                int wantFps = WemobaGraphicsQuality.ResolveTargetFps();
                 Application.targetFrameRate = wantFps;
                 if (!_vsyncProbed)
                 {
@@ -142,6 +176,7 @@ namespace WemobaLan
         }
 
         private static bool _aiDefaultHardInitialized = false;
+        private static bool _graphicsQualityBootApplied = false;
         private static float _lastCutoutReassertTime = -100f;
         private static IntPtr _cachedActivityGlobalRef = IntPtr.Zero;
         private static MethodInfo _closedGetStaticAndroidObj = null;
@@ -153,6 +188,11 @@ namespace WemobaLan
             try
             {
                 ApplyFrameRateAndVSync();
+                if (!_graphicsQualityBootApplied)
+                {
+                    _graphicsQualityBootApplied = true;
+                    WemobaGraphicsQuality.ApplyGraphicsQuality(false);
+                }
                 ReassertAndroidFullscreenAndCutout(false);
                 if (!_aiDefaultHardInitialized)
                 {
@@ -4164,10 +4204,7 @@ namespace WemobaLan
 
         public static void EnsureBattleEffectPoolCaps()
         {
-            V.MaxEffectInScene = 128;
-            V.MaxEffectInScene2 = 192;
-            V.MaxSingleEffectInScene = 32;
-            V.MaxSingleEffectInScene2 = 48;
+            WemobaGraphicsQuality.EnsureEffectPoolCaps();
         }
 
         public static void FlushOnlineDriverInputs()
@@ -4193,6 +4230,7 @@ namespace WemobaLan
             _origUiStretchRelSizes.Clear();
             ResetOnlineBattleHooksState();
             EnsureBattleEffectPoolCaps();
+            WemobaGraphicsQuality.ApplyGraphicsQuality(true);
             EnsureWideBattleCameraViewRange();
 
             if (!WemobaLanSession.IsOnlineGame)

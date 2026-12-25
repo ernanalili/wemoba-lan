@@ -19,14 +19,11 @@
 - **敌方人机 AI 深度智能化 v2**：`wemoba-lan/audits/audit-smart-ai-v2.md`
 - **全英雄技能修复**：见 `wemoba-lan/audits/review-v1-server-and-heroes-plan.md` 与 `audit-all-heroes-batch-1..4.md`、`audit-tunshen-skills.md`
 
-## 4. 下一版底包（`v10`）待办备忘（2026-12-24 记录）
-- **大厅设置放开 4 档画质切换 + 独立 30/60 帧切换（零串联方案）**（调研详档：`.gemini-task/20261224-214041/result.md`）：
-  - **为何需进底包**：当前 `WemobaPatcher.cs:2242-2251` 将 `SystemSetingsData::get_PictureToggle()` 硬锁为 `3`、`LODManager` 锁死高配、`get_FrameRate()` 锁死 `5`，需重编底包解除并全部转发至 `LanHooks`（之后可 100% 热更调参）。仅大厅设置切换、下一局生效（原版局内 `PVPSetingsCtrl` 无画质选项）。
-  - **严禁直接切换场景文件（二进制已实锤 2 个混排串联雷）**：
-    1. 烘焙 `NavMesh` 不一致：3v3 `moba2`/`moba2_s`（127,792 B）与 `moba_HD`（67,624 B）完全不同；5v5 `moba3_new_s`（180,800 B）与 `moba3_HD`（181,104 B）差 304 字节；
-    2. 5v5 草丛触发盒坐标漂移：`moba3_new`/`moba5` 与 `moba3_HD`/`moba5_HD` 多处 `GrassTriggerObj` Z 轴差 `0.001f`（10 D4 单位）。
-  - **必须修掉的原版隐藏 Bug**：拦截/NOP `HDSceneController::DeleteHDPackage()`，防止切低画质（`PictureToggle == 2`）时物理删除本地 54MB `HDScenes` 包导致切回高清时触发停服 CDN 失败。
-  - **推荐实现（同图底 + 4 档纯渲染降级）**：
-    - 联机 10 台手机强制加载同一份高清场景底座（确保 `NavMesh` / `MapBaseY` / 草丛触发盒 / 泉水门 100% 一致）；
-    - 低（`2`）/ 中（`0`）/ 高（`1`）/ 高清（`3`，新 key `Wemoba_PictureToggle_v1` 默认 `3`）按档位动态切换 `QualitySettings`、`Shader.globalMaximumLOD`、`effect_low.bytes`、`*_pre_low` 低模、`POSTEFFECT`/`DISTORT`、隐藏 `scene/scene_lod0`、关闭地图 `3,454` 个 `TouchBlend`/`T4MPlantObjSC` 动态草脚本；特效池维持安全下限（如 `64/96/16/24`）避免吃掉弹道；
-    - 30/60 帧可独立切换，但必须永久锁死 `HalveFram = false`，不影响 15Hz 逻辑帧同步。
+## 4. 底包 `v10`：大厅 4 档画质 + 独立 30/60 帧零串联切换（2026-12-25 已实现并过 5 道静态门禁）
+- **已完成落地**（调研详档：`.gemini-task/20261224-214041/result.md`）：
+  - **底包 IL 全面解锁与热更转发**（`WemobaPatcher.cs`）：将 `SystemSetingsData::get/set_PictureToggle`、`ApplyPictureToggle`、`get/set_FrameRate`、`LODManager::GetLodLevel/UseHighEff/UseMiddleEff/UseLowEff/AutoLOD`、`GodxVisuals::HighScene`、`LevelDataBase::GetMapFileName`、`HDSceneController::DeleteHDPackage` 全部转接至 `LanHooks`（之后可 100% 热更调参），永久维持 `GameContext::get_HalveFram = false`，并中和 `TransAction::ChangeScene` 的 `*_s` 低模场景分流；
+  - **零串联场景底座 + 4 档纯渲染降级**（`WemobaGraphicsQuality.cs`）：
+    - 联机与全模式统一加载同一份高清场景底座（`moba_HD` / `moba3_HD` / `moba5_HD`），确保 `NavMesh`、`MapBaseY`、`GrassTriggerObj` 与泉水门 100% 逐字节一致；
+    - 新独立键 `Wemoba_PictureToggle_v1` 默认 `3`（超清），低（`2`）/ 中（`0`）/ 高（`1`）/ 超清（`3`）分档控制 `QualitySettings`、`Shader.globalMaximumLOD`、`effect_low.bytes`、`*_pre_low` 低模、`POSTEFFECT`/`DISTORT`、`scene/scene_lod0`、`TouchBlend`/`T4MPlantObjSC` 动态草木与低档纯装饰环境粒子，特效池维持安全下限（`64/96/16/24`、`80/120/20/32`、`128/192/32/48`）；
+    - 新独立键 `Wemoba_FrameRate_v1` 默认 `60fps`，30/60 帧与画质正交解耦且不触碰 15Hz 逻辑帧。
+  - **待真机验证与发布**：待推装实测 4 档切换 + 混排联机验证，以及确认是否同步打 `DEV_HOTFIX=1` 热更底包并推送云端分发。

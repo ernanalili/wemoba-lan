@@ -1,0 +1,486 @@
+using System;
+using MAMI;
+using Moba;
+using UnityEngine;
+
+namespace WemobaLan
+{
+    /// <summary>
+    /// v10 Zero-Desync Graphics Quality & Independent Frame Rate Controller.
+    /// Locks all battle clients onto the identical authoritative HD scene geometry
+    /// (preventing NavMesh / MapBaseY / GrassTriggerObj desync across mixed quality tiers)
+    /// while applying 4-tier pure rendering degradation and orthogonal 30-60 FPS control.
+    /// </summary>
+    public static class WemobaGraphicsQuality
+    {
+        private const string PrefPictureToggleKey = "Wemoba_PictureToggle_v1";
+        private const string PrefFrameRateKey = "Wemoba_FrameRate_v1";
+
+        // PictureToggle values (matching original SystemSetingsCtrl.PictureLevel):
+        //   2 = Low (省电), 0 = Middle (流畅), 1 = High (清晰), 3 = HD (超清, default)
+        private static bool _pictureToggleLoaded = false;
+        private static int _cachedPictureToggle = 3;
+
+        private static bool _frameRateLoaded = false;
+        private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
+
+        private static bool _applyingQuality = false;
+
+        private static int SanitizePictureToggle(int val)
+        {
+            if (val == 0 || val == 1 || val == 2 || val == 3)
+            {
+                return val;
+            }
+            return 3;
+        }
+
+        private static int SanitizeFrameRate(int val)
+        {
+            switch (val)
+            {
+                case (int)SystemSetingsConstant.FrameRateType.e2Frame30:
+                case (int)SystemSetingsConstant.FrameRateType.eFrame20:
+                case (int)SystemSetingsConstant.FrameRateType.eFrame30:
+                    return (int)SystemSetingsConstant.FrameRateType.eFrame30;
+                case (int)SystemSetingsConstant.FrameRateType.eFrame40:
+                    return (int)SystemSetingsConstant.FrameRateType.eFrame40;
+                case (int)SystemSetingsConstant.FrameRateType.eFrame50:
+                    return (int)SystemSetingsConstant.FrameRateType.eFrame50;
+                case (int)SystemSetingsConstant.FrameRateType.eFrame60:
+                    return (int)SystemSetingsConstant.FrameRateType.eFrame60;
+                case (int)SystemSetingsConstant.FrameRateType.eFrame20new:
+                    return (int)SystemSetingsConstant.FrameRateType.eFrame20new;
+                default:
+                    return (int)SystemSetingsConstant.FrameRateType.eFrame60;
+            }
+        }
+
+        public static int GetPictureToggle()
+        {
+            if (!_pictureToggleLoaded)
+            {
+                _pictureToggleLoaded = true;
+                try
+                {
+                    int raw = PlayerPrefs.GetInt(PrefPictureToggleKey, 3);
+                    _cachedPictureToggle = SanitizePictureToggle(raw);
+                }
+                catch
+                {
+                    _cachedPictureToggle = 3;
+                }
+            }
+            return _cachedPictureToggle;
+        }
+
+        public static void SetPictureToggle(int val)
+        {
+            int clean = SanitizePictureToggle(val);
+            _pictureToggleLoaded = true;
+            _cachedPictureToggle = clean;
+            try
+            {
+                PlayerPrefs.SetInt(PrefPictureToggleKey, clean);
+                PlayerPrefs.SetInt(SystemSetingsConstant.PictureToggle, clean);
+                PlayerPrefs.Save();
+            }
+            catch
+            {
+            }
+
+            ApplyGraphicsQuality(false);
+            LanHooks.ApplyFrameRateAndVSync();
+        }
+
+        public static int GetDefaultLodLevel()
+        {
+            // Default first-install tier = 3 (HD) so SystemSetingsDataCache.InitSettings()
+            // keeps PictureToggle=3 and does not force FrameRate down to 30fps.
+            return 3;
+        }
+
+        public static SystemSetingsConstant.FrameRateType GetFrameRateSetting()
+        {
+            if (!_frameRateLoaded)
+            {
+                _frameRateLoaded = true;
+                try
+                {
+                    int raw = PlayerPrefs.GetInt(
+                        PrefFrameRateKey,
+                        (int)SystemSetingsConstant.FrameRateType.eFrame60);
+                    _cachedFrameRate = SanitizeFrameRate(raw);
+                }
+                catch
+                {
+                    _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
+                }
+            }
+            return (SystemSetingsConstant.FrameRateType)_cachedFrameRate;
+        }
+
+        public static void SetFrameRateSetting(SystemSetingsConstant.FrameRateType val)
+        {
+            int clean = SanitizeFrameRate((int)val);
+            _frameRateLoaded = true;
+            _cachedFrameRate = clean;
+            try
+            {
+                PlayerPrefs.SetInt(PrefFrameRateKey, clean);
+                PlayerPrefs.SetInt(SystemSetingsConstant.FrameRateToggle, clean);
+                PlayerPrefs.Save();
+            }
+            catch
+            {
+            }
+
+            LanHooks.ApplyFrameRateAndVSync();
+        }
+
+        public static int ResolveTargetFps()
+        {
+            if (WemobaLanSession.IsReplayMode && WemobaLanSession.ActiveReplayCtrl != null)
+            {
+                int rFps = WemobaLanSession.ActiveReplayCtrl.TargetFps;
+                if (rFps < 10) rFps = 10;
+                if (rFps > 120) rFps = 120;
+                return rFps;
+            }
+
+            SystemSetingsConstant.FrameRateType fr = GetFrameRateSetting();
+            switch (fr)
+            {
+                case SystemSetingsConstant.FrameRateType.eFrame20new:
+                    return 20;
+                case SystemSetingsConstant.FrameRateType.eFrame30:
+                case SystemSetingsConstant.FrameRateType.e2Frame30:
+                case SystemSetingsConstant.FrameRateType.eFrame20:
+                    return 30;
+                case SystemSetingsConstant.FrameRateType.eFrame40:
+                    return 40;
+                case SystemSetingsConstant.FrameRateType.eFrame50:
+                    return 50;
+                case SystemSetingsConstant.FrameRateType.eFrame60:
+                default:
+                    return 60;
+            }
+        }
+
+        /// <summary>
+        /// Always routes battle maps to the single authoritative HD scene base whenever
+        /// HDScenes bundle is available, regardless of PictureToggle (0/1/2/3), and never
+        /// diverges into *_s low-poly scenes whose baked NavMesh / GrassTriggerObj differ.
+        /// </summary>
+        public static string ResolveBattleSceneName(string sceneName)
+        {
+            if (string.IsNullOrEmpty(sceneName))
+            {
+                return sceneName;
+            }
+
+            string normalized = sceneName;
+            if (normalized == "moba2_s")
+            {
+                normalized = "moba2";
+            }
+            else if (normalized == "moba3_s" || normalized == "moba3_new_s")
+            {
+                normalized = "moba3_new";
+            }
+
+            try
+            {
+                if (HDSceneController.HDEnabled() && HDSceneController.HDPackageExists())
+                {
+                    string hdName = HDSceneController.GetHDSceneName(normalized);
+                    if (!string.IsNullOrEmpty(hdName) && HDSceneController.IsHDScene(hdName))
+                    {
+                        return hdName;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return normalized;
+        }
+
+        public static void EnsureEffectPoolCaps()
+        {
+            int pic = GetPictureToggle();
+            if (pic == 2)
+            {
+                // Low tier: reduced ceiling to save CPU/GPU while staying far above original 10/3 so projectiles are never dropped.
+                V.MaxEffectInScene = 64;
+                V.MaxEffectInScene2 = 96;
+                V.MaxSingleEffectInScene = 16;
+                V.MaxSingleEffectInScene2 = 24;
+            }
+            else if (pic == 0)
+            {
+                // Middle tier
+                V.MaxEffectInScene = 80;
+                V.MaxEffectInScene2 = 120;
+                V.MaxSingleEffectInScene = 20;
+                V.MaxSingleEffectInScene2 = 32;
+            }
+            else
+            {
+                // High (1) & HD (3)
+                V.MaxEffectInScene = 128;
+                V.MaxEffectInScene2 = 192;
+                V.MaxSingleEffectInScene = 32;
+                V.MaxSingleEffectInScene2 = 48;
+            }
+        }
+
+        public static void ApplyGraphicsQuality(bool inBattleScene)
+        {
+            if (_applyingQuality)
+            {
+                return;
+            }
+            _applyingQuality = true;
+            try
+            {
+                int pic = GetPictureToggle();
+                LODManager lod = LODManager.Instance;
+                if (lod != null)
+                {
+                    lod.mForceLOD = true;
+                    if (pic == 2 || pic == 0)
+                    {
+                        // Low (2) & Middle (0): pure render degradation without touching RefreshRateCtrl (keeps user's 30/60fps choice)
+                        lod.SetLod(LOD_TYPE.CAM_R_TEX, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.POSTEFFECT, LOD_STATE.DISABLE);
+
+                        ActorDisplayCtrl.IsLowRoleModel = true;
+                        if (ResProxy.Res != null)
+                        {
+                            ResProxy.Res.SetLOD(pic == 2 ? 2 : 1);
+                        }
+                    }
+                    else if (pic == 1)
+                    {
+                        // High (1): high-res hero models & effects, keep scene_lod0 & distort, disable heavy full-screen post-effect
+                        lod.SetLod(LOD_TYPE.CAM_R_TEX, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.POSTEFFECT, LOD_STATE.DISABLE);
+
+                        ActorDisplayCtrl.IsLowRoleModel = false;
+                        if (ResProxy.Res != null)
+                        {
+                            ResProxy.Res.SetLOD(0);
+                        }
+                    }
+                    else
+                    {
+                        // HD (3): full quality (identical to v9 baseline)
+                        lod.SetLod(LOD_TYPE.CAM_R_TEX, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.POSTEFFECT, LOD_STATE.ENABLE);
+
+                        ActorDisplayCtrl.IsLowRoleModel = false;
+                        if (ResProxy.Res != null)
+                        {
+                            ResProxy.Res.SetLOD(0);
+                        }
+                    }
+
+                    if (inBattleScene)
+                    {
+                        // Explicitly re-apply because LODManager.SetLod skips notifications when state didn't change since lobby.
+                        lod.NotifyGlobalQuality();
+                        lod.NotifyShaderLod();
+                        lod.NotifyDistort();
+                        lod.NotifyPostEffect();
+                    }
+                }
+
+                EnsureEffectPoolCaps();
+
+                if (inBattleScene)
+                {
+                    ApplyBattleSceneVisualTrim(pic);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaGraphics] ApplyGraphicsQuality failed: " + ex);
+            }
+            finally
+            {
+                _applyingQuality = false;
+            }
+        }
+
+        private static void ApplyBattleSceneVisualTrim(int pic)
+        {
+            if (pic == 3)
+            {
+                return;
+            }
+
+            // 1. Hide heavy ambient scene_lod0 decorations on Low (2) & Middle (0)
+            if (pic == 2 || pic == 0)
+            {
+                try
+                {
+                    GameObject lod0 = GameObject.Find("scene/scene_lod0");
+                    if (lod0 != null)
+                    {
+                        lod0.SetActive(false);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            // 2. Disable up to 3,454 dynamic bending foliage scripts (and their pure-visual CapsuleColliders)
+            //    on Low (2), Middle (0), and High (1). Never touches GrassTriggerObj or CtrlElement!
+            try
+            {
+                UnityEngine.Object[] blends = UnityEngine.Object.FindObjectsOfType(typeof(TouchBlend));
+                if (blends != null)
+                {
+                    for (int i = 0; i < blends.Length; i++)
+                    {
+                        TouchBlend tb = blends[i] as TouchBlend;
+                        if (tb == null) continue;
+                        tb.enabled = false;
+                        GameObject go = tb.gameObject;
+                        if (go != null &&
+                            go.GetComponent(typeof(GrassTriggerObj)) == null &&
+                            go.GetComponent(typeof(CtrlElement)) == null)
+                        {
+                            CapsuleCollider cap = go.GetComponent(typeof(CapsuleCollider)) as CapsuleCollider;
+                            if (cap != null)
+                            {
+                                cap.enabled = false;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            // 3. Disable T4MPlantObjSC markers on Low (2) & Middle (0)
+            if (pic == 2 || pic == 0)
+            {
+                try
+                {
+                    UnityEngine.Object[] plants = UnityEngine.Object.FindObjectsOfType(typeof(T4MPlantObjSC));
+                    if (plants != null)
+                    {
+                        for (int i = 0; i < plants.Length; i++)
+                        {
+                            T4MPlantObjSC p = plants[i] as T4MPlantObjSC;
+                            if (p != null)
+                            {
+                                p.enabled = false;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            // 4. On Low (2) only: pause purely ambient scene ParticleSystemUpdateControl nodes under scene hierarchy
+            if (pic == 2)
+            {
+                try
+                {
+                    UnityEngine.Object[] psCtrls = UnityEngine.Object.FindObjectsOfType(typeof(ParticleSystemUpdateControl));
+                    if (psCtrls != null)
+                    {
+                        for (int i = 0; i < psCtrls.Length; i++)
+                        {
+                            ParticleSystemUpdateControl ctrl = psCtrls[i] as ParticleSystemUpdateControl;
+                            if (ctrl == null || ctrl.gameObject == null) continue;
+                            if (!IsAmbientSceneDecorationNode(ctrl.transform)) continue;
+
+                            ctrl.enabled = false;
+                            ParticleSystem ps = ctrl.GetComponent(typeof(ParticleSystem)) as ParticleSystem;
+                            if (ps != null)
+                            {
+                                ps.Pause();
+                            }
+                            Renderer psRen = ctrl.GetComponent(typeof(Renderer)) as Renderer;
+                            if (psRen != null)
+                            {
+                                psRen.enabled = false;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static bool IsAmbientSceneDecorationNode(Transform tr)
+        {
+            if (tr == null) return false;
+            bool underScene = false;
+            Transform cur = tr;
+            int depth = 0;
+            while (cur != null && depth < 16)
+            {
+                string n = cur.name;
+                if (!string.IsNullOrEmpty(n))
+                {
+                    string low = n.ToLowerInvariant();
+                    if (low.IndexOf("hero", StringComparison.Ordinal) >= 0 ||
+                        low.IndexOf("actor", StringComparison.Ordinal) >= 0 ||
+                        low.IndexOf("tower", StringComparison.Ordinal) >= 0 ||
+                        low.IndexOf("crystal", StringComparison.Ordinal) >= 0 ||
+                        low.IndexOf("fountain", StringComparison.Ordinal) >= 0 ||
+                        low.IndexOf("buff", StringComparison.Ordinal) >= 0 ||
+                        low.IndexOf("skill", StringComparison.Ordinal) >= 0 ||
+                        low.IndexOf("boss", StringComparison.Ordinal) >= 0)
+                    {
+                        return false;
+                    }
+                    if (low == "scene" || low.StartsWith("scene_", StringComparison.Ordinal) ||
+                        low.StartsWith("moba", StringComparison.Ordinal))
+                    {
+                        underScene = true;
+                    }
+                }
+                cur = cur.parent;
+                depth++;
+            }
+            return underScene;
+        }
+    }
+}
