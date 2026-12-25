@@ -44,6 +44,7 @@ namespace WemobaLan
         {
             WemobaLanSession.PollNetwork();
             WemobaLanNativeRoomUI.Tick();
+            WemobaOfflineCustomRoom.Tick();
             LanHooks.TickPendingColdStartNotice();
             LanHooks.TickHoldNormalAttack();
             TickNativeInBattlePingHud();

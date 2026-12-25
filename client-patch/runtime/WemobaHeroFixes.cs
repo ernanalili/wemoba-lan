@@ -4,20 +4,391 @@ using MAMI_Logic;
 using Moba;
 using Moba.Skill;
 using MobaResDBMeta;
+using RPN_Parse;
 
 namespace WemobaLan
 {
     /// <summary>
-    /// Stage B [Batch H1 + H4 Header Alignment]: Deterministic hero skill/buff/skin fixes.
+    /// Stage B [Batch H1 + H2 + H3 + H4]: Deterministic hero skill/buff/skin/formula fixes.
     /// STRICT RULES:
     /// - 100% symmetric across all online & offline clients (never reads isPlayer / local UI / Time.deltaTime)
-    /// - Pure integer/enum logic (0 float non-determinism)
+    /// - Pure integer/enum logic (0 float non-determinism in combat math / positions)
     /// - 0 generic MethodSpec calls (Mono 2.0 Gate 1c)
     /// </summary>
     public static class WemobaHeroFixes
     {
         // MobaResDBMeta.SkillEffectType.SET_HURT == 0 (verified from SkillPhase/DoHurtEffect)
         private const int SKILL_EFFECT_SET_HURT = 0;
+
+        // Ring buffer tracking LogicTransforms tagged with GetPositionRoleToward.rotToHit == true
+        // so TeleportNode::DoTeleport only overrides facing when rotToHit was explicitly requested.
+        private static readonly LogicTransform[] _rotToHitTransforms = new LogicTransform[16];
+        private static int _rotToHitWriteIdx = 0;
+
+        public static void ResetMatchTransientState()
+        {
+            for (int i = 0; i < _rotToHitTransforms.Length; i++)
+            {
+                _rotToHitTransforms[i] = null;
+            }
+            _rotToHitWriteIdx = 0;
+        }
+
+        // ==================== Batch H2: Whitelisted Skill-Node Fixes ====================
+
+        /// <summary>
+        /// Batch H2 [P1]: Consume one-shot EN_ATTR_NORMAL_VARIANT(59) buffed normal attacks right when
+        /// their projectile/damage spawns (SNAttack::LogicEnterDamage), preventing cancel-after-damage
+        /// multi-shot exploits while NEVER touching regular attack01 orb-walking.
+        /// Exact audited whitelist:
+        ///   #27 皮奇 (1273000, 1273001), #50 精灵王子 (1503001), #86 核金弹头 (1863001),
+        ///   #88 天猿首领 (1880002), #90 吞神童子 (1900105), #102 机械哥布林 (2023000, 2023001).
+        /// </summary>
+        public static void OnPostSNAttackLogicEnterDamage(SNAttack node)
+        {
+            if (node == null || node.owner == null || node.owner.skillData == null)
+            {
+                return;
+            }
+            int sid = node.owner.skillData.iSkillId;
+            if (sid == 1273000 || sid == 1273001 ||
+                sid == 1503001 ||
+                sid == 1863001 ||
+                sid == 1880002 ||
+                sid == 1900105 ||
+                sid == 2023000 || sid == 2023001)
+            {
+                node.LogicEnterQiaoYao();
+            }
+        }
+
+        /// <summary>
+        /// Batch H2 [P1 #90 吞神童子 1技能 步生花]:
+        /// Restore Lv1..Lv4 dash distance scaling (4.5m -> 5.0m -> 5.5m -> 6.0m, PVE 6.0m) from
+        /// SkillDesc.iDist instead of XML-hardcoded mOffset=50000.
+        /// </summary>
+        public static void OnPreSetDirTransformStart(SetDirTransform node)
+        {
+            if (node == null || node.owner == null || node.owner.skillData == null)
+            {
+                return;
+            }
+            int sid = node.owner.skillData.iSkillId;
+            if (sid >= 1900100 && sid <= 1900104 && node.mSetTypeParam == 0 && node.mOffset == 50000)
+            {
+                int dist = node.owner.skillData.iDist;
+                if (dist > 0)
+                {
+                    node.mOffset = dist;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Batch H2 [P1 #90 吞神童子 1技能 步生花]:
+        /// Move Node 8 (HurtNode granting stealth + empowered AA buff) from HeroTimeMove.output
+        /// (post-dash landing) to mStartFlyOut (dash launch), so hard-CC mid-dash no longer wastes CD
+        /// without stealth/buff.
+        /// </summary>
+        public static void OnPreHeroTimeMoveStart(HeroTimeMove node)
+        {
+            if (node == null || node.owner == null || node.owner.skillData == null)
+            {
+                return;
+            }
+            int sid = node.owner.skillData.iSkillId;
+            if (sid < 1900100 || sid > 1900104)
+            {
+                return;
+            }
+            if (node.output == null || node.mStartFlyOut == null ||
+                node.output.outConnections == null || node.mStartFlyOut.outConnections == null)
+            {
+                return;
+            }
+            List<SkillNodeConnection> src = node.output.outConnections;
+            List<SkillNodeConnection> dst = node.mStartFlyOut.outConnections;
+            for (int i = src.Count - 1; i >= 0; i--)
+            {
+                SkillNodeConnection conn = src[i];
+                if (conn != null && conn.nextNodeTemplate != null && conn.nextNodeTemplate is HurtNode)
+                {
+                    bool alreadyInDst = false;
+                    for (int j = 0; j < dst.Count; j++)
+                    {
+                        if (dst[j] != null && dst[j].nextNodeTemplate == conn.nextNodeTemplate)
+                        {
+                            alreadyInDst = true;
+                            break;
+                        }
+                    }
+                    if (!alreadyInDst)
+                    {
+                        dst.Add(conn);
+                    }
+                    src.RemoveAt(i);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Batch H2 [P1/P2 #54/#33/#69/#90/#97]:
+        /// Implement ignored GetPositionRoleToward.rotToHit == true using pure D4 integer math,
+        /// and tag the resulting LogicTransform so TeleportNode::DoTeleport honors it.
+        /// </summary>
+        public static void OnPostGetPositionRoleToward(GetPositionRoleToward node, LogicTransform targetTrans, LogicTransform outTrans)
+        {
+            if (node == null || !node.rotToHit || targetTrans == null || outTrans == null)
+            {
+                return;
+            }
+            LogicVector3 toTarget = targetTrans.position - outTrans.position;
+            toTarget.y = 0;
+            if (toTarget.magnitudeD4 > 0)
+            {
+                toTarget.NormalizeD4();
+                outTrans.faceToD4 = toTarget;
+            }
+            else if (outTrans.faceToD4.magnitudeD4 > 0)
+            {
+                outTrans.faceToD4 = outTrans.faceToD4 * -1;
+                outTrans.faceToD4.NormalizeD4();
+            }
+            _rotToHitTransforms[_rotToHitWriteIdx] = outTrans;
+            _rotToHitWriteIdx = (_rotToHitWriteIdx + 1) & 15;
+        }
+
+        /// <summary>
+        /// Batch H2 [P1/P2 #54/#33/#69/#90/#97]:
+        /// In TeleportNode::DoTeleport, if setRot is enabled and mTrans came from a rotToHit=true
+        /// GetPositionRoleToward node, turn the caster toward target instead of along displacement vector.
+        /// </summary>
+        public static LogicVector3 ResolveTeleportTurnDir(LogicVector3 defaultDirD, TeleportNode node)
+        {
+            if (node == null || !node.setRot || node.mTargetNameIsActor || node.mTrans == null)
+            {
+                return defaultDirD;
+            }
+            LogicTransform trans = node.mTrans;
+            for (int i = 0; i < _rotToHitTransforms.Length; i++)
+            {
+                if (_rotToHitTransforms[i] == trans)
+                {
+                    if (trans.faceToD4.magnitudeD4 > 0)
+                    {
+                        return trans.faceToD4;
+                    }
+                    break;
+                }
+            }
+            return defaultDirD;
+        }
+
+        /// <summary>
+        /// Batch H2 [P2 #33/#90 + global NaN guard]:
+        /// Prevent Transparent::OnStart division by zero (timeLen <= 0 -> -Infinity / NaN alpha),
+        /// and align #33 / #90 ult pre-teleport invisibility duration from 0 to 1000 (0.10s).
+        /// </summary>
+        public static void OnPreTransparentStart(Transparent node)
+        {
+            if (node == null || node.timeLen > 0)
+            {
+                return;
+            }
+            int sid = (node.owner != null && node.owner.skillData != null) ? node.owner.skillData.iSkillId : 0;
+            if ((sid >= 1330300 && sid <= 1330302) || (sid >= 1900300 && sid <= 1900302))
+            {
+                node.timeLen = 1000;
+            }
+            else
+            {
+                node.timeLen = 1;
+            }
+        }
+
+        // ==================== Batch H3: Deterministic Formula Resistance & Pierce Fixes ====================
+
+        private static long CalcDeterministicMagicArmorCoe(DamageCalculator dc)
+        {
+            if (dc == null || dc.input.attacker == null || dc.input.behit == null ||
+                dc.input.attacker.attrib == null || dc.input.behit.attrib == null)
+            {
+                return 0L;
+            }
+            long mdPierceRate = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_MD_PIERCE_RATE);
+            long mdPierce = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_MD_PIERCE);
+            long md = dc.input.behit.attrib.GetAttr(AttrType.EN_ATTR_MAGIC_DEF);
+            long effMd = dc.Product(md, 10000L - mdPierceRate) - mdPierce;
+            long coe;
+            if (effMd < 0L)
+            {
+                coe = 10000L - dc.Divid(dc.Product(10000L, effMd), 100L);
+            }
+            else
+            {
+                coe = dc.Divid(100L, 100L + dc.Product(10000L, effMd));
+            }
+            return dc.Clamp(coe, 0L, 13000L);
+        }
+
+        private static bool IsMagicImmune(DamageCalculator dc)
+        {
+            if (dc == null || dc.input.behit == null || dc.input.behit.attrib == null)
+            {
+                return false;
+            }
+            return dc.input.behit.attrib.GetAttrValue(AttrType.EN_ATTR_IMMUNE_ALL_SKILL) > 0 ||
+                   dc.input.behit.attrib.GetAttrValue(AttrType.EN_ATTR_IMMUNE_MAGIC_SKILL) > 0;
+        }
+
+        private static bool IsPhysicalImmune(DamageCalculator dc)
+        {
+            if (dc == null || dc.input.behit == null || dc.input.behit.attrib == null)
+            {
+                return false;
+            }
+            return dc.input.behit.attrib.GetAttrValue(AttrType.EN_ATTR_IMMUNE_ALL_SKILL) > 0 ||
+                   dc.input.behit.attrib.GetAttrValue(AttrType.EN_ATTR_IMMUNE_PHYSICAL_SKILL) > 0;
+        }
+
+        private static bool IsNeutralMonsterOrBoss(BattleActor actor)
+        {
+            if (actor == null) return false;
+            int t = (int)actor.ActorType;
+            return t == 2 || t == 3;
+        }
+
+        /// <summary>
+        /// Batch H3 [P1 #33/#35/#37/#44]:
+        /// Deterministic pure-Int64 formula damage override for the 4 audited skills whose RPN formulas
+        /// bypassed Armor/MagicRes/Pierce/Immunity or risked divide-by-zero on negative armor.
+        /// Returns true if handled (result written to finalDmg), false to fall through to vanilla CalcHitValue.
+        /// </summary>
+        public static bool TryCalcDeterministicFormulaHurt(DoHurtEffect effect, out long finalDmg)
+        {
+            finalDmg = 0L;
+            if (effect == null || effect.damageCalculator == null ||
+                effect.carrier == null || effect.carrier.mobaSkill == null ||
+                effect.carrier.mobaSkill.skillData == null ||
+                string.IsNullOrEmpty(effect.skillEffect.szFormula))
+            {
+                return false;
+            }
+
+            int sid = effect.carrier.mobaSkill.skillData.iSkillId;
+            bool isHero33Q = (sid >= 1330100 && sid <= 1330104);
+            bool isHero33Poison = (sid == 1331001 || sid == 1331002);
+            bool isHero35Passive = (sid == 1350000 || sid == 1350001) &&
+                effect.skillEffect.szFormula.StartsWith("hit.dmg+");
+            bool isHero37Passive = (sid == 1371001);
+            bool isHero44Passive = (sid == 1441000 || sid == 1441001);
+
+            if (!isHero33Q && !isHero33Poison && !isHero35Passive && !isHero37Passive && !isHero44Passive)
+            {
+                return false;
+            }
+
+            DamageCalculator dc = effect.damageCalculator;
+            BattleActor attacker = effect.attacker.IsVaild() ? effect.attacker.battleActor : null;
+            BattleActor target = effect.behit.IsVaild() ? effect.behit.battleActor : null;
+            if (attacker == null || target == null || attacker.actorInfo == null || target.actorInfo == null)
+            {
+                return false;
+            }
+
+            // 1. #33 暗影舞者 1技能 窒息之刃 (1330100..1330104):
+            //    Replace hardcoded 100/(armor+100) (zero pierce, div-by-zero at armor<=-100) with ArmorCoe().
+            if (isHero33Q)
+            {
+                if (IsPhysicalImmune(dc))
+                {
+                    finalDmg = 0L;
+                    return true;
+                }
+                long atk = attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_ATK);
+                int hitnum = (effect.carrier.varHelper != null) ? effect.carrier.varHelper.GetVar("hitnum") : 0;
+                long raw;
+                if (sid == 1330100)
+                {
+                    long skillEff = attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_SKILL_EFFECT);
+                    long decay = 11L - (long)hitnum;
+                    if (decay < 1L) decay = 1L;
+                    raw = (atk * 87L / 100L + skillEff * 87L / 100L) * decay / 10L;
+                }
+                else
+                {
+                    long baseAdd = (long)((sid - 1330100) * 60 + 60); // Lv1..4: 120, 180, 240, 300
+                    long decay = 10L - (long)hitnum;
+                    if (decay < 1L) decay = 1L;
+                    raw = (atk * 61L / 100L + baseAdd) * decay / 10L;
+                }
+                if (raw < 0L) raw = 0L;
+                long dmg = raw * dc.ArmorCoe() / 10000L;
+                dc.DoPVCDamageMultiplier(ref dmg);
+                finalDmg = dmg;
+                return true;
+            }
+
+            // Run standard base hit + RPN formula for #33 Poison, #35 Tear, #37 Static Field, #44 Flame
+            long baseHit = dc.CalcHitValue();
+            MobaHitVars hitVars = new MobaHitVars();
+            hitVars.varHelper.SetVar("dmg", (int)baseHit);
+            RPN rpn = BattleDriver.Instance.rpnCache.GetRpn(effect.skillEffect.szFormula);
+            MobaVarHelper.ApplyRPNBaseVar(rpn, attacker, target, effect.carrier, hitVars);
+            long formulaVal = (rpn != null) ? rpn.Evaluate() : baseHit;
+
+            // 2. #33 暗影舞者 被动 涂毒 (1331001, 1331002): physical damage must apply ArmorCoe & physical immunity.
+            if (isHero33Poison)
+            {
+                if (IsPhysicalImmune(dc) || formulaVal <= 0L)
+                {
+                    finalDmg = 0L;
+                    return true;
+                }
+                long dmg = formulaVal * dc.ArmorCoe() / 10000L;
+                dc.DoPVCDamageMultiplier(ref dmg);
+                finalDmg = dmg;
+                return true;
+            }
+
+            // 3. #35 狂暴泰坦 普攻 撕裂附伤 (1350000, 1350001): extra bonus above baseHit must apply ArmorCoe + boss cap.
+            if (isHero35Passive)
+            {
+                long extra = formulaVal - baseHit;
+                long mitigatedExtra = 0L;
+                if (extra > 0L && !IsPhysicalImmune(dc))
+                {
+                    if (IsNeutralMonsterOrBoss(target) && extra > 300L)
+                    {
+                        extra = 300L;
+                    }
+                    mitigatedExtra = extra * dc.ArmorCoe() / 10000L;
+                }
+                long dmg = baseHit + mitigatedExtra;
+                if (dmg < 0L) dmg = 0L;
+                dc.DoPVCDamageMultiplier(ref dmg);
+                finalDmg = dmg;
+                return true;
+            }
+
+            // 4. #37 众神之王 静电场 (1371001) & #44 邪火神 灼热火焰 (1441000, 1441001):
+            //    Magic %HP formulas must respect Magic Immunity, pure-Int64 MagicArmorCoe (with magic pierce), and Boss cap.
+            if (IsMagicImmune(dc) || formulaVal <= 0L)
+            {
+                finalDmg = 0L;
+                return true;
+            }
+            long capped = formulaVal;
+            if (IsNeutralMonsterOrBoss(target))
+            {
+                long cap = isHero37Passive ? 400L : 150L;
+                if (capped > cap) capped = cap;
+            }
+            long magicDmg = capped * CalcDeterministicMagicArmorCoe(dc) / 10000L;
+            dc.DoPVCDamageMultiplier(ref magicDmg);
+            finalDmg = magicDmg;
+            return true;
+        }
 
         /// <summary>
         /// Batch H1 [P0 #90 吞神童子] + Audit #5 [P1-6]:
@@ -292,7 +663,7 @@ namespace WemobaLan
             }
 
             // 8. Batch H4 Death-Recap Header DamageType Alignment (zero combat math change):
-            // Aligns header DamageType with actual SET_HURT.bDmgType for Batch 2/3 mismatched skills.
+            // Aligns header DamageType with actual SET_HURT.bDmgType for all Batch 1..4 mismatched skills.
             if (sid == 1450000 || sid == 1450001 ||
                 (sid >= 1460200 && sid <= 1460204) ||
                 (sid >= 1470200 && sid <= 1470204) ||
@@ -303,7 +674,19 @@ namespace WemobaLan
                 (sid >= 1601020 && sid <= 1601022) ||
                 (sid >= 1630300 && sid <= 1630302) ||
                 (sid >= 1631100 && sid <= 1631104) ||
-                (sid >= 1680100 && sid <= 1680104))
+                (sid >= 1680100 && sid <= 1680104) ||
+                // Remaining Batch 1 / Batch 3 / Batch 4 header mismatches:
+                (sid >= 1301000 && sid <= 1301004) ||
+                sid == 1331001 || sid == 1331002 ||
+                sid == 1340300 || (sid >= 1340500 && sid <= 1340504) ||
+                (sid >= 1350100 && sid <= 1350104) || (sid >= 1350200 && sid <= 1350204) ||
+                (sid >= 1380200 && sid <= 1380204) || (sid >= 1381020 && sid <= 1381022) || (sid >= 1381100 && sid <= 1381104) ||
+                sid == 1711010 || sid == 1711011 ||
+                sid == 1750000 || sid == 1750001 ||
+                sid == 1800000 || sid == 1800001 || sid == 1802002 || sid == 1802003 ||
+                sid == 1910300 || (sid >= 1911300 && sid <= 1911302) ||
+                (sid >= 1950300 && sid <= 1950302) ||
+                (sid >= 1970200 && sid <= 1970204) || (sid >= 1970300 && sid <= 1970302) || sid == 1972002 || sid == 1972003)
             {
                 AlignHeaderDamageTypeFromFirstHurt(data);
             }

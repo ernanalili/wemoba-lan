@@ -640,6 +640,9 @@ namespace WemobaLan
         {
             ClearHoldNormalAttackState();
             ClearOnlineLocalTargetSwitchCaches(true);
+            WemobaOfflineCustomRoom.ResetAllState(true);
+            WemobaHeroFixes.ResetMatchTransientState();
+            WemobaSmartAiV2.ResetMatchState();
             try
             {
                 GodxRankedLocal.Clear();
@@ -1364,24 +1367,41 @@ namespace WemobaLan
         public static void OnTeamPanelRefresh(PVPTeamPanelCtrl ctrl)
         {
             WemobaLanNativeRoomUI.ApplyTeamPanelLayoutAndTypography(ctrl);
+            if (WemobaOfflineCustomRoom.IsActive)
+            {
+                WemobaOfflineCustomRoom.RefreshTeamPanel(ctrl);
+                return;
+            }
             if (!WemobaLanSession.IsOnlineRoom) return;
             WemobaLanNativeRoomUI.RefreshTeamPanel(ctrl);
         }
 
         public static bool OnTeamPanelStartMatch(PVPTeamPanelCtrl ctrl)
         {
+            if (WemobaOfflineCustomRoom.IsActive)
+            {
+                return WemobaOfflineCustomRoom.HandleTeamPanelStartMatch(ctrl);
+            }
             if (!WemobaLanSession.IsOnlineRoom) return false;
             return WemobaLanNativeRoomUI.HandleTeamPanelStartMatch(ctrl);
         }
 
         public static bool OnTeamPanelAuxBtn()
         {
+            if (WemobaOfflineCustomRoom.IsActive)
+            {
+                return WemobaOfflineCustomRoom.HandleTeamPanelAuxBtn();
+            }
             if (!WemobaLanSession.IsOnlineRoom) return false;
             return WemobaLanNativeRoomUI.HandleTeamPanelAuxiliaryBtn();
         }
 
         public static int IsLeaderOverride()
         {
+            if (WemobaOfflineCustomRoom.IsActive)
+            {
+                return 1;
+            }
             if (!WemobaLanSession.IsOnlineRoom)
             {
                 return -1;
@@ -1391,6 +1411,10 @@ namespace WemobaLan
 
         public static bool InterceptSendTeamQuit()
         {
+            if (WemobaOfflineCustomRoom.IsActive)
+            {
+                return WemobaOfflineCustomRoom.InterceptSendTeamQuit();
+            }
             if (!WemobaLanSession.IsOnlineRoom)
             {
                 return false;
@@ -1402,6 +1426,10 @@ namespace WemobaLan
 
         public static bool InterceptSendTeamChgPos(byte newPos1)
         {
+            if (WemobaOfflineCustomRoom.IsActive)
+            {
+                return WemobaOfflineCustomRoom.InterceptSendTeamChgPos(newPos1);
+            }
             if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
             {
                 return false;
@@ -1419,16 +1447,26 @@ namespace WemobaLan
 
         public static void OnHeroSelectShow(PVPHeroSelectCtrl ctrl)
         {
+            if (WemobaOfflineCustomRoom.IsActive && WemobaOfflineCustomRoom.IsPickingHero)
+            {
+                WemobaOfflineCustomRoom.OnHeroSelectShown(ctrl);
+                return;
+            }
             WemobaLanNativeRoomUI.OnHeroSelectShown(ctrl);
         }
 
         public static void OnHeroSelectHide(PVPHeroSelectCtrl ctrl)
         {
+            WemobaOfflineCustomRoom.OnHeroSelectHidden(ctrl);
             WemobaLanNativeRoomUI.OnHeroSelectHidden(ctrl);
         }
 
         public static bool OnHeroSelectConfirm(PVPHeroSelectCtrl ctrl)
         {
+            if (WemobaOfflineCustomRoom.IsActive && WemobaOfflineCustomRoom.IsPickingHero)
+            {
+                return WemobaOfflineCustomRoom.HandleHeroSelectConfirm(ctrl);
+            }
             return WemobaLanNativeRoomUI.HandleHeroSelectConfirm(ctrl);
         }
 
@@ -1453,6 +1491,12 @@ namespace WemobaLan
                     ? BattleTeamType.TeamType_Blue
                     : BattleTeamType.TeamType_Red;
             }
+            if (WemobaOfflineCustomRoom.IsLaunchingOrInBattle)
+            {
+                return (WemobaOfflineCustomRoom.PlayerTeam == 1)
+                    ? BattleTeamType.TeamType_Blue
+                    : BattleTeamType.TeamType_Red;
+            }
             return fallback;
         }
 
@@ -1460,9 +1504,15 @@ namespace WemobaLan
 
         public static BattleDriver CreateBattleDriver()
         {
+            WemobaHeroFixes.ResetMatchTransientState();
+            WemobaSmartAiV2.ResetMatchState();
             if (WemobaLanSession.IsOnlineGame)
             {
                 return new WemobaLanLockstepDriver();
+            }
+            if (WemobaOfflineCustomRoom.IsInBattle)
+            {
+                return new WemobaOfflineCustomDriver();
             }
             return new LocalBattleDriver();
         }
@@ -2596,10 +2646,14 @@ namespace WemobaLan
             return isFading;
         }
 
-        // C.11: Guard GodxBotRoster::Result from leaking offline bot names into online 10-player settlement
-        public static bool ShouldSkipOfflineBotRosterResult()
+        // C.11 + Stage B Offline Custom Red-Team: Guard GodxBotRoster::Result online & remap Red-team offline custom
+        public static bool ShouldSkipOfflineBotRosterResult(PvpBattleStatistic stats)
         {
-            return WemobaLanSession.IsOnlineGame;
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                return true;
+            }
+            return WemobaOfflineCustomRoom.OverrideGodxBotResult(stats);
         }
 
         public static void ResetOnlineBattleHooksState()
@@ -2829,12 +2883,19 @@ namespace WemobaLan
 
         public static bool ShouldSkipOnlineHeroAIFoundation(ActorAIHeroFoundtion aiFound)
         {
-            if (!WemobaLanSession.IsOnlineGame || aiFound == null || aiFound.m_Owner == null)
+            if (aiFound == null || aiFound.m_Owner == null)
             {
                 return false;
             }
-            BattleActor owner = aiFound.m_Owner;
-            return owner.ActorType == 0 && !WemobaLanSession.ShouldActorUseAutoAI(owner);
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                BattleActor owner = aiFound.m_Owner;
+                if (owner.ActorType == 0 && !WemobaLanSession.ShouldActorUseAutoAI(owner))
+                {
+                    return true;
+                }
+            }
+            return WemobaSmartAiV2.InterceptHeroFoundationUpdate(aiFound);
         }
 
         public static void OnCmdMoveForwardUpdateDownMoved(AISystem ai)
@@ -4314,6 +4375,14 @@ namespace WemobaLan
 
         public static int IsLocalHeroOverride(int teamTypeInt, BattleHero hero, int position)
         {
+            if (WemobaOfflineCustomRoom.IsLaunchingOrInBattle)
+            {
+                if (hero == null || hero.IsInvalid || position < 0) return 0;
+                int myTeamType = (WemobaOfflineCustomRoom.PlayerTeam == 1)
+                    ? (int)BattleTeamType.TeamType_Blue
+                    : (int)BattleTeamType.TeamType_Red;
+                return (teamTypeInt == myTeamType && position == 0) ? 1 : 0;
+            }
             if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.CurrentMatchInit == null)
             {
                 return -1;
@@ -4805,6 +4874,11 @@ namespace WemobaLan
 
         public static void OnPvcLoadingInit(PVCLoadingCtrl ctrl)
         {
+            if (WemobaOfflineCustomRoom.IsInBattle)
+            {
+                WemobaOfflineCustomRoom.OnPvcLoadingInit(ctrl);
+                return;
+            }
             if (!WemobaLanSession.IsOnlineGame || ctrl == null || WemobaLanSession.CurrentMatchInit == null)
             {
                 return;
@@ -5525,7 +5599,32 @@ namespace WemobaLan
 
         public static void FilterEquipArmAI(BattleEquipSystem equipSys)
         {
-            if (!WemobaLanSession.IsOnlineGame || equipSys == null || equipSys.aiArmShopServerDict == null)
+            if (equipSys == null || equipSys.aiArmShopServerDict == null)
+            {
+                return;
+            }
+            if (WemobaOfflineCustomRoom.IsInBattle && WemobaOfflineCustomRoom.PlayerTeam == 2)
+            {
+                Battle bOff = BattleUitls.CurrentBattle;
+                if (bOff != null && bOff.RedTeam != null && bOff.RedTeam.Members != null && bOff.RedTeam.Members.Count > 0)
+                {
+                    BattleActor redHuman = bOff.RedTeam.Members[0];
+                    if (redHuman != null)
+                    {
+                        SyncSingleActorArmAI(equipSys, redHuman.ActorId, false);
+                    }
+                }
+                if (bOff != null && bOff.BlueTeam != null && bOff.BlueTeam.Members != null && bOff.BlueTeam.Members.Count > 0)
+                {
+                    BattleActor blueBot0 = bOff.BlueTeam.Members[0];
+                    if (blueBot0 != null)
+                    {
+                        SyncSingleActorArmAI(equipSys, blueBot0.ActorId, true);
+                    }
+                }
+                return;
+            }
+            if (!WemobaLanSession.IsOnlineGame)
             {
                 return;
             }
@@ -10629,6 +10728,167 @@ namespace WemobaLan
                 return false;
             }
             return BattleUitls.IsPlayer(actor);
+        }
+
+        // ==================== Stage B [Batch H2 + H3 Hero Fixes Thin Bridges] ====================
+
+        public static void OnPostSNAttackLogicEnterDamage(Moba.Skill.SNAttack node)
+        {
+            WemobaHeroFixes.OnPostSNAttackLogicEnterDamage(node);
+        }
+
+        public static void OnPreSetDirTransformStart(Moba.Skill.SetDirTransform node)
+        {
+            WemobaHeroFixes.OnPreSetDirTransformStart(node);
+        }
+
+        public static void OnPreHeroTimeMoveStart(Moba.Skill.HeroTimeMove node)
+        {
+            WemobaHeroFixes.OnPreHeroTimeMoveStart(node);
+        }
+
+        public static void OnPostGetPositionRoleToward(Moba.Skill.GetPositionRoleToward node, LogicTransform targetTrans, LogicTransform outTrans)
+        {
+            WemobaHeroFixes.OnPostGetPositionRoleToward(node, targetTrans, outTrans);
+        }
+
+        public static LogicVector3 ResolveTeleportTurnDir(LogicVector3 defaultDirD, Moba.Skill.TeleportNode node)
+        {
+            return WemobaHeroFixes.ResolveTeleportTurnDir(defaultDirD, node);
+        }
+
+        public static void OnPreTransparentStart(Moba.Skill.Transparent node)
+        {
+            WemobaHeroFixes.OnPreTransparentStart(node);
+        }
+
+        public static bool TryCalcDeterministicFormulaHurt(Moba.Skill.DoHurtEffect effect, out long finalDmg)
+        {
+            return WemobaHeroFixes.TryCalcDeterministicFormulaHurt(effect, out finalDmg);
+        }
+
+        // ==================== Stage B [Offline Custom Room Plan B Thin Bridges] ====================
+
+        public static void OnPvpSystemRefresh(PVPSystemCtrl ctrl)
+        {
+            WemobaOfflineCustomRoom.OnPvpSystemRefresh(ctrl);
+        }
+
+        public static bool OnClickOfflineCustom1v1()
+        {
+            EnsureBootstrap();
+            return WemobaOfflineCustomRoom.EnterFromLobby(1, 0);
+        }
+
+        public static bool OnClickOfflineCustom3v3()
+        {
+            EnsureBootstrap();
+            return WemobaOfflineCustomRoom.EnterFromLobby(3, 1);
+        }
+
+        public static bool OnClickOfflineCustom5v5Small()
+        {
+            EnsureBootstrap();
+            return WemobaOfflineCustomRoom.EnterFromLobby(1901, 2);
+        }
+
+        public static bool OnClickOfflineCustom5v5Big()
+        {
+            EnsureBootstrap();
+            return WemobaOfflineCustomRoom.EnterFromLobby(1902, 3);
+        }
+
+        public static bool OnClickOfflineCustomDld()
+        {
+            EnsureBootstrap();
+            return WemobaOfflineCustomRoom.EnterFromLobby(1908, 5);
+        }
+
+        public static bool OnClickOfflineCustomClone()
+        {
+            EnsureBootstrap();
+            return WemobaOfflineCustomRoom.EnterFromLobby(1914, 6);
+        }
+
+        public static bool OnClickOfflineCustomUnlimt()
+        {
+            EnsureBootstrap();
+            return WemobaOfflineCustomRoom.EnterFromLobby(1913, 7);
+        }
+
+        public static bool InterceptPlayerItemClose(PVPPlayerItem item)
+        {
+            return WemobaOfflineCustomRoom.InterceptPlayerItemClose(item);
+        }
+
+        public static int OverrideBattleUitlsIsPlayer(BattleActor actor)
+        {
+            if (!WemobaOfflineCustomRoom.IsInBattle)
+            {
+                return -1;
+            }
+            if (actor == null || CoreEntry.gameContext == null)
+            {
+                return 0;
+            }
+            return (actor.ActorId == CoreEntry.gameContext.OwnerPlayerObjID) ? 1 : 0;
+        }
+
+        public static int OverrideGodxBotActorSlot(BattleActor actor)
+        {
+            return WemobaOfflineCustomRoom.OverrideGodxBotActorSlot(actor);
+        }
+
+        // ==================== Stage B [Smart Hard AI v2 Thin Bridges] ====================
+
+        public static bool InterceptHeroUpdateVision(Moba.ActorAIHeroVisual visual)
+        {
+            return WemobaSmartAiV2.InterceptHeroUpdateVision(visual);
+        }
+
+        public static int OverrideCheckUnderTowerEscape(BattleActor actor)
+        {
+            return WemobaSmartAiV2.OverrideCheckUnderTowerEscape(actor);
+        }
+
+        public static int OverrideHeroCondEscape(Moba.BevNodeInputParam input)
+        {
+            return WemobaSmartAiV2.OverrideHeroCondEscape(input);
+        }
+
+        public static int OverrideHeroCondTp(Moba.BevNodeInputParam input)
+        {
+            return WemobaSmartAiV2.OverrideHeroCondTp(input);
+        }
+
+        public static int OverrideCommonCondMp(Moba.BevCommonCondMp cond, Moba.BevNodeInputParam input)
+        {
+            return WemobaSmartAiV2.OverrideCommonCondMp(cond, input);
+        }
+
+        public static int OverrideHeroCondGank(Moba.BevHeroCondGank cond, Moba.BevNodeInputParam input)
+        {
+            return WemobaSmartAiV2.OverrideHeroCondGank(cond, input);
+        }
+
+        public static int OverrideHeroCondSkill(Moba.BevHeroCondSkill cond, Moba.BevNodeInputParam input)
+        {
+            return WemobaSmartAiV2.OverrideHeroCondSkill(cond, input);
+        }
+
+        public static int OverrideHeroCondNormalSkill(Moba.BevNodeInputParam input)
+        {
+            return WemobaSmartAiV2.OverrideHeroCondNormalSkill(input);
+        }
+
+        public static bool InterceptChangePvcSeekPathID(Moba.AIMapPathSystem pathSys, BattleActor actor)
+        {
+            return WemobaSmartAiV2.InterceptChangePvcSeekPathID(pathSys, actor);
+        }
+
+        public static int OverrideGetLowLevelSkillID(ActorInfo actorInfo)
+        {
+            return WemobaSmartAiV2.OverrideGetLowLevelSkillID(actorInfo);
         }
     }
 }
