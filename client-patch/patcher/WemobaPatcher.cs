@@ -792,6 +792,9 @@ namespace WemobaPatcher
                 // Toolchain Runtime Resource Override Gates (188 TDR tables + 2,108 SkillFlow XMLs + 47 BevTrees + 385 Spawners)
                 ApplyRuntimeDataOverlayHooks(mod, hooksType);
 
+                // 2026-12-25 Bugfix Batch (#3 Shop ClearSelShopItem + Boots Quality, #4 Golden Summoner, #5 Clown CommCD, #6 Garen RunAttack Summoner)
+                ApplyBugfixBatch20261225Hooks(mod, hooksType);
+
                 if (!string.IsNullOrEmpty(abiTxtOut) || !string.IsNullOrEmpty(abiSymbolsOut) || devHotfix != null)
                 {
                     List<string> abiSymbols;
@@ -7882,6 +7885,129 @@ namespace WemobaPatcher
                 }
             }
             return patched;
+        }
+
+        private static void ApplyBugfixBatch20261225Hooks(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            // Bugfix #3A: GameShopingPanelCtrl/ShopingSelectItemHandler::ClearSelShopItem -> InterceptClearSelShopItem
+            TypeDefinition shopSelTd = RequireType(mod, "Moba.GameShopingPanelCtrl/ShopingSelectItemHandler");
+            PrependBoolInterceptVoid(
+                RequireMethod(shopSelTd, "ClearSelShopItem", 0),
+                ImportHook(mod, hooksType, "InterceptClearSelShopItem", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+
+            // Bugfix #3B: ArmDataBase::GetArmQuality(uint) -> return 3 for 1411 / 5411 / 6411 boots
+            MethodDefinition getArmQualMd = RequireMethod(RequireType(mod, "ArmDataBase"), "GetArmQuality", 1);
+            MethodReference ovArmQualRef = ImportHook(mod, hooksType, "OverrideArmQuality", 2);
+            InsertBeforeEveryRet(getArmQualMd, ovArmQualRef, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+
+            // Bugfix #4: TalentSkillMgr::get_PlayerTalentSkillList -> loop bound 9 -> 10 (unlock Golden 24000009)
+            MethodDefinition getTalentListMd = RequireMethod(RequireType(mod, "TalentSkillMgr"), "get_PlayerTalentSkillList", 0);
+            int boundPatched = 0;
+            foreach (Instruction ins in getTalentListMd.Body.Instructions)
+            {
+                if (ins.OpCode == OpCodes.Ldc_I4_S && ins.Operand is sbyte && (sbyte)ins.Operand == 9)
+                {
+                    ins.Operand = (sbyte)10;
+                    boundPatched++;
+                }
+                else if (ins.OpCode == OpCodes.Ldc_I4 && ins.Operand is int && (int)ins.Operand == 9)
+                {
+                    ins.Operand = 10;
+                    boundPatched++;
+                }
+            }
+            if (boundPatched != 1)
+            {
+                throw new InvalidOperationException("Expected exactly 1 loop bound '9' in TalentSkillMgr::get_PlayerTalentSkillList, patched " + boundPatched);
+            }
+
+            // Bugfix #5A & #5B: MobaSkill::PlaySkill(SkillTriggerParam, bool) pre-set mCommCD before ParseAndPlaySkillFlowByLowerName & remove post-SetCD
+            MethodDefinition playSkillMd = RequireMethod(RequireType(mod, "Moba.Skill.MobaSkill"), "PlaySkill", 2);
+            MethodReference onBeforePlayFlowRef = ImportHook(mod, hooksType, "OnBeforePlaySkillFlow", 1);
+            ExpandShortBranches(playSkillMd.Body);
+            ILProcessor psIl = playSkillMd.Body.GetILProcessor();
+            int preSetInserted = 0;
+            int postSetRemoved = 0;
+            for (int i = 0; i < playSkillMd.Body.Instructions.Count; i++)
+            {
+                Instruction ins = playSkillMd.Body.Instructions[i];
+                if ((ins.OpCode == OpCodes.Callvirt || ins.OpCode == OpCodes.Call) && ins.Operand is MethodReference)
+                {
+                    MethodReference mr = (MethodReference)ins.Operand;
+                    if (mr.Name == "ParseAndPlaySkillFlowByLowerName")
+                    {
+                        // Insert OnBeforePlaySkillFlow(this) right before calling ParseAndPlaySkillFlowByLowerName
+                        // (Wait: stack currently holds 4 args for ParseAndPlaySkillFlowByLowerName, so we insert BEFORE the call's arg push OR right before `skillInfoCarrier.playSpeed = GetSkillPlaySpeed();`)
+                        // Safest: insert right before `callvirt MobaSkill::GetSkillPlaySpeed()` that precedes ParseAndPlaySkillFlowByLowerName!
+                    }
+                    else if (mr.Name == "SetCD" && mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.CommCD.CommCD")
+                    {
+                        // Replace instance call SetCD(int) [consumes (CommCD, int)] with pop; pop (leaves stack balanced)
+                        ins.OpCode = OpCodes.Pop;
+                        ins.Operand = null;
+                        Instruction pop2 = psIl.Create(OpCodes.Pop);
+                        psIl.InsertAfter(ins, pop2);
+                        i++;
+                        postSetRemoved++;
+                    }
+                }
+            }
+            // Insert OnBeforePlaySkillFlow(this) right before the first set_playSpeed / GetSkillPlaySpeed call preceding ParseAndPlaySkillFlowByLowerName
+            for (int i = 0; i < playSkillMd.Body.Instructions.Count; i++)
+            {
+                Instruction ins = playSkillMd.Body.Instructions[i];
+                if (ins.OpCode == OpCodes.Stfld && ins.Operand is FieldReference && ((FieldReference)ins.Operand).Name == "playSpeed")
+                {
+                    Instruction ldThis = psIl.Create(OpCodes.Ldarg_0);
+                    Instruction callPre = psIl.Create(OpCodes.Call, onBeforePlayFlowRef);
+                    psIl.InsertAfter(ins, ldThis);
+                    psIl.InsertAfter(ldThis, callPre);
+                    preSetInserted++;
+                    break;
+                }
+            }
+            if (preSetInserted != 1 || postSetRemoved != 1)
+            {
+                throw new InvalidOperationException("Bugfix #5 MobaSkill::PlaySkill patch count mismatch: preSet=" + preSetInserted + ", postSet=" + postSetRemoved);
+            }
+
+            // Promote SNAttack::LogicEnterQiaoYao() method to public for Bugfix #5B (method only, zero serialization impact)
+            MethodDefinition qiaoYaoMd = RequireMethod(RequireType(mod, "Moba.Skill.SNAttack"), "LogicEnterQiaoYao", 0);
+            qiaoYaoMd.IsPrivate = false;
+            qiaoYaoMd.IsPublic = true;
+
+            // Bugfix #6A: SelfCantCastNode::CanCastSkillEx(MobaSkillData) -> allow summoner skills
+            MethodDefinition canCastExMd = RequireMethod(RequireType(mod, "Moba.Tomato.SelfCantCastNode"), "CanCastSkillEx", 1);
+            MethodReference allowSummonerRef = ImportHook(mod, hooksType, "ShouldAllowSelfCantCastSkill", 1);
+            {
+                ExpandShortBranches(canCastExMd.Body);
+                ILProcessor il = canCastExMd.Body.GetILProcessor();
+                Instruction origFirst = canCastExMd.Body.Instructions[0];
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_1));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Call, allowSummonerRef));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Brfalse, origFirst));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldc_I4_1));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
+            }
+
+            // Bugfix #6B: AISystem::CmdPre(BattleInput) -> consume RunAttack targeted summoner skills cleanly
+            MethodDefinition cmdPreMd = RequireMethod(RequireType(mod, "Moba.AISystem"), "CmdPre", 1);
+            MethodReference consumeRunAtkRef = ImportHook(mod, hooksType, "TryConsumeRunAttackSummonerCmd", 2);
+            {
+                ExpandShortBranches(cmdPreMd.Body);
+                ILProcessor il = cmdPreMd.Body.GetILProcessor();
+                Instruction origFirst = cmdPreMd.Body.Instructions[0];
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_1));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Call, consumeRunAtkRef));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Brfalse, origFirst));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldc_I4_0));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
+            }
+
+            Console.WriteLine("[WemobaPatcher] Applied 2026-12-25 Bugfix Batch (#3 Shop+Boots, #4 Golden 24000009, #5 Clown CommCD+QianYao, #6 Garen RunAttack Summoner).");
         }
     }
 }

@@ -259,7 +259,7 @@ namespace WemobaLan
 
         public static bool IsValidSummonerSkillRoleId(int roleId)
         {
-            return roleId >= 24000000 && roleId <= 24000008;
+            return roleId >= 24000000 && roleId <= 24000009;
         }
 
         public static int PackSummonerSkills(int s0, int s1)
@@ -279,8 +279,8 @@ namespace WemobaLan
             {
                 int idx0 = (packed - 100) / 10;
                 int idx1 = (packed - 100) % 10;
-                if (idx0 < 0 || idx0 > 8) idx0 = 0;
-                if (idx1 < 0 || idx1 > 8 || idx1 == idx0)
+                if (idx0 < 0 || idx0 > 9) idx0 = 0;
+                if (idx1 < 0 || idx1 > 9 || idx1 == idx0)
                 {
                     idx1 = (idx0 == 0) ? 1 : 0;
                 }
@@ -294,9 +294,9 @@ namespace WemobaLan
                 s1 = (packed == 24000000) ? 24000001 : 24000000;
                 return;
             }
-            if (packed >= 1 && packed <= 9)
+            if (packed >= 1 && packed <= 10)
             {
-                int idx0 = (packed - 1) % 9;
+                int idx0 = (packed - 1) % 10;
                 int idx1 = (idx0 == 1) ? 0 : 1;
                 s0 = 24000000 + idx0;
                 s1 = 24000000 + idx1;

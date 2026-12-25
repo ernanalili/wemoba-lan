@@ -619,16 +619,25 @@ namespace WemobaLan
             _speedD4 = d4;
         }
 
+        private static int ComputeEffectiveStopDistD4(int requestedMinDistD4)
+        {
+            // RunByPath checks strictly `CalcDistance < 0.5f` (5000 D4) to fire OnPathFinished().
+            // Subtract a deterministic clearance so arriving at effMinDistD4 guarantees strict `<`.
+            if (requestedMinDistD4 <= 0) return 0;
+            if (requestedMinDistD4 > 1500) return requestedMinDistD4 - 800;
+            return Math.Max(0, requestedMinDistD4 - 300);
+        }
+
         public override void StopMove()
         {
             _isStopped = true;
             _hasPendingTarget = false;
             _pendingRetryTicks = 0;
-            _visualGlideActive = false;
             ClearPath();
 
             if (!IsEnable())
             {
+                _visualGlideActive = false;
                 return;
             }
 
@@ -637,6 +646,18 @@ namespace WemobaLan
                 LogicTransform lt = mActor.actorInfo.Transform;
                 _currLogicPos = lt.position;
                 Vector3 logicFloat = lt.position.ToFloat();
+                bool alive = !mActor.actorInfo.IsDead();
+                if (alive && _hasVisualState)
+                {
+                    float dx = logicFloat.x - _visualPos.x;
+                    float dz = logicFloat.z - _visualPos.z;
+                    if ((dx * dx + dz * dz) <= 1.0f)
+                    {
+                        // Smoothly glide remaining centimeters over 1-2 render frames instead of 5Hz snap jitter
+                        return;
+                    }
+                }
+                _visualGlideActive = false;
                 Transform trans = GetActorTransform();
                 float keepY = _hasVisualState ? _visualPos.y : ((trans != null) ? trans.position.y : logicFloat.y);
                 _visualPos = new Vector3(logicFloat.x, keepY, logicFloat.z);
@@ -645,6 +666,10 @@ namespace WemobaLan
                 {
                     trans.position = new Vector3(logicFloat.x, trans.position.y, logicFloat.z);
                 }
+            }
+            else
+            {
+                _visualGlideActive = false;
             }
         }
 
@@ -706,12 +731,13 @@ namespace WemobaLan
                 return true;
             }
 
-            // Already within stopping distance of destination?
+            // Already within effective stopping distance of destination?
+            int effMinDistD4 = ComputeEffectiveStopDistD4(minDistD4);
             long directDx = (long)dstLogic.x - (long)srcLogic.x;
             long directDz = (long)dstLogic.z - (long)srcLogic.z;
-            if ((directDx * directDx + directDz * directDz) <= (long)minDistD4 * (long)minDistD4)
+            if ((directDx * directDx + directDz * directDz) <= (long)effMinDistD4 * (long)effMinDistD4)
             {
-                _minDistD4 = minDistD4;
+                _minDistD4 = effMinDistD4;
                 _lastRequestedTarget = dstLogic;
                 _lastRequestedMinDistD4 = minDistD4;
                 _lastDoVersion = doVer;
@@ -797,6 +823,7 @@ namespace WemobaLan
                 }
             }
 
+            bool usedSnappedSrc = false;
             if (!pathOk || corners == null || corners.Length < 2)
             {
                 NavMeshHit hitSrc;
@@ -812,6 +839,7 @@ namespace WemobaLan
                     pathOk = NavMesh.CalculatePath(snappedSrc, useDst, -1, sReusableNavPath);
                     corners = pathOk ? sReusableNavPath.corners : null;
                     resolvedStatus = pathOk ? sReusableNavPath.status : NavMeshPathStatus.PathInvalid;
+                    usedSnappedSrc = (pathOk && corners != null && corners.Length >= 2);
                 }
             }
 
@@ -838,16 +866,30 @@ namespace WemobaLan
                     }
                 }
 
-                int totalLen = corners.Length + (appendExactDst ? 1 : 0);
+                LogicVector3 firstCornerLogic = LogicVector3.FromFloat(corners[0]);
+                bool prependOffMeshBridge = usedSnappedSrc &&
+                    (firstCornerLogic.x != srcLogic.x || firstCornerLogic.z != srcLogic.z);
+                int offset = prependOffMeshBridge ? 1 : 0;
+                int totalLen = corners.Length + offset + (appendExactDst ? 1 : 0);
                 EnsureCornerCapacity(totalLen);
-                for (int i = 0; i < corners.Length; i++)
-                {
-                    _pathCorners[i] = LogicVector3.FromFloat(corners[i]);
-                }
                 _pathCorners[0] = srcLogic;
+                if (prependOffMeshBridge)
+                {
+                    for (int i = 0; i < corners.Length; i++)
+                    {
+                        _pathCorners[i + 1] = LogicVector3.FromFloat(corners[i]);
+                    }
+                }
+                else
+                {
+                    for (int i = 1; i < corners.Length; i++)
+                    {
+                        _pathCorners[i] = LogicVector3.FromFloat(corners[i]);
+                    }
+                }
                 if (appendExactDst)
                 {
-                    _pathCorners[corners.Length] = dstLogic;
+                    _pathCorners[corners.Length + offset] = dstLogic;
                 }
                 _pathCount = totalLen;
                 _pathIndex = 1;
@@ -885,12 +927,24 @@ namespace WemobaLan
                         }
                     }
                 }
+                if (fallbackEnd.x == srcLogic.x && fallbackEnd.z == srcLogic.z)
+                {
+                    NavMeshHit rescueHit;
+                    if (NavMesh.SamplePosition(srcVec, out rescueHit, 6.0f, -1))
+                    {
+                        LogicVector3 rescued = LogicVector3.FromFloat(rescueHit.position);
+                        if (rescued.x != srcLogic.x || rescued.z != srcLogic.z)
+                        {
+                            fallbackEnd = rescued;
+                        }
+                    }
+                }
                 _pathCorners[1] = fallbackEnd;
                 _pathCount = 2;
                 _pathIndex = 1;
             }
 
-            _minDistD4 = minDistD4;
+            _minDistD4 = effMinDistD4;
             _lastRequestedTarget = dstLogic;
             _lastRequestedMinDistD4 = minDistD4;
             _lastDoVersion = doVer;
@@ -992,7 +1046,7 @@ namespace WemobaLan
             if (_hasLastTarget && (jumpedExternally || _lastDoVersion != GetGlobalDoVersion()))
             {
                 _hasPathAnchorPos = false;
-                TrySetTargetLogic(_lastRequestedTarget, _minDistD4);
+                TrySetTargetLogic(_lastRequestedTarget, _lastRequestedMinDistD4);
                 curPos = mActor.actorInfo.Transform.position;
             }
             if (_pathCount < 2 || _pathIndex >= _pathCount)

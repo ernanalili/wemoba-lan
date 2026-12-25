@@ -50,6 +50,18 @@ namespace WemobaLan
             {
                 return;
             }
+            // Bugfix #5B: Clown (#98) attack02/03 XML has mWaitTimeDamage(2000) < mWaitTimeQianYao(3000);
+            // finish QianYao immediately upon projectile spawn so orb-walking / high-AS never stalls.
+            if (node.owner.skillData.iCapIndex < 10 && node.mWaitTimeDamage < node.mWaitTimeQianYao)
+            {
+                try
+                {
+                    node.LogicEnterQiaoYao();
+                }
+                catch
+                {
+                }
+            }
             int sid = node.owner.skillData.iSkillId;
             if (sid == 1273000 || sid == 1273001 ||
                 sid == 1503001 ||
@@ -755,6 +767,110 @@ namespace WemobaLan
                     }
                 }
             }
+        }
+
+        // Bugfix #5A: Set mCommCD BEFORE ParseAndPlaySkillFlowByLowerName so QianYao==0 skills
+        // (e.g. Clown #98 Skill2) clear mCommCD synchronously inside OnStart instead of getting locked for 3.0s.
+        public static void OnBeforeParseAndPlaySkillFlow(MobaSkill skill)
+        {
+            if (skill == null || skill.owner == null || skill.owner.battleActor == null ||
+                skill.owner.battleActor.mCommCD == null || skill.skillData == null)
+            {
+                return;
+            }
+            skill.owner.battleActor.mCommCD.SetCD(skill.skillData.iCapIndex);
+        }
+
+        // Bugfix #6A: Allow summoner skills (Ignite/Exhaust/Smite/Golden) during SelfCantCastNode (e.g. Garen Spin)
+        public static bool ShouldAllowSelfCantCastSkill(MobaSkillData data)
+        {
+            if (data == null)
+            {
+                return false;
+            }
+            return CapIndexCheck.IsSummonerSkill(data.iCapIndex);
+        }
+
+        // Bugfix #6B: Allow targeted summoner skills (Ignite/Exhaust/Smite) during RunAttack without interrupting spin
+        public static bool TryConsumeRunAttackSummonerCmd(AISystem ai, BattleInput input)
+        {
+            if (ai == null || input == null || input.cmdId != 4)
+            {
+                return false;
+            }
+            BattleActor owner = ai.m_Owner;
+            if (owner == null || owner.IsInvalid || owner.actorInfo == null || owner.actorInfo.attrib == null ||
+                owner.actorInfo.attrib.bIsDead || owner.actorInfo.behavior == null ||
+                owner.actorInfo.behavior.logicMovement == null || owner.actorInfo.behavior.logicMovement.state == null)
+            {
+                return false;
+            }
+            if (owner.actorInfo.behavior.logicMovement.state.stateId != ActorStateId.RunAttack)
+            {
+                return false;
+            }
+            BattleInputArgs_PlaySkill playArgs = input.args as BattleInputArgs_PlaySkill;
+            if (playArgs == null)
+            {
+                return false;
+            }
+            MobaSkill mobaSkill = owner.actorInfo.behavior.FindMobaSkillById(playArgs.skillID);
+            if (mobaSkill == null || mobaSkill.skillData == null ||
+                !CapIndexCheck.IsSummonerSkill(mobaSkill.skillData.iCapIndex) ||
+                mobaSkill.IsDirectCast() || mobaSkill.IsHpSkill())
+            {
+                return false;
+            }
+            if (owner.mAutoCtrl == null || !owner.mAutoCtrl.IsAICanUICmd() || !ai.IsEnableCmd())
+            {
+                return false;
+            }
+            if (owner.actorInfo.attrib.GetState(ActorStateType.EPSI_CAN_NOT_SPELL_ATTACK) || !mobaSkill.CanCast())
+            {
+                return true;
+            }
+            if (ai.m_InputOpMgr == null)
+            {
+                return false;
+            }
+            PlayerOperation op = ai.m_InputOpMgr.GetOperation(mobaSkill, owner);
+            if (op == null)
+            {
+                return false;
+            }
+            op.singleClick = !playArgs.bManual;
+            op.targetPosition = playArgs.dst;
+            if (!op.SkillCastPreconditon())
+            {
+                return true;
+            }
+            op.SetCurAim();
+            BattleActor targetActor = owner.curAim;
+            if (targetActor == null || targetActor.IsInvalid || targetActor.actorInfo == null || targetActor.actorInfo.IsDead())
+            {
+                targetActor = op.AutoSelectAim();
+            }
+            if (targetActor == null || targetActor.IsInvalid || targetActor.actorInfo == null || targetActor.actorInfo.IsDead())
+            {
+                return true;
+            }
+            if (targetActor.actorInfo.Transform != null && owner.actorInfo.Transform != null)
+            {
+                LogicVector3 d = targetActor.actorInfo.Transform.position - owner.actorInfo.Transform.position;
+                long distSq = (long)d.x * (long)d.x + (long)d.z * (long)d.z;
+                long maxDist = (long)mobaSkill.skillData.iDist + (long)targetActor.radius + 5000L;
+                if (distSq > maxDist * maxDist)
+                {
+                    return true;
+                }
+            }
+            SkillTriggerParam stp = new SkillTriggerParam();
+            stp.specifiedTarget = targetActor.actorInfo;
+            stp.findTarget = SkillFindTarget.FindBattleActor;
+            stp.specifiedPos = op.GetTargetPos();
+            stp.bIsSetAttackState = false;
+            mobaSkill.CastSkill(stp);
+            return true;
         }
     }
 }

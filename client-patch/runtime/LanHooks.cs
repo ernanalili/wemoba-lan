@@ -3897,7 +3897,9 @@ namespace WemobaLan
                 SortCandidatesOriginalRule(_lockCandidateScratch, myActor, atkRange, byDist);
                 int anchorHeroId = ResolveCurrentLocalSwitchAnchorId(myActor);
                 float nowTap1 = Time.realtimeSinceStartup;
+                // Bugfix #2A: Only reuse anchor on rapid 3-btn taps when <=1 candidate exists; >=2 candidates ALWAYS cycle
                 bool keepRapidThreeBtnHero = isThreeBtnStyle &&
+                    _lockCandidateScratch.Count <= 1 &&
                     _lastThreeBtnTapType == 1 && (nowTap1 - _lastThreeBtnTapTime) <= 0.55f &&
                     anchorHeroId > 0;
                 if (keepRapidThreeBtnHero)
@@ -4010,7 +4012,9 @@ namespace WemobaLan
 
                 int anchorDfId = ResolveCurrentLocalSwitchAnchorId(myActor);
                 float nowTap2 = Time.realtimeSinceStartup;
+                // Bugfix #2A: Only reuse anchor on rapid 3-btn taps when <=1 candidate exists; >=2 candidates ALWAYS cycle
                 bool keepRapidThreeBtnDf = isThreeBtnStyle &&
+                    _lockCandidateScratch.Count <= 1 &&
                     _lastThreeBtnTapType == 2 && (nowTap2 - _lastThreeBtnTapTime) <= 0.55f &&
                     anchorDfId > 0;
                 if (keepRapidThreeBtnDf)
@@ -4075,7 +4079,9 @@ namespace WemobaLan
                         ? whiteLimit : visRange;
                     bool isExplicitUserTarget = curAimValid && _explicitUserLockedTargetId > 0 &&
                                                 myActor.curAim != null && myActor.curAim.ActorId == _explicitUserLockedTargetId;
-                    bool keepExplicitShortChase = isExplicitUserTarget && curAimDist <= Math.Min(maxLockRange, atkRange + 30000);
+                    // Bugfix #2B: Allow chasing explicitly locked target up to >=11m (or atkRange + 8m) within vision
+                    int explicitChaseLimit = Math.Min(maxLockRange, Math.Max(atkRange + 80000, 110000));
+                    bool keepExplicitShortChase = isExplicitUserTarget && curAimDist <= explicitChaseLimit;
                     if (!isExplicitUserTarget || curAimDist > maxLockRange)
                     {
                         _explicitUserLockedTargetId = 0;
@@ -5755,6 +5761,42 @@ namespace WemobaLan
                     return true;
                 }
 
+                public static bool InterceptClearSelShopItem(GameShopingPanelCtrl.ShopingSelectItemHandler handler)
+                {
+                    if (handler == null)
+                    {
+                        return true;
+                    }
+                    try
+                    {
+                        if (handler.lstSelShopItem != null)
+                        {
+                            handler.lstSelShopItem.OnDesel();
+                            if (handler.deselShopItemFunc != null)
+                            {
+                                handler.deselShopItemFunc(handler.lstSelShopItem);
+                            }
+                            handler.lstSelShopItem = null;
+                        }
+                        handler.selShopItem = null;
+                        handler.selectShopingItemPos = -1;
+                    }
+                    catch
+                    {
+                    }
+                    return true;
+                }
+
+                public static int OverrideArmQuality(int origQuality, uint armId)
+                {
+                    // Bugfix #3B: Boots 1411 / 5411 / 6411 (重甲战靴-统帅) misconfigured as quality 2 instead of 3
+                    if (armId == 1411u || armId == 5411u || armId == 6411u)
+                    {
+                        return 3;
+                    }
+                    return origQuality;
+                }
+
                 public static void ClearShopSelectionAndDetail(GameShopingPanelCtrl shop)
                 {
                     if (shop == null)
@@ -5766,6 +5808,9 @@ namespace WemobaLan
                         if (shop.selHandler != null)
                         {
                             shop.selHandler.ClearAllSelItem();
+                            shop.selHandler.lstSelShopItem = null;
+                            shop.selHandler.selShopItem = null;
+                            shop.selHandler.selectShopingItemPos = -1;
                         }
                         shop.opType = (GameShopingPanelCtrl.OpType)0;
                         shop.ClearArmDetail();
@@ -5784,6 +5829,10 @@ namespace WemobaLan
                     }
                     try
                     {
+                        if (shop.selHandler.selShopItem == null || shop.selHandler.selShopItem != item)
+                        {
+                            shop.selHandler.lstSelShopItem = null;
+                        }
                         shop.selHandler.SelectShopingPos(item.Pos, item);
                     }
                     catch
@@ -10918,6 +10967,23 @@ namespace WemobaLan
         public static byte[] OverridePveSpawnerBytes(byte[] origBytes, int id)
         {
             return WemobaDataOverlay.ResolvePveSpawnerBytes(origBytes, id);
+        }
+
+        // ==================== Bugfix Batch 2026-12-25 (#5 Clown CommCD & #6 Garen RunAttack Summoner) ====================
+
+        public static void OnBeforePlaySkillFlow(Moba.Skill.MobaSkill skill)
+        {
+            WemobaHeroFixes.OnBeforeParseAndPlaySkillFlow(skill);
+        }
+
+        public static bool ShouldAllowSelfCantCastSkill(Moba.Skill.MobaSkillData data)
+        {
+            return WemobaHeroFixes.ShouldAllowSelfCantCastSkill(data);
+        }
+
+        public static bool TryConsumeRunAttackSummonerCmd(Moba.AISystem ai, Moba.BattleInput input)
+        {
+            return WemobaHeroFixes.TryConsumeRunAttackSummonerCmd(ai, input);
         }
     }
 }
