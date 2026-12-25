@@ -4323,6 +4323,7 @@ namespace WemobaLan
             _savedCameraMoveMode = BattleCamera.eCameraMoveMode.StapMoveMode;
             _origUiLocalPositions.Clear();
             _origUiStretchRelSizes.Clear();
+            WemobaShopAndGems.ResetInBattlePreOrder();
             ResetOnlineBattleHooksState();
             EnsureBattleEffectPoolCaps();
             WemobaGraphicsQuality.ApplyGraphicsQuality(true);
@@ -5199,6 +5200,7 @@ namespace WemobaLan
 
         public static void OnBattleComplete(Battle battle)
         {
+            WemobaShopAndGems.ResetInBattlePreOrder();
             ClearHoldNormalAttackState();
             ClearOnlineLocalTargetSwitchCaches(true);
             _hasSavedCameraMoveMode = false;
@@ -6895,96 +6897,36 @@ namespace WemobaLan
             }
         }
 
-        // ---------------- Gem System Precision Fix (Offline 9-Lv Bot Gems + Online 5-Lv Fair PVP Gems) ----------------
+        // ---------------- Gem System Precision Fix (M1 Lv9 Hidden / M2 Online Custom Lv5 Sync) ----------------
+
+        public static void ClampPlayerGemPagesToMaxLv5()
+        {
+            WemobaShopAndGems.ClampPlayerGemPagesToMaxLv5();
+        }
+
+        public static byte SelectOnlineStonePage(byte playerPage, ActorInfo info)
+        {
+            return WemobaShopAndGems.SelectOnlineStonePage(playerPage, info);
+        }
 
         public static PreciousStoneDesc FindVersusStone(uint id)
         {
-            if (id < 2011u || id > 2109u)
-            {
-                return null;
-            }
-            uint rem = id % 10u;
-            if (rem == 0u || rem > 9u)
-            {
-                return null;
-            }
-
-            try
-            {
-                if (WemobaLanSession.IsOnlineGame)
-                {
-                    uint onlineId = (id / 10u) * 10u + 5u;
-                    PreciousStoneDesc onlineDesc = PVPStoneCache.GetPStoneDesc(onlineId);
-                    if (onlineDesc != null && onlineDesc.bLevel >= 1 && onlineDesc.bLevel <= 5)
-                    {
-                        return onlineDesc;
-                    }
-                    return null;
-                }
-
-                PreciousStoneDesc offlineDesc = PVPStoneCache.GetPStoneDesc(id);
-                if (offlineDesc != null && offlineDesc.bLevel >= 1 && offlineDesc.bLevel <= 9)
-                {
-                    return offlineDesc;
-                }
-            }
-            catch
-            {
-            }
-            return null;
+            return WemobaShopAndGems.FindVersusStone(id);
         }
 
         public static StoneScheme ReadVersusStoneScheme(byte page, int heroId, string[] presets)
         {
-            try
-            {
-                if (!WemobaLanSession.IsOnlineGame && page != 255)
-                {
-                    return PVPStoneCache.GetStoneScheme(page);
-                }
+            return WemobaShopAndGems.ReadVersusStoneScheme(page, heroId, presets);
+        }
 
-                int heroType = HeroCache.GetHeroType(heroId);
-                int idx = (heroType >= 1 && heroType <= 4) ? (heroType - 1) : 4;
-                if (presets == null || idx < 0 || idx >= presets.Length || string.IsNullOrEmpty(presets[idx]))
-                {
-                    return null;
-                }
+        public static bool InterceptSendUseStoneScheme(int schemeId)
+        {
+            return WemobaShopAndGems.InterceptSendUseStoneScheme(schemeId);
+        }
 
-                StoneScheme scheme = new StoneScheme();
-                if (scheme.StoneSlotList == null)
-                {
-                    return scheme;
-                }
-
-                string[] tokens = presets[idx].Split(new char[] { ' ' });
-                for (int i = 0; i < tokens.Length && scheme.bStoneSlotNum < scheme.StoneSlotList.Length; i++)
-                {
-                    int rawId;
-                    if (!int.TryParse(tokens[i], out rawId) || rawId <= 0)
-                    {
-                        continue;
-                    }
-
-                    int targetId = rawId;
-                    if (WemobaLanSession.IsOnlineGame && rawId >= 2011 && rawId <= 2109 && (rawId % 10) != 0)
-                    {
-                        targetId = (rawId / 10) * 10 + 5;
-                    }
-
-                    PreciousStoneDesc desc = FindVersusStone((uint)targetId);
-                    if (desc != null)
-                    {
-                        byte slotIdx = scheme.bStoneSlotNum;
-                        scheme.bStoneSlotNum = (byte)(slotIdx + 1);
-                        scheme.StoneSlotList[slotIdx] = targetId;
-                    }
-                }
-                return scheme;
-            }
-            catch
-            {
-                return null;
-            }
+        public static void OnStoneSchemeUsed()
+        {
+            WemobaShopAndGems.OnStoneSchemeUsed();
         }
 
         // ---------------- Offline Arena Full Growth Restoration (P0-2) & Online Summoner Skills (P1-2) ----------------
@@ -10984,6 +10926,33 @@ namespace WemobaLan
         public static bool TryConsumeRunAttackSummonerCmd(Moba.AISystem ai, Moba.BattleInput input)
         {
             return WemobaHeroFixes.TryConsumeRunAttackSummonerCmd(ai, input);
+        }
+
+        // ==================== M4: Shop Compose Links Fix, Recipe Tree Text & In-Battle Pre-Order ====================
+
+        public static bool InterceptDrawComItemLinks(Moba.GameShopingPanelCtrl shop, Moba.ShopingItem item)
+        {
+            return WemobaShopAndGems.InterceptDrawComItemLinks(shop, item);
+        }
+
+        public static void OnPostInitArmDetail(Moba.GameShopingPanelCtrl shop, uint armId)
+        {
+            WemobaShopAndGems.OnPostInitArmDetail(shop, armId);
+        }
+
+        public static void OnPostClearArmDetail(Moba.GameShopingPanelCtrl shop)
+        {
+            WemobaShopAndGems.OnPostClearArmDetail(shop);
+        }
+
+        public static List<MobaResDBMeta.PVPShopRecommendDesc> ApplyPreOrderToCustomRecommendList(List<MobaResDBMeta.PVPShopRecommendDesc> list)
+        {
+            return WemobaShopAndGems.ApplyPreOrderToCustomRecommendList(list);
+        }
+
+        public static void OnShopListStatusUpdated()
+        {
+            WemobaShopAndGems.CheckPreOrderCompletedAndSyncOwnerId();
         }
     }
 }

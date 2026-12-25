@@ -46,7 +46,7 @@ namespace WemobaLan
     public static class LanBuildInfo
     {
         // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
-        public const int CLIENT_BUILD_VERSION = 10;
+        public const int CLIENT_BUILD_VERSION = 11;
     }
 
     public static class ExtCmdId
@@ -85,6 +85,7 @@ namespace WemobaLan
         public int SkinId;
         public int SummonerSkillId = 1;
         public int SummonerSkill2 = 0;
+        public int[] StoneIds = new int[6];
         public bool Ready;
         public bool Loaded;
         public bool Connected;
@@ -119,6 +120,7 @@ namespace WemobaLan
         public int HeroId;
         public int SkinId;
         public int SummonerSkillId = 1;
+        public int[] StoneIds = new int[6];
 
         // Resolved valid in-game client IDs (deterministic across all machines)
         public int ResolvedHeroId;
@@ -586,6 +588,7 @@ namespace WemobaLan
                         pv.SkinId = GetInt(p, "skin_id", 0);
                         pv.SummonerSkillId = GetInt(p, "summoner_skill_id", 1);
                         pv.SummonerSkill2 = GetInt(p, "summoner_skill_2", 0);
+                        pv.StoneIds = GetIntArrayFixed6(p, "stone_ids");
                         pv.Ready = GetBool(p, "ready", false);
                         pv.Loaded = GetBool(p, "loaded", false);
                         pv.Connected = GetBool(p, "connected", true);
@@ -652,6 +655,7 @@ namespace WemobaLan
                         s.HeroId = GetInt(r, "hero_id", 0);
                         s.SkinId = GetInt(r, "skin_id", 0);
                         s.SummonerSkillId = GetInt(r, "summoner_skill_id", 1);
+                        s.StoneIds = GetIntArrayFixed6(r, "stone_ids");
                         s.AutoAiEnabled = s.IsAi;
                         init.Roster.Add(s);
                     }
@@ -678,6 +682,33 @@ namespace WemobaLan
             chat.QuickId = GetInt(obj, "quick_id", 0);
             chat.HeroId = GetInt(obj, "hero_id", 0);
             return chat;
+        }
+
+        private static int[] GetIntArrayFixed6(JsonData obj, string key)
+        {
+            int[] res = new int[6];
+            if (obj == null || !HasKey(obj, key))
+            {
+                return res;
+            }
+            JsonData arr = obj[key];
+            if (arr == null || !arr.IsArray)
+            {
+                return res;
+            }
+            int n = arr.Count < 6 ? arr.Count : 6;
+            for (int i = 0; i < n; i++)
+            {
+                try
+                {
+                    res[i] = int.Parse(arr[i].ToString());
+                }
+                catch
+                {
+                    res[i] = 0;
+                }
+            }
+            return res;
         }
     }
 }

@@ -353,6 +353,7 @@ namespace WemobaPatcher
                 "Moba.PvcMobaPhase_Ready",
                 "Moba.PvcMobaPhase_Complete",
                 "Moba.GameShopingPanelCtrl",
+                "Moba.ArmRecommendRule",
                 "Moba.MobaMiniMap",
                 "Moba.BattleRandMgr",
                 "Moba.Skill.GetAroundPosNode",
@@ -795,6 +796,9 @@ namespace WemobaPatcher
                 // 2026-12-25 Bugfix Batch (#3 Shop ClearSelShopItem + Boots Quality, #4 Golden Summoner, #5 Clown CommCD, #6 Garen RunAttack Summoner)
                 ApplyBugfixBatch20261225Hooks(mod, hooksType);
 
+                // 2026-12-25 M1/M2/M4 (Lv9 Gem Isolation, Online Custom Lv5 Stones Sync, Shop Compose Links + Recipe Tree + In-Battle Pre-Order)
+                ApplyGemsEquipShopM1M4Hooks(mod, hooksType);
+
                 if (!string.IsNullOrEmpty(abiTxtOut) || !string.IsNullOrEmpty(abiSymbolsOut) || devHotfix != null)
                 {
                     List<string> abiSymbols;
@@ -1098,7 +1102,7 @@ namespace WemobaPatcher
             }
             foreach (Instruction retIns in rets)
             {
-                Instruction[] args = makeArgs(il);
+                Instruction[] args = makeArgs != null ? makeArgs(il) : new Instruction[0];
                 Instruction callIns = il.Create(OpCodes.Call, hookRef);
                 Instruction newRet = il.Create(OpCodes.Ret);
 
@@ -1683,15 +1687,18 @@ namespace WemobaPatcher
             MethodReference isOnlineMatch = ImportHook(mod, hooksType, "IsOnlineMatch", 0);
             PrependBoolInterceptVoid(applyDiff, isOnlineMatch);
 
-            // H-09: Gem consistency VersusStones39::SelectPage(byte playerPage, ActorInfo info) -> return 255 in online mode
+            // H-09: Gem consistency VersusStones39::SelectPage(byte playerPage, ActorInfo info) -> route online to per-slot custom Lv5 / AI Lv9
             MethodDefinition selectPage = RequireMethod(RequireType(mod, "VersusStones39"), "SelectPage", 2);
+            MethodReference selectOnlineStonePageRef = ImportHook(mod, hooksType, "SelectOnlineStonePage", 2);
             {
                 ExpandShortBranches(selectPage.Body);
                 ILProcessor il = selectPage.Body.GetILProcessor();
                 Instruction origFirst = selectPage.Body.Instructions[0];
                 il.InsertBefore(origFirst, il.Create(OpCodes.Call, isOnlineMatch));
                 il.InsertBefore(origFirst, il.Create(OpCodes.Brfalse, origFirst));
-                il.InsertBefore(origFirst, il.Create(OpCodes.Ldc_I4, 255));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_1));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Call, selectOnlineStonePageRef));
                 il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
             }
 
@@ -8008,6 +8015,59 @@ namespace WemobaPatcher
             }
 
             Console.WriteLine("[WemobaPatcher] Applied 2026-12-25 Bugfix Batch (#3 Shop+Boots, #4 Golden 24000009, #5 Clown CommCD+QianYao, #6 Garen RunAttack Summoner).");
+        }
+
+        private static void ApplyGemsEquipShopM1M4Hooks(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            // M1: Clamp all player gem pages to max Lv5 at end of LoadingArtwork::EnsureGemPages()
+            InsertBeforeEveryRet(
+                RequireMethod(RequireType(mod, "LoadingArtwork"), "EnsureGemPages", 0),
+                ImportHook(mod, hooksType, "ClampPlayerGemPagesToMaxLv5", 0),
+                null
+            );
+
+            // M2: Intercept dead NetSyncMessage::SendUseStoneScheme(int) & notify LAN room on PVPStoneCache::SendUseRoleStoneChcemeReq(int)
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "NetSyncMessage"), "SendUseStoneScheme", 1),
+                ImportHook(mod, hooksType, "InterceptSendUseStoneScheme", 1),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(RequireType(mod, "PVPStoneCache"), "SendUseRoleStoneChcemeReq", 1),
+                ImportHook(mod, hooksType, "OnStoneSchemeUsed", 0),
+                null
+            );
+
+            // M4: Shop compose links fix + recipe tree text + pre-order button + custom recommend list priority
+            TypeDefinition shopTd = RequireType(mod, "Moba.GameShopingPanelCtrl");
+            PrependBoolInterceptVoid(
+                RequireMethod(shopTd, "DrawComItemLinks", 1),
+                ImportHook(mod, hooksType, "InterceptDrawComItemLinks", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(shopTd, "InitArmDetail", 1),
+                ImportHook(mod, hooksType, "OnPostInitArmDetail", 2),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(shopTd, "ClearArmDetail", 0),
+                ImportHook(mod, hooksType, "OnPostClearArmDetail", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(shopTd, "UpdateShopListStatus", 0),
+                ImportHook(mod, hooksType, "OnShopListStatusUpdated", 0),
+                null
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(RequireType(mod, "ArmDataBase"), "GetCustomRecommendDescList", 3),
+                ImportHook(mod, hooksType, "ApplyPreOrderToCustomRecommendList", 1),
+                null
+            );
+
+            Console.WriteLine("[WemobaPatcher] Applied M1/M2/M4 hooks (Lv9 gem isolation, online custom Lv5 stone sync, shop compose links, recipe tree & Pre-Order).");
         }
     }
 }

@@ -2968,6 +2968,7 @@ namespace WemobaLan
                 }
 
                 AdaptHeroSelect21x9(ctrl);
+                EnsureOnlineHeroSelectGemAndDefineEquip(ctrl);
                 RefreshHeroSelectStage(ctrl);
             }
             catch (Exception ex)
@@ -2976,12 +2977,106 @@ namespace WemobaLan
             }
         }
 
+        private static bool _editingDefineEquipInHeroSelect = false;
+        private static GameObject _heroSelectDefineEquipBtn = null;
+
+        private static void EnsureOnlineHeroSelectGemAndDefineEquip(PVPHeroSelectCtrl ctrl)
+        {
+            _editingDefineEquipInHeroSelect = false;
+            if (ctrl == null) return;
+            try
+            {
+                // M2: Keep native stoneCtrl visible and synced to selected hero's clamped Lv5 gem page
+                WemobaShopAndGems.ClampPlayerGemPagesToMaxLv5();
+                if (ctrl.stoneCtrl != null && ctrl.stoneCtrl.gameObject != null)
+                {
+                    ctrl.stoneCtrl.gameObject.SetActive(true);
+                    int curHero = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? ctrl.heroModel.heroId : WemobaLanSession.SelectedHeroId;
+                    if (curHero > 0)
+                    {
+                        ctrl.stoneCtrl.ChangeHeroUseShceme(curHero);
+                    }
+                }
+
+                // M3: Add a direct "出装预设" shortcut button next to startBtn/stoneCtrl inside online hero select
+                if (_heroSelectDefineEquipBtn == null && ctrl.startBtn != null && ctrl.startBtn.transform != null && ctrl.startBtn.transform.parent != null)
+                {
+                    Transform existing = ctrl.startBtn.transform.parent.Find("WemobaDefineEquipBtn");
+                    if (existing != null)
+                    {
+                        _heroSelectDefineEquipBtn = existing.gameObject;
+                    }
+                    else
+                    {
+                        GameObject clone = UnityEngine.Object.Instantiate(ctrl.startBtn) as GameObject;
+                        if (clone != null)
+                        {
+                            clone.name = "WemobaDefineEquipBtn";
+                            clone.transform.parent = ctrl.startBtn.transform.parent;
+                            clone.transform.localScale = ctrl.startBtn.transform.localScale * 0.72f;
+                            Vector3 sp = ctrl.startBtn.transform.localPosition;
+                            clone.transform.localPosition = new Vector3(sp.x, sp.y + 68f, sp.z);
+                            _heroSelectDefineEquipBtn = clone;
+                        }
+                    }
+                }
+                if (_heroSelectDefineEquipBtn != null)
+                {
+                    _heroSelectDefineEquipBtn.SetActive(true);
+                    UILabel lbl = _heroSelectDefineEquipBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
+                    if (lbl != null)
+                    {
+                        lbl.text = "出装预设";
+                    }
+                    UIEventListener.Get(_heroSelectDefineEquipBtn).onClick = OnClickHeroSelectDefineEquip;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaLan] EnsureOnlineHeroSelectGemAndDefineEquip error: " + ex.Message);
+            }
+        }
+
+        private static void OnClickHeroSelectDefineEquip(GameObject go)
+        {
+            PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
+            int heroId = (ctrl != null && ctrl.heroModel != null && ctrl.heroModel.heroId > 0)
+                ? ctrl.heroModel.heroId
+                : (WemobaLanSession.SelectedHeroId > 0 ? WemobaLanSession.SelectedHeroId : 41);
+            try
+            {
+                if (ctrl != null && ctrl.stoneCtrl != null && heroId > 0)
+                {
+                    ctrl.stoneCtrl.SaveHeroUseShceme(heroId);
+                }
+                if (UIEntryMgr.Instance != null)
+                {
+                    _editingDefineEquipInHeroSelect = true;
+                    UIEntryMgr.Instance.Entry(UIEntryFun.PVPPlayerDefineEquip, heroId);
+                }
+            }
+            catch (Exception ex)
+            {
+                _editingDefineEquipInHeroSelect = false;
+                Debug.LogWarning("[WemobaLan] Open PVPPlayerDefineEquip failed: " + ex.Message);
+            }
+        }
+
         public static void OnHeroSelectHidden(PVPHeroSelectCtrl ctrl)
         {
             RestoreAllTeammateGrayedHeroIcons(ctrl);
+            if (_heroSelectDefineEquipBtn != null)
+            {
+                _heroSelectDefineEquipBtn.SetActive(false);
+            }
             if (ActiveHeroSelectPanel == ctrl)
             {
                 ActiveHeroSelectPanel = null;
+            }
+            if (_editingDefineEquipInHeroSelect)
+            {
+                // Returning from PVPPlayerDefineEquip will re-show UI_PVPHeroSelect without leaving the LAN room
+                return;
             }
             if (WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame && WemobaLanSession.PickingHeroViaNativeUI)
             {

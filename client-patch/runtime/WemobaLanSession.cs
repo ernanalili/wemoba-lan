@@ -634,6 +634,7 @@ namespace WemobaLan
             req["hero_id"] = (targetMap == 1908) ? 0 : SelectedHeroId;
             req["skin_id"] = (targetMap == 1908) ? 0 : SelectedSkinId;
             req["summoner_skill_id"] = SelectedSummonerSkillId;
+            req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
             req["map_id"] = targetMap;
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
@@ -701,6 +702,7 @@ namespace WemobaLan
             req["hero_id"] = SelectedHeroId;
             req["skin_id"] = SelectedSkinId;
             req["summoner_skill_id"] = SelectedSummonerSkillId;
+            req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
             _awaitingRoomJoinResp = true;
@@ -842,9 +844,142 @@ namespace WemobaLan
             req["skin_id"] = skinId;
             req["summoner_skill_id"] = SelectedSummonerSkillId;
             req["summoner_skill_2"] = RoomHeroSelectSignal;
+            req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
             req["nickname"] = Nickname;
             req["ready"] = ready;
             Socket.SendJson(MsgType.SELECT_HERO_REQ, req);
+        }
+
+        // ---------------- M2: Online Custom Lv5 Stone Page Sync ----------------
+
+        public static int[][] OnlineSlotStoneIds;
+        public static bool[] OnlineSlotIsAi;
+
+        public static int ClampSinglePlayerStoneIdToLv5(int rawId)
+        {
+            if (rawId < 2011 || rawId > 2109) return 0;
+            int rem = rawId % 10;
+            if (rem == 0) return 0;
+            if (rem > 5) return (rawId / 10) * 10 + 5;
+            return rawId;
+        }
+
+        public static int[] GetLocalClampedStoneIds()
+        {
+            int[] outIds = new int[6];
+            try
+            {
+                LoadingArtwork.EnsureGemPages();
+                WemobaShopAndGems.ClampPlayerGemPagesToMaxLv5();
+                byte curPage = PVPStoneCache.GetCurUseScheme();
+                StoneScheme scheme = PVPStoneCache.GetStoneScheme(curPage);
+                if (scheme != null && scheme.StoneSlotList != null)
+                {
+                    int n = Math.Min(6, scheme.StoneSlotList.Length);
+                    for (int i = 0; i < n; i++)
+                    {
+                        outIds[i] = ClampSinglePlayerStoneIdToLv5(scheme.StoneSlotList[i]);
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return outIds;
+        }
+
+        private static JsonData BuildJsonIntArray(int[] arr)
+        {
+            JsonData ja = new JsonData();
+            ja.SetJsonType(JsonType.Array);
+            if (arr != null)
+            {
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    ja.Add(arr[i]);
+                }
+            }
+            return ja;
+        }
+
+        public static void NotifyLocalStoneSchemeChanged()
+        {
+            if (!IsOnlineRoom || !Socket.IsConnected || IsBattleStarted)
+            {
+                return;
+            }
+            try
+            {
+                bool ready = false;
+                if (CurrentRoom != null && CurrentRoom.Players != null)
+                {
+                    for (int i = 0; i < CurrentRoom.Players.Count; i++)
+                    {
+                        RoomPlayerView p = CurrentRoom.Players[i];
+                        if (p != null && p.PlayerId == PlayerId)
+                        {
+                            ready = p.Ready;
+                            break;
+                        }
+                    }
+                }
+                RequestSelectHero(SelectedHeroId, SelectedSkinId, ready, RoomHeroSelectSignal);
+            }
+            catch
+            {
+            }
+        }
+
+        private static int[] CloneAndClampStoneIds(int[] src)
+        {
+            int[] dst = new int[6];
+            if (src == null) return dst;
+            int n = Math.Min(6, src.Length);
+            for (int i = 0; i < n; i++)
+            {
+                dst[i] = ClampSinglePlayerStoneIdToLv5(src[i]);
+            }
+            return dst;
+        }
+
+        public static bool IsOnlineSlotAi(int slot)
+        {
+            if (OnlineSlotIsAi == null || slot < 0 || slot >= OnlineSlotIsAi.Length)
+            {
+                return false;
+            }
+            return OnlineSlotIsAi[slot];
+        }
+
+        public static int[] GetOnlineSlotStoneIds(int slot)
+        {
+            if (OnlineSlotStoneIds == null || slot < 0 || slot >= OnlineSlotStoneIds.Length)
+            {
+                return null;
+            }
+            return OnlineSlotStoneIds[slot];
+        }
+
+        public static bool TryResolveOnlineActorSlot(ActorInfo info, out int slotIndex)
+        {
+            slotIndex = -1;
+            if (!IsOnlineGame || info == null || info.battleActor == null || info.battleActor.Team == null)
+            {
+                return false;
+            }
+            BattleTeam team = info.battleActor.Team;
+            int idx = team.QueryHeroIndex(info.battleActor.ActorId);
+            if (idx < 0)
+            {
+                return false;
+            }
+            int[] arr = (team.m_TeamType == BattleTeamType.TeamType_Blue) ? OnlineBlueSlots : OnlineRedSlots;
+            if (arr == null || idx >= arr.Length)
+            {
+                return false;
+            }
+            slotIndex = arr[idx];
+            return slotIndex >= 0;
         }
 
         public static ulong GetOnlineSlotRoleId(int slotIndex)
@@ -2589,6 +2724,10 @@ namespace WemobaLan
                 int redCount = redRoster.Count;
                 OnlineBlueSlots = new int[blueCount];
                 OnlineRedSlots = new int[redCount];
+                OnlineSlotStoneIds = new int[Math.Max(10, totalSlots)][];
+                OnlineSlotIsAi = new bool[Math.Max(10, totalSlots)];
+                WemobaShopAndGems.ResetInBattlePreOrder();
+                int localResolvedHeroId = SelectedHeroId;
                 BattleServerLogicCtrl.myTeam = new int[blueCount];
                 BattleServerLogicCtrl.enemyTeam = new int[redCount];
 
@@ -2603,6 +2742,15 @@ namespace WemobaLan
                 {
                     MatchRosterSlot slotEntry = blueRoster[i];
                     OnlineBlueSlots[i] = slotEntry.Slot;
+                    if (slotEntry.Slot >= 0 && slotEntry.Slot < OnlineSlotIsAi.Length)
+                    {
+                        OnlineSlotIsAi[slotEntry.Slot] = slotEntry.IsAi;
+                        OnlineSlotStoneIds[slotEntry.Slot] = slotEntry.IsAi ? null : CloneAndClampStoneIds(slotEntry.StoneIds);
+                    }
+                    if (slotEntry.Slot == MySlot && slotEntry.ResolvedHeroId > 0)
+                    {
+                        localResolvedHeroId = slotEntry.ResolvedHeroId;
+                    }
                     BattleServerLogicCtrl.myTeam[i] = slotEntry.ResolvedHeroId;
                     blueHeroes[i] = CreateAndPopulateBattleSlotHero(slotEntry, totalSlots, skillCntForMap, teamASkill, i);
                 }
@@ -2611,6 +2759,15 @@ namespace WemobaLan
                 {
                     MatchRosterSlot slotEntry = redRoster[i];
                     OnlineRedSlots[i] = slotEntry.Slot;
+                    if (slotEntry.Slot >= 0 && slotEntry.Slot < OnlineSlotIsAi.Length)
+                    {
+                        OnlineSlotIsAi[slotEntry.Slot] = slotEntry.IsAi;
+                        OnlineSlotStoneIds[slotEntry.Slot] = slotEntry.IsAi ? null : CloneAndClampStoneIds(slotEntry.StoneIds);
+                    }
+                    if (slotEntry.Slot == MySlot && slotEntry.ResolvedHeroId > 0)
+                    {
+                        localResolvedHeroId = slotEntry.ResolvedHeroId;
+                    }
                     BattleServerLogicCtrl.enemyTeam[i] = slotEntry.ResolvedHeroId;
                     redHeroes[i] = CreateAndPopulateBattleSlotHero(slotEntry, totalSlots, skillCntForMap, teamBSkill, i);
                 }
@@ -2622,6 +2779,10 @@ namespace WemobaLan
                 ctx._HalveFramInit = true;
                 ctx._HalveFram = false;
                 ctx.OwnerPlayerObjID = 0;
+                if (localResolvedHeroId > 0)
+                {
+                    ctx.OwnerPlayerID = localResolvedHeroId;
+                }
                 ctx.battleTeamType = (MyTeam == 1) ? BattleTeamType.TeamType_Blue : BattleTeamType.TeamType_Red;
                 ctx.InitLocalTeam(blueHeroes, redHeroes);
                 ctx.InitMap(canonicalMapId);
