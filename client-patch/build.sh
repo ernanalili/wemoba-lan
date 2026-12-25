@@ -26,6 +26,8 @@ V54_APK="${V54_APK:-/Users/xianjuchuxiawushuiqi/全民超神/game-adventure-v54-
 DEV_HOTFIX="${DEV_HOTFIX:-0}"
 HOTFIX_VERSION="${HOTFIX_VERSION:-v7.2}"
 HOTFIX_BASE_URL="${HOTFIX_BASE_URL:-}"
+IOS_LOSSLESS_ASSETS="${IOS_LOSSLESS_ASSETS:-1}"
+IOS_IPA="${IOS_IPA:-/Users/xianjuchuxiawushuiqi/Downloads/全民超神_1.21.1.ipa}"
 
 if [[ "${DEV_HOTFIX}" != "0" && "${DEV_HOTFIX}" != "1" ]]; then
   echo "[ERROR] Unsupported DEV_HOTFIX='${DEV_HOTFIX}' (expected '0' or '1')" >&2
@@ -353,10 +355,27 @@ echo "  [GATE 2 PASSED] Full monodis disassembly clean (${BOOT_LINES_SUMMARY}Wem
 echo "=================================================================="
 echo "[6/7] Repackaging $(basename "${UNSIGNED_APK}") from v55-merged chassis & signing v1+v2 APK"
 echo "=================================================================="
+OVERLAY_ARGS=()
+IOS_LOSSLESS_MANIFEST=""
+if [[ "${IOS_LOSSLESS_ASSETS}" == "1" ]]; then
+  if [[ ! -f "${IOS_IPA}" ]]; then
+    echo "[ERROR] IOS_LOSSLESS_ASSETS=1 but IOS_IPA missing: ${IOS_IPA}" >&2
+    exit 1
+  fi
+  IOS_LOSSLESS_CACHE_DIR="${OUT_DIR}/.ios-lossless-cache"
+  "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/patch_ios_lossless_assets.py" \
+    --ipa "${IOS_IPA}" \
+    --base-apk "${BASE_APK}" \
+    --out-dir "${IOS_LOSSLESS_CACHE_DIR}"
+  IOS_LOSSLESS_MANIFEST="${IOS_LOSSLESS_CACHE_DIR}/manifest.json"
+  OVERLAY_ARGS+=("--overlay-manifest=${IOS_LOSSLESS_MANIFEST}")
+fi
+
 if [[ "${DEV_HOTFIX}" == "1" ]]; then
   "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/repack_apk.py" \
     "${BASE_APK}" \
     "${UNSIGNED_APK}" \
+    ${OVERLAY_ARGS[@]+"${OVERLAY_ARGS[@]}"} \
     "AndroidManifest.xml=${WORK_DIR}/staging/AndroidManifest.xml" \
     "assets/bin/Data/Managed/Assembly-CSharp.dll=${WORK_DIR}/staging/Assembly-CSharp.dll" \
     "assets/bin/Data/Managed/WemobaHotfixBoot.dll=${WORK_DIR}/staging/WemobaHotfixBoot.dll" \
@@ -368,6 +387,7 @@ else
   "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/repack_apk.py" \
     "${BASE_APK}" \
     "${UNSIGNED_APK}" \
+    ${OVERLAY_ARGS[@]+"${OVERLAY_ARGS[@]}"} \
     "AndroidManifest.xml=${WORK_DIR}/staging/AndroidManifest.xml" \
     "assets/bin/Data/Managed/Assembly-CSharp.dll=${WORK_DIR}/staging/Assembly-CSharp.dll" \
     "assets/bin/Data/Managed/WemobaLanRuntime.dll=${WORK_DIR}/staging/WemobaLanRuntime.dll" \
@@ -538,6 +558,37 @@ fi
 if [[ "${APK_SA4_S0_MD5}" != "${EXPECTED_V54_SA4_S0_MD5}" || "${APK_SA4_S1_MD5}" != "${EXPECTED_V54_SA4_S1_MD5}" ]]; then
   echo "[GATE 3 FAILED] sharedassets4.assets.split0/split1 MD5 (${APK_SA4_S0_MD5} / ${APK_SA4_S1_MD5}) != official V54 (${EXPECTED_V54_SA4_S0_MD5} / ${EXPECTED_V54_SA4_S1_MD5})!" >&2
   exit 1
+fi
+if [[ "${IOS_LOSSLESS_ASSETS}" == "1" && -n "${IOS_LOSSLESS_MANIFEST}" ]]; then
+  "${PYTHON_BIN}" - "${SIGNED_APK}" "${IOS_LOSSLESS_MANIFEST}" << 'PY'
+import hashlib, json, struct, sys, zipfile
+apk_path, manifest_path = sys.argv[1], sys.argv[2]
+m = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+with zipfile.ZipFile(apk_path, "r") as zf:
+    for b in m["bundles"]:
+        raw = zf.read(b["arcname"])
+        sha = hashlib.sha256(raw).hexdigest()
+        if sha != b["sha256"]:
+            raise SystemExit(f"[GATE 3 FAILED] {b['arcname']} SHA-256 mismatch in signed APK!")
+        if b.get("asset_kind") == "bindata_sf9":
+            _, fsz, ver, _ = struct.unpack_from(">IIII", raw, 0)
+            if ver != 9 or fsz != len(raw):
+                raise SystemExit(f"[GATE 3 FAILED] {b['arcname']} bad SerializedFile v9 header: ver={ver}, fsz={fsz}, len={len(raw)}")
+        else:
+            # Assert explicit 8-byte LZMA uncompressed size != -1
+            hdr_off = raw.index(b"\x00", 0) + 1 + 4
+            hdr_off = raw.index(b"\x00", hdr_off) + 1
+            hdr_off = raw.index(b"\x00", hdr_off) + 1
+            hdr_size = struct.unpack_from(">I", raw, hdr_off + 4)[0]
+            lz_sz = struct.unpack_from("<Q", raw, hdr_size + 5)[0]
+            if lz_sz != b["lzma_uncomp_sz"] or lz_sz == 0xFFFFFFFFFFFFFFFF:
+                raise SystemExit(f"[GATE 3 FAILED] {b['arcname']} bad LZMA explicit size: {lz_sz}")
+print(
+    f"  [GATE 3] iOS lossless assets verified in signed APK: {m['bundle_count']} entries "
+    f"({m.get('res_bundle_count', m['bundle_count'])} Res/*.bytes + {m.get('bindata_count', 0)} bin/Data 32-hex), "
+    f"{m['texture_count']} textures, +{m['total_bundle_delta_bytes']/1024/1024:.2f} MB, all SHA-256 & headers OK."
+)
+PY
 fi
 echo "  [GATE 3 PASSED] Final v1+v2 signed APK verified HD_MAP_MODE=${HD_MAP_MODE} (${EXPECTED_HD_BYTES} bytes, ${EXPECTED_HD_SHA256}) in BOTH assets/Res & Assembly-CSharp .mresource, official V54 sharedassets4.split0/1 (dfebde13... / a821b8c2...), 0 OnGUI, 0 secret leak."
 echo "=================================================================="

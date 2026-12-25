@@ -9,6 +9,7 @@ Fast, lossless APK repackager that:
    mainData, HDScenes.unity3d).
 """
 
+import json
 import os
 import struct
 import sys
@@ -88,6 +89,18 @@ def main() -> int:
     replacements = {}
     ordered_replacements = []
     for spec in sys.argv[3:]:
+        if spec.startswith("--overlay-manifest="):
+            manifest_path = spec.split("=", 1)[1]
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                mdata = json.load(mf)
+            for item in mdata.get("bundles", []):
+                arc = item["arcname"]
+                loc = item["local_path"]
+                if not os.path.isfile(loc):
+                    raise FileNotFoundError(f"Overlay bundle missing: {loc}")
+                replacements[arc] = loc
+                ordered_replacements.append((arc, loc))
+            continue
         arc, loc = spec.split("=", 1)
         if not os.path.isfile(loc):
             raise FileNotFoundError(f"Replacement file missing: {loc}")
@@ -109,8 +122,8 @@ def main() -> int:
                 if fn.startswith("META-INF/"):
                     continue
                 if fn in replacements:
-                    # Use fast compression level 1 for pre-compressed unity3d bundle inside Assembly-CSharp.dll / HDScenes.unity3d
-                    lvl = 1 if (fn.endswith(".unity3d") or fn.endswith("Assembly-CSharp.dll")) else 6
+                    # Use fast compression level 1 for pre-compressed LZMA unity3d/.bytes bundles & Assembly-CSharp.dll
+                    lvl = 1 if (fn.endswith(".unity3d") or fn.endswith(".bytes") or fn.endswith("Assembly-CSharp.dll")) else 6
                     write_new_file_entry(dst_zf, fn, replacements[fn], compress_level=lvl)
                     written.add(fn)
                 else:

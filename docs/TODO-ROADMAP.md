@@ -27,3 +27,16 @@
     - 新独立键 `Wemoba_PictureToggle_v1` 默认 `3`（超清），低（`2`）/ 中（`0`）/ 高（`1`）/ 超清（`3`）分档控制 `QualitySettings`、`Shader.globalMaximumLOD`、`effect_low.bytes`、`*_pre_low` 低模、`POSTEFFECT`/`DISTORT`、`scene/scene_lod0`、`TouchBlend`/`T4MPlantObjSC` 动态草木与低档纯装饰环境粒子，特效池维持安全下限（`64/96/16/24`、`80/120/20/32`、`128/192/32/48`）；
     - 新独立键 `Wemoba_FrameRate_v1` 默认 `60fps`，30/60 帧与画质正交解耦且不触碰 15Hz 逻辑帧。
   - **待真机验证与发布**：待推装实测 4 档切换 + 混排联机验证，以及确认是否同步打 `DEV_HOTFIX=1` 热更底包并推送云端分发。
+
+## 5. 底包 `v10`（包 1）：iOS `1.21.1` 无损高保真贴图全量回移植（2026-12-25 已实现并过 5 道静态门禁，待包 1 其余改动完成后一起提交推送）
+- **已完成落地**（只读数据源：`/Users/xianjuchuxiawushuiqi/Downloads/全民超神_1.21.1.ipa` Build `134650`，已核实不含 `HDScenes.unity3d`、无新英雄/配置，仅移植经客观指标验证净胜安卓原版的高保真贴图）：
+  - **回移植与重封流水线**（`client-patch/patcher/patch_ios_lossless_assets.py` + `patch_ios_bindata_assets.py` + `repack_apk.py` + `build.sh`）：
+    - 纯标准库 `UnityWeb v3` + `SerializedFile v9` 原位重封，强制写入显式 8 字节 LZMA 解压长度（根治旧 `UnityPy` `size=-1` 导致的 Unity 4.6/4.7 加载失败），支持 `IOS_LOSSLESS_ASSETS=1` 默认开关与 `.ios-lossless-cache` 缓存复用；
+    - 共回移植 **`151` 个文件、`228` 张贴图**（包 1 最终 APK 净增约 `+4.85 MB`，`653 MB`，SHA-256 `d62bf1a968232147d83aaae528fde7868b05fcb0a5eaf427689a72513addc14f`）：
+      1. **`105` 个 `assets/Res/*.bytes`（`182` 张贴图）**：6 套大厅动态背景无损层（16 张，消除 `RGBA4444` 16 阶色带）、`effect_high/low` 技能指示器与无损特效（含按 Material `_AlphaTex` 指针精准配对的 `512×512 circle` 与 S2 零改 Shader 方案）、119 处英雄 `_DiffuseWarpTex` Lightwarp LUT（`256×32 RGB24`），以及经 EdgeEnergy + 视觉筛选净胜的 5 张高分特效（`ice_021`/`dazhaobing`/`trail_021`/`CFX_T_Anim7_Electricity`/`electric_075`，剔除 3 张 PVRTC 振铃退化项）；
+      2. **`46` 个 `assets/bin/Data/<32-hex>`（`46` 张内置贴图）**：23 张局内血条/蓝条/小兵血条/进度条、11 张高频常驻 UI 与快捷轮盘（`FastCall`+`_alpha`、`xiabianlan`、`dingbulan-`、`PVP_5v5_line` 等）、2 张内置英雄 Lightwarp、10 张内置熊猫背景副本与 `MapScenePic 2` 预览图（3 张同尺寸 `360×403` 由 38–39.5 dB PSNR 唯一配对）。
+  - **覆盖安装清缓存守卫**（`client-patch/runtime/LanHooks.cs`：`EnsureIosLosslessAssetCacheClearedOnce`）：以 `Caching.ready` + `PlayerPrefs` 键 `Wemoba_IosLosslessAssets_v1` 守卫，首次启动触发一次 `Caching.CleanCache()`，防止老包覆盖安装继续命中旧 `WWW.LoadFromCacheOrDownload` 磁盘缓存。
+  - **Gate 3 自动验真**：`build.sh` 已对签后 APK 内全部 151 项校验 SHA-256、显式 LZMA 头与 `SerializedFile v9` 头。
+- **待办（随包 1 统一提交与推送）**：
+  - 未 `git commit` 文件：`client-patch/build.sh`、`client-patch/patcher/repack_apk.py`、`client-patch/runtime/LanHooks.cs`、`client-patch/patcher/patch_ios_lossless_assets.py`、`client-patch/patcher/patch_ios_bindata_assets.py`、`docs/TODO-ROADMAP.md`；
+  - 待包 1 其余 Bug 修复（见 `docs/MEMO-20261225-BUGFIX-BATCH.md`）合入完毕后统一重编、真机验收并一起提交推送。

@@ -177,6 +177,7 @@ namespace WemobaLan
 
         private static bool _aiDefaultHardInitialized = false;
         private static bool _graphicsQualityBootApplied = false;
+        private static bool _iosLosslessCacheChecked = false;
         private static float _lastCutoutReassertTime = -100f;
         private static IntPtr _cachedActivityGlobalRef = IntPtr.Zero;
         private static MethodInfo _closedGetStaticAndroidObj = null;
@@ -201,6 +202,7 @@ namespace WemobaLan
                 }
                 SanitizeLegacyHero38MagicSkinPref();
                 EnsureNoviceGuidePlayerPrefsSealed();
+                EnsureIosLosslessAssetCacheClearedOnce();
                 WemobaLanRoomOverlay.EnsureCreated();
             }
             catch (Exception ex)
@@ -580,6 +582,32 @@ namespace WemobaLan
                         }
                         if (dirty)
                         {
+                            PlayerPrefs.Save();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                private static void EnsureIosLosslessAssetCacheClearedOnce()
+                {
+                    if (_iosLosslessCacheChecked)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        if (!Caching.ready)
+                        {
+                            return;
+                        }
+                        _iosLosslessCacheChecked = true;
+                        const string prefKey = "Wemoba_IosLosslessAssets_v1";
+                        if (PlayerPrefs.GetInt(prefKey, 0) != 1)
+                        {
+                            Caching.CleanCache();
+                            PlayerPrefs.SetInt(prefKey, 1);
                             PlayerPrefs.Save();
                         }
                     }
