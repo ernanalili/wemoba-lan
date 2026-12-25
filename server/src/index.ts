@@ -1,5 +1,5 @@
 import process from 'node:process';
-import { loadConfigFromEnv } from './config.ts';
+import { loadConfigFromEnv, resolveActiveCreateRoomSecret } from './config.ts';
 import { logger } from './logger.ts';
 import { WeMobaLanServer } from './server.ts';
 
@@ -18,7 +18,11 @@ async function main(): Promise<void> {
     abandonedMatchTtlMs: config.abandonedMatchTtlMs,
     maxRooms: config.maxRooms,
     maxConnsPerIp: config.maxConnsPerIp,
-    createSecret: config.createRoomSecret.length > 0 ? 'enabled' : 'disabled',
+    minClientBuild: config.minClientBuild,
+    createSecret:
+      resolveActiveCreateRoomSecret(config).length > 0 ? 'enabled' : 'disabled',
+    createSecretMode:
+      config.createRoomSecretFile.length > 0 ? 'hot_file' : 'env',
   });
 
   let shuttingDown = false;

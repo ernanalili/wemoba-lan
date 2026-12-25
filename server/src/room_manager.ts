@@ -3,7 +3,10 @@ import crypto from 'node:crypto';
 import type net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import type { Duplex } from 'node:stream';
-import type { ServerConfig } from './config.ts';
+import {
+  resolveActiveCreateRoomSecret,
+  type ServerConfig,
+} from './config.ts';
 import {
   REAL_BOT_HERO_ROSTER,
   type VerifiedBotHeroEntry,
@@ -251,10 +254,11 @@ function verifyCreateSecret(
   if (typeof providedRaw !== 'string') {
     return false;
   }
-  const provided = providedRaw.trim();
+  const expected = expectedSecret.trim().normalize('NFC');
+  const provided = providedRaw.trim().normalize('NFC');
   const expectedDigest = crypto
     .createHash('sha256')
-    .update(expectedSecret, 'utf8')
+    .update(expected, 'utf8')
     .digest();
   const providedDigest = crypto
     .createHash('sha256')
@@ -537,6 +541,10 @@ export class RoomManager {
 
   getRoomCount(): number {
     return this.rooms.size;
+  }
+
+  isCreateRoomSecretEnabled(): boolean {
+    return resolveActiveCreateRoomSecret(this.config).length > 0;
   }
 
   getTrackedAuthFailureIpCount(): number {
@@ -1121,9 +1129,10 @@ export class RoomManager {
       return;
     }
 
-    if (this.config.createRoomSecret.length > 0) {
+    const activeCreateSecret = resolveActiveCreateRoomSecret(this.config);
+    if (activeCreateSecret.length > 0) {
       if (
-        !verifyCreateSecret(this.config.createRoomSecret, req.create_secret)
+        !verifyCreateSecret(activeCreateSecret, req.create_secret)
       ) {
         const failCount = this.recordFailureInBucket(
           this.authFailuresByIp,

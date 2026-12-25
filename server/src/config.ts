@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import process from 'node:process';
 
 export interface ListenEndpoint {
@@ -20,6 +21,7 @@ export interface ServerConfig {
   allowHumanAutoAiTakeover: boolean;
   maxPacketBytes: number;
   createRoomSecret: string;
+  createRoomSecretFile: string;
   minClientBuild: number;
   maxConnsPerIp: number;
   maxRooms: number;
@@ -157,9 +159,10 @@ export function loadConfigFromEnv(
     allowHumanAutoAiTakeover: env.ALLOW_HUMAN_AUTO_AI_TAKEOVER === '1',
     maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
     createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
-    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 10, 0, 1000000),
+    createRoomSecretFile: (env.CREATE_ROOM_SECRET_FILE ?? '').trim(),
+    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 11, 0, 1000000),
     maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 36, 1, 1000),
-    maxRooms: parseIntInRange(env.MAX_ROOMS, 30, 1, 5000),
+    maxRooms: parseIntInRange(env.MAX_ROOMS, 60, 1, 5000),
     authFailWindowMs: parseIntInRange(
       env.AUTH_FAIL_WINDOW_MS,
       60000,
@@ -219,4 +222,61 @@ export function loadConfigFromEnv(
       100000,
     ),
   };
+}
+
+interface SecretFileCache {
+  path: string;
+  mtimeMs: number;
+  size: number;
+  value: string;
+}
+
+let cachedSecretFile: SecretFileCache | null = null;
+
+function parseFirstSecretLine(raw: string): string {
+  const cleaned = raw.replace(/^\uFEFF/, '');
+  for (const line of cleaned.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0 && !trimmed.startsWith('#')) {
+      return trimmed.normalize('NFC');
+    }
+  }
+  return '';
+}
+
+/**
+ * Resolves the active create-room secret dynamically.
+ * When `createRoomSecretFile` is configured, that file is the live source of truth:
+ * editing, emptying, or deleting it takes effect immediately with zero restart.
+ */
+export function resolveActiveCreateRoomSecret(config: ServerConfig): string {
+  const filePath = config.createRoomSecretFile;
+  if (filePath.length > 0) {
+    try {
+      const stat = fs.statSync(filePath);
+      if (
+        cachedSecretFile !== null &&
+        cachedSecretFile.path === filePath &&
+        cachedSecretFile.mtimeMs === stat.mtimeMs &&
+        cachedSecretFile.size === stat.size
+      ) {
+        return cachedSecretFile.value;
+      }
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const value = parseFirstSecretLine(raw);
+      cachedSecretFile = {
+        path: filePath,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        value,
+      };
+      return value;
+    } catch {
+      cachedSecretFile = null;
+      return '';
+    }
+  }
+  return config.createRoomSecret.length > 0
+    ? config.createRoomSecret.normalize('NFC')
+    : '';
 }

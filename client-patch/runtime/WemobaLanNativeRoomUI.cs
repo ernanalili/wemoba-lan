@@ -475,7 +475,10 @@ namespace WemobaLan
             {
                 input.RemoveFocus();
                 input.inputType = UIInput.InputType.Standard;
+                input.keyboardType = UIInput.KeyboardType.Default;
                 input.validation = UIInput.Validation.None;
+                input.characterLimitType = UIInput.CharacterLimitType.None;
+                input.onValidate = null;
                 input.characterLimit = charLimit;
                 input.savedAs = string.Empty;
                 input.defaultText = placeholder;
