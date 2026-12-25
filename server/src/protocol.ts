@@ -199,6 +199,7 @@ export interface CreateRoomReq {
   map_id?: number;
   mainland_play_type?: number;
   client_build?: number;
+  data_hash?: string;
 }
 
 export interface CreateRoomResp {
@@ -221,6 +222,7 @@ export interface JoinRoomReq {
   summoner_skill_2?: number;
   stone_ids?: number[];
   client_build?: number;
+  data_hash?: string;
 }
 
 export interface JoinRoomResp {
@@ -345,6 +347,7 @@ export interface ReconnectReq {
   player_id: string;
   last_synced_frame?: number;
   client_build?: number;
+  data_hash?: string;
 }
 
 export interface ReconnectResp {
