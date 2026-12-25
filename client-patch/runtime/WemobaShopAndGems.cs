@@ -192,12 +192,24 @@ namespace WemobaLan
             {
                 LocalPreferences41.SaveSelectedHeroPage(schemeId);
                 PVPStoneCache.SendUseRoleStoneChcemeReq(schemeId);
-                WemobaLanSession.NotifyLocalStoneSchemeChanged();
             }
             catch
             {
             }
             return true;
+        }
+
+        public static void EnsureExtraHeroLocalBuildsRestored(DefineEquipMgr mgr)
+        {
+            if (mgr == null) return;
+            try
+            {
+                mgr.RestoreLocalBuild(101);
+                mgr.RestoreLocalBuild(102);
+            }
+            catch
+            {
+            }
         }
 
         public static void OnStoneSchemeUsed()
@@ -316,28 +328,40 @@ namespace WemobaLan
                     return list;
                 }
 
-                List<PVPShopRecommendDesc> result = new List<PVPShopRecommendDesc>(list.Count + 1);
-                PVPShopRecommendDesc pre = new PVPShopRecommendDesc();
-                pre.wArmID = (ushort)_inBattlePreOrderArmId;
-                pre.bQuickBuy = 1;
-                pre.bRecommendType = 1;
-                pre.bListID_X = 3;
-                pre.bListID_Y = 1;
-                if (list.Count > 0 && list[0] != null)
-                {
-                    pre.iMapID = list[0].iMapID;
-                    pre.wHeroID = list[0].wHeroID;
-                }
-                result.Add(pre);
+                uint histCount = (owner != null && !owner.IsInvalid)
+                    ? CoreEntry.gameContext.battleInfo.GetHistoryRecordCount(owner.ActorId, _inBattlePreOrderArmId)
+                    : 0u;
+                int insertCount = (int)histCount + 1;
+                if (insertCount < 1) insertCount = 1;
+                if (insertCount > 6) insertCount = 6;
 
-                byte nextY = 2;
+                List<PVPShopRecommendDesc> result = new List<PVPShopRecommendDesc>(list.Count + insertCount);
+                byte nextY = 1;
+                for (int k = 0; k < insertCount; k++)
+                {
+                    PVPShopRecommendDesc pre = new PVPShopRecommendDesc();
+                    pre.wArmID = (ushort)_inBattlePreOrderArmId;
+                    pre.bQuickBuy = 1;
+                    pre.bRecommendType = 1;
+                    pre.bListID_X = 3;
+                    pre.bListID_Y = nextY++;
+                    if (list.Count > 0 && list[0] != null)
+                    {
+                        pre.iMapID = list[0].iMapID;
+                        pre.wHeroID = list[0].wHeroID;
+                    }
+                    result.Add(pre);
+                }
+                Dictionary<ushort, bool> seenArmIds = new Dictionary<ushort, bool>();
+                seenArmIds[(ushort)_inBattlePreOrderArmId] = true;
                 for (int i = 0; i < list.Count; i++)
                 {
                     PVPShopRecommendDesc src = list[i];
-                    if (src == null || src.wArmID == _inBattlePreOrderArmId)
+                    if (src == null || src.wArmID == _inBattlePreOrderArmId || seenArmIds.ContainsKey(src.wArmID))
                     {
                         continue;
                     }
+                    seenArmIds[src.wArmID] = true;
                     PVPShopRecommendDesc copy = new PVPShopRecommendDesc();
                     copy.iMapID = src.iMapID;
                     copy.wHeroID = src.wHeroID;

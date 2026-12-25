@@ -161,6 +161,7 @@ export class WeMobaLanServer {
       }),
     ]);
     this.ipConnCounts.clear();
+    await this.roomManager.replayStore.flushInFlight();
   }
 
   getIpConnectionCount(rawIp: string): number {
@@ -456,7 +457,10 @@ export class WeMobaLanServer {
           tcp_addr: this.formatEndpoint(this.boundTcp ?? this.config.tcpAddr),
           http_addr: this.formatEndpoint(this.boundHttp ?? this.config.httpAddr),
           tick_ms: this.config.tickMs,
-          active_rooms: this.roomManager.getRoomCount(),
+          active_rooms:
+            this.roomManager.getRoomCount() +
+            this.roomManager.replayRunner.getVirtualRoomCount(),
+          virtual_rooms: this.roomManager.replayRunner.getVirtualRoomCount(),
           max_rooms: this.config.maxRooms,
           min_client_build: this.config.minClientBuild,
           create_secret_enabled: this.roomManager.isCreateRoomSecretEnabled(),

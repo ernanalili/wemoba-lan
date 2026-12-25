@@ -322,6 +322,8 @@ namespace WemobaLan
 
         private void CommitVisualAfterTick(bool isCatchingUp)
         {
+            _lastUnexpDxD4 = 0;
+            _lastUnexpDzD4 = 0;
             if (mActor == null || mActor.IsInvalid || mActor.actorInfo == null || mActor.actorInfo.Transform == null)
             {
                 _visualGlideActive = false;

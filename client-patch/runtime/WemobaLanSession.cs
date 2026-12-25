@@ -27,6 +27,7 @@ namespace WemobaLan
         public static bool IsOnlineGame = false;
         public static bool IsBattleStarted = false;
         public static bool IsExecutingFrameCmd = false;
+        public static bool ForceImmediateLobbyAbort = false;
 
         public static string ServerHost = DEFAULT_SERVER_HOST;
         public static int ServerPort = DEFAULT_SERVER_PORT;
@@ -79,12 +80,15 @@ namespace WemobaLan
         private static readonly List<RawWirePacket> _drainScratch = new List<RawWirePacket>(64);
         private static readonly Dictionary<uint, ServerFrameBroadcast> _frameBuffer = new Dictionary<uint, ServerFrameBroadcast>();
         private static readonly Queue<comm_sync_struct> _pendingExtCmds = new Queue<comm_sync_struct>();
+        private static readonly List<comm_sync_struct> _unackedCriticalExtCmds = new List<comm_sync_struct>(16);
+        private static uint _reconnectAckBarrierFrame = 0u;
+        private const int MAX_UNACKED_CRITICAL_EXT_CMDS = 16;
         private static readonly Dictionary<int, int> _actorIdToSlot = new Dictionary<int, int>();
         public static readonly Dictionary<ulong, bool> OnlineChatMaskedRoleIds = new Dictionary<ulong, bool>();
 
         private const int MAX_AUTO_RECONNECT_ATTEMPTS = 15;
         private const float MAX_AUTO_RECONNECT_DURATION_SEC = 35f;
-        private const float MAX_LOBBY_RECONNECT_DURATION_SEC = 20f;
+        private const float MAX_LOBBY_RECONNECT_DURATION_SEC = 45f;
         private const float LOBBY_RECONNECT_INTERVAL_SEC = 1.5f;
         private const float LOW_FREQ_RECONNECT_INTERVAL_SEC = 9.0f;
         private static float _nextAutoReconnectTime = 0f;
@@ -93,13 +97,17 @@ namespace WemobaLan
         private static bool _autoReconnectAbandoned = false;
         private static bool _autoReconnectLowFreqMode = false;
         private static float _lastReplayReqTime = 0f;
+        private static float _pendingIdleDisconnectAt = 0f;
+        private static string _lastValidRoomCode = "";
 
         private const int MAX_REPLAY_NO_PROGRESS_RETRIES = 3;
         private static uint _lastReplayReqFromFrame = 0u;
         private static int _replayNoProgressCount = 0;
         private static bool _replayAbortedClipped = false;
         private static uint _maxBufferedFrame = 0u;
+        private static uint _contiguousBufferedFrame = 0u;
         private static uint _pendingPrefetchFromFrame = 0u;
+        private static float _pendingPrefetchSetTime = 0f;
 
         private static bool _hasPendingEndMatch = false;
         private static string _pendingEndMatchId = "";
@@ -231,6 +239,7 @@ namespace WemobaLan
                 {
                     SelectedSummonerSkillId = savedSum;
                 }
+                _lastValidRoomCode = PlayerPrefs.GetString("wemoba_lan_last_room_code", "");
             }
             catch
             {
@@ -248,11 +257,60 @@ namespace WemobaLan
                 PlayerPrefs.SetInt("wemoba_lan_hero", SelectedHeroId);
                 PlayerPrefs.SetInt("wemoba_lan_skin", SelectedSkinId);
                 PlayerPrefs.SetInt("wemoba_lan_sum_skill", SelectedSummonerSkillId);
+                PlayerPrefs.SetString("wemoba_lan_last_room_code", _lastValidRoomCode ?? "");
                 PlayerPrefs.Save();
             }
             catch
             {
             }
+        }
+
+        private static void RecordLastValidRoomCode(string code)
+        {
+            string clean = (code ?? "").Trim();
+            if (_lastValidRoomCode == clean) return;
+            _lastValidRoomCode = clean;
+            try
+            {
+                PlayerPrefs.SetString("wemoba_lan_last_room_code", _lastValidRoomCode);
+                PlayerPrefs.Save();
+            }
+            catch
+            {
+            }
+        }
+
+        private static void ScheduleIdleDisconnect(float delaySec)
+        {
+            if (!Socket.IsConnected && !Socket.IsConnecting)
+            {
+                _pendingIdleDisconnectAt = 0f;
+                return;
+            }
+            float target = Time.realtimeSinceStartup + (delaySec > 0f ? delaySec : 0.25f);
+            if (_pendingIdleDisconnectAt <= 0f || target < _pendingIdleDisconnectAt)
+            {
+                _pendingIdleDisconnectAt = target;
+            }
+        }
+
+        private static int NormalizeHeroSkinId(int heroId, int skinId)
+        {
+            if (heroId <= 0)
+            {
+                return 0;
+            }
+            if (skinId > 0 && !WemobaLanDetRandom.IsBlacklistedSkinId(skinId))
+            {
+                return skinId;
+            }
+            int defSkin = WemobaLanDetRandom.GetDefaultSkinIdForHero(heroId);
+            if (defSkin > 0 && !WemobaLanDetRandom.IsBlacklistedSkinId(defSkin))
+            {
+                return defSkin;
+            }
+            int fallback = (heroId == 101) ? 1036 : (1000 + heroId);
+            return WemobaLanDetRandom.IsBlacklistedSkinId(fallback) ? 0 : fallback;
         }
 
         // ---------------- Summoner Skill Deterministic Pack/Unpack & Cold-Start HeroCache wID Guard ----------------
@@ -399,7 +457,7 @@ namespace WemobaLan
                 return false;
             }
             int canonicalMapId = WemobaLanDetRandom.ResolveCanonicalMapId(snap.Mode, snap.MapId);
-            if (canonicalMapId == 1914 || canonicalMapId == 1908)
+            if (canonicalMapId == 1914)
             {
                 return false;
             }
@@ -477,7 +535,7 @@ namespace WemobaLan
         public static int GetPreferredMapIdForMode(string mode)
         {
             if (mode == "1v1") return 1;
-            if (mode == "3v3") return WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 3);
+            if (mode == "3v3") return WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 1);
             if (SelectedMapId == 1901 || SelectedMapId == 1902 || SelectedMapId == 1908 || SelectedMapId == 1913 || SelectedMapId == 1914)
             {
                 return SelectedMapId;
@@ -550,6 +608,19 @@ namespace WemobaLan
                 GodxBotRoster.card = 0;
                 GodxBotRoster.LocalGemHero = 0;
                 GodxRankedLocal.Clear();
+                LoadingArtwork.EndOfflineAdventure();
+                GodxModesLocal.Reset();
+                WemobaPracticeSandbox.ResetOnBattleExit();
+                if (CoreEntry.instance != null)
+                {
+                    CoreEntry.instance.gameType = EGameType.PvpType;
+                    CoreEntry.instance.battleBlessWare = 0u;
+                }
+                if (CoreEntry.gameContext != null)
+                {
+                    CoreEntry.gameContext.blueHeroSeekPath = null;
+                    CoreEntry.gameContext.redHeroSeekPath = null;
+                }
             }
             catch
             {
@@ -570,6 +641,7 @@ namespace WemobaLan
 
         public static void RequestCreateRoom(string mode, int mapId)
         {
+            _pendingIdleDisconnectAt = 0f;
             _reconnectBlockedByVersionMismatch = false;
             _ignoringRoomCode = "";
             ClearPendingEndMatch();
@@ -626,6 +698,7 @@ namespace WemobaLan
             if (targetMap != 1908)
             {
                 EnsureDefaultHeroSelected();
+                SelectedSkinId = NormalizeHeroSkinId(SelectedHeroId, SelectedSkinId);
             }
             JsonData req = new JsonData();
             req["mode"] = SelectedMode;
@@ -649,6 +722,7 @@ namespace WemobaLan
 
         public static void RequestJoinRoom(string code)
         {
+            _pendingIdleDisconnectAt = 0f;
             _reconnectBlockedByVersionMismatch = false;
             _ignoringRoomCode = "";
             _triedJoinFallbackReconnect = false;
@@ -695,6 +769,7 @@ namespace WemobaLan
             _lastJoinAttemptRoomCode = code ?? "";
             _triedJoinFallbackReconnect = false;
             EnsureDefaultHeroSelected();
+            SelectedSkinId = NormalizeHeroSkinId(SelectedHeroId, SelectedSkinId);
             JsonData req = new JsonData();
             req["room_code"] = code;
             req["nickname"] = Nickname;
@@ -760,6 +835,7 @@ namespace WemobaLan
             _replayNoProgressCount = 0;
             _replayAbortedClipped = false;
             _pendingPrefetchFromFrame = 0u;
+            _pendingPrefetchSetTime = 0f;
         }
 
         private static void SendEndMatchAndLeavePackets(string matchId, int winningTeam, string reason)
@@ -774,19 +850,32 @@ namespace WemobaLan
             JsonData leaveReq = new JsonData();
             leaveReq.SetJsonType(JsonType.Object);
             Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
+            ScheduleIdleDisconnect(0.35f);
         }
 
         public static void RequestLeaveRoom()
         {
             _pendingActionAfterConnect = "";
             ClearPendingEndMatch();
+            RecordLastValidRoomCode("");
+            bool sentLeave = false;
             if (Socket.IsConnected && IsOnlineRoom)
             {
                 JsonData req = new JsonData();
                 req.SetJsonType(JsonType.Object);
                 Socket.SendJson(MsgType.LEAVE_ROOM_REQ, req);
+                sentLeave = true;
             }
             ResetOnlineState("LEFT ROOM");
+            if (sentLeave)
+            {
+                // Flush LEAVE_ROOM_REQ onto the wire before closing TCP (eliminates post-leave zombie connections)
+                ScheduleIdleDisconnect(0.25f);
+            }
+            else if (Socket.IsConnected || Socket.IsConnecting)
+            {
+                Socket.Disconnect();
+            }
         }
 
         public static void RequestSwitchTeam(int targetTeam)
@@ -828,6 +917,7 @@ namespace WemobaLan
         {
             if (heroId > 0)
             {
+                skinId = NormalizeHeroSkinId(heroId, skinId);
                 SelectedHeroId = heroId;
                 SelectedSkinId = skinId;
                 SyncLocalSummonerSkillFromTalentMgr(heroId);
@@ -1092,10 +1182,23 @@ namespace WemobaLan
             WemobaLanNativeRoomUI.ShowToast("全员就绪，正在同步开局加载战场...", 1.5f);
         }
 
+        private static bool _pendingReplayAfterSceneReady = false;
+
         public static void SendBattleLoaded()
         {
-            if (BattleLoadedSent || !IsOnlineGame || CurrentMatchInit == null) return;
+            if (!IsOnlineGame || CurrentMatchInit == null) return;
             if (!Socket.IsConnected) return;
+            if (_pendingReplayAfterSceneReady && IsBattleStarted)
+            {
+                _pendingReplayAfterSceneReady = false;
+                if (HighestReceivedFrame > LastExecutedFrame)
+                {
+                    _lastReplayReqTime = 0f;
+                    uint fromF = (_contiguousBufferedFrame >= LastExecutedFrame ? _contiguousBufferedFrame : LastExecutedFrame) + 1u;
+                    SendReplayReq(fromF, LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD);
+                }
+            }
+            if (BattleLoadedSent) return;
             BattleLoadedSent = true;
             JsonData req = new JsonData();
             req["match_id"] = CurrentMatchInit.MatchId;
@@ -1107,12 +1210,14 @@ namespace WemobaLan
         public static void SendReplayReq(uint fromFrame, uint toFrame)
         {
             if (_replayAbortedClipped || !Socket.IsConnected || !IsOnlineGame || MatchEndReported) return;
-            uint reqFrom = (fromFrame > 0u) ? fromFrame : (LastExecutedFrame + 1u);
+            uint baseContig = (_contiguousBufferedFrame >= LastExecutedFrame) ? _contiguousBufferedFrame : LastExecutedFrame;
+            uint reqFrom = (fromFrame > 0u) ? fromFrame : (baseContig + 1u);
+            uint reqTo = (toFrame > 0u) ? toFrame : (LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD);
             bool isAdvancingBatch = (reqFrom > _lastReplayReqFromFrame);
             if (!isAdvancingBatch && (Time.realtimeSinceStartup - _lastReplayReqTime < 0.8f)) return;
             _lastReplayReqTime = Time.realtimeSinceStartup;
             _lastReplayReqFromFrame = reqFrom;
-            byte[] wire = LanProtocol.EncodeReplayReqWireFrame(reqFrom, toFrame);
+            byte[] wire = LanProtocol.EncodeReplayReqWireFrame(reqFrom, reqTo);
             Socket.SendRawFrame(wire);
         }
 
@@ -1305,6 +1410,20 @@ namespace WemobaLan
             }
         }
 
+        public static void RequestAbortOnlineBattleToLobby(string statusReason)
+        {
+            if (!IsOnlineGame) return;
+            SetBattleReconnectSpinner(false, null);
+            _pendingReplayAfterSceneReady = false;
+            Socket.Disconnect();
+            StatusMessage = statusReason ?? "";
+            MatchEndReported = true;
+            LastMatchWinningTeam = 0;
+            IsOnlineRoom = false;
+            IsBattleStarted = false;
+            ForceImmediateLobbyAbort = true;
+        }
+
         public static void ResetOnlineState(string msg)
         {
             LanHooks.ClearHoldNormalAttackState();
@@ -1323,6 +1442,10 @@ namespace WemobaLan
                 {
                     Socket.Disconnect();
                 }
+                else if (Socket.IsConnected)
+                {
+                    ScheduleIdleDisconnect(0.25f);
+                }
             }
             ResetReplayTracking();
             _desyncDiagSentThisMatch = false;
@@ -1331,6 +1454,7 @@ namespace WemobaLan
             IsOnlineGame = false;
             IsBattleStarted = false;
             IsExecutingFrameCmd = false;
+            ForceImmediateLobbyAbort = false;
             PickingHeroViaNativeUI = false;
             RoomHeroSelectSignal = 0;
             HostWaitingAutoStart = false;
@@ -1345,6 +1469,7 @@ namespace WemobaLan
             LastExecutedFrame = 0;
             HighestReceivedFrame = 0;
             _maxBufferedFrame = 0u;
+            _contiguousBufferedFrame = 0u;
             BattleLoadedSent = false;
             MatchEndReported = false;
             LastMatchWinningTeam = 0;
@@ -1357,8 +1482,18 @@ namespace WemobaLan
             _lastReplayReqTime = 0f;
             _frameBuffer.Clear();
             _pendingExtCmds.Clear();
+            _unackedCriticalExtCmds.Clear();
+            _reconnectAckBarrierFrame = 0u;
             _actorIdToSlot.Clear();
             OnlineChatMaskedRoleIds.Clear();
+            try
+            {
+                BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
+                BattleServerLogicCtrl.iMapID = 0;
+            }
+            catch
+            {
+            }
             try
             {
                 if (CoreEntry.gameContext != null)
@@ -1460,6 +1595,16 @@ namespace WemobaLan
 
             if (Socket.IsConnected)
             {
+                if (_pendingIdleDisconnectAt > 0f && Time.realtimeSinceStartup >= _pendingIdleDisconnectAt)
+                {
+                    _pendingIdleDisconnectAt = 0f;
+                    if (!IsOnlineRoom && !IsOnlineGame && !_hasPendingEndMatch &&
+                        !_awaitingRoomJoinResp && string.IsNullOrEmpty(_pendingActionAfterConnect))
+                    {
+                        Socket.Disconnect();
+                        return;
+                    }
+                }
                 if (!string.IsNullOrEmpty(_pendingActionAfterConnect))
                 {
                     string act = _pendingActionAfterConnect;
@@ -1573,7 +1718,7 @@ namespace WemobaLan
                             string expiredRoom = RoomCode;
                             ResetOnlineState("DISCONNECTED");
                             WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
-                            WemobaLanNativeRoomUI.ShowToast("与服务器连接中断超过20秒（原房间 " + expiredRoom + "），已退回大厅", 2.8f);
+                            WemobaLanNativeRoomUI.ShowToast("与服务器连接中断超过45秒（原房间 " + expiredRoom + "），已退回大厅", 2.8f);
                         }
                         else
                         {
@@ -1649,11 +1794,64 @@ namespace WemobaLan
             }
         }
 
-        private static void BufferServerFrame(ServerFrameBroadcast fb)
+        private static void AdvanceContiguousBufferedFrame()
+        {
+            if (_contiguousBufferedFrame < LastExecutedFrame)
+            {
+                _contiguousBufferedFrame = LastExecutedFrame;
+            }
+            while (_frameBuffer.ContainsKey(_contiguousBufferedFrame + 1u))
+            {
+                _contiguousBufferedFrame++;
+            }
+        }
+
+        private static bool IsCriticalExtCmd(int cmdId)
+        {
+            return cmdId == ExtCmdId.BUY_ARM ||
+                   cmdId == ExtCmdId.SELL_ARM ||
+                   cmdId == ExtCmdId.BUY_ATTR_ARM ||
+                   cmdId == ExtCmdId.UPGRADE_SKILL ||
+                   cmdId == ExtCmdId.SET_AUTO_AI ||
+                   cmdId == ExtCmdId.SURRENDER_VOTE;
+        }
+
+        private static bool IsTransientExtCmd(int cmdId)
+        {
+            return cmdId == ExtCmdId.MINIMAP_SIGNAL ||
+                   cmdId == ExtCmdId.CAST_JIAXUE ||
+                   cmdId == ExtCmdId.ADJUST_SKILL_DIR;
+        }
+
+        private static void AckAuthoritativeCriticalExtCmds(ServerFrameBroadcast fb)
+        {
+            if (fb == null || fb.Commands == null || _unackedCriticalExtCmds.Count == 0)
+            {
+                return;
+            }
+            for (int i = 0; i < fb.Commands.Length; i++)
+            {
+                SlotSyncCommand sc = fb.Commands[i];
+                if (!sc.HasValidStruct || (int)sc.PlayerSlot != MySlot) continue;
+                int cid = sc.Cmd.cmd_id;
+                if (!IsCriticalExtCmd(cid)) continue;
+                for (int k = 0; k < _unackedCriticalExtCmds.Count; k++)
+                {
+                    comm_sync_struct u = _unackedCriticalExtCmds[k];
+                    if (u.cmd_id == cid && u.t1 == sc.Cmd.t1 && u.t2 == sc.Cmd.t2 && u.t3 == sc.Cmd.t3)
+                    {
+                        _unackedCriticalExtCmds.RemoveAt(k);
+                        break;
+                    }
+                }
+            }
+        }
+
+        private static bool BufferServerFrame(ServerFrameBroadcast fb)
         {
             if (fb == null || fb.FrameNo <= LastExecutedFrame)
             {
-                return;
+                return false;
             }
             if (fb.FrameNo > LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD)
             {
@@ -1661,7 +1859,7 @@ namespace WemobaLan
                 {
                     HighestReceivedFrame = fb.FrameNo;
                 }
-                return;
+                return false;
             }
             if (!_frameBuffer.ContainsKey(fb.FrameNo) && _frameBuffer.Count >= MAX_FRAME_BUFFER_AHEAD + 64)
             {
@@ -1669,7 +1867,7 @@ namespace WemobaLan
                 {
                     HighestReceivedFrame = fb.FrameNo;
                 }
-                return;
+                return false;
             }
             _frameBuffer[fb.FrameNo] = fb;
             if (fb.FrameNo > _maxBufferedFrame)
@@ -1680,6 +1878,21 @@ namespace WemobaLan
             {
                 HighestReceivedFrame = fb.FrameNo;
             }
+            AckAuthoritativeCriticalExtCmds(fb);
+            AdvanceContiguousBufferedFrame();
+            if (_reconnectAckBarrierFrame > 0u && _contiguousBufferedFrame >= _reconnectAckBarrierFrame)
+            {
+                _reconnectAckBarrierFrame = 0u;
+                if (_unackedCriticalExtCmds.Count > 0)
+                {
+                    for (int uIdx = 0; uIdx < _unackedCriticalExtCmds.Count; uIdx++)
+                    {
+                        _pendingExtCmds.Enqueue(_unackedCriticalExtCmds[uIdx]);
+                    }
+                    _unackedCriticalExtCmds.Clear();
+                }
+            }
+            return true;
         }
 
         private static void DispatchPacket(RawWirePacket pkt)
@@ -1702,7 +1915,7 @@ namespace WemobaLan
                         string msg = LanProtocol.GetString(jd, "message", "");
                         StatusMessage = "[" + code + "]";
 
-                        if (code == "VERSION_MISMATCH")
+                        if (code == "VERSION_MISMATCH" || code == "DATA_HASH_MISMATCH")
                         {
                             SetBattleReconnectSpinner(false, null);
                             ClearPendingEndMatch();
@@ -1715,13 +1928,11 @@ namespace WemobaLan
                             _pendingActionAfterConnect = "";
                             _awaitingRoomJoinResp = false;
                             Socket.Disconnect();
-                            if (IsOnlineGame && IsBattleStarted)
+                            if (IsOnlineGame)
                             {
-                                MatchEndReported = true;
-                                IsOnlineRoom = false;
-                                IsBattleStarted = false;
+                                RequestAbortOnlineBattleToLobby("VERSION MISMATCH");
                             }
-                            else if (IsOnlineGame || IsOnlineRoom)
+                            else if (IsOnlineRoom)
                             {
                                 ResetOnlineState("VERSION MISMATCH");
                                 WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
@@ -1772,6 +1983,7 @@ namespace WemobaLan
                         {
                             SetBattleReconnectSpinner(false, null);
                             ClearPendingEndMatch();
+                            RecordLastValidRoomCode("");
                             _autoReconnectAbandoned = true;
                             _autoReconnectLowFreqMode = false;
                             _autoReconnectAttempts = 0;
@@ -1781,6 +1993,7 @@ namespace WemobaLan
                             if (IsOnlineRoom && !IsOnlineGame)
                             {
                                 ResetOnlineState("KICKED BY HOST");
+                                Socket.Disconnect();
                                 WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
                             }
                             WemobaLanNativeRoomUI.ShowToast(
@@ -1804,23 +2017,36 @@ namespace WemobaLan
                         {
                             _awaitingRoomJoinResp = false;
                         }
-                        if (reqType == (int)MsgType.JOIN_ROOM_REQ &&
-                            code == "MATCH_ALREADY_STARTED" &&
-                            !_triedJoinFallbackReconnect &&
-                            !string.IsNullOrEmpty(_lastJoinAttemptRoomCode) &&
-                            !string.IsNullOrEmpty(PlayerId) &&
-                            Socket.IsConnected)
+                        if (reqType == (int)MsgType.JOIN_ROOM_REQ && code == "MATCH_ALREADY_STARTED")
                         {
-                            _triedJoinFallbackReconnect = true;
-                            JsonData rec = new JsonData();
-                            rec["room_code"] = _lastJoinAttemptRoomCode;
-                            rec["player_id"] = PlayerId;
-                            rec["last_synced_frame"] = 0;
-                            rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
-                            rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
-                            Socket.SendJson(MsgType.RECONNECT_REQ, rec);
-                            StatusMessage = "REJOINING ACTIVE MATCH [" + _lastJoinAttemptRoomCode + "]...";
-                            WemobaLanNativeRoomUI.ShowToast("对局进行中，正在尝试重连回原战局...", 2.2f);
+                            bool hasServerFlag = LanProtocol.HasKey(jd, "can_reconnect");
+                            bool canReconnect = hasServerFlag
+                                ? LanProtocol.GetBool(jd, "can_reconnect", false)
+                                : (!string.IsNullOrEmpty(_lastValidRoomCode) && _lastValidRoomCode == _lastJoinAttemptRoomCode);
+                            if (canReconnect &&
+                                !_triedJoinFallbackReconnect &&
+                                !string.IsNullOrEmpty(_lastJoinAttemptRoomCode) &&
+                                !string.IsNullOrEmpty(PlayerId) &&
+                                Socket.IsConnected)
+                            {
+                                _triedJoinFallbackReconnect = true;
+                                JsonData rec = new JsonData();
+                                rec["room_code"] = _lastJoinAttemptRoomCode;
+                                rec["player_id"] = PlayerId;
+                                rec["last_synced_frame"] = 0;
+                                rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
+                                rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
+                                Socket.SendJson(MsgType.RECONNECT_REQ, rec);
+                                StatusMessage = "REJOINING ACTIVE MATCH [" + _lastJoinAttemptRoomCode + "]...";
+                                WemobaLanNativeRoomUI.ShowToast("对局进行中，正在尝试重连回原战局...", 2.2f);
+                                return;
+                            }
+                            if (!IsOnlineRoom && !IsOnlineGame)
+                            {
+                                Socket.Disconnect();
+                            }
+                            string startedMsg = (!string.IsNullOrEmpty(msg) && !msg.StartsWith("Room ")) ? msg : "该房间对局已开始，无法加入";
+                            WemobaLanNativeRoomUI.ShowToast(startedMsg, 2.4f);
                             return;
                         }
                         if ((reqType == (int)MsgType.END_MATCH_REQ || reqType == (int)MsgType.LEAVE_ROOM_REQ) &&
@@ -1828,6 +2054,10 @@ namespace WemobaLan
                         {
                             ClearPendingEndMatch();
                             _nextAutoReconnectTime = 0f;
+                            if (!IsOnlineRoom && !IsOnlineGame)
+                            {
+                                Socket.Disconnect();
+                            }
                             return;
                         }
                         if (reqType == (int)MsgType.RECONNECT_REQ)
@@ -1836,6 +2066,7 @@ namespace WemobaLan
                             if (code == "ROOM_NOT_FOUND" || code == "PLAYER_NOT_FOUND")
                             {
                                 ClearPendingEndMatch();
+                                RecordLastValidRoomCode("");
                                 _autoReconnectAbandoned = true;
                                 _autoReconnectLowFreqMode = false;
                                 _autoReconnectAttempts = 0;
@@ -1847,17 +2078,24 @@ namespace WemobaLan
                                     MatchEndReported = true;
                                     IsOnlineRoom = false;
                                     IsBattleStarted = false;
+                                    Socket.Disconnect();
                                 }
                                 else if (_triedJoinFallbackReconnect)
                                 {
                                     _triedJoinFallbackReconnect = false;
+                                    Socket.Disconnect();
                                     WemobaLanNativeRoomUI.ShowToast("该房间对局已开始，且您不在该对局中", 2.6f);
                                 }
                                 else if (IsOnlineRoom)
                                 {
                                     ResetOnlineState("RECONNECT EXPIRED");
+                                    Socket.Disconnect();
                                     WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
                                     WemobaLanNativeRoomUI.ShowToast("重连超时或已被移出房间，已退回大厅", 2.6f);
+                                }
+                                else
+                                {
+                                    Socket.Disconnect();
                                 }
                                 return;
                             }
@@ -1872,9 +2110,19 @@ namespace WemobaLan
                                 if (IsOnlineRoom && !IsOnlineGame)
                                 {
                                     ResetOnlineState("RECONNECT FAILED");
+                                    Socket.Disconnect();
                                     WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
                                 }
+                                else if (!IsOnlineRoom && !IsOnlineGame)
+                                {
+                                    Socket.Disconnect();
+                                }
                             }
+                        }
+                        if ((reqType == (int)MsgType.JOIN_ROOM_REQ || reqType == (int)MsgType.CREATE_ROOM_REQ) &&
+                            !IsOnlineRoom && !IsOnlineGame)
+                        {
+                            Socket.Disconnect();
                         }
 
                         string safeMsg = (msg ?? "").Replace(LEGACY_SERVER_IP, "").Replace(DEFAULT_SERVER_HOST, "");
@@ -1887,11 +2135,13 @@ namespace WemobaLan
                     case MsgType.CREATE_ROOM_RESP:
                     case MsgType.JOIN_ROOM_RESP:
                     {
+                        _pendingIdleDisconnectAt = 0f;
                         _awaitingRoomJoinResp = false;
                         ClearOfflineGodxStateForOnline();
                         JsonData jd = LanProtocol.ParseJson(pkt.Payload);
                         RoomCode = LanProtocol.GetString(jd, "room_code", RoomCode);
                         PlayerId = LanProtocol.GetString(jd, "player_id", PlayerId);
+                        RecordLastValidRoomCode(RoomCode);
                         MySlot = LanProtocol.GetInt(jd, "slot", MySlot);
                         MyTeam = LanProtocol.GetInt(jd, "team", MyTeam);
                         IsOnlineRoom = true;
@@ -2016,6 +2266,7 @@ namespace WemobaLan
                     }
                     case MsgType.RECONNECT_RESP:
                     {
+                        _pendingIdleDisconnectAt = 0f;
                         _autoReconnectAttempts = 0;
                         _autoReconnectStartTime = 0f;
                         _autoReconnectAbandoned = false;
@@ -2104,10 +2355,36 @@ namespace WemobaLan
                                 HighestReceivedFrame = srvFrame;
                             }
                             ResetReplayTracking();
+                            if (srvFrame <= LastExecutedFrame)
+                            {
+                                _reconnectAckBarrierFrame = 0u;
+                                if (_unackedCriticalExtCmds.Count > 0)
+                                {
+                                    for (int uIdx = 0; uIdx < _unackedCriticalExtCmds.Count; uIdx++)
+                                    {
+                                        _pendingExtCmds.Enqueue(_unackedCriticalExtCmds[uIdx]);
+                                    }
+                                    _unackedCriticalExtCmds.Clear();
+                                }
+                            }
+                            else
+                            {
+                                _reconnectAckBarrierFrame = srvFrame;
+                            }
+                            bool driverReady = WemobaLanLockstepDriver.IsActiveDriverSceneReady;
                             if (srvFrame > LastExecutedFrame)
                             {
-                                _lastReplayReqTime = 0f;
-                                SendReplayReq(LastExecutedFrame + 1, 0);
+                                if (driverReady)
+                                {
+                                    _pendingReplayAfterSceneReady = false;
+                                    _lastReplayReqTime = 0f;
+                                    uint fromF = (_contiguousBufferedFrame >= LastExecutedFrame ? _contiguousBufferedFrame : LastExecutedFrame) + 1u;
+                                    SendReplayReq(fromF, LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD);
+                                }
+                                else
+                                {
+                                    _pendingReplayAfterSceneReady = true;
+                                }
                                 if (srvFrame > LastExecutedFrame + 30u)
                                 {
                                     SetBattleReconnectSpinner(true, "重连成功，正在同步对局进度...");
@@ -2119,6 +2396,7 @@ namespace WemobaLan
                             }
                             else
                             {
+                                _pendingReplayAfterSceneReady = false;
                                 SetBattleReconnectSpinner(false, null);
                             }
                             StatusMessage = "RECONNECTED - REPLAY F:" + LastExecutedFrame + " -> F:" + srvFrame;
@@ -2177,7 +2455,7 @@ namespace WemobaLan
                                     int roomMap = WemobaLanDetRandom.ResolveCanonicalMapId(CurrentRoom.Mode, CurrentRoom.MapId);
                                     int wantHero = (roomMap == 1908 && (!PickingHeroViaNativeUI || SelectedHeroId <= 0)) ? 0 : SelectedHeroId;
                                     int wantSkin = (wantHero > 0) ? SelectedSkinId : 0;
-                                    if (wantHero > 0 && roomMap != 1914 && roomMap != 1908 && IsHeroPickedByTeammate(CurrentRoom, wantHero))
+                                    if (wantHero > 0 && roomMap != 1914 && IsHeroPickedByTeammate(CurrentRoom, wantHero))
                                     {
                                         if (PickingHeroViaNativeUI)
                                         {
@@ -2189,7 +2467,7 @@ namespace WemobaLan
                                             RequestSelectHero(SelectedHeroId, SelectedSkinId, false, 0);
                                         }
                                     }
-                                    else if (wantHero != me.HeroId || wantSkin != me.SkinId || localPhase != me.SummonerSkill2)
+                                    else if (wantHero != me.HeroId || wantSkin != me.SkinId || localPhase != me.SummonerSkill2 || !AreStoneArraysEqual(GetLocalClampedStoneIds(), me.StoneIds))
                                     {
                                         bool keepReady = (localPhase == 1) ? me.Ready : false;
                                         RequestSelectHero(wantHero, wantSkin, keepReady, localPhase);
@@ -2211,6 +2489,7 @@ namespace WemobaLan
                         SetBattleReconnectSpinner(false, null);
                         bool hadPendingEnd = _hasPendingEndMatch;
                         ClearPendingEndMatch();
+                        RecordLastValidRoomCode("");
                         if (MatchEndReported)
                         {
                             if (hadPendingEnd)
@@ -2221,6 +2500,7 @@ namespace WemobaLan
                                     JsonData leaveReqPending = new JsonData();
                                     leaveReqPending.SetJsonType(JsonType.Object);
                                     Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReqPending);
+                                    ScheduleIdleDisconnect(0.35f);
                                 }
                                 IsOnlineRoom = false;
                                 IsBattleStarted = false;
@@ -2252,6 +2532,7 @@ namespace WemobaLan
                             JsonData leaveReq = new JsonData();
                             leaveReq.SetJsonType(JsonType.Object);
                             Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
+                            ScheduleIdleDisconnect(0.35f);
                         }
                         IsOnlineRoom = false;
                         IsBattleStarted = false;
@@ -2310,26 +2591,44 @@ namespace WemobaLan
                         uint latest;
                         bool hasMore;
                         List<ServerFrameBroadcast> list = LanProtocol.DecodeReplayRespPayload(pkt.Payload, out respFromFrame, out latest, out hasMore);
-                        if (respFromFrame > 0u && list.Count == 0 && respFromFrame > LastExecutedFrame + 1u)
-                        {
-                            _lastReplayReqFromFrame = respFromFrame;
-                        }
                         if (latest > HighestReceivedFrame)
                         {
                             HighestReceivedFrame = latest;
                         }
-                        uint reqCursor = (_lastReplayReqFromFrame > LastExecutedFrame)
+                        if (respFromFrame == 0u && list.Count == 0 && latest > LastExecutedFrame)
+                        {
+                            if (!_replayAbortedClipped)
+                            {
+                                _replayAbortedClipped = true;
+                                Debug.LogWarning("[WemobaLan] REPLAY_RESP history clipped (respFrom=0, count=0, lastExec=" + LastExecutedFrame + ", srvLatest=" + latest + ").");
+                                RequestAbortOnlineBattleToLobby("SYNC LOST (HISTORY CLIPPED)");
+                                WemobaLanNativeRoomUI.ShowToast("离线过久，历史帧已裁剪无法继续同步，已安全退回大厅", 3.5f);
+                            }
+                            break;
+                        }
+                        if (respFromFrame > 0u && list.Count == 0 && respFromFrame > LastExecutedFrame + 1u)
+                        {
+                            _lastReplayReqFromFrame = respFromFrame;
+                        }
+                        uint baseContig = (_contiguousBufferedFrame >= LastExecutedFrame) ? _contiguousBufferedFrame : LastExecutedFrame;
+                        uint reqCursor = (_lastReplayReqFromFrame > baseContig)
                             ? _lastReplayReqFromFrame
-                            : (LastExecutedFrame + 1u);
+                            : (baseContig + 1u);
                         uint minGot = uint.MaxValue;
                         uint maxGot = 0u;
+                        uint rawMaxInResp = 0u;
+                        int bufferedCount = 0;
                         for (int i = 0; i < list.Count; i++)
                         {
                             ServerFrameBroadcast fb = list[i];
                             if (fb == null) continue;
-                            BufferServerFrame(fb);
-                            if (fb.FrameNo < minGot) minGot = fb.FrameNo;
-                            if (fb.FrameNo > maxGot) maxGot = fb.FrameNo;
+                            if (fb.FrameNo > rawMaxInResp) rawMaxInResp = fb.FrameNo;
+                            if (BufferServerFrame(fb))
+                            {
+                                bufferedCount++;
+                                if (fb.FrameNo < minGot) minGot = fb.FrameNo;
+                                if (fb.FrameNo > maxGot) maxGot = fb.FrameNo;
+                            }
                         }
 
                         if (LastExecutedFrame >= latest)
@@ -2341,33 +2640,37 @@ namespace WemobaLan
                         // Stage A-5 [BUG-P1-03]: Ignore stale duplicate REPLAY_RESP packets whose frames
                         // are strictly behind the current reqCursor (weak-network retransmits arriving in the same drain batch)
                         // so they never falsely increment _replayNoProgressCount and abort healthy catch-up!
-                        if (list.Count > 0 && maxGot < reqCursor)
+                        if (list.Count > 0 && rawMaxInResp < reqCursor)
                         {
                             break;
                         }
 
-                        bool madeCursorProgress = (list.Count > 0 && minGot <= reqCursor && maxGot >= reqCursor);
+                        bool madeCursorProgress = (bufferedCount > 0 && minGot <= reqCursor && maxGot >= reqCursor);
                         if (madeCursorProgress)
                         {
                             _replayNoProgressCount = 0;
                             // Reserve full 900-frame batch headroom matching server maxReplayFramesPerResp=900
                             uint safeBufferCapFrame = LastExecutedFrame + (uint)(MAX_FRAME_BUFFER_AHEAD - REPLAY_BATCH_FRAMES);
-                            if (hasMore && maxGot < latest)
+                            uint nextFrom = (_contiguousBufferedFrame >= LastExecutedFrame ? _contiguousBufferedFrame : LastExecutedFrame) + 1u;
+                            if (hasMore && nextFrom <= latest)
                             {
-                                if ((maxGot + 1u) <= safeBufferCapFrame)
+                                if (nextFrom <= safeBufferCapFrame)
                                 {
                                     _pendingPrefetchFromFrame = 0u;
+                                    _pendingPrefetchSetTime = 0f;
                                     _lastReplayReqTime = 0f;
-                                    SendReplayReq(maxGot + 1u, 0u);
+                                    SendReplayReq(nextFrom, LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD);
                                 }
                                 else
                                 {
-                                    _pendingPrefetchFromFrame = maxGot + 1u;
+                                    _pendingPrefetchFromFrame = nextFrom;
+                                    _pendingPrefetchSetTime = Time.realtimeSinceStartup;
                                 }
                             }
                             else
                             {
                                 _pendingPrefetchFromFrame = 0u;
+                                _pendingPrefetchSetTime = 0f;
                             }
                         }
                         else
@@ -2376,14 +2679,13 @@ namespace WemobaLan
                             if (_replayNoProgressCount >= MAX_REPLAY_NO_PROGRESS_RETRIES && !_replayAbortedClipped)
                             {
                                 _replayAbortedClipped = true;
-                                SetBattleReconnectSpinner(false, null);
-                                StatusMessage = "SYNC LOST (NEED F:" + reqCursor + ", SRV F:" + latest + ")";
                                 Debug.LogWarning("[WemobaLan] Stopping REPLAY_REQ loop after " + _replayNoProgressCount +
                                     " consecutive no-progress responses (reqFrame=" + reqCursor +
                                     ", lastExec=" + LastExecutedFrame +
                                     ", srvLatest=" + latest +
                                     ", gotCount=" + list.Count + "). Server frame history clipped.");
-                                WemobaLanNativeRoomUI.ShowToast("离线过久，历史帧已裁剪无法继续同步，请退出重进", 3.5f);
+                                RequestAbortOnlineBattleToLobby("SYNC LOST (HISTORY CLIPPED)");
+                                WemobaLanNativeRoomUI.ShowToast("离线过久，历史帧已裁剪无法继续同步，已安全退回大厅", 3.5f);
                             }
                         }
                         break;
@@ -2540,9 +2842,13 @@ namespace WemobaLan
                 }
 
                 ClearOfflineGodxStateForOnline();
+                WemobaGraphicsQuality.EnsureEmbeddedHdResources();
                 EnsureHeroCacheServerIdsInitialized();
                 ClearPendingEndMatch();
                 ResetReplayTracking();
+                _contiguousBufferedFrame = 0u;
+                _unackedCriticalExtCmds.Clear();
+                _reconnectAckBarrierFrame = 0u;
                 Socket.SetFastBattleWatchdog(false);
 
                 try
@@ -2717,7 +3023,7 @@ namespace WemobaLan
                 {
                     BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
                     BattleServerLogicCtrl.iMapID = canonicalMapId;
-                    ChapterDataCache.CurEnterMainlandID = (teamSize == 1) ? 1900 : ((teamSize == 3) ? 2 : ((canonicalMapId == 1901) ? 1903 : 1902));
+                    ChapterDataCache.CurEnterMainlandID = (teamSize == 1) ? 1 : ((teamSize == 3) ? 3 : ((canonicalMapId == 1901) ? 1903 : 1902));
                 }
 
                 int blueCount = blueRoster.Count;
@@ -2779,12 +3085,18 @@ namespace WemobaLan
                 ctx._HalveFramInit = true;
                 ctx._HalveFram = false;
                 ctx.OwnerPlayerObjID = 0;
+                ctx.blueHeroSeekPath = null;
+                ctx.redHeroSeekPath = null;
                 if (localResolvedHeroId > 0)
                 {
                     ctx.OwnerPlayerID = localResolvedHeroId;
                 }
                 ctx.battleTeamType = (MyTeam == 1) ? BattleTeamType.TeamType_Blue : BattleTeamType.TeamType_Red;
                 ctx.InitLocalTeam(blueHeroes, redHeroes);
+                if (localResolvedHeroId > 0)
+                {
+                    ctx.OwnerPlayerID = localResolvedHeroId;
+                }
                 ctx.InitMap(canonicalMapId);
                 ctx.bcparams.randSeed = (int)init.RandomSeed;
                 ctx.bcparams.framePerSecond = 15;
@@ -2998,24 +3310,34 @@ namespace WemobaLan
             {
                 _frameBuffer.Remove(expectedFrameNo);
                 _replayNoProgressCount = 0;
+                if (_contiguousBufferedFrame < expectedFrameNo)
+                {
+                    _contiguousBufferedFrame = expectedFrameNo;
+                }
+                AdvanceContiguousBufferedFrame();
 
                 if (!MatchEndReported && !_replayAbortedClipped && Socket.IsConnected)
                 {
                     uint safeBufferCapFrame = expectedFrameNo + (uint)(MAX_FRAME_BUFFER_AHEAD - REPLAY_BATCH_FRAMES);
+                    uint maxWindowTo = expectedFrameNo + (uint)MAX_FRAME_BUFFER_AHEAD;
+                    uint nextContig = _contiguousBufferedFrame + 1u;
+                    bool prefetchTimedOut = (_pendingPrefetchFromFrame > 0u &&
+                                             _pendingPrefetchSetTime > 0f &&
+                                             (Time.realtimeSinceStartup - _pendingPrefetchSetTime) > 2.5f);
                     if (_pendingPrefetchFromFrame > expectedFrameNo &&
                         _pendingPrefetchFromFrame <= HighestReceivedFrame &&
-                        _pendingPrefetchFromFrame <= safeBufferCapFrame)
+                        (_pendingPrefetchFromFrame <= safeBufferCapFrame || prefetchTimedOut))
                     {
-                        uint nextFrom = _pendingPrefetchFromFrame;
+                        uint nextFrom = (_pendingPrefetchFromFrame < nextContig) ? _pendingPrefetchFromFrame : nextContig;
                         _pendingPrefetchFromFrame = 0u;
-                        SendReplayReq(nextFrom, 0u);
+                        _pendingPrefetchSetTime = 0f;
+                        SendReplayReq(nextFrom, maxWindowTo);
                     }
-                    else if (_frameBuffer.Count < REPLAY_PREFETCH_LOW_WATERMARK &&
-                             HighestReceivedFrame > _maxBufferedFrame &&
-                             _maxBufferedFrame >= expectedFrameNo &&
-                             (_maxBufferedFrame + 1u) <= safeBufferCapFrame)
+                    else if ((int)(_contiguousBufferedFrame - expectedFrameNo) < REPLAY_PREFETCH_LOW_WATERMARK &&
+                             HighestReceivedFrame > _contiguousBufferedFrame &&
+                             nextContig <= safeBufferCapFrame)
                     {
-                        SendReplayReq(_maxBufferedFrame + 1u, 0u);
+                        SendReplayReq(nextContig, maxWindowTo);
                     }
                 }
                 return true;
@@ -3027,6 +3349,10 @@ namespace WemobaLan
         public static void QueueExtCommand(int extCmdId, int t1, int t2, int t3)
         {
             if (!IsOnlineGame) return;
+            if (!Socket.IsConnected && IsTransientExtCmd(extCmdId))
+            {
+                return;
+            }
             comm_sync_struct cmd = new comm_sync_struct();
             cmd.cmd_id = extCmdId;
             cmd.player_id = MySlot + 1;
@@ -3039,13 +3365,67 @@ namespace WemobaLan
 
         public static int DrainPendingExtCommands(List<comm_sync_struct> dest)
         {
+            return DrainPendingExtCommands(dest, int.MaxValue);
+        }
+
+        public static int DrainPendingExtCommands(List<comm_sync_struct> dest, int maxCount)
+        {
             int c = 0;
-            while (_pendingExtCmds.Count > 0)
+            while (_pendingExtCmds.Count > 0 && c < maxCount)
             {
-                dest.Add(_pendingExtCmds.Dequeue());
+                comm_sync_struct cmd = _pendingExtCmds.Dequeue();
+                dest.Add(cmd);
+                if (IsCriticalExtCmd(cmd.cmd_id))
+                {
+                    if (cmd.cmd_id == ExtCmdId.SET_AUTO_AI || cmd.cmd_id == ExtCmdId.SURRENDER_VOTE)
+                    {
+                        for (int k = _unackedCriticalExtCmds.Count - 1; k >= 0; k--)
+                        {
+                            if (_unackedCriticalExtCmds[k].cmd_id == cmd.cmd_id)
+                            {
+                                _unackedCriticalExtCmds.RemoveAt(k);
+                            }
+                        }
+                    }
+                    if (_unackedCriticalExtCmds.Count >= MAX_UNACKED_CRITICAL_EXT_CMDS)
+                    {
+                        _unackedCriticalExtCmds.RemoveAt(0);
+                    }
+                    _unackedCriticalExtCmds.Add(cmd);
+                }
                 c++;
             }
             return c;
+        }
+
+        public static void SetOnlineSlotVoteExcluded(int normalizedSlot, bool excluded)
+        {
+            if (!IsOnlineGame || CurrentMatchInit == null || normalizedSlot < 0) return;
+            int ts = (CurrentMatchInit.Mode == "1v1") ? 1 : ((CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+            MatchRosterSlot s = FindRosterSlot(CurrentMatchInit, normalizedSlot, ts);
+            if (s != null)
+            {
+                s.VoteExcluded = excluded;
+            }
+        }
+
+        public static bool IsOnlineSlotHumanActiveForVote(int normalizedSlot)
+        {
+            if (!IsOnlineGame || CurrentMatchInit == null || normalizedSlot < 0) return false;
+            int ts = (CurrentMatchInit.Mode == "1v1") ? 1 : ((CurrentMatchInit.Mode == "3v3") ? 3 : 5);
+            MatchRosterSlot s = FindRosterSlot(CurrentMatchInit, normalizedSlot, ts);
+            return s != null && !s.IsAi && !s.AutoAiEnabled && !s.VoteExcluded;
+        }
+
+        private static bool AreStoneArraysEqual(int[] a, int[] b)
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                int va = (a != null && i < a.Length) ? a[i] : 0;
+                int vb = (b != null && i < b.Length) ? b[i] : 0;
+                if (va != vb) return false;
+            }
+            return true;
         }
 
         public static bool IsMyAutoAiEnabled()

@@ -38,6 +38,8 @@ export interface ServerConfig {
   replayRetentionDays: number;
   replayMaxNormalFiles: number;
   replayMaxDesyncFiles: number;
+  logDir: string;
+  logRetentionDays: number;
 }
 
 const FORBIDDEN_HOST_PORTS = new Set<number>([80, 443]);
@@ -149,7 +151,7 @@ export function loadConfigFromEnv(
     ),
     lobbyDisconnectGraceMs: parseIntInRange(
       env.LOBBY_DISCONNECT_GRACE_MS,
-      20000,
+      45000,
       1000,
       120000,
     ),
@@ -160,7 +162,7 @@ export function loadConfigFromEnv(
     maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
     createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
     createRoomSecretFile: (env.CREATE_ROOM_SECRET_FILE ?? '').trim(),
-    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 11, 0, 1000000),
+    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 15, 0, 1000000),
     maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 36, 1, 1000),
     maxRooms: parseIntInRange(env.MAX_ROOMS, 60, 1, 5000),
     authFailWindowMs: parseIntInRange(
@@ -191,7 +193,7 @@ export function loadConfigFromEnv(
     ),
     maxFrameHistoryFrames: parseIntInRange(
       env.MAX_FRAME_HISTORY_FRAMES,
-      22000,
+      45000,
       100,
       54000,
     ),
@@ -221,6 +223,8 @@ export function loadConfigFromEnv(
       1,
       100000,
     ),
+    logDir: (env.LOG_DIR ?? '').trim(),
+    logRetentionDays: parseIntInRange(env.LOG_RETENTION_DAYS, 14, 1, 365),
   };
 }
 
@@ -271,9 +275,14 @@ export function resolveActiveCreateRoomSecret(config: ServerConfig): string {
         value,
       };
       return value;
-    } catch {
-      cachedSecretFile = null;
-      return '';
+    } catch (err) {
+      const errCode = (err as NodeJS.ErrnoException | null)?.code;
+      if (errCode === 'ENOENT') {
+        cachedSecretFile = null;
+        return '';
+      }
+      const fallback = cachedSecretFile?.value ?? config.createRoomSecret;
+      return fallback.length > 0 ? fallback.normalize('NFC') : '';
     }
   }
   return config.createRoomSecret.length > 0

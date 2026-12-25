@@ -16,6 +16,32 @@ import sys
 import zlib
 import zipfile
 
+# 32-bit DBT / Android 11-17 crash-prone third-party native SDKs & bloatware stripped from APK.
+# NEVER strip: libmain.so, libunity.so, libmono.so, libtprt.so, libCheat.so, libMSDK.so,
+# libapollo.so, libapollo_voice.so (UnityPlayerNativeActivity.onCreate -> ApolloVoiceEngine.<clinit>
+# calls System.exit(1) if missing, and C# VoiceManager.Awake also depends on it),
+# libcftutils.so, libnetworkhelper.so, libwtecdh.so, assets/__tpinfo.tsa.
+STRIPPED_TOXIC_ENTRIES = frozenset({
+    "lib/armeabi-v7a/libtersafe.so",
+    "lib/armeabi-v7a/libBugly.so",
+    "lib/armeabi-v7a/libtpnsSecurity.so",
+    "lib/armeabi-v7a/libtpnsWatchdog.so",
+    "lib/armeabi-v7a/libxguardian.so",
+    "lib/armeabi-v7a/libMMCodecSdk.so",
+    "lib/armeabi-v7a/libmmcodec-eglbuffer-4-1-1.so",
+    "lib/armeabi-v7a/libmmcodec-eglbuffer-4-2-2.so",
+    "lib/armeabi-v7a/libmmcodec-eglbuffer-4-4.so",
+    "lib/armeabi-v7a/libmmcodec-mp4muxer.so",
+    "lib/armeabi-v7a/libmmcodec-recorder.so",
+    "lib/armeabi-v7a/libmmcodec-swcodec.so",
+    "lib/armeabi-v7a/libomx-recorder-4-1-1.so",
+    "lib/armeabi-v7a/libomx-recorder-4-2-2.so",
+    "lib/armeabi-v7a/libomx-recorder-4-4-3.so",
+    "lib/armeabi-v7a/libomx-recorder-4-4.so",
+    "assets/plugins/qmi/ScreenRecorderPlugin.apk",
+    "assets/MidasPay.zip",
+})
+
 
 def copy_raw_entry(src_fp, info: zipfile.ZipInfo, dst_zf: zipfile.ZipFile) -> None:
     # Read local file header at info.header_offset to locate exact start of raw compressed payload
@@ -114,12 +140,16 @@ def main() -> int:
 
     written = set()
     copied_count = 0
+    stripped_count = 0
 
     with open(base_apk, "rb") as src_fp, zipfile.ZipFile(base_apk, "r") as src_zf:
         with zipfile.ZipFile(tmp_apk, "w", allowZip64=False) as dst_zf:
             for info in src_zf.infolist():
                 fn = info.filename
                 if fn.startswith("META-INF/"):
+                    continue
+                if fn in STRIPPED_TOXIC_ENTRIES:
+                    stripped_count += 1
                     continue
                 if fn in replacements:
                     # Use fast compression level 1 for pre-compressed LZMA unity3d/.bytes bundles & Assembly-CSharp.dll
@@ -140,7 +170,8 @@ def main() -> int:
     out_size = os.path.getsize(out_apk)
     print(
         f"[repack_apk] Wrote {out_apk} ({out_size:,} bytes; "
-        f"copied={copied_count} untouched entries, patched/added={len(written)} entries)"
+        f"copied={copied_count} untouched entries, patched/added={len(written)} entries, "
+        f"stripped={stripped_count} toxic entries)"
     )
     return 0
 

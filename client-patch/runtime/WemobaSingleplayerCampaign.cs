@@ -1,0 +1,1745 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using MAMI;
+using MAMI_Logic;
+using MOBAProtocol;
+using Moba;
+using MobaResDBMeta;
+using UnityEngine;
+
+namespace WemobaLan
+{
+    /// <summary>
+    /// PVE Campaign, Challenge Mode, and Lobby Cleanup runtime module.
+    /// Zero OnGUI, zero generic MethodSpec, zero System.Core/LINQ.
+    /// </summary>
+    public static class WemobaSingleplayerCampaign
+    {
+        private const string AdventureStarsPrefPrefix = "Wemoba.AdventureStars.v1.";
+        private const string ChallengeBestFloorPrefKey = "Wemoba.ChallengeBestFloor.v1";
+        private const string ChallengeWeekFloorPrefKey = "Wemoba.ChallengeWeekFloor.v1";
+        private const string ChallengeJumpTargetPrefKey = "Wemoba.ChallengeJumpTarget.v1";
+        private const string ChallengeJumpExpPrefKey = "Wemoba.ChallengeJumpExp.v1";
+        private const string OfflineAllyAfkCountPrefKey = "Wemoba.OfflineAllyAfkCount.v1";
+
+        private static readonly int[] ChallengeJumpPresets = new int[] { 0, 26, 10, 19, 25, 31 };
+        private static int _challengeJumpStartFloor = 0;
+        private static bool _offlineChallengeJumpPending = false;
+        private static UILabel _challengeJumpBtnLabel = null;
+
+        private static int _cachedOfflineAllyAfkCount = -1;
+        private static int _allyAfkAppliedBattleStamp = 0;
+        private static readonly int[] _allyAfkActorIds = new int[5];
+        private static int _allyAfkActorCount = 0;
+        private static UILabel _settingsAllyAfkLabel = null;
+
+        private static readonly string[] CleanBotNames = new string[64]
+        {
+            "星辰剑圣", "暗夜猎手", "苍穹法神", "疾风剑豪", "寒冰射手", "烈焰战神", "雷霆领主", "圣光骑士",
+            "幽影刺客", "破晓先锋", "碧海潮生", "赤焰狂徒", "青霜剑客", "紫电龙吟", "墨染山河", "白衣卿相",
+            "凌霄战将", "九天玄女", "沧海孤舟", "霜雪明月", "逐风少年", "断罪天使", "天启守望", "炽天使翼",
+            "星河漫步", "孤星逐月", "剑指苍穹", "傲世凌云", "踏雪无痕", "御风而行", "龙啸九天", "凤舞霜华",
+            "落霞孤鹜", "秋水长天", "明镜止水", "清风徐来", "浮生若梦", "云卷云舒", "山河故人", "烟雨江南",
+            "长风破浪", "直挂云帆", "铁血丹心", "浩气长存", "紫气东来", "青莲剑仙", "太虚真人", "玄冥使者",
+            "星陨裂空", "极光守卫", "幻影魔导", "风暴之眼", "磐石巨盾", "银月游侠", "绯红女巫", "苍狼啸月",
+            "金戈铁马", "气吞万里", "百步穿杨", "一骑当千", "所向披靡", "锐不可当", "超神之路", "王者归来"
+        };
+
+        private static readonly UIEntryFun[] DeadMainEntryFuns = new UIEntryFun[]
+        {
+            UIEntryFun.MALL_ENTRY,
+            UIEntryFun.CHEST_ENTRY,
+            UIEntryFun.VIPRECHARGE_ENTRY,
+            UIEntryFun.BUYGOLD,
+            UIEntryFun.FRIENDS_ENTRY,
+            UIEntryFun.LEAGUE_SYSTEM,
+            UIEntryFun.GILD_ENTRY,
+            UIEntryFun.WCG_SYSTEM,
+            UIEntryFun.OBMainEntry,
+            UIEntryFun.SIGN_ENTRY,
+            UIEntryFun.SEVENSIGN_ENTRY,
+            UIEntryFun.NEWSIGN,
+            UIEntryFun.MAILBOX_ENTRY,
+            UIEntryFun.TASK_ENTRY,
+            UIEntryFun.ACTIVE_ENTRY,
+            UIEntryFun.GROW_ENTRY,
+            UIEntryFun.Shop_Tz_ENTRY,
+            UIEntryFun.Shop_Arena_ENTRY
+        };
+
+        private static bool _botPoolSanitized;
+
+        // PVE MOBA campaign runtime state
+        private static PVEMobaBattle _pveMobaBattle;
+        private static PVCSpawnMgr _pveMobaSpawnMgr;
+        private static bool _pveMobaSettled;
+
+        // Protect-friendly adventure actors (bPlayType == 3)
+        private static Battle _protectBattleRef;
+        private static readonly List<BattleActor> _protectFriendlyActors = new List<BattleActor>(4);
+
+        // Challenge mode stratified stage cache
+        private static bool _challengeStagesLoaded;
+        private static readonly List<int> _challengeNormalStages = new List<int>();
+        private static readonly List<int> _challengeBossStages = new List<int>();
+        private static readonly List<int> _challengeRocketStages = new List<int>();
+        private static readonly List<int> _challengeAllStages = new List<int>();
+
+        // ------------------------------------------------------------------
+        // 1. Bot Name Pool Sanitization
+        // ------------------------------------------------------------------
+
+        public static void SanitizeBotNamePool()
+        {
+            if (_botPoolSanitized)
+            {
+                return;
+            }
+            try
+            {
+                FieldInfo field = typeof(GodxBotRoster).GetField(
+                    "pool",
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                if (field != null)
+                {
+                    string[] copy = new string[CleanBotNames.Length];
+                    Array.Copy(CleanBotNames, copy, CleanBotNames.Length);
+                    field.SetValue(null, copy);
+                    _botPoolSanitized = true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] SanitizeBotNamePool failed: " + ex.Message);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 2. Lobby Dead Button Cleanup & School Entry Intercept
+        // ------------------------------------------------------------------
+
+        public static void CleanMainEntryDeadButtons(MainEntryCtrl ctrl)
+        {
+            try
+            {
+                if (ctrl != null)
+                {
+                    SetActiveSafe(ctrl.ActiveObj, false);
+                    SetActiveSafe(ctrl.gildTeamBtn, false);
+                }
+
+                UnityEngine.Object[] entries = UnityEngine.Object.FindObjectsOfType(typeof(EntryUI));
+                if (entries != null)
+                {
+                    for (int i = 0; i < entries.Length; i++)
+                    {
+                        EntryUI entry = entries[i] as EntryUI;
+                        if (entry != null && IsDeadMainEntry(entry.MainEntry))
+                        {
+                            SetActiveSafe(entry.gameObject, false);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] CleanMainEntryDeadButtons failed: " + ex.Message);
+            }
+        }
+
+        public static void CleanQualifyingDeadButtons(QualifyingSystemCtrl ctrl)
+        {
+            if (ctrl == null)
+            {
+                return;
+            }
+            try
+            {
+                SetActiveSafe(ctrl.doubleSmallBtn, false);
+                SetActiveSafe(ctrl.pentaSmallBtn, false);
+                SetActiveSafe(ctrl.doubleBigBtn, false);
+                SetActiveSafe(ctrl.pentaBigBtn, false);
+                if (ctrl.smallPentaLeftTimeLb != null)
+                {
+                    SetActiveSafe(ctrl.smallPentaLeftTimeLb.gameObject, false);
+                }
+                if (ctrl.bigPentaLeftTimeLb != null)
+                {
+                    SetActiveSafe(ctrl.bigPentaLeftTimeLb.gameObject, false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] CleanQualifyingDeadButtons failed: " + ex.Message);
+            }
+        }
+
+        public static bool InterceptSchoolEntryClick()
+        {
+            try
+            {
+                bool entered = WemobaOfflineCustomRoom.EnterFromLobby(1902, 3);
+                WemobaPracticeSandbox.IsSandboxSession = true;
+                WemobaPracticeSandbox.AutoOpenOnBattleStart = true;
+
+                if (entered)
+                {
+                    WemobaOfflineCustomRoom.RefreshActiveTeamPanelIfOpen();
+                    return true;
+                }
+
+                TipsMgr.ShowSysTips("已开启5v5单机自由训练营", null, string.Empty);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] InterceptSchoolEntryClick failed: " + ex.Message);
+                return true;
+            }
+        }
+
+        // Repurpose dead MallObj ("商店") on ChallengePanelCtrl into a real offline "跳关设置" toggle
+        // synced directly with native ChallengeJumpProp (wareId 505) & ChallengeJumpFXPage.
+        public static void OnChallengePanelShow(ChallengePanelCtrl ctrl)
+        {
+            RestoreChallengeProgressOffline();
+            if (ctrl == null || ctrl.MallObj == null)
+            {
+                return;
+            }
+            try
+            {
+                ctrl.MallObj.SetActive(true);
+                UIButton uiBtn = ctrl.MallObj.GetComponent(typeof(UIButton)) as UIButton;
+                if (uiBtn != null && uiBtn.onClick != null)
+                {
+                    uiBtn.onClick.Clear();
+                }
+                _challengeJumpBtnLabel = ctrl.MallObj.GetComponentInChildren(typeof(UILabel)) as UILabel;
+                UpdateChallengeJumpButtonLabel();
+                UIEventListener ev = UIEventListener.Get(ctrl.MallObj);
+                if (ev != null)
+                {
+                    ev.onClick = new UIEventListener.VoidDelegate(OnChallengeJumpToggleClicked);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] OnChallengePanelShow failed: " + ex.Message);
+            }
+        }
+
+        private static int GetSavedChallengeJumpTarget()
+        {
+            int val = PlayerPrefs.GetInt(ChallengeJumpTargetPrefKey, 0);
+            if (val < 0) val = 0;
+            if (val > 36) val = 36;
+            return val;
+        }
+
+        private static void UpdateChallengeJumpButtonLabel()
+        {
+            if (_challengeJumpBtnLabel == null) return;
+            int target = GetSavedChallengeJumpTarget();
+            _challengeJumpBtnLabel.text = (target > 1) ? ("跳关:" + target + "关") : "跳关:未开";
+        }
+
+        private static int EnsureOfflineChallengeJumpExpiration()
+        {
+            int nowSec = (int)SignCache.GetTime();
+            int exp = PlayerPrefs.GetInt(ChallengeJumpExpPrefKey, 0);
+            if (exp <= nowSec + 3600)
+            {
+                exp = nowSec + 604800; // 7 days validity relative to SignCache.GetTime()
+                PlayerPrefs.SetInt(ChallengeJumpExpPrefKey, exp);
+                PlayerPrefs.Save();
+            }
+            if (ChallengeDataCache.RoleChallengeInfo != null &&
+                ChallengeDataCache.RoleChallengeInfo.stJumpItemInfo != null)
+            {
+                ChallengeDataCache.RoleChallengeInfo.stJumpItemInfo.iExpirationTime = exp;
+            }
+            return exp;
+        }
+
+        private static uint ResolveChallengeJumpWareId()
+        {
+            try
+            {
+                List<WareDescCompress> list = BagCache.GetWareTypeConfigListByType(17);
+                if (list != null && list.Count > 0 && list[0] != null && list[0].dwID != 0u)
+                {
+                    return list[0].dwID;
+                }
+            }
+            catch
+            {
+            }
+            return 505u;
+        }
+
+        private static void OnChallengeJumpToggleClicked(GameObject go)
+        {
+            try
+            {
+                int cur = GetSavedChallengeJumpTarget();
+                int nextIdx = 1; // Default first click straight to stage 26!
+                for (int i = 0; i < ChallengeJumpPresets.Length; i++)
+                {
+                    if (ChallengeJumpPresets[i] == cur)
+                    {
+                        nextIdx = (i + 1) % ChallengeJumpPresets.Length;
+                        break;
+                    }
+                }
+                int nextTarget = ChallengeJumpPresets[nextIdx];
+                PlayerPrefs.SetInt(ChallengeJumpTargetPrefKey, nextTarget);
+                PlayerPrefs.Save();
+
+                if (nextTarget > 1)
+                {
+                    EnsureOfflineChallengeJumpExpiration();
+                    if (CoreEntry.memoryServerMgr != null)
+                    {
+                        CoreEntry.memoryServerMgr.ChallengeJumpPropID = (int)ResolveChallengeJumpWareId();
+                    }
+                    TipsMgr.ShowSysTips("已开启挑战跳关：出征将直接从第" + nextTarget + "关开始闯关（点此可切换关数）", null, string.Empty, 2.4f);
+                }
+                else
+                {
+                    if (CoreEntry.memoryServerMgr != null)
+                    {
+                        CoreEntry.memoryServerMgr.ChallengeJumpPropID = 0;
+                    }
+                    TipsMgr.ShowSysTips("已关闭挑战跳关：出征将从第1关开始闯关", null, string.Empty, 2.0f);
+                }
+                UpdateChallengeJumpButtonLabel();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] OnChallengeJumpToggleClicked failed: " + ex.Message);
+            }
+        }
+
+        public static void RestoreChallengeProgressOffline()
+        {
+            try
+            {
+                if (ChallengeDataCache.RoleChallengeInfo == null)
+                {
+                    return;
+                }
+                ChallengeScoreInfoCS scoreInfo = (ChallengeDataCache.RoleChallengeInfo.stAchievement != null)
+                    ? ChallengeDataCache.RoleChallengeInfo.stAchievement.stScoreInfo
+                    : null;
+                if (scoreInfo != null)
+                {
+                    int savedBestFloor = PlayerPrefs.GetInt(ChallengeBestFloorPrefKey, 0);
+                    int savedWeekFloor = PlayerPrefs.GetInt(ChallengeWeekFloorPrefKey, 0);
+                    if (savedBestFloor > (int)scoreInfo.dwMaxNormalProgess)
+                    {
+                        scoreInfo.dwMaxNormalProgess = (uint)savedBestFloor;
+                    }
+                    if (savedWeekFloor > (int)scoreInfo.wWeekMaxProgess)
+                    {
+                        scoreInfo.wWeekMaxProgess = (ushort)savedWeekFloor;
+                    }
+                    int savedScore = PlayerPrefs.GetInt("GodxChallengeBest", 0);
+                    if (savedScore > (int)scoreInfo.dwMaxScore)
+                    {
+                        scoreInfo.dwMaxScore = (uint)savedScore;
+                    }
+                    if (savedScore > (int)scoreInfo.dwWeekMaxScore)
+                    {
+                        scoreInfo.dwWeekMaxScore = (uint)savedScore;
+                    }
+                }
+
+                int savedExp = PlayerPrefs.GetInt(ChallengeJumpExpPrefKey, 0);
+                int savedTarget = GetSavedChallengeJumpTarget();
+                if (savedTarget > 1)
+                {
+                    savedExp = EnsureOfflineChallengeJumpExpiration();
+                    if (CoreEntry.memoryServerMgr != null)
+                    {
+                        CoreEntry.memoryServerMgr.ChallengeJumpPropID = (int)ResolveChallengeJumpWareId();
+                    }
+                }
+                else if (savedExp > (int)SignCache.GetTime() &&
+                         ChallengeDataCache.RoleChallengeInfo.stJumpItemInfo != null)
+                {
+                    ChallengeDataCache.RoleChallengeInfo.stJumpItemInfo.iExpirationTime = savedExp;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] RestoreChallengeProgressOffline failed: " + ex.Message);
+            }
+        }
+
+        public static int ResolveOfflineChallengeJumpDestId()
+        {
+            int customTarget = GetSavedChallengeJumpTarget();
+            if (customTarget > 1)
+            {
+                return customTarget > 36 ? 36 : customTarget;
+            }
+
+            // Native table lookup clamped to [1..39]; default to 26 for offline singleplayer (or progress >= 33)
+            int maxProg = 0;
+            if (ChallengeDataCache.RoleChallengeInfo != null &&
+                ChallengeDataCache.RoleChallengeInfo.stAchievement != null &&
+                ChallengeDataCache.RoleChallengeInfo.stAchievement.stScoreInfo != null)
+            {
+                maxProg = (int)ChallengeDataCache.RoleChallengeInfo.stAchievement.stScoreInfo.dwMaxNormalProgess;
+            }
+            if (maxProg >= 33 || maxProg < 9)
+            {
+                return 26;
+            }
+            // Exact native ChallengeJumpDesc tiers (zero generic MethodSpec):
+            // 9..14->7, 15..17->10, 18..20->13, 21..23->16, 24..26->19, 27..32->22, 33+->26
+            if (maxProg <= 14) return 7;
+            if (maxProg <= 17) return 10;
+            if (maxProg <= 20) return 13;
+            if (maxProg <= 23) return 16;
+            if (maxProg <= 26) return 19;
+            return 22;
+        }
+
+        public static int ResolveOfflineChallengeJumpScore()
+        {
+            int dest = ResolveOfflineChallengeJumpDestId();
+            if (dest <= 7) return 128293;
+            if (dest <= 10) return 208917;
+            if (dest <= 13) return 303666;
+            if (dest <= 16) return 409537;
+            if (dest <= 19) return 560030;
+            if (dest <= 22) return 689618;
+            if (dest <= 25) return 831446;
+            return 831446 + (dest - 25) * 38000;
+        }
+
+        public static int ResolveOfflineChallengeJumpGroup()
+        {
+            int dest = ResolveOfflineChallengeJumpDestId();
+            return ((dest - 1) / 3) + 1;
+        }
+
+        public static int ResolveOfflineChallengeJumpSubGroup()
+        {
+            int dest = ResolveOfflineChallengeJumpDestId();
+            return ((dest - 1) % 3) + 1;
+        }
+
+        public static void OnPostPveHeroSelectUpdateToolPanel(PVEHeroSelecetCtrl ctrl)
+        {
+            if (ctrl == null) return;
+            try
+            {
+                if (ctrl.preEntryFun != UIEntryFun.CHALLENGE_MODE_ENTRY)
+                {
+                    if (ctrl.challengeJumpProp != null && ctrl.challengeJumpProp.gameObject != null)
+                    {
+                        ctrl.challengeJumpProp.gameObject.SetActive(false);
+                    }
+                    if (ctrl.ToolContain != null)
+                    {
+                        ctrl.ToolContain.Reposition();
+                    }
+                    return;
+                }
+
+                RestoreChallengeProgressOffline();
+                uint wareId = ResolveChallengeJumpWareId();
+                int expTime = EnsureOfflineChallengeJumpExpiration();
+                bool have = (expTime > (int)SignCache.GetTime());
+                bool isSelect = (CoreEntry.memoryServerMgr != null && CoreEntry.memoryServerMgr.ChallengeJumpPropID != 0 && have);
+
+                if (ctrl.challengeJumpProp == null && ctrl.ToolContain != null && ctrl.toolItemPrefab != null)
+                {
+                    GameObject itemGo = NGUITools.AddChild(ctrl.ToolContain.gameObject, ctrl.toolItemPrefab);
+                    if (itemGo != null)
+                    {
+                        itemGo.name = wareId.ToString();
+                        ctrl.challengeJumpProp = itemGo.GetComponent(typeof(PVEToolItemCtrl)) as PVEToolItemCtrl;
+                        if (ctrl.challengeJumpProp != null && ctrl.challengeJumpProp.ToolSelectedBtnObj != null)
+                        {
+                            UIEventListener.Get(ctrl.challengeJumpProp.ToolSelectedBtnObj).onClick = ctrl.SelectToolFuc;
+                        }
+                    }
+                }
+
+                if (ctrl.challengeJumpProp != null)
+                {
+                    ctrl.challengeJumpProp.gameObject.SetActive(true);
+                    ctrl.challengeJumpProp.UpdateChallengeJumpProp(
+                        PVEToolItemCtrl.ToolType.ChallengeJumpProp,
+                        wareId,
+                        isSelect,
+                        have,
+                        expTime);
+                }
+
+                if (ctrl.ToolContain != null)
+                {
+                    ctrl.ToolContain.Reposition();
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] OnPostPveHeroSelectUpdateToolPanel failed: " + ex.Message);
+            }
+        }
+
+        public static bool InterceptPveToolItemOnBuy(PVEToolItemCtrl ctrl, GameObject go)
+        {
+            if (ctrl == null || ctrl.mToolType != PVEToolItemCtrl.ToolType.ChallengeJumpProp)
+            {
+                return false;
+            }
+            try
+            {
+                UICamera.ProhibitUI = false;
+                uint wareId = ctrl.WareId != 0u ? ctrl.WareId : ResolveChallengeJumpWareId();
+                int exp = EnsureOfflineChallengeJumpExpiration();
+                if (CoreEntry.memoryServerMgr != null)
+                {
+                    CoreEntry.memoryServerMgr.ChallengeJumpPropID = (int)wareId;
+                }
+                ctrl.UpdateChallengeJumpProp(PVEToolItemCtrl.ToolType.ChallengeJumpProp, wareId, true, true, exp);
+                int dest = ResolveOfflineChallengeJumpDestId();
+                TipsMgr.ShowSysTips("已激活跳关道具（7天有效），出征将直接从第" + dest + "关开始", null, string.Empty, 2.2f);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] InterceptPveToolItemOnBuy failed: " + ex.Message);
+            }
+            return true;
+        }
+
+        public static int OverrideGodxStartChallenge(PVEHeroSelecetCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.preEntryFun != UIEntryFun.CHALLENGE_MODE_ENTRY)
+            {
+                return -1;
+            }
+            try
+            {
+                bool useJump = (CoreEntry.memoryServerMgr != null && CoreEntry.memoryServerMgr.ChallengeJumpPropID != 0);
+                int destFloor = useJump ? ResolveOfflineChallengeJumpDestId() : 1;
+                if (!useJump || destFloor <= 1)
+                {
+                    _challengeJumpStartFloor = 0;
+                    _offlineChallengeJumpPending = false;
+                    return -1; // Run vanilla StartChallenge from stage 1
+                }
+
+                List<int> picked = new List<int>(ctrl.selectedHeroList);
+                if (picked.Count < 1 || picked.Count > 3)
+                {
+                    return 1;
+                }
+
+                RestoreChallengeProgressOffline();
+                GodxModesLocal.heroes = picked;
+                GodxModesLocal.challenge = true;
+                GodxModesLocal.arena = false;
+                GodxModesLocal.progress = destFloor - 1;
+                GodxModesLocal.score = ResolveOfflineChallengeJumpScore();
+                GodxModesLocal.details.Clear();
+                _challengeJumpStartFloor = destFloor - 1;
+                _offlineChallengeJumpPending = true;
+
+                if (CoreEntry.gameContext != null && CoreEntry.gameContext.Challenger != null)
+                {
+                    CoreEntry.gameContext.Challenger.ResetChallenge();
+                }
+
+                CSChallengeEnterRes dummyRes = new CSChallengeEnterRes();
+                dummyRes.ullRoomID = 1UL;
+                dummyRes.dwResult = 0u;
+                try
+                {
+                    UIManager.Instance.EnableInterface("ChallengeJumpFXPage", null, dummyRes);
+                }
+                catch (Exception fxEx)
+                {
+                    Debug.LogWarning("[WemobaCampaign] ChallengeJumpFXPage open failed, entering directly: " + fxEx.Message);
+                    _offlineChallengeJumpPending = false;
+                    GodxModesLocal.NextChallenge(false);
+                }
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] OverrideGodxStartChallenge failed: " + ex.Message);
+                _offlineChallengeJumpPending = false;
+                return -1;
+            }
+        }
+
+        public static bool TryConsumeOfflineChallengeJump()
+        {
+            if (!_offlineChallengeJumpPending || !GodxModesLocal.challenge)
+            {
+                return false;
+            }
+            _offlineChallengeJumpPending = false;
+            try
+            {
+                if (UIManager.Instance != null)
+                {
+                    UIManager.Instance.DisableInterface("ChallengeJumpFXPage", null, true);
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                GodxModesLocal.NextChallenge(false);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] ChallengeJump NextChallenge failed: " + ex.Message);
+            }
+            return true;
+        }
+
+        public static void OnGodxResetChallenge()
+        {
+            _offlineChallengeJumpPending = false;
+            _challengeJumpStartFloor = 0;
+        }
+
+        public static bool InterceptGodxFinishChallenge()
+        {
+            if (!GodxModesLocal.challenge)
+            {
+                return true;
+            }
+            try
+            {
+                GodxModesLocal.settled = true;
+                Battle currentBattle = BattleUitls.CurrentBattle;
+                if (currentBattle != null && !currentBattle.IsPVEGameFinished())
+                {
+                    currentBattle.OnBattlePause(false, 0f);
+                    int clearedCount = GodxModesLocal.details != null ? GodxModesLocal.details.Count : 0;
+                    int reachedFloor = Math.Max(clearedCount, _challengeJumpStartFloor + clearedCount);
+
+                    CSChallengeFinishRes res = new CSChallengeFinishRes();
+                    res.iProgress = reachedFloor;
+                    res.dwScore = (uint)GodxModesLocal.score;
+                    res.astChallengeData = GodxModesLocal.details.ToArray();
+
+                    ChallengeAchievementCS ach = (ChallengeDataCache.RoleChallengeInfo != null)
+                        ? ChallengeDataCache.RoleChallengeInfo.stAchievement
+                        : null;
+                    res.stAchievement = ach;
+
+                    int prevMaxScore = PlayerPrefs.GetInt("GodxChallengeBest", 0);
+                    if (ach != null && ach.stScoreInfo != null && (int)ach.stScoreInfo.dwMaxScore > prevMaxScore)
+                    {
+                        prevMaxScore = (int)ach.stScoreInfo.dwMaxScore;
+                    }
+                    res.bIsBreak = (byte)((GodxModesLocal.score > prevMaxScore) ? 1 : 0);
+                    int newMaxScore = Math.Max(prevMaxScore, GodxModesLocal.score);
+                    int newMaxFloor = Math.Max(PlayerPrefs.GetInt(ChallengeBestFloorPrefKey, 0), reachedFloor);
+                    int newWeekFloor = Math.Max(PlayerPrefs.GetInt(ChallengeWeekFloorPrefKey, 0), reachedFloor);
+
+                    PlayerPrefs.SetInt("GodxChallengeBest", newMaxScore);
+                    PlayerPrefs.SetInt(ChallengeBestFloorPrefKey, newMaxFloor);
+                    PlayerPrefs.SetInt(ChallengeWeekFloorPrefKey, newWeekFloor);
+                    PlayerPrefs.Save();
+
+                    if (ach != null && ach.stScoreInfo != null)
+                    {
+                        ach.stScoreInfo.dwMaxScore = (uint)newMaxScore;
+                        ach.stScoreInfo.dwWeekMaxScore = (uint)Math.Max(GodxModesLocal.score, (int)ach.stScoreInfo.dwWeekMaxScore);
+                        ach.stScoreInfo.dwMaxNormalProgess = (uint)Math.Max(newMaxFloor, (int)ach.stScoreInfo.dwMaxNormalProgess);
+                        ach.stScoreInfo.wWeekMaxProgess = (ushort)Math.Max(newWeekFloor, (int)ach.stScoreInfo.wWeekMaxProgess);
+                    }
+
+                    res.dwBlessWare = (RoleInfoCache.ChapterCS != null) ? RoleInfoCache.ChapterCS.dwBlessWare : 0u;
+                    if (CoreEntry.gameContext != null && CoreEntry.gameContext.Challenger != null)
+                    {
+                        CoreEntry.gameContext.Challenger.m_challengeFinishRes = res;
+                    }
+                    GodxLeaderboards.ChallengeFinished();
+                    if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
+                    {
+                        CoreEntry.gameContext.battleInfo.mainlandFinishTime = Time.realtimeSinceStartup;
+                    }
+                    currentBattle.SetPVEGameFinished();
+                    currentBattle.GetResultEvaluator().OnRspBattleSVRChallengeEnd(res);
+                    Debug.Log("[GodsModes] challenge finish progress=" + res.iProgress + " score=" + GodxModesLocal.score);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] InterceptGodxFinishChallenge failed: " + ex.Message);
+                return false;
+            }
+            return true;
+        }
+
+        // ------------------------------------------------------------------
+        // 2b. User-Configurable Offline Ally-Bot AFK Handicap (Settings UI)
+        // ------------------------------------------------------------------
+
+        public static int GetOfflineAllyAfkCount()
+        {
+            if (_cachedOfflineAllyAfkCount < 0)
+            {
+                int val = 0;
+                try
+                {
+                    val = PlayerPrefs.GetInt(OfflineAllyAfkCountPrefKey, 0);
+                }
+                catch
+                {
+                    val = 0;
+                }
+                if (val < 0) val = 0;
+                if (val > 4) val = 4;
+                _cachedOfflineAllyAfkCount = val;
+            }
+            return _cachedOfflineAllyAfkCount;
+        }
+
+        public static void SetOfflineAllyAfkCount(int count)
+        {
+            if (count < 0) count = 0;
+            if (count > 4) count = 4;
+            _cachedOfflineAllyAfkCount = count;
+            try
+            {
+                PlayerPrefs.SetInt(OfflineAllyAfkCountPrefKey, count);
+                PlayerPrefs.Save();
+            }
+            catch
+            {
+            }
+        }
+
+        private static string FormatOfflineAllyAfkButtonText(int count)
+        {
+            if (count <= 0) return "我方挂机: 关";
+            if (count >= 4) return "我方挂机: 全员";
+            return "我方挂机: " + count + "人";
+        }
+
+        public static void OnSystemSettingsShow(SystemSetingsCtrl ctrl)
+        {
+            if (ctrl == null) return;
+            try
+            {
+                UIButton targetBtn = ctrl.m_ForumButton;
+                if (targetBtn == null) targetBtn = ctrl.m_KefuButton;
+                if (targetBtn == null) targetBtn = ctrl.m_CDKeyButton;
+                if (targetBtn == null || targetBtn.gameObject == null) return;
+
+                targetBtn.gameObject.SetActive(true);
+                if (targetBtn.onClick != null)
+                {
+                    targetBtn.onClick.Clear();
+                }
+                UIEventListener ev = UIEventListener.Get(targetBtn.gameObject);
+                if (ev != null)
+                {
+                    ev.onClick = new UIEventListener.VoidDelegate(OnSettingsAllyAfkClicked);
+                }
+                UILabel lbl = targetBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
+                _settingsAllyAfkLabel = lbl;
+                if (lbl != null)
+                {
+                    lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
+                    lbl.text = FormatOfflineAllyAfkButtonText(GetOfflineAllyAfkCount());
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] OnSystemSettingsShow failed: " + ex.Message);
+            }
+        }
+
+        private static void OnSettingsAllyAfkClicked(GameObject go)
+        {
+            int next = (GetOfflineAllyAfkCount() + 1) % 5;
+            SetOfflineAllyAfkCount(next);
+            if (_settingsAllyAfkLabel != null)
+            {
+                _settingsAllyAfkLabel.text = FormatOfflineAllyAfkButtonText(next);
+            }
+            string tip = (next <= 0)
+                ? "我方人机挂机限制已关闭（单机全员正常参战）"
+                : ((next >= 4)
+                    ? "单机难度加成：我方人机全员挂机（仅单机生效，联机不受影响）"
+                    : ("单机难度加成：开局随机 " + next + " 名我方人机挂机（仅单机生效，联机不受影响）"));
+            try
+            {
+                TipsMgr.ShowSysTips(tip, null, string.Empty, 2.2f);
+            }
+            catch
+            {
+            }
+        }
+
+        public static void ResetOfflineAllyAfkMatchState()
+        {
+            _allyAfkAppliedBattleStamp = 0;
+            _allyAfkActorCount = 0;
+            for (int i = 0; i < _allyAfkActorIds.Length; i++)
+            {
+                _allyAfkActorIds[i] = 0;
+            }
+        }
+
+        public static bool IsOfflineAllyHandicapAfk(int actorId)
+        {
+            if (actorId <= 0 || _allyAfkActorCount <= 0) return false;
+            for (int i = 0; i < _allyAfkActorCount; i++)
+            {
+                if (_allyAfkActorIds[i] == actorId) return true;
+            }
+            return false;
+        }
+
+        public static void TickOfflineAllyAfkHandicap()
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            int targetCount = GetOfflineAllyAfkCount();
+            if (targetCount <= 0) return;
+            if (BattleUitls.IsPVEMode() || BattleUitls.IsArenaMode() || GodxModesLocal.ChallengeActive())
+            {
+                return;
+            }
+            Battle battle = (BattleDriver.Instance != null) ? BattleDriver.Instance.CurrentBattle : null;
+            if (battle == null || battle.AccuTime < 1000) return;
+
+            int stamp = battle.GetHashCode();
+            if (_allyAfkAppliedBattleStamp == stamp)
+            {
+                // Keep chosen ally bots disabled even after respawn/state transitions
+                BattleActor ctrl0 = BattleUitls.GetOwnerControlledActor();
+                if (ctrl0 != null && ctrl0.Team != null && ctrl0.Team.Members != null)
+                {
+                    List<BattleActor> ms = ctrl0.Team.Members;
+                    for (int i = 0; i < ms.Count; i++)
+                    {
+                        BattleActor a = ms[i];
+                        if (a != null && a.ActorType == 0 && IsOfflineAllyHandicapAfk(a.ActorId))
+                        {
+                            a.EnableAutoAI(false);
+                            a.EnableAI(false);
+                        }
+                    }
+                }
+                return;
+            }
+
+            BattleActor controlled = BattleUitls.GetOwnerControlledActor();
+            if (controlled == null || controlled.Team == null || controlled.Team.Members == null)
+            {
+                return;
+            }
+
+            List<BattleActor> allies = new List<BattleActor>(5);
+            List<BattleActor> teamMembers = controlled.Team.Members;
+            for (int i = 0; i < teamMembers.Count; i++)
+            {
+                BattleActor a = teamMembers[i];
+                if (a != null && !a.IsInvalid && a.ActorType == 0 && a != controlled)
+                {
+                    allies.Add(a);
+                }
+            }
+
+            _allyAfkAppliedBattleStamp = stamp;
+            _allyAfkActorCount = 0;
+            if (allies.Count == 0) return;
+
+            // Fisher-Yates shuffle using offline-only per-match seed
+            uint rng = (uint)(Environment.TickCount ^ stamp ^ (allies.Count * 2654435761));
+            for (int i = allies.Count - 1; i > 0; i--)
+            {
+                rng = WemobaLanDetRandom.Mix32(rng + (uint)i);
+                int j = (int)(rng % (uint)(i + 1));
+                BattleActor tmp = allies[i];
+                allies[i] = allies[j];
+                allies[j] = tmp;
+            }
+
+            int pick = targetCount;
+            if (pick > allies.Count) pick = allies.Count;
+            if (pick > _allyAfkActorIds.Length) pick = _allyAfkActorIds.Length;
+            for (int i = 0; i < pick; i++)
+            {
+                BattleActor chosen = allies[i];
+                _allyAfkActorIds[_allyAfkActorCount++] = chosen.ActorId;
+                chosen.EnableAutoAI(false);
+                chosen.EnableAI(false);
+            }
+
+            try
+            {
+                BattleTips.bubbleColorText("单机难度限制：本局我方随机 " + pick + " 名人机挂机", BattleTips.ColorTextBG.Blue);
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsDeadMainEntry(UIEntryFun entryFun)
+        {
+            for (int i = 0; i < DeadMainEntryFuns.Length; i++)
+            {
+                if (DeadMainEntryFuns[i] == entryFun)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void SetActiveSafe(GameObject go, bool active)
+        {
+            if (go != null && go.activeSelf != active)
+            {
+                go.SetActive(active);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 3. Adventure Saodang Anti-Lock & Real 3-Star Mask Persistence
+        // ------------------------------------------------------------------
+
+        public static bool InterceptSectionSaodang(SectionInfoCtrl ctrl, int count)
+        {
+            UICamera.ProhibitUI = false;
+            try
+            {
+                if (ctrl == null || ctrl.desc == null)
+                {
+                    return true;
+                }
+
+                int stageId = ctrl.desc.wID;
+                int star = 0;
+                if (ctrl.chapter != null)
+                {
+                    star = ctrl.chapter.GetSectionStar(ctrl.desc.bChapterID, ctrl.desc.bSectionID);
+                }
+                if (star <= 0)
+                {
+                    star = GetSavedAdventureStarMask(stageId, 0);
+                }
+
+                if (star <= 0)
+                {
+                    TipsMgr.ShowSysTips("请先通关该关卡后再进行扫荡", null, string.Empty);
+                    return true;
+                }
+
+                int sweepCount = count > 0 ? count : 1;
+                if (ctrl.chapter != null)
+                {
+                    int curCount = ctrl.chapter.GetCurEnterCount(ctrl.desc.bChapterID, ctrl.desc.bSectionID);
+                    int maxCount = (int)ctrl.desc.wDailyPassTimes;
+                    if (maxCount > 0 && curCount >= maxCount)
+                    {
+                        TipsMgr.ShowSysTips("今日挑战次数已达上限", null, string.Empty);
+                        return true;
+                    }
+                    if (maxCount > 0 && curCount + sweepCount > maxCount)
+                    {
+                        sweepCount = maxCount - curCount;
+                    }
+                    ctrl.chapter.SetCurEnterCount(ctrl.desc.bChapterID, ctrl.desc.bSectionID, curCount + sweepCount);
+                }
+
+                int level = ctrl.desc.wLevel > 0 ? (int)ctrl.desc.wLevel : 1;
+                int gold = Math.Max(200, level * 80) * sweepCount;
+                int exp = Math.Max(100, level * 45) * sweepCount;
+
+                Messenger.Broadcast("UI_RaidFinish");
+                TipsMgr.ShowSysTips(
+                    "扫荡" + sweepCount + "次完成：获得金币 +" + gold + "，经验 +" + exp,
+                    null,
+                    string.Empty);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] InterceptSectionSaodang failed: " + ex.Message);
+                return true;
+            }
+        }
+
+        public static int ResolveAdventureStarMask(Battle battle, int stageId)
+        {
+            int mask = 1;
+            try
+            {
+                if (battle != null && battle.BlueTeam != null && battle.BlueTeam.Members != null)
+                {
+                    int heroCount = 0;
+                    int aliveCount = 0;
+                    float hpRatioSum = 0f;
+                    List<BattleActor> members = battle.BlueTeam.Members;
+                    for (int i = 0; i < members.Count; i++)
+                    {
+                        BattleActor actor = members[i];
+                        if (actor == null || !actor.IsHero() || actor.actorInfo == null)
+                        {
+                            continue;
+                        }
+                        heroCount++;
+                        if (!actor.actorInfo.IsDead())
+                        {
+                            aliveCount++;
+                            int maxHp = actor.actorInfo.attrib != null
+                                ? actor.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_HP)
+                                : 0;
+                            int curHp = actor.actorInfo.attrib != null
+                                ? actor.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP)
+                                : 0;
+                            if (maxHp > 0)
+                            {
+                                float ratio = (float)curHp / (float)maxHp;
+                                if (ratio < 0f) ratio = 0f;
+                                if (ratio > 1f) ratio = 1f;
+                                hpRatioSum += ratio;
+                            }
+                            else
+                            {
+                                hpRatioSum += 1f;
+                            }
+                        }
+                    }
+
+                    if (heroCount == 0 || aliveCount == heroCount)
+                    {
+                        mask |= 2;
+                        float avgHp = heroCount > 0 ? (hpRatioSum / (float)heroCount) : 1f;
+                        if (avgHp >= 0.5f)
+                        {
+                            mask |= 4;
+                        }
+                    }
+                }
+                else
+                {
+                    mask = 7;
+                }
+
+                if (stageId > 0)
+                {
+                    int saved = GetSavedAdventureStarMask(stageId, 0);
+                    mask |= (saved & 7);
+                    if (mask < 1)
+                    {
+                        mask = 1;
+                    }
+                    PlayerPrefs.SetInt(AdventureStarsPrefPrefix + stageId, mask);
+                    PlayerPrefs.Save();
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] ResolveAdventureStarMask failed: " + ex.Message);
+            }
+            return mask;
+        }
+
+        public static int GetSavedAdventureStarMask(int stageId, int fallback)
+        {
+            if (stageId <= 0)
+            {
+                return fallback;
+            }
+            try
+            {
+                int saved = PlayerPrefs.GetInt(AdventureStarsPrefPrefix + stageId, -1);
+                if (saved >= 1 && saved <= 7)
+                {
+                    return saved;
+                }
+            }
+            catch
+            {
+            }
+            return fallback;
+        }
+
+        public static void ApplySavedStarsOnRestore()
+        {
+            try
+            {
+                for (int t = 1; t <= 3; t++)
+                {
+                    FBInfo fbInfo = ChapterDataCache.Get((MainlandType)t);
+                    if (fbInfo == null) continue;
+                    for (int d = 0; d < 4; d++)
+                    {
+                        FBDifTypeInfo difInfo = fbInfo.Get((MainlandDifficultyType)d);
+                        if (difInfo == null || difInfo.AllChapter == null) continue;
+                        ChapterInfo[] chapters = difInfo.AllChapter;
+                        for (int c = 0; c < chapters.Length; c++)
+                        {
+                            ChapterInfo ch = chapters[c];
+                            if (ch == null || ch.AllSection == null) continue;
+                            MainlandDesc[] sections = ch.AllSection;
+                            for (int s = 0; s < sections.Length; s++)
+                            {
+                                MainlandDesc desc = sections[s];
+                                if (desc == null || desc.wID <= 0) continue;
+                                int saved = GetSavedAdventureStarMask(desc.wID, 0);
+                                if (saved > 0)
+                                {
+                                    int cur = difInfo.GetSectionStar(desc.bChapterID, desc.bSectionID);
+                                    if (saved > cur)
+                                    {
+                                        difInfo.SetChapterPass(desc.bChapterID, desc.bSectionID, (byte)saved);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] ApplySavedStarsOnRestore failed: " + ex.Message);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 4. Protect Friendly Unit (bPlayType == 3)
+        // ------------------------------------------------------------------
+
+        public static bool IsProtectFriendlyUnit(int stageId, int creatureResId)
+        {
+            if (creatureResId <= 0)
+            {
+                return false;
+            }
+
+            // Well-known protect targets: Athena (1080310), Po/Abao (1150207)
+            if (creatureResId == 1080310 || creatureResId == 1150207)
+            {
+                return true;
+            }
+
+            try
+            {
+                MainlandDesc desc = ChapterDataCache.GetMainlandDescByID(stageId);
+                if (desc == null)
+                {
+                    return false;
+                }
+
+                FBInfo fbInfo = ChapterDataCache.Get((MainlandType)desc.bType);
+                if (fbInfo != null)
+                {
+                    FBDifTypeInfo difInfo = fbInfo.Get((MainlandDifficultyType)desc.bDifficulty);
+                    if (difInfo != null)
+                    {
+                        MainlandRatingPointDesc failRating = difInfo.GetRatingPoint(
+                            desc.bChapterID,
+                            desc.bSectionID,
+                            (MainlandStarType)4);
+                        if (failRating != null && failRating.astCondition != null)
+                        {
+                            for (int i = 0; i < failRating.astCondition.Length; i++)
+                            {
+                                MainlandRatingCondition cond = failRating.astCondition[i];
+                                if (cond != null && cond.bConditionType == 1 && cond.Param != null)
+                                {
+                                    for (int p = 0; p < cond.Param.Length; p++)
+                                    {
+                                        if (cond.Param[p] == creatureResId)
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (desc.bPlayType == 3)
+                {
+                    int campId = ActorDataBase.GetRoleCampId(creatureResId);
+                    if (campId == 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] IsProtectFriendlyUnit failed: " + ex.Message);
+            }
+
+            return false;
+        }
+
+        public static bool TrySpawnSpecialAdventureActor(
+            Battle battle,
+            int stageId,
+            int creatureResId,
+            LogicVector3 pos,
+            int dir,
+            int level)
+        {
+            if (battle == null || creatureResId <= 0)
+            {
+                return true;
+            }
+
+            try
+            {
+                if (_protectBattleRef != battle)
+                {
+                    _protectBattleRef = battle;
+                    _protectFriendlyActors.Clear();
+                }
+
+                CreatureDescCompress cdesc = ActorDataBase.GetCreatureDescDesc(creatureResId);
+                if (cdesc == null)
+                {
+                    // Safely skip invalid/deprecated creature IDs (e.g., 50161010) without failing wave spawn
+                    return true;
+                }
+
+                int actorId = battle.ActorManager != null ? battle.ActorManager.NextActorId : 0;
+                int lvl = level > 0 ? level : 1;
+                BattleObjType objType = ActorDataBase.GetMonsterType(creatureResId);
+
+                if (IsProtectFriendlyUnit(stageId, creatureResId))
+                {
+                    BattleTeam blue = battle.BlueTeam;
+                    if (blue == null) return true;
+                    BattleActor friendly = null;
+                    if (objType == BattleObjType.EN_ACT_TYPE_TOWER)
+                    {
+                        friendly = blue.CreateTower(creatureResId, actorId, 0, pos, dir, (BuildingInfo.BuildingType)0, null, lvl);
+                    }
+                    else if (objType == BattleObjType.EN_ACT_TYPE_HOME)
+                    {
+                        friendly = blue.CreateBase(creatureResId, actorId, 0, pos, dir, (BuildingInfo.BuildingType)0, null, lvl);
+                    }
+                    else
+                    {
+                        friendly = blue.CreateMonster(creatureResId, actorId, 0, pos, dir, (BuildingInfo.BuildingType)0, lvl);
+                    }
+                    if (friendly != null)
+                    {
+                        _protectFriendlyActors.Add(friendly);
+                    }
+                    return true;
+                }
+
+                if (objType == BattleObjType.EN_ACT_TYPE_TOWER || objType == BattleObjType.EN_ACT_TYPE_HOME)
+                {
+                    int campId = ActorDataBase.GetRoleCampId(creatureResId);
+                    BattleTeam team = (campId == 1) ? battle.BlueTeam : battle.RedTeam;
+                    if (team == null) team = battle.RedTeam;
+                    if (team != null)
+                    {
+                        if (objType == BattleObjType.EN_ACT_TYPE_TOWER)
+                        {
+                            team.CreateTower(creatureResId, actorId, 0, pos, dir, (BuildingInfo.BuildingType)0, null, lvl);
+                        }
+                        else
+                        {
+                            team.CreateBase(creatureResId, actorId, 0, pos, dir, (BuildingInfo.BuildingType)0, null, lvl);
+                        }
+                    }
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] TrySpawnSpecialAdventureActor failed: " + ex.Message);
+                return true;
+            }
+
+            return false;
+        }
+
+        public static bool CheckProtectFriendlyDefeat(Battle battle)
+        {
+            if (battle == null || _protectBattleRef != battle || _protectFriendlyActors.Count == 0)
+            {
+                return false;
+            }
+            for (int i = 0; i < _protectFriendlyActors.Count; i++)
+            {
+                BattleActor a = _protectFriendlyActors[i];
+                if (a != null && a.actorInfo != null && a.actorInfo.IsDead())
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // ------------------------------------------------------------------
+        // 5. PVE MOBA Push-Tower Campaign (bPlayType == 2, PVEMobaBattle)
+        // ------------------------------------------------------------------
+
+        public static void PopulatePveMobaBirthPositions(Moba.Battle battle, Moba.BattleStage stage)
+        {
+            if (battle == null || stage == null) return;
+            GroupSpawnDesc spawnDesc = battle.PVPSpawnDesc;
+            if (spawnDesc == null || spawnDesc.iHeroBirthNum <= 0 || spawnDesc.astHeroBirthList == null)
+            {
+                return;
+            }
+
+            int redIdx = 0;
+            int blueIdx = 0;
+            for (int i = 0; i < spawnDesc.iHeroBirthNum && i < spawnDesc.astHeroBirthList.Length; i++)
+            {
+                HeroBirthOne hbo = spawnDesc.astHeroBirthList[i];
+                if (hbo == null || hbo.stPoint == null) continue;
+
+                LogicVector3 clientPos;
+                if (battle.mMeshMap != null)
+                {
+                    Vector3 v = battle.mMeshMap.ConvertServerPosToClient(hbo.stPoint.X, hbo.stPoint.Y);
+                    clientPos = LogicVector3.FromFloat(v);
+                }
+                else
+                {
+                    clientPos = new LogicVector3(hbo.stPoint.X, 0, hbo.stPoint.Y);
+                }
+
+                if (hbo.iCampId == 2 && redIdx < stage.redBirthPos.Length)
+                {
+                    stage.redBirthPos[redIdx] = clientPos;
+                    stage.redBirthDirection[redIdx] = hbo.iDir;
+                    stage.redBirthSeekPathID[redIdx] = 0;
+                    redIdx++;
+                }
+                else if (hbo.iCampId == 1 && blueIdx < stage.blueBirthPos.Length)
+                {
+                    stage.blueBirthPos[blueIdx] = clientPos;
+                    stage.blueBirthDirection[blueIdx] = hbo.iDir;
+                    stage.blueBirthSeekPathID[blueIdx] = 0;
+                    blueIdx++;
+                }
+            }
+        }
+
+        public static int ResolvePveMobaHeroRoleId(int monsterResId)
+        {
+            if (monsterResId >= 1000)
+            {
+                try
+                {
+                    CreatureDescCompress cdesc = ActorDataBase.GetCreatureDescDesc(monsterResId);
+                    if (cdesc != null && cdesc.iRefHero > 0)
+                    {
+                        return cdesc.iRefHero;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return monsterResId;
+        }
+
+        public static void OnPveMobaDeInit(PVEMobaBattle battle)
+        {
+            try
+            {
+                if (battle != null)
+                {
+                    SetBattlePvcSpawnMgr(battle, null);
+                }
+            }
+            catch
+            {
+            }
+            ReleasePveMobaSpawnMgrOnly();
+            _pveMobaBattle = null;
+            _pveMobaSettled = false;
+        }
+
+        public static void OnPveMobaBeginBattle(PVEMobaBattle battle)
+        {
+            if (battle == null || !LoadingArtwork.OfflineAdventureActive())
+            {
+                return;
+            }
+
+            // Idempotent guard: prevent duplicate tower/base spawns on repeated calls
+            if (_pveMobaBattle == battle && _pveMobaSpawnMgr != null)
+            {
+                return;
+            }
+
+            try
+            {
+                ReleasePveMobaSpawnMgrOnly();
+                _pveMobaBattle = battle;
+                _pveMobaSettled = false;
+
+                if (CoreEntry.gameContext != null)
+                {
+                    CoreEntry.gameContext.isGroupBattleActor = true;
+                }
+
+                _pveMobaSpawnMgr = new PVCSpawnMgr();
+                _pveMobaSpawnMgr.OnInit(battle);
+                SetBattlePvcSpawnMgr(battle, _pveMobaSpawnMgr);
+                _pveMobaSpawnMgr.FillSpawnGroupDesc();
+                _pveMobaSpawnMgr.OnFixedUpdate();
+
+                if (battle.RedTeam != null)
+                {
+                    battle.RedTeam.EnableAllHeroAI(true);
+                }
+                if (battle.BlueTeam != null)
+                {
+                    EnableNonControlledBlueHeroAI(battle);
+                }
+
+                BattleActor controlled = BattleUitls.GetOwnerControlledActor();
+                if (controlled != null)
+                {
+                    controlled.EnableAI(false);
+                    controlled.EnableAutoAI(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] OnPveMobaBeginBattle failed: " + ex.Message);
+            }
+        }
+
+        public static void OnPveMobaFixedUpdate(PVEMobaBattle battle)
+        {
+            if (battle == null || !LoadingArtwork.OfflineAdventureActive())
+            {
+                return;
+            }
+            if (_pveMobaSettled || battle.IsPVEGameFinished())
+            {
+                return;
+            }
+
+            try
+            {
+                if (_pveMobaBattle != battle || _pveMobaSpawnMgr == null)
+                {
+                    OnPveMobaBeginBattle(battle);
+                }
+
+                if (_pveMobaSpawnMgr != null)
+                {
+                    _pveMobaSpawnMgr.OnFixedUpdate();
+                }
+
+                bool redBaseDead = IsTeamHomeDestroyed(battle.RedTeam);
+                if (redBaseDead)
+                {
+                    SettlePveMobaBattle(battle, true);
+                    return;
+                }
+
+                bool blueBaseDead = IsTeamHomeDestroyed(battle.BlueTeam);
+                if (blueBaseDead)
+                {
+                    SettlePveMobaBattle(battle, false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] OnPveMobaFixedUpdate failed: " + ex.Message);
+            }
+        }
+
+        private static void ReleasePveMobaSpawnMgrOnly()
+        {
+            if (_pveMobaSpawnMgr != null)
+            {
+                try
+                {
+                    _pveMobaSpawnMgr.OnDeInit();
+                }
+                catch
+                {
+                }
+                _pveMobaSpawnMgr = null;
+            }
+        }
+
+        private static void SetBattlePvcSpawnMgr(Battle battle, PVCSpawnMgr mgr)
+        {
+            if (battle == null) return;
+            try
+            {
+                FieldInfo f = typeof(Battle).GetField(
+                    "m_PVCSpawnMgr",
+                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                if (f != null)
+                {
+                    f.SetValue(battle, mgr);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void EnableNonControlledBlueHeroAI(PVEMobaBattle battle)
+        {
+            BattleActor controlled = BattleUitls.GetOwnerControlledActor();
+            List<BattleActor> members = battle.BlueTeam.Members;
+            if (members == null)
+            {
+                return;
+            }
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor actor = members[i];
+                if (actor != null && actor.IsHero() && actor != controlled)
+                {
+                    actor.EnableAI(true);
+                }
+            }
+        }
+
+        private static bool IsTeamHomeDestroyed(BattleTeam team)
+        {
+            if (team == null || team.Members == null)
+            {
+                return false;
+            }
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor actor = members[i];
+                if (actor == null || actor.actorInfo == null)
+                {
+                    continue;
+                }
+                if (actor.ActorType == (int)BattleObjType.EN_ACT_TYPE_HOME)
+                {
+                    if (actor.actorInfo.IsDead())
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static void SettlePveMobaBattle(PVEMobaBattle battle, bool victory)
+        {
+            _pveMobaSettled = true;
+            BattleInfo battleInfo = CoreEntry.gameContext != null ? CoreEntry.gameContext.battleInfo : null;
+            if (battleInfo == null || battleInfo.mainlandFinishRes != null)
+            {
+                return;
+            }
+
+            int stageId = LoadingArtwork.offlineAdventureStage > 0
+                ? LoadingArtwork.offlineAdventureStage
+                : ChapterDataCache.CurEnterMainlandID;
+            MainlandDesc desc = ChapterDataCache.GetMainlandDescByID(stageId);
+
+            int starMask = victory ? ResolveAdventureStarMask(battle, stageId) : 0;
+            CSMainlandFinishRes finishRes = new CSMainlandFinishRes();
+            finishRes.wMainlandID = (ushort)stageId;
+            finishRes.bStar = (byte)starMask;
+
+            if (victory)
+            {
+                finishRes.stFinishRet.stOK = new MainlandFinishOK();
+                if (desc != null)
+                {
+                    FBInfo fbInfo = ChapterDataCache.Get((MainlandType)desc.bType);
+                    FBDifTypeInfo difInfo = fbInfo != null
+                        ? fbInfo.Get((MainlandDifficultyType)desc.bDifficulty)
+                        : null;
+                    if (difInfo != null)
+                    {
+                        int curCount = difInfo.GetCurEnterCount(desc.bChapterID, desc.bSectionID);
+                        difInfo.SetCurEnterCount(desc.bChapterID, desc.bSectionID, curCount + 1);
+                        difInfo.SetChapterPass(desc.bChapterID, desc.bSectionID, finishRes.bStar);
+                    }
+                }
+                LoadingArtwork.PersistAdventureProgress(stageId);
+            }
+
+            BattleTimer timer = battle.GetBattleTimer();
+            battleInfo.battleTime = timer == null ? 0f : (Time.time - timer.StartTime);
+            battleInfo.mainlandFinishTime = Time.realtimeSinceStartup;
+            BattleRatingPointSystem rating = battle.GetBattleRatingPointSystem();
+            if (rating != null)
+            {
+                rating.OnEndRating();
+            }
+            battleInfo.mainlandFinishRes = finishRes;
+            battle.SetPVEGameFinished();
+            SetBattlePvcSpawnMgr(battle, null);
+            ReleasePveMobaSpawnMgrOnly();
+        }
+
+        // ------------------------------------------------------------------
+        // 6. Arcade Challenge Mode Stratified Picking (101 Stages)
+        // ------------------------------------------------------------------
+
+        public static int PickNextChallengeStageId(int currentFloor, int fallbackStageId)
+        {
+            try
+            {
+                int floor = currentFloor > 0 ? currentFloor : 1;
+                PersistChallengeBestFloor(floor);
+                EnsureChallengeStagesLoaded();
+
+                if (_challengeAllStages.Count == 0)
+                {
+                    return fallbackStageId;
+                }
+
+                // 5-floor cycle: 3 Normal -> 1 Boss -> 1 Rocket Bonus (MapID=52)
+                int cycleIndex = (floor - 1) / 5;
+                int slot = (floor - 1) % 5;
+
+                if (slot == 4 && _challengeRocketStages.Count > 0)
+                {
+                    return _challengeRocketStages[cycleIndex % _challengeRocketStages.Count];
+                }
+                if (slot == 3 && _challengeBossStages.Count > 0)
+                {
+                    return _challengeBossStages[cycleIndex % _challengeBossStages.Count];
+                }
+                if (_challengeNormalStages.Count > 0)
+                {
+                    int normalIdx = cycleIndex * 3 + (slot < 3 ? slot : 0);
+                    return _challengeNormalStages[normalIdx % _challengeNormalStages.Count];
+                }
+
+                return _challengeAllStages[(floor - 1) % _challengeAllStages.Count];
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] PickNextChallengeStageId failed: " + ex.Message);
+                return fallbackStageId;
+            }
+        }
+
+        private static void PersistChallengeBestFloor(int floor)
+        {
+            int best = PlayerPrefs.GetInt(ChallengeBestFloorPrefKey, 0);
+            if (floor > best)
+            {
+                PlayerPrefs.SetInt(ChallengeBestFloorPrefKey, floor);
+                PlayerPrefs.Save();
+            }
+        }
+
+        private static void EnsureChallengeStagesLoaded()
+        {
+            if (_challengeStagesLoaded)
+            {
+                return;
+            }
+            _challengeStagesLoaded = true;
+            _challengeNormalStages.Clear();
+            _challengeBossStages.Clear();
+            _challengeRocketStages.Clear();
+            _challengeAllStages.Clear();
+
+            FBInfo fbInfo = ChapterDataCache.Get((MainlandType)4);
+            if (fbInfo == null)
+            {
+                return;
+            }
+
+            List<MainlandDesc> candidates = new List<MainlandDesc>();
+            for (int d = 0; d < 4; d++)
+            {
+                FBDifTypeInfo difInfo = fbInfo.Get((MainlandDifficultyType)d);
+                if (difInfo == null || difInfo.AllChapter == null) continue;
+                ChapterInfo[] chapters = difInfo.AllChapter;
+                for (int c = 0; c < chapters.Length; c++)
+                {
+                    ChapterInfo ch = chapters[c];
+                    if (ch == null || ch.AllSection == null) continue;
+                    MainlandDesc[] sections = ch.AllSection;
+                    for (int s = 0; s < sections.Length; s++)
+                    {
+                        MainlandDesc desc = sections[s];
+                        if (desc == null || desc.wID <= 0 || desc.bType != 4)
+                        {
+                            continue;
+                        }
+                        string mapFile = LevelDataBase.GetMapFileName((int)desc.dwMapID);
+                        if (string.IsNullOrEmpty(mapFile) || !Application.CanStreamedLevelBeLoaded(mapFile))
+                        {
+                            continue;
+                        }
+                        if (Resources.Load("moba/Spawner/" + desc.wID) == null)
+                        {
+                            continue;
+                        }
+                        candidates.Add(desc);
+                    }
+                }
+            }
+
+            candidates.Sort(CompareMainlandById);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                MainlandDesc desc = candidates[i];
+                if (_challengeAllStages.Contains(desc.wID)) continue;
+                _challengeAllStages.Add(desc.wID);
+
+                if (desc.dwMapID == 52)
+                {
+                    _challengeRocketStages.Add(desc.wID);
+                }
+                else if (desc.bPlayType == 1 || (desc.bSectionID > 0 && (desc.bSectionID % 5 == 0)))
+                {
+                    _challengeBossStages.Add(desc.wID);
+                }
+                else
+                {
+                    _challengeNormalStages.Add(desc.wID);
+                }
+            }
+
+            // Ensure boss bucket is never empty if we have non-rocket stages
+            if (_challengeBossStages.Count == 0 && _challengeNormalStages.Count > 0)
+            {
+                int step = Math.Max(1, _challengeNormalStages.Count / 5);
+                for (int i = step - 1; i < _challengeNormalStages.Count; i += step)
+                {
+                    _challengeBossStages.Add(_challengeNormalStages[i]);
+                }
+            }
+        }
+
+        private static int CompareMainlandById(MainlandDesc a, MainlandDesc b)
+        {
+            if (a == null && b == null) return 0;
+            if (a == null) return -1;
+            if (b == null) return 1;
+            return a.wID.CompareTo(b.wID);
+        }
+    }
+}

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import process from 'node:process';
 import { MsgType } from './protocol.ts';
 
@@ -62,13 +64,136 @@ function formatFieldValue(val: string | number | boolean | null): string {
   return safe;
 }
 
+const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
+const DAILY_LOG_FILE_RE = /^(?:server-\d{4}-\d{2}-\d{2}\.log|matches-\d{4}-\d{2}-\d{2}\.jsonl)$/;
+
+let configuredLogDir = '';
+let configuredLogRetentionDays = 14;
+let activeLogDateKey = '';
+let activeLogStream: fs.WriteStream | null = null;
+let fileLoggingDisabled = false;
+
+function formatCstDateKey(nowMs: number = Date.now()): string {
+  const d = new Date(nowMs + CST_OFFSET_MS);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function pruneExpiredLogs(dir: string, retentionDays: number): void {
+  try {
+    const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile() || !DAILY_LOG_FILE_RE.test(ent.name)) {
+        continue;
+      }
+      const fullPath = path.join(dir, ent.name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.mtimeMs < cutoffMs) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // Ignore individual file stat/unlink failures
+      }
+    }
+  } catch {
+    // Ignore prune directory errors
+  }
+}
+
+function ensureDailyLogStream(dateKey: string): fs.WriteStream | null {
+  if (!configuredLogDir || fileLoggingDisabled) {
+    return null;
+  }
+  if (activeLogStream && activeLogDateKey === dateKey) {
+    return activeLogStream;
+  }
+  if (activeLogStream) {
+    try {
+      activeLogStream.end();
+    } catch {
+      // Ignore close errors
+    }
+    activeLogStream = null;
+  }
+  try {
+    fs.mkdirSync(configuredLogDir, { recursive: true });
+    const filePath = path.join(configuredLogDir, `server-${dateKey}.log`);
+    const stream = fs.createWriteStream(filePath, {
+      flags: 'a',
+      encoding: 'utf8',
+    });
+    stream.on('error', () => {
+      fileLoggingDisabled = true;
+      activeLogStream = null;
+    });
+    activeLogDateKey = dateKey;
+    activeLogStream = stream;
+    pruneExpiredLogs(configuredLogDir, configuredLogRetentionDays);
+    return activeLogStream;
+  } catch {
+    fileLoggingDisabled = true;
+    activeLogStream = null;
+    return null;
+  }
+}
+
+export function configureFileLogging(
+  logDir: string,
+  retentionDays = 14,
+): void {
+  const trimmed = (logDir ?? '').trim();
+  closeFileLogging();
+  configuredLogDir = trimmed;
+  configuredLogRetentionDays =
+    Number.isFinite(retentionDays) && retentionDays >= 1
+      ? Math.trunc(retentionDays)
+      : 14;
+  fileLoggingDisabled = trimmed.length === 0;
+  if (!fileLoggingDisabled) {
+    ensureDailyLogStream(formatCstDateKey());
+  }
+}
+
+export function closeFileLogging(): void {
+  if (activeLogStream) {
+    try {
+      activeLogStream.end();
+    } catch {
+      // Ignore close errors
+    }
+    activeLogStream = null;
+  }
+  activeLogDateKey = '';
+}
+
+export function appendMatchSummary(summary: Record<string, unknown>): void {
+  if (!configuredLogDir || fileLoggingDisabled) {
+    return;
+  }
+  try {
+    const dateKey = formatCstDateKey();
+    fs.mkdirSync(configuredLogDir, { recursive: true });
+    const filePath = path.join(configuredLogDir, `matches-${dateKey}.jsonl`);
+    fs.appendFile(filePath, `${JSON.stringify(summary)}\n`, 'utf8', () => {
+      // Best-effort async append; never disrupt match loop
+    });
+  } catch {
+    // Ignore summary write errors
+  }
+}
+
 export function writeStructuredLog(
   level: LogLevel,
   scope: LogScope,
   event: string,
   fields?: LogFields,
 ): void {
-  const ts = new Date().toISOString();
+  const nowMs = Date.now();
+  const ts = new Date(nowMs).toISOString();
   let line = `[${ts}] [${level}] [${scope}] ${event}`;
   if (fields) {
     for (const [key, rawVal] of Object.entries(fields)) {
@@ -88,10 +213,19 @@ export function writeStructuredLog(
       line += ` ${key}=${formatFieldValue(rawVal)}`;
     }
   }
+  const formatted = `${line}\n`;
   if (level === 'ERROR') {
-    process.stderr.write(`${line}\n`);
+    process.stderr.write(formatted);
   } else {
-    process.stdout.write(`${line}\n`);
+    process.stdout.write(formatted);
+  }
+  const stream = ensureDailyLogStream(formatCstDateKey(nowMs));
+  if (stream) {
+    try {
+      stream.write(formatted);
+    } catch {
+      // Silently fall back to stdout/stderr only
+    }
   }
 }
 

@@ -29,6 +29,7 @@ export interface WmrRecordedHashEntry {
 export interface WmrReplayHeader {
   wmr_version: 1;
   client_build: number;
+  dataHash?: string;
   created_at_ms: number;
   battle_started_at_ms: number | null;
   ended_at_ms: number;
@@ -57,6 +58,7 @@ export interface PersistReplayInput {
   readonly matchId: string;
   readonly roomCode: string;
   readonly clientBuild: number;
+  readonly dataHash?: string;
   readonly createdAtMs: number;
   readonly battleStartedAtMs: number | null;
   readonly endedAtMs: number;
@@ -222,13 +224,37 @@ export async function decodeWmrGzipBuffer(
 }
 
 export class ReplayStore {
+  private static readonly MAX_WRITE_CONCURRENCY = 2;
   private readonly config: ServerConfig;
   private readonly persistedKeys = new Set<string>();
   private readonly inFlightWrites = new Set<Promise<PersistReplayResult>>();
+  private activeWriteCount = 0;
+  private readonly writeWaitQueue: Array<() => void> = [];
   private pruneRunning = false;
 
   constructor(config: ServerConfig) {
     this.config = config;
+  }
+
+  private acquireWriteSlot(): Promise<void> {
+    if (this.activeWriteCount < ReplayStore.MAX_WRITE_CONCURRENCY) {
+      this.activeWriteCount += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.writeWaitQueue.push(() => {
+        this.activeWriteCount += 1;
+        resolve();
+      });
+    });
+  }
+
+  private releaseWriteSlot(): void {
+    this.activeWriteCount = Math.max(0, this.activeWriteCount - 1);
+    const next = this.writeWaitQueue.shift();
+    if (next) {
+      next();
+    }
   }
 
   getBaseDir(): string {
@@ -305,18 +331,13 @@ export class ReplayStore {
       recordedHashes: snapshotHashes,
     };
 
-    const task = this.persistAsync(snapshotInput, category);
-    this.inFlightWrites.add(task);
-    void task.finally(() => {
-      this.inFlightWrites.delete(task);
-    });
+    void this.persistAsync(snapshotInput, category);
   }
 
   async flushInFlight(): Promise<void> {
-    if (this.inFlightWrites.size === 0) {
-      return;
+    while (this.inFlightWrites.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlightWrites));
     }
-    await Promise.allSettled(Array.from(this.inFlightWrites));
   }
 
   async persistLoadedReplayAsDesync(
@@ -365,6 +386,7 @@ export class ReplayStore {
     const header: WmrReplayHeader = {
       wmr_version: 1,
       client_build: input.clientBuild,
+      ...(input.dataHash ? { dataHash: input.dataHash } : {}),
       created_at_ms: input.createdAtMs,
       battle_started_at_ms: input.battleStartedAtMs,
       ended_at_ms: input.endedAtMs,
@@ -389,68 +411,79 @@ export class ReplayStore {
     );
   }
 
-  private async writeWmrAtomic(
+  private writeWmrAtomic(
     category: ReplayCategory,
     matchId: string,
     roomCode: string,
     header: WmrReplayHeader,
     frameHistory: ReadonlyArray<Buffer>,
   ): Promise<PersistReplayResult> {
-    const dir = this.getCategoryDir(category);
-    const safeName = sanitizeMatchIdForFile(matchId, header.ended_at_ms);
-    const targetPath = path.join(dir, `${safeName}.wmr.gz`);
-    const tmpSuffix = `${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    const tmpPath = `${targetPath}.${tmpSuffix}`;
+    const task = (async (): Promise<PersistReplayResult> => {
+      await this.acquireWriteSlot();
+      const dir = this.getCategoryDir(category);
+      const safeName = sanitizeMatchIdForFile(matchId, header.ended_at_ms);
+      const targetPath = path.join(dir, `${safeName}.wmr.gz`);
+      const tmpSuffix = `${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      const tmpPath = `${targetPath}.${tmpSuffix}`;
 
-    try {
-      await fs.mkdir(dir, { recursive: true });
-      const rawWmr = encodeWmrContainerBuffer(header, frameHistory);
-      const compressed = await gzipBufferAsync(rawWmr);
-      await fs.writeFile(tmpPath, compressed);
-      await fs.rename(tmpPath, targetPath);
-
-      logger.info('MATCH', 'replay_persisted', {
-        roomCode,
-        matchId: sanitizeLogString(matchId, 80),
-        category,
-        frames: frameHistory.length,
-        earliestFrame: header.earliest_buffered_frame,
-        finalFrame: header.final_frame,
-        firstDesyncFrame: header.first_desync_frame,
-        rawBytes: rawWmr.length,
-        gzBytes: compressed.length,
-        file: path.basename(targetPath),
-      });
-
-      void this.pruneOldReplaysAsync();
-
-      return {
-        saved: true,
-        category,
-        filePath: targetPath,
-        uncompressedBytes: rawWmr.length,
-        compressedBytes: compressed.length,
-      };
-    } catch (err) {
       try {
-        await fs.unlink(tmpPath);
-      } catch {
-        // Ignore cleanup failure if tmp file was never created
+        await fs.mkdir(dir, { recursive: true });
+        const rawWmr = encodeWmrContainerBuffer(header, frameHistory);
+        const compressed = await gzipBufferAsync(rawWmr);
+        await fs.writeFile(tmpPath, compressed);
+        await fs.rename(tmpPath, targetPath);
+
+        logger.info('MATCH', 'replay_persisted', {
+          roomCode,
+          matchId: sanitizeLogString(matchId, 80),
+          category,
+          frames: frameHistory.length,
+          earliestFrame: header.earliest_buffered_frame,
+          finalFrame: header.final_frame,
+          firstDesyncFrame: header.first_desync_frame,
+          rawBytes: rawWmr.length,
+          gzBytes: compressed.length,
+          file: path.basename(targetPath),
+        });
+
+        void this.pruneOldReplaysAsync();
+
+        return {
+          saved: true,
+          category,
+          filePath: targetPath,
+          uncompressedBytes: rawWmr.length,
+          compressedBytes: compressed.length,
+        };
+      } catch (err) {
+        try {
+          await fs.unlink(tmpPath);
+        } catch {
+          // Ignore cleanup failure if tmp file was never created
+        }
+        logger.error('MATCH', 'replay_persist_failed', {
+          roomCode,
+          matchId: sanitizeLogString(matchId, 80),
+          category,
+          reason: sanitizeLogString((err as Error).message || 'write_failed', 140),
+        });
+        return {
+          saved: false,
+          category,
+          filePath: null,
+          uncompressedBytes: 0,
+          compressedBytes: 0,
+        };
+      } finally {
+        this.releaseWriteSlot();
       }
-      logger.error('MATCH', 'replay_persist_failed', {
-        roomCode,
-        matchId: sanitizeLogString(matchId, 80),
-        category,
-        reason: sanitizeLogString((err as Error).message || 'write_failed', 140),
-      });
-      return {
-        saved: false,
-        category,
-        filePath: null,
-        uncompressedBytes: 0,
-        compressedBytes: 0,
-      };
-    }
+    })();
+
+    this.inFlightWrites.add(task);
+    void task.finally(() => {
+      this.inFlightWrites.delete(task);
+    });
+    return task;
   }
 
   async listReplays(categoryFilter?: ReplayCategory): Promise<ReplayFileMeta[]> {

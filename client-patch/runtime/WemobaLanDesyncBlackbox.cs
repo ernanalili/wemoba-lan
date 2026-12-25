@@ -75,8 +75,8 @@ namespace WemobaLan
     {
         private const int EVENT_RING_CAPACITY = 32;
         private const int EVENT_RING_MASK = 31;
-        private const int SUB_CRC_RING_CAPACITY = 16;
-        private const int SUB_CRC_RING_MASK = 15;
+        private const int SUB_CRC_RING_CAPACITY = 64;
+        private const int SUB_CRC_RING_MASK = 63;
         private const int HERO_SLOT_CAPACITY = 10;
         private const int MAX_TRACKED_BUFFS = 16;
         private const int MAX_TRACKED_SKILLS = 12;
@@ -214,6 +214,29 @@ namespace WemobaLan
                     _subCrcRing[idx].RngCnt = WemobaLanDetRandom.DetRandomCounter;
                     break;
             }
+        }
+
+        public static uint GetLatestCompositeSubCrc()
+        {
+            if (_currentFrameNo == 0u)
+            {
+                return 0u;
+            }
+            int idx = (int)(_currentFrameNo & (uint)SUB_CRC_RING_MASK);
+            FrameSubCrcEntry e = _subCrcRing[idx];
+            if (e.FrameNo != _currentFrameNo)
+            {
+                return 0u;
+            }
+            uint h = 2166136261u;
+            h = (h ^ e.S0_Entry) * 16777619u;
+            h = (h ^ e.S1_PostExtCmd) * 16777619u;
+            h = (h ^ e.S2a_PostFixed) * 16777619u;
+            h = (h ^ e.S2b_PostSyncQ) * 16777619u;
+            h = (h ^ e.S3_PostTimer) * 16777619u;
+            h = (h ^ e.S4_EndFrame) * 16777619u;
+            h = (h ^ e.RngCnt) * 16777619u;
+            return h;
         }
 
         internal static void RecordDirectEvent(uint frameNo, int actorId, byte subPhase, byte kind, int p1, int p2, int p3)

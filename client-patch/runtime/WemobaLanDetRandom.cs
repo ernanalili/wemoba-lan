@@ -25,10 +25,10 @@ namespace WemobaLan
     {
         private const int LEGACY_HIJACK_SKIN_ID = 65500;
 
-        // Stage B [Batch H1]: Exclude skins missing H_R_/H_T_ portrait assets in APK (#28:10283, #39:10391)
+        // Stage B [Batch H1]: Exclude skins missing H_R_/H_T_ portrait assets in APK (#28:10283, #39:10391, 1101, 10521)
         public static bool IsBlacklistedSkinId(int skinId)
         {
-            return skinId == LEGACY_HIJACK_SKIN_ID || skinId == 10283 || skinId == 10391;
+            return skinId == LEGACY_HIJACK_SKIN_ID || skinId == 10283 || skinId == 10391 || skinId == 1101 || skinId == 10521;
         }
 
         private const ulong FNV_OFFSET_BASIS_64 = 14695981039346656037UL;
@@ -366,7 +366,7 @@ namespace WemobaLan
             return null;
         }
 
-        private static int GetDefaultSkinIdForHero(int heroId)
+        public static int GetDefaultSkinIdForHero(int heroId)
         {
             try
             {
@@ -428,6 +428,19 @@ namespace WemobaLan
             }
         }
 
+        // Authoritative 73 playable hero IDs synced with server/src/hero_roster.ts (REAL_BOT_HERO_ROSTER)
+        private static readonly int[] CANONICAL_PLAYABLE_HERO_IDS = new int[]
+        {
+            22, 23, 27, 28, 29, 30, 33, 34, 35, 36,
+            37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+            57, 58, 59, 60, 61, 62, 63, 64, 65, 66,
+            67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
+            77, 78, 79, 80, 81, 82, 83, 84, 85, 86,
+            87, 88, 89, 90, 91, 92, 93, 94, 95, 96,
+            97, 98, 102
+        };
+
         // ---------------- Hero / Skin / Map Deterministic ResDB Catalog ----------------
         // 100% independent of local player hero/skin ownership, cold-start Growth35 timing,
         // IsLeagueMode() state, system time, or device locale.
@@ -435,18 +448,22 @@ namespace WemobaLan
         public static List<HeroChoiceInfo> GetValidHeroCatalog()
         {
             EnsureHeroDbPrepared();
-            if (_cachedHeroCatalog != null && _cachedHeroCatalog.Count >= 30 && _heroDbPrepared)
+            if (_cachedHeroCatalog != null && _cachedHeroCatalog.Count == CANONICAL_PLAYABLE_HERO_IDS.Length && _heroDbPrepared)
             {
                 return _cachedHeroCatalog;
             }
 
-            List<HeroChoiceInfo> result = new List<HeroChoiceInfo>();
+            List<HeroChoiceInfo> result = new List<HeroChoiceInfo>(CANONICAL_PLAYABLE_HERO_IDS.Length);
+            int dbVerifiedCount = 0;
             try
             {
-                for (int id = 1; id <= 150; id++)
+                for (int i = 0; i < CANONICAL_PLAYABLE_HERO_IDS.Length; i++)
                 {
-                    if (!IsValidPlayableHero(id)) continue;
-
+                    int id = CANONICAL_PLAYABLE_HERO_IDS[i];
+                    if (IsValidPlayableHero(id))
+                    {
+                        dbVerifiedCount++;
+                    }
                     HeroChoiceInfo info = new HeroChoiceInfo();
                     info.HeroId = id;
                     info.Name = ResolveHeroName(id);
@@ -458,7 +475,7 @@ namespace WemobaLan
             {
             }
 
-            if (_heroDbPrepared && result.Count >= 30)
+            if (_heroDbPrepared && result.Count == CANONICAL_PLAYABLE_HERO_IDS.Length && dbVerifiedCount == CANONICAL_PLAYABLE_HERO_IDS.Length)
             {
                 _cachedHeroCatalog = result;
             }
@@ -936,15 +953,6 @@ namespace WemobaLan
             }
             if (normMode == "3v3")
             {
-                try
-                {
-                    if (CoreEntry.dataMgr != null)
-                    {
-                        string fn = LevelDataBase.GetMapFileName(3);
-                        if (!string.IsNullOrEmpty(fn)) return 3;
-                    }
-                }
-                catch { }
                 return 1;
             }
             return 1;

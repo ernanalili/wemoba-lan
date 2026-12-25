@@ -56,7 +56,7 @@ BASE_APK="${BASE_APK:-${WORKSPACE_ROOT}/game-adventure-v55-merged-a16.apk}"
 V54_APK="${V54_APK:-${WORKSPACE_ROOT}/game-adventure-v54-android15.apk}"
 
 DEV_HOTFIX="${DEV_HOTFIX:-0}"
-HOTFIX_VERSION="${HOTFIX_VERSION:-v11}"
+HOTFIX_VERSION="${HOTFIX_VERSION:-v15}"
 HOTFIX_BASE_URL="${HOTFIX_BASE_URL:-}"
 IOS_LOSSLESS_ASSETS="${IOS_LOSSLESS_ASSETS:-1}"
 IOS_IPA="${IOS_IPA:-/Users/xianjuchuxiawushuiqi/Downloads/全民超神_1.21.1.ipa}"
@@ -365,23 +365,36 @@ if grep -q "BROKEN" "${WORK_DIR}/runtime.il"; then
 fi
 RUNTIME_LINES="$(wc -l < "${WORK_DIR}/runtime.il" | tr -d ' ')"
 
-# Gate 2b: CIL Static Invariant Audit (WemobaSmartAiV2 MUST contain ZERO float32/float64 instructions)
-SMART_AI_FLOAT_OPS="$("${PYTHON_BIN}" - "${WORK_DIR}/runtime.il" << 'PY'
+# Gate 2b: CIL Static Invariant Audit (all 4 SmartAI classes MUST exist and contain ZERO float32/float64 instructions)
+"${PYTHON_BIN}" - "${WORK_DIR}/runtime.il" << 'PY'
 import re, sys
+
 txt = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
-m = re.search(r"\.class[^\n]*WemobaSmartAiV2\b.*?(?=\n\.class\b|\Z)", txt, re.DOTALL)
-if not m:
-    print(0)
-else:
-    body = m.group(0)
-    hits = re.findall(r"\b(?:ldc\.r4|ldc\.r8|conv\.r4|conv\.r8|conv\.r\.un|ldelem\.r4|ldelem\.r8|stelem\.r4|stelem\.r8|ldind\.r4|ldind\.r8|stind\.r4|stind\.r8)\b", body)
-    print(len(hits))
+ai_classes = [
+    "WemobaSmartAiV2",
+    "WemobaAiVisionAndDodge",
+    "WemobaAiSkillAndSummoner",
+    "WemobaAiMacroAndBuild",
+    "WemobaSurrenderAndModeRules",
+]
+float_re = re.compile(
+    r"\b(?:ldc\.r4|ldc\.r8|conv\.r4|conv\.r8|conv\.r\.un|ldelem\.r4|ldelem\.r8|stelem\.r4|stelem\.r8|ldind\.r4|ldind\.r8|stind\.r4|stind\.r8)\b"
+)
+for cls in ai_classes:
+    m = re.search(
+        rf"^\s*\.class\b[^\n]*\b{re.escape(cls)}\b.*?end of class [^\n]*\b{re.escape(cls)}\b",
+        txt,
+        re.DOTALL | re.MULTILINE,
+    )
+    if not m:
+        print(f"[GATE 2b FAILED] Required AI class '{cls}' not found in runtime.il!", file=sys.stderr)
+        sys.exit(1)
+    hits = float_re.findall(m.group(0))
+    if hits:
+        print(f"[GATE 2b FAILED] {cls} contains {len(hits)} forbidden float32/float64 CIL instruction(s)!", file=sys.stderr)
+        sys.exit(1)
+print(f"  [GATE 2b PASSED] All {len(ai_classes)} SmartAI classes verified: 0 float32/float64 CIL ops.")
 PY
-)"
-if [[ "${SMART_AI_FLOAT_OPS}" != "0" ]]; then
-  echo "[GATE 2b FAILED] WemobaSmartAiV2 contains ${SMART_AI_FLOAT_OPS} forbidden float32/float64 CIL instruction(s)!" >&2
-  exit 1
-fi
 
 # Compute Hook ABI key from public method signatures in freshly disassembled runtime.il
 # (method body edits keep the exact same ABI hash; signature/parameter changes invalidate CAS automatically)
@@ -666,7 +679,48 @@ fi
 "${PYTHON_BIN}" - "${SIGNED_APK}" << 'PY'
 import os, struct, sys, zipfile
 apk_path = sys.argv[1]
+REQUIRED_NATIVE_AND_TP = [
+    "lib/armeabi-v7a/libCheat.so",
+    "lib/armeabi-v7a/libMSDK.so",
+    "lib/armeabi-v7a/libapollo.so",
+    "lib/armeabi-v7a/libapollo_voice.so",
+    "lib/armeabi-v7a/libcftutils.so",
+    "lib/armeabi-v7a/libmain.so",
+    "lib/armeabi-v7a/libmono.so",
+    "lib/armeabi-v7a/libnetworkhelper.so",
+    "lib/armeabi-v7a/libtprt.so",
+    "lib/armeabi-v7a/libunity.so",
+    "lib/armeabi-v7a/libwtecdh.so",
+    "assets/__tpinfo.tsa",
+]
+STRIPPED_TOXIC_ENTRIES = [
+    "lib/armeabi-v7a/libtersafe.so",
+    "lib/armeabi-v7a/libBugly.so",
+    "lib/armeabi-v7a/libtpnsSecurity.so",
+    "lib/armeabi-v7a/libtpnsWatchdog.so",
+    "lib/armeabi-v7a/libxguardian.so",
+    "lib/armeabi-v7a/libMMCodecSdk.so",
+    "lib/armeabi-v7a/libmmcodec-eglbuffer-4-1-1.so",
+    "lib/armeabi-v7a/libmmcodec-eglbuffer-4-2-2.so",
+    "lib/armeabi-v7a/libmmcodec-eglbuffer-4-4.so",
+    "lib/armeabi-v7a/libmmcodec-mp4muxer.so",
+    "lib/armeabi-v7a/libmmcodec-recorder.so",
+    "lib/armeabi-v7a/libmmcodec-swcodec.so",
+    "lib/armeabi-v7a/libomx-recorder-4-1-1.so",
+    "lib/armeabi-v7a/libomx-recorder-4-2-2.so",
+    "lib/armeabi-v7a/libomx-recorder-4-4-3.so",
+    "lib/armeabi-v7a/libomx-recorder-4-4.so",
+    "assets/plugins/qmi/ScreenRecorderPlugin.apk",
+    "assets/MidasPay.zip",
+]
 with zipfile.ZipFile(apk_path, "r") as zf:
+    names = set(zf.namelist())
+    missing_req = [e for e in REQUIRED_NATIVE_AND_TP if e not in names]
+    if missing_req:
+        raise SystemExit(f"[GATE 3 FAILED] Missing required native/tpinfo entries: {missing_req}")
+    present_toxic = [e for e in STRIPPED_TOXIC_ENTRIES if e in names]
+    if present_toxic:
+        raise SystemExit(f"[GATE 3 FAILED] Forbidden toxic entries still present in APK: {present_toxic}")
     info = zf.getinfo("resources.arsc")
     if info.compress_type != zipfile.ZIP_STORED:
         raise SystemExit(f"[GATE 3 FAILED] resources.arsc compress_type={info.compress_type}, expected 0")
@@ -683,7 +737,7 @@ with open(apk_path, "rb") as f:
     f.seek(sz - min(sz, 8 * 1024 * 1024))
     if b"APK Sig Block 42" not in f.read():
         raise SystemExit("[GATE 3 FAILED] APK Signature Scheme v2 block missing!")
-    print(f"  [GATE 3] resources.arsc: ZIP_STORED offset={data_off} (4B aligned OK) + APK Sig Block 42 verified.")
+    print(f"  [GATE 3] resources.arsc: ZIP_STORED offset={data_off} (4B aligned OK) + APK Sig Block 42 + 11 .so/tpinfo & 0/18 toxic verified.")
 PY
 
 MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${PATCHER_EXE}" \

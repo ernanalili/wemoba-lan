@@ -23,6 +23,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -643,6 +644,203 @@ def cmd_dump_maps_and_configs(args: argparse.Namespace) -> int:
     return 0
 
 
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_NAMED_OBJECT_CIDS = frozenset({
+    21, 27, 28, 43, 48, 49, 74, 83, 84, 89, 90, 91, 115, 128, 134, 142, 150, 156, 184, 200, 213, 221,
+})
+
+
+def _parse_gameobject_name(blob: bytes, fmt: str) -> str:
+    if len(blob) < 8:
+        return ""
+    comp_cnt = struct.unpack_from(fmt + "I", blob, 0)[0]
+    pos = 4 + comp_cnt * 12 + 4  # m_Component[] + m_Layer
+    if pos + 4 > len(blob):
+        return ""
+    name, _ = dga.read_aligned_str(blob, pos, fmt)
+    return name
+
+
+def _extract_first_named_object(sf: dga.SerializedFileV9) -> Optional[Dict[str, Any]]:
+    for pid, (cid, blob) in sf.objects.items():
+        name = ""
+        if cid == 1:
+            name = _parse_gameobject_name(blob, sf.fmt)
+        elif cid in _NAMED_OBJECT_CIDS and len(blob) >= 4:
+            slen = struct.unpack_from(sf.fmt + "I", blob, 0)[0]
+            if 0 < slen <= 256 and 4 + slen <= len(blob):
+                cand, _ = dga.read_aligned_str(blob, 0, sf.fmt)
+                if cand and all(32 <= ord(ch) < 127 or ord(ch) > 127 for ch in cand):
+                    name = cand
+        if name:
+            return {"path_id": pid, "class_id": cid, "m_Name": name}
+    return None
+
+
+def cmd_dump_mapdict(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+    apk_path = Path(args.apk)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(apk_path, "r") as zf:
+        cabs = dga.extract_unity_bundle(zf.read("assets/Res/MapDict.bytes"))
+        map_sf = dga.SerializedFileV9("MapDict", next(iter(cabs.values())))
+        res_map_xml_bytes: Optional[bytes] = None
+        for _, (cid, blob) in map_sf.objects.items():
+            if cid != 49:
+                continue
+            name, p = dga.read_aligned_str(blob, 0, map_sf.fmt)
+            if name == "ResMapDict":
+                blen = struct.unpack_from(map_sf.fmt + "I", blob, p)[0]
+                res_map_xml_bytes = blob[p + 4 : p + 4 + blen]
+                break
+        if res_map_xml_bytes is None:
+            raise RuntimeError("TextAsset 'ResMapDict' not found in assets/Res/MapDict.bytes")
+
+        xml_out = out_dir / "ResMapDict.xml"
+        xml_out.write_bytes(res_map_xml_bytes)
+
+        root = ET.fromstring(res_map_xml_bytes.decode("utf-8", errors="replace"))
+        mapdict_entries: List[Dict[str, str]] = []
+        tdr_counts: Dict[str, int] = {}
+        for elem in root.findall("MapDictXml"):
+            entry = {
+                "key": (elem.findtext("m_strKey") or "").strip(),
+                "res": (elem.findtext("m_strRes") or "").strip(),
+                "tdr": (elem.findtext("m_strTDR") or "").strip(),
+                "lod": (elem.findtext("m_strLOD") or "").strip(),
+                "para_num": (elem.findtext("m_ParaNum") or "").strip(),
+                "clip_group": (elem.findtext("m_clipGroup") or "").strip(),
+            }
+            mapdict_entries.append(entry)
+            tdr_counts[entry["tdr"]] = tdr_counts.get(entry["tdr"], 0) + 1
+
+        bindata_files: List[Dict[str, Any]] = []
+        prefix = "assets/bin/Data/"
+        for info in sorted(zf.infolist(), key=lambda x: x.filename):
+            fn = info.filename
+            if not fn.startswith(prefix):
+                continue
+            leaf = fn[len(prefix):]
+            if "/" in leaf or not _HEX32_RE.match(leaf):
+                continue
+            raw = zf.read(info)
+            rec: Dict[str, Any] = {
+                "file": leaf,
+                "apk_path": fn,
+                "bytes": len(raw),
+                "class_counts": {},
+                "first_named_object": None,
+            }
+            try:
+                sf = dga.SerializedFileV9(leaf, raw)
+                cc: Dict[str, int] = {}
+                for _, (cid, _) in sf.objects.items():
+                    k = str(cid)
+                    cc[k] = cc.get(k, 0) + 1
+                rec["class_counts"] = cc
+                rec["object_count"] = len(sf.objects)
+                rec["first_named_object"] = _extract_first_named_object(sf)
+            except Exception as ex:
+                rec["parse_error"] = str(ex)
+            bindata_files.append(rec)
+
+    index_doc = {
+        "apk": apk_path.name,
+        "resmapdict_xml": "ResMapDict.xml",
+        "resmapdict_sha256": hashlib.sha256(res_map_xml_bytes).hexdigest(),
+        "mapdict_entry_count": len(mapdict_entries),
+        "mapdict_bundle_counts": dict(sorted(tdr_counts.items())),
+        "bindata_hex32_count": len(bindata_files),
+        "bindata_hex32_files": bindata_files,
+        "mapdict_entries": mapdict_entries,
+    }
+    (out_dir / "bindata_index.json").write_text(
+        json.dumps(index_doc, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(
+        f"[dump-mapdict] Exported ResMapDict.xml ({len(mapdict_entries):,} entries) & "
+        f"bindata_index.json ({len(bindata_files)} 32-hex files) -> {out_dir} in {time.perf_counter() - t0:.2f}s"
+    )
+    return 0
+
+
+def cmd_dump_char_logical(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+    apk_path = Path(args.apk)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(apk_path, "r") as zf:
+        cabs = dga.extract_unity_bundle(zf.read("assets/Res/char_logical.bytes"))
+    cab_name, cab_bytes = next(iter(cabs.items()))
+    sf = dga.SerializedFileV9("char_logical", cab_bytes)
+
+    go_by_pid: Dict[int, str] = {}
+    game_objects: List[Dict[str, Any]] = []
+    dummy_sockets: List[str] = []
+    animation_clips: List[Dict[str, Any]] = []
+
+    for pid, (cid, blob) in sf.objects.items():
+        if cid == 1:
+            name = _parse_gameobject_name(blob, sf.fmt)
+            go_by_pid[pid] = name
+            game_objects.append({"path_id": pid, "name": name})
+            if name.lower().startswith("dummy"):
+                dummy_sockets.append(name)
+        elif cid == 74:
+            name, _ = dga.read_aligned_str(blob, 0, sf.fmt)
+            animation_clips.append({"path_id": pid, "name": name})
+
+    capsule_colliders: List[Dict[str, Any]] = []
+    for pid, (cid, blob) in sf.objects.items():
+        if cid != 136 or len(blob) < 44:
+            continue
+        go_fid, go_pid, mat_fid, mat_pid = struct.unpack_from(sf.fmt + "iiii", blob, 0)
+        is_trigger, enabled = struct.unpack_from("BB", blob, 16)
+        radius, height, direction, cx, cy, cz = struct.unpack_from(sf.fmt + "ffifff", blob, 20)
+        capsule_colliders.append({
+            "path_id": pid,
+            "game_object_file_id": go_fid,
+            "game_object_path_id": go_pid,
+            "game_object_name": go_by_pid.get(go_pid, ""),
+            "is_trigger": bool(is_trigger),
+            "enabled": bool(enabled),
+            "radius": round(radius, 6),
+            "height": round(height, 6),
+            "direction": direction,
+            "center": [round(cx, 6), round(cy, 6), round(cz, 6)],
+        })
+
+    game_objects.sort(key=lambda x: (x["name"], x["path_id"]))
+    dummy_sockets = sorted(set(dummy_sockets))
+    animation_clips.sort(key=lambda x: (x["name"], x["path_id"]))
+    capsule_colliders.sort(key=lambda x: (x["game_object_name"], x["path_id"]))
+
+    doc = {
+        "apk": apk_path.name,
+        "cab": cab_name,
+        "object_count": len(sf.objects),
+        "game_object_count": len(game_objects),
+        "dummy_socket_count": len(dummy_sockets),
+        "capsule_collider_count": len(capsule_colliders),
+        "animation_clip_count": len(animation_clips),
+        "dummy_sockets": dummy_sockets,
+        "capsule_colliders": capsule_colliders,
+        "animation_clips": animation_clips,
+        "game_objects": game_objects,
+    }
+    out_file = out_dir / "char_logical.json"
+    out_file.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(
+        f"[dump-char-logical] Exported {len(game_objects)} GameObjects ({len(dummy_sockets)} Dummy_*), "
+        f"{len(capsule_colliders)} CapsuleColliders, {len(animation_clips)} AnimationClips -> {out_file} "
+        f"in {time.perf_counter() - t0:.2f}s"
+    )
+    return 0
+
+
 def cmd_build_overlay(args: argparse.Namespace) -> int:
     """
     Compiles edited files under `<src>/tdr/`, `<src>/skillflow/`, `<src>/bevtree/`, and `<src>/spawner/`
@@ -779,6 +977,21 @@ def cmd_build_overlay(args: argparse.Namespace) -> int:
                     "sha256": hashlib.sha256(raw).hexdigest(),
                 })
 
+    src_mapdict = src_dir / "mapdict" / "ResMapDict.xml"
+    if src_mapdict.is_file():
+        raw = src_mapdict.read_bytes()
+        ET.fromstring(raw.decode("utf-8"))
+        out_md = out_dir / "mapdict"
+        out_md.mkdir(parents=True, exist_ok=True)
+        (out_md / "ResMapDict.xml").write_bytes(raw)
+        manifest_entries.append({
+            "kind": "mapdict",
+            "key": "resmapdict",
+            "path": "mapdict/ResMapDict.xml",
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        })
+
     manifest_entries.sort(key=lambda e: (e["kind"], e["key"]))
     agg = hashlib.sha256()
     for e in manifest_entries:
@@ -839,7 +1052,15 @@ def main() -> int:
     p_mp.add_argument("--configs-out", default=str(REPO_ROOT / "ref-assets-dump" / "apk-configs"))
     p_mp.set_defaults(func=cmd_dump_maps_and_configs)
 
-    p_ov = sub.add_parser("build-overlay", help="Compile edited TDR/SkillFlow/BevTree/Spawner into runtime overlay bundle")
+    p_md = sub.add_parser("dump-mapdict", help="Extract ResMapDict.xml and index assets/bin/Data/<32-hex> files")
+    p_md.add_argument("--out", default=str(REPO_ROOT / "ref-assets-dump" / "mapdict"))
+    p_md.set_defaults(func=cmd_dump_mapdict)
+
+    p_cl = sub.add_parser("dump-char-logical", help="Extract GameObjects, CapsuleColliders, and AnimationClips from char_logical.bytes")
+    p_cl.add_argument("--out", default=str(REPO_ROOT / "ref-assets-dump" / "char-logical"))
+    p_cl.set_defaults(func=cmd_dump_char_logical)
+
+    p_ov = sub.add_parser("build-overlay", help="Compile edited TDR/SkillFlow/BevTree/Spawner/MapDict into runtime overlay bundle")
     p_ov.add_argument("--source", required=True, help="Input directory containing tdr/, skillflow/, bevtree/, spawner/")
     p_ov.add_argument("--out", required=True, help="Output runtime overlay directory")
     p_ov.set_defaults(func=cmd_build_overlay)

@@ -37,6 +37,8 @@ if str(SCRIPT_DIR) not in sys.path:
 import repack_apk as ra
 import sign_apk as sa
 
+STRIPPED_TOXIC_ENTRIES = ra.STRIPPED_TOXIC_ENTRIES
+
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -216,8 +218,8 @@ def main() -> int:
         add_spec(arc, loc)
 
     digests, entry_order, v1_hit = load_or_build_v1_cache(base_apk, cas_dir)
-    digests = dict(digests)
-    entry_order = list(entry_order)
+    digests = {k: v for k, v in digests.items() if k not in STRIPPED_TOXIC_ENTRIES}
+    entry_order = [fn for fn in entry_order if fn not in STRIPPED_TOXIC_ENTRIES]
     order_set = set(entry_order)
 
     t_prep = time.perf_counter()
@@ -245,11 +247,15 @@ def main() -> int:
         t_zip = time.perf_counter()
         written = set()
         copied_count = 0
+        stripped_count = 0
         with open(base_apk, "rb") as src_fp, zipfile.ZipFile(base_apk, "r") as src_zf:
             with zipfile.ZipFile(stage_apk, "w", allowZip64=False) as dst_zf:
                 for info in src_zf.infolist():
                     fn = info.filename
                     if fn.startswith("META-INF/"):
+                        continue
+                    if fn in STRIPPED_TOXIC_ENTRIES:
+                        stripped_count += 1
                         continue
                     if fn in prepped:
                         meta, cbytes = prepped[fn]
@@ -304,7 +310,7 @@ def main() -> int:
         dt_tot = time.perf_counter() - t0
         print(
             f"[fast_repack_sign] Signed & verified v1+v2 APK -> {out_apk} ({out_apk.stat().st_size:,} bytes; "
-            f"copied={copied_count}, patched={len(written)}, v1_cache={'HIT' if v1_hit else 'MISS'}, "
+            f"copied={copied_count}, patched={len(written)}, stripped={stripped_count}, v1_cache={'HIT' if v1_hit else 'MISS'}, "
             f"deflate_cas={deflate_hits}/{len(ordered_specs)}, "
             f"prep={dt_prep:.2f}s v1={dt_v1:.2f}s zip={dt_zip:.2f}s v2={dt_v2:.2f}s verify={dt_ver:.2f}s total={dt_tot:.2f}s)"
         )

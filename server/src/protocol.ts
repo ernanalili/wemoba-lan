@@ -15,6 +15,7 @@ export const STONE_SLOT_COUNT = 6;
  */
 export const COMM_SYNC_STRUCT_BYTES = 40;
 export const CMD_EXT_SET_AUTO_AI = 21;
+export const CMD_EXT_SET_SLOT_VOTE_ACTIVE = 25;
 
 export const MsgType = {
   // System & Heartbeat (0x01 - 0x0F, JSON payload)
@@ -95,7 +96,7 @@ export const MODE_SPECS: Record<MatchMode, ModeSpec> = {
     mode: '5v5',
     teamSize: 5,
     maxPlayers: 10,
-    defaultMapId: 1901,
+    defaultMapId: 1902,
     defaultMainlandPlayType: 11,
   },
 };
@@ -121,8 +122,8 @@ export function normalizeStoneIds(
     if (
       typeof item === 'number' &&
       Number.isInteger(item) &&
-      item >= 0 &&
-      item <= 0x7fffffff
+      (item === 0 ||
+        (item >= 2011 && item <= 2109 && item % 10 >= 1 && item % 10 <= 5))
     ) {
       out[i] = item;
     }
@@ -596,6 +597,27 @@ export function encodeCommSyncAutoAiCmd(
   buf.writeInt32LE(playerNumId | 0, 4);
   buf.writeInt32LE(frameCnt | 0, 8);
   buf.writeInt32LE(enableAutoAi ? 1 : 0, 12);
+  return buf;
+}
+
+/**
+ * Encodes a 40-byte Little-Endian Moba.comm_sync_struct (10 x int32 LE)
+ * for CMD_EXT_SET_SLOT_VOTE_ACTIVE (cmd_id = 25):
+ *   player_id = slot + 1 (1..10)
+ *   frame_cnt = authoritative server frame_no
+ *   t1 = 1 (VoteExcluded=true) or 0 (VoteExcluded=false)
+ *   t2..t7 = 0
+ */
+export function encodeCommSyncSlotVoteActiveCmd(
+  playerNumId: number,
+  frameCnt: number,
+  voteExcluded: boolean,
+): Buffer {
+  const buf = Buffer.alloc(COMM_SYNC_STRUCT_BYTES); // zero-filled (t2..t7 = 0)
+  buf.writeInt32LE(CMD_EXT_SET_SLOT_VOTE_ACTIVE, 0);
+  buf.writeInt32LE(playerNumId | 0, 4);
+  buf.writeInt32LE(frameCnt | 0, 8);
+  buf.writeInt32LE(voteExcluded ? 1 : 0, 12);
   return buf;
 }
 

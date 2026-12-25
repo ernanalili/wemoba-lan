@@ -319,10 +319,46 @@ with zipfile.ZipFile(apk_path, "r") as zf:
         "assets/bin/Data/Managed/Assembly-CSharp.dll",
         "assets/bin/Data/Managed/WemobaLanRuntime.dll",
         "assets/bin/Data/mainData",
+        "lib/armeabi-v7a/libCheat.so",
+        "lib/armeabi-v7a/libMSDK.so",
+        "lib/armeabi-v7a/libapollo.so",
+        "lib/armeabi-v7a/libapollo_voice.so",
+        "lib/armeabi-v7a/libcftutils.so",
+        "lib/armeabi-v7a/libmain.so",
+        "lib/armeabi-v7a/libmono.so",
+        "lib/armeabi-v7a/libnetworkhelper.so",
+        "lib/armeabi-v7a/libtprt.so",
+        "lib/armeabi-v7a/libunity.so",
+        "lib/armeabi-v7a/libwtecdh.so",
+        "assets/__tpinfo.tsa",
     ]
     missing = [e for e in required_entries if e not in names]
     if missing:
         raise SystemExit(f"[GATE 3 FAILED] Missing required APK entries: {missing}")
+
+    stripped_toxic_entries = [
+        "lib/armeabi-v7a/libtersafe.so",
+        "lib/armeabi-v7a/libBugly.so",
+        "lib/armeabi-v7a/libtpnsSecurity.so",
+        "lib/armeabi-v7a/libtpnsWatchdog.so",
+        "lib/armeabi-v7a/libxguardian.so",
+        "lib/armeabi-v7a/libMMCodecSdk.so",
+        "lib/armeabi-v7a/libmmcodec-eglbuffer-4-1-1.so",
+        "lib/armeabi-v7a/libmmcodec-eglbuffer-4-2-2.so",
+        "lib/armeabi-v7a/libmmcodec-eglbuffer-4-4.so",
+        "lib/armeabi-v7a/libmmcodec-mp4muxer.so",
+        "lib/armeabi-v7a/libmmcodec-recorder.so",
+        "lib/armeabi-v7a/libmmcodec-swcodec.so",
+        "lib/armeabi-v7a/libomx-recorder-4-1-1.so",
+        "lib/armeabi-v7a/libomx-recorder-4-2-2.so",
+        "lib/armeabi-v7a/libomx-recorder-4-4-3.so",
+        "lib/armeabi-v7a/libomx-recorder-4-4.so",
+        "assets/plugins/qmi/ScreenRecorderPlugin.apk",
+        "assets/MidasPay.zip",
+    ]
+    present_toxic = [e for e in stripped_toxic_entries if e in names]
+    if present_toxic:
+        raise SystemExit(f"[GATE 3 FAILED] Forbidden toxic entries still present in APK: {present_toxic}")
 
     # Extract AndroidManifest.xml for patch_manifest.py --verify
     with open(out_manifest_path, "wb") as mf_out:

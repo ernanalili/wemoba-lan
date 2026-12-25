@@ -448,8 +448,13 @@ echo "=================================================================="
 echo "[Publish 3/4] Uploading delta payload: ${UPLOAD_PLAN_DESC}"
 echo "=================================================================="
 UPLOAD_START="$(date +%s)"
-# Keep remote repack script up to date (~10 KB) alongside delta upload
-run_rsync "${SCRIPT_DIR}/cloud-repack-remote.sh" "${REMOTE_HOST}:${REMOTE_DIR}/tools/cloud-repack-remote.sh"
+# Keep remote repack & patcher scripts up to date alongside delta upload
+run_rsync \
+  "${SCRIPT_DIR}/cloud-repack-remote.sh" \
+  "${PATCHER_DIR}/repack_apk.py" \
+  "${PATCHER_DIR}/patch_manifest.py" \
+  "${PATCHER_DIR}/sign_apk.py" \
+  "${REMOTE_HOST}:${REMOTE_DIR}/tools/"
 run_rsync --delete "${UPLOAD_DIR}/" "${REMOTE_HOST}:${REMOTE_DIR}/incoming/${TAG}/"
 UPLOAD_ELAPSED="$(( $(date +%s) - UPLOAD_START ))"
 echo "  Delta upload finished in ${UPLOAD_ELAPSED}s."

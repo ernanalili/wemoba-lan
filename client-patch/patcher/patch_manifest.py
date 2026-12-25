@@ -54,12 +54,18 @@ INTERNET_PERM = "android.permission.INTERNET"
 FOREGROUND_SERVICE_PERM = "android.permission.FOREGROUND_SERVICE"
 
 UNITY_MAIN_ACTIVITY = "com.tencent.tmgp.gods.UnityPlayerNativeActivity"
+RID_ENABLED = 0x0101000E
 RID_LAUNCH_MODE = 0x0101001D
 RID_CONFIG_CHANGES = 0x0101001F
 RID_NETWORK_SECURITY_CONFIG = 0x01010527
 LAUNCH_MODE_SINGLE_TASK = 2
 UNITY_CONFIG_CHANGES_MASK = 0x40005FFF
 CONFIG_DENSITY_BIT = 0x1000
+
+DISABLED_SERVICES = frozenset({
+    "com.tencent.android.tpush.service.XGPushService",
+    "com.tencent.android.tpush.rpc.XGRemoteService",
+})
 
 NEW_ATTR_SPECS: List[Tuple[str, int, int, int]] = [
     ("usesCleartextTraffic", 0x010104EC, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
@@ -68,6 +74,7 @@ NEW_ATTR_SPECS: List[Tuple[str, int, int, int]] = [
 ]
 
 REQUIRED_ACTIVITY_ATTR_RIDS: List[Tuple[str, int]] = [
+    ("enabled", RID_ENABLED),
     ("launchMode", RID_LAUNCH_MODE),
     ("configChanges", RID_CONFIG_CHANGES),
 ]
@@ -397,6 +404,7 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     uses_libs: Dict[str, Optional[int]] = {}
     uses_perms = set()
     components_missing_exported: List[str] = []
+    disabled_service_attrs: Dict[str, Dict[str, Tuple[int, int, str]]] = {}
 
     stack: List[Dict[str, object]] = []
 
@@ -456,6 +464,8 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
                 app_rids = elem_rids
             elif ename == "activity" and parsed_attrs.get("name", (0, 0, ""))[2] == UNITY_MAIN_ACTIVITY:
                 unity_act_attrs = parsed_attrs
+            elif ename == "service" and parsed_attrs.get("name", (0, 0, ""))[2] in DISABLED_SERVICES:
+                disabled_service_attrs[parsed_attrs["name"][2]] = parsed_attrs
             elif ename == "meta-data" and len(stack) >= 2 and stack[-2]["tag"] == "application":
                 mname = parsed_attrs.get("name", (0, 0, ""))[2]
                 mval = parsed_attrs.get("value", (0, 0, ""))
@@ -542,6 +552,12 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     if components_missing_exported:
         raise AssertionError(f"[{label}] Components with <intent-filter> missing android:exported: {components_missing_exported}")
 
+    for svc_name, sattrs in disabled_service_attrs.items():
+        if "exported" not in sattrs or sattrs["exported"][1] != 0:
+            raise AssertionError(f"[{label}] Service {svc_name} must have android:exported=\"false\"")
+        if "enabled" not in sattrs or sattrs["enabled"][1] != 0:
+            raise AssertionError(f"[{label}] Service {svc_name} must have android:enabled=\"false\"")
+
     print(
         f"[patch_manifest] VERIFIED {label}: {len(data):,} bytes, "
         f"strings={str_count}, rmap={rmap_len}, targetSdk={target_sdk}, "
@@ -598,6 +614,7 @@ def patch_manifest(in_bytes: bytes) -> bytes:
     fg_perm_name_idx = ensure_string(FOREGROUND_SERVICE_PERM)
     name_attr_idx = rid_to_attr_idx[0x01010003]
     value_attr_idx = rid_to_attr_idx[0x01010024]
+    enabled_attr_idx = rid_to_attr_idx[RID_ENABLED]
     exported_attr_idx = rid_to_attr_idx[0x01010010]
     launch_mode_attr_idx = rid_to_attr_idx[RID_LAUNCH_MODE]
     config_changes_attr_idx = rid_to_attr_idx[RID_CONFIG_CHANGES]
@@ -728,6 +745,34 @@ def patch_manifest(in_bytes: bytes) -> bytes:
                         (android_ns_idx, config_changes_attr_idx, NO_INDEX, 8, 0, TYPE_INT_HEX, UNITY_CONFIG_CHANGES_MASK)
                     )
                 chunks[ci] = (ct, chdr, write_start_element_attrs(buf, chdr, new_act_attrs, rmap, id_idx, cls_idx, sty_idx))
+
+            elif ename == "service" and node["comp_name"] in DISABLED_SERVICES:
+                new_svc_attrs = []
+                saw_exported = False
+                saw_enabled = False
+                for a in attrs:
+                    if a[1] == exported_attr_idx:
+                        new_svc_attrs.append(
+                            (android_ns_idx, exported_attr_idx, NO_INDEX, 8, 0, TYPE_INT_BOOLEAN, 0)
+                        )
+                        saw_exported = True
+                    elif a[1] == enabled_attr_idx:
+                        new_svc_attrs.append(
+                            (android_ns_idx, enabled_attr_idx, NO_INDEX, 8, 0, TYPE_INT_BOOLEAN, 0)
+                        )
+                        saw_enabled = True
+                    else:
+                        new_svc_attrs.append(a)
+                if not saw_exported:
+                    new_svc_attrs.append(
+                        (android_ns_idx, exported_attr_idx, NO_INDEX, 8, 0, TYPE_INT_BOOLEAN, 0)
+                    )
+                if not saw_enabled:
+                    new_svc_attrs.append(
+                        (android_ns_idx, enabled_attr_idx, NO_INDEX, 8, 0, TYPE_INT_BOOLEAN, 0)
+                    )
+                node["has_exported"] = True
+                chunks[ci] = (ct, chdr, write_start_element_attrs(buf, chdr, new_svc_attrs, rmap, id_idx, cls_idx, sty_idx))
 
             elif ename == "meta-data" and len(stack) >= 1 and stack[-1]["tag"] == "application":
                 if node["comp_name"]:

@@ -28,6 +28,7 @@ namespace WemobaLan
         private static int _skillFlowCount;
         private static int _bevTreeCount;
         private static int _spawnerCount;
+        private static string _mapDictOverridePath = "";
 
         private static readonly Dictionary<string, string> TdrFiles =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -58,7 +59,7 @@ namespace WemobaLan
             get
             {
                 EnsureInitialized();
-                return _tdrCount + _skillFlowCount + _bevTreeCount + _spawnerCount;
+                return _tdrCount + _skillFlowCount + _bevTreeCount + _spawnerCount + (_mapDictOverridePath.Length > 0 ? 1 : 0);
             }
         }
 
@@ -100,6 +101,7 @@ namespace WemobaLan
                     _skillFlowCount = 0;
                     _bevTreeCount = 0;
                     _spawnerCount = 0;
+                    _mapDictOverridePath = "";
                 }
                 _initialized = true;
             }
@@ -117,6 +119,7 @@ namespace WemobaLan
             _skillFlowCount = 0;
             _bevTreeCount = 0;
             _spawnerCount = 0;
+            _mapDictOverridePath = "";
 
             string baseDir = Application.persistentDataPath;
             if (string.IsNullOrEmpty(baseDir))
@@ -179,6 +182,14 @@ namespace WemobaLan
                 CollectSpawnerRecursive(spDir, spDir, hashLines);
             }
 
+            string mapDictPath = Path.Combine(Path.Combine(_overlayRoot, "mapdict"), "ResMapDict.xml");
+            if (File.Exists(mapDictPath))
+            {
+                byte[] raw = File.ReadAllBytes(mapDictPath);
+                _mapDictOverridePath = mapDictPath;
+                hashLines.Add("mapdict|resmapdict|" + ComputeSha256Hex(raw));
+            }
+
             _tdrCount = TdrFiles.Count;
             _skillFlowCount = SkillFlowFiles.Count;
             _bevTreeCount = BevTreeFiles.Count;
@@ -197,8 +208,8 @@ namespace WemobaLan
                 _activeDataHash = fullHex.Substring(0, 16);
                 Debug.Log("[WemobaDataOverlay] Active overlay loaded: tdr=" + _tdrCount +
                     ", skillflow=" + _skillFlowCount + ", bevtree=" + _bevTreeCount +
-                    ", spawner=" + _spawnerCount + ", data_hash=" + _activeDataHash +
-                    ", root=" + _overlayRoot);
+                    ", spawner=" + _spawnerCount + ", mapdict=" + (_mapDictOverridePath.Length > 0 ? 1 : 0) +
+                    ", data_hash=" + _activeDataHash + ", root=" + _overlayRoot);
             }
         }
 
@@ -282,6 +293,31 @@ namespace WemobaLan
             {
                 CollectSpawnerRecursive(rootDir, subDirs[i], hashLines);
             }
+        }
+
+        public static bool TryGetMapDictXmlOverride(out string xmlText)
+        {
+            xmlText = null;
+            EnsureInitialized();
+            if (_mapDictOverridePath.Length == 0)
+            {
+                return false;
+            }
+            try
+            {
+                string xml = File.ReadAllText(_mapDictOverridePath, Encoding.UTF8);
+                if (!string.IsNullOrEmpty(xml))
+                {
+                    xmlText = xml;
+                    Debug.Log("[WemobaDataOverlay] Overrode ResMapDict.xml (" + xml.Length + " chars)");
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaDataOverlay] Failed reading ResMapDict.xml override: " + ex.Message);
+            }
+            return false;
         }
 
         public static string ResolveBevTreeXml(string origXml, int bevId)

@@ -414,6 +414,7 @@ interface VirtualReplayRoom {
   readonly targetSlot: number;
   readonly targetTeam: TeamId;
   readonly clientBuild: number;
+  readonly dataHash: string;
   readonly baseRoster: MatchRosterEntry[];
   readonly matchId: string;
   readonly createdAtMs: number;
@@ -443,6 +444,7 @@ interface VirtualReplayRoom {
 
   tickTimer: NodeJS.Timeout | null;
   nextTickDeadlinePerf: number;
+  loadTimeoutTimer: NodeJS.Timeout | null;
   settleTimer: NodeJS.Timeout | null;
   diagWaitTimer: NodeJS.Timeout | null;
   idleExpireTimer: NodeJS.Timeout | null;
@@ -450,6 +452,10 @@ interface VirtualReplayRoom {
 
 export interface ReplayRunnerHostBridge {
   isRoomCodeInUse(roomCode: string): boolean;
+  canLaunchVirtualFromOriginLobby(
+    roomCode: string,
+    session: ClientSession,
+  ): boolean;
   evictOriginLobbyForVirtualLaunch(
     roomCode: string,
     session: ClientSession,
@@ -500,6 +506,7 @@ export class ReplayRunner {
     isHost: boolean,
     connectedHumanCount: number,
     clientBuild: number,
+    dataHash: string,
     playerId: string,
     nickname: string,
     rawText: string,
@@ -543,6 +550,7 @@ export class ReplayRunner {
         session,
         originRoomCode,
         clientBuild,
+        dataHash,
         playerId,
         nickname,
         targetArg,
@@ -558,6 +566,7 @@ export class ReplayRunner {
       session,
       originRoomCode,
       clientBuild,
+      dataHash,
       playerId,
       nickname,
       arg1,
@@ -582,6 +591,7 @@ export class ReplayRunner {
     session: ClientSession,
     originRoomCode: string,
     clientBuild: number,
+    dataHash: string,
     playerId: string,
     nickname: string,
     query: string,
@@ -612,7 +622,39 @@ export class ReplayRunner {
       return;
     }
 
+    if (loaded.firstFrameNo !== 1) {
+      this.sendSystemChatNotice(
+        session,
+        originRoomCode,
+        `录像 ${loaded.fileName} 起始帧为 #${loaded.firstFrameNo}（已裁剪残缺），无法从头回放`,
+      );
+      return;
+    }
+
+    const replayDataHash = (loaded.header.dataHash ?? '').trim();
+    const clientDataHash = dataHash.trim();
+    if (
+      (replayDataHash.length > 0 || clientDataHash.length > 0) &&
+      replayDataHash !== clientDataHash
+    ) {
+      this.sendSystemChatNotice(
+        session,
+        originRoomCode,
+        `数据补丁不一致（本机 ${clientDataHash || '原版'}，录像 ${replayDataHash || '原版'}），无法启动回放`,
+      );
+      return;
+    }
+
     if (this.shuttingDown || session.closed || session.roomCode !== originRoomCode) {
+      return;
+    }
+
+    if (!this.bridge.canLaunchVirtualFromOriginLobby(originRoomCode, session)) {
+      this.sendSystemChatNotice(
+        session,
+        originRoomCode,
+        '源房间已开局或已有其他真人玩家加入，取消启动回放',
+      );
       return;
     }
 
@@ -644,6 +686,7 @@ export class ReplayRunner {
         clientBuild > 0
           ? clientBuild
           : loaded.header.client_build || this.config.minClientBuild,
+      dataHash: replayDataHash || clientDataHash,
       baseRoster: init.roster,
       matchId: `rp1_${init.match_id.slice(0, 40)}_${crypto.randomBytes(2).toString('hex')}`,
       recordedFrames: loaded.framePayloads,
@@ -673,6 +716,7 @@ export class ReplayRunner {
     session: ClientSession,
     originRoomCode: string,
     clientBuild: number,
+    dataHash: string,
     playerId: string,
     nickname: string,
     arg1: string | undefined,
@@ -745,6 +789,7 @@ export class ReplayRunner {
     const vroom = this.createAutotestPass1VirtualRoom(
       suite,
       clientBuild > 0 ? clientBuild : this.config.minClientBuild,
+      dataHash,
       playerId,
       nickname,
     );
@@ -766,6 +811,7 @@ export class ReplayRunner {
   private createAutotestPass1VirtualRoom(
     suite: AutotestSuiteSpec,
     clientBuild: number,
+    dataHash: string,
     playerId: string,
     nickname: string,
   ): VirtualReplayRoom {
@@ -802,6 +848,7 @@ export class ReplayRunner {
       targetSlot: 0,
       targetTeam: 1,
       clientBuild,
+      dataHash,
       baseRoster: roster,
       matchId,
       recordedFrames: null,
@@ -916,6 +963,7 @@ export class ReplayRunner {
     targetSlot: number;
     targetTeam: TeamId;
     clientBuild: number;
+    dataHash: string;
     baseRoster: MatchRosterEntry[];
     matchId: string;
     recordedFrames: Buffer[] | null;
@@ -942,6 +990,7 @@ export class ReplayRunner {
       targetSlot: params.targetSlot,
       targetTeam: params.targetTeam,
       clientBuild: params.clientBuild,
+      dataHash: params.dataHash,
       baseRoster: params.baseRoster.map((r) => ({
         ...r,
         stone_ids: Array.from(r.stone_ids),
@@ -969,6 +1018,7 @@ export class ReplayRunner {
       autotestSuite: params.autotestSuite,
       tickTimer: null,
       nextTickDeadlinePerf: 0,
+      loadTimeoutTimer: null,
       settleTimer: null,
       diagWaitTimer: null,
       idleExpireTimer: null,
@@ -1011,6 +1061,40 @@ export class ReplayRunner {
       return;
     }
 
+    const clientBuild =
+      typeof req.client_build === 'number' && Number.isFinite(req.client_build)
+        ? Math.trunc(req.client_build)
+        : 0;
+    if (clientBuild < this.config.minClientBuild) {
+      session.sendError(
+        'VERSION_MISMATCH',
+        `客户端版本过旧（当前 build=${clientBuild}，需要 >= ${this.config.minClientBuild}），请更新后再加入回放`,
+        MsgType.JOIN_ROOM_REQ,
+      );
+      return;
+    }
+
+    const replayDataHash = (
+      vroom.loadedReplay?.header.dataHash ??
+      vroom.dataHash ??
+      ''
+    ).trim();
+    const clientDataHash =
+      typeof req.data_hash === 'string'
+        ? req.data_hash.trim().slice(0, 64)
+        : '';
+    if (
+      (replayDataHash.length > 0 || clientDataHash.length > 0) &&
+      replayDataHash !== clientDataHash
+    ) {
+      session.sendError(
+        'DATA_HASH_MISMATCH',
+        `数据补丁不一致（本机 ${clientDataHash || '原版'}，录像 ${replayDataHash || '原版'}），请同步 data-overlay 后再回放`,
+        MsgType.JOIN_ROOM_REQ,
+      );
+      return;
+    }
+
     if (typeof req.player_id === 'string' && req.player_id.trim().length >= 3) {
       vroom.playerId = req.player_id.trim().slice(0, 64);
     }
@@ -1043,9 +1127,63 @@ export class ReplayRunner {
       return;
     }
 
+    const clientBuild =
+      typeof req.client_build === 'number' && Number.isFinite(req.client_build)
+        ? Math.trunc(req.client_build)
+        : 0;
+    if (
+      this.config.minClientBuild > 0 &&
+      clientBuild < this.config.minClientBuild
+    ) {
+      session.sendError(
+        'VERSION_MISMATCH',
+        `客户端版本过旧（当前 build=${clientBuild}，需要 >= ${this.config.minClientBuild}），请更新后再重连回放`,
+        MsgType.RECONNECT_REQ,
+      );
+      return;
+    }
+
+    const reqPlayerId =
+      typeof req.player_id === 'string' ? req.player_id.trim() : '';
+    if (!reqPlayerId || reqPlayerId !== vroom.playerId) {
+      session.sendError(
+        'PLAYER_NOT_FOUND',
+        `Player ${reqPlayerId} is not registered in virtual replay room ${roomCode}`,
+        MsgType.RECONNECT_REQ,
+      );
+      return;
+    }
+
+    const replayDataHash = (
+      vroom.loadedReplay?.header.dataHash ??
+      vroom.dataHash ??
+      ''
+    ).trim();
+    const clientDataHash =
+      typeof req.data_hash === 'string'
+        ? req.data_hash.trim().slice(0, 64)
+        : '';
+    if (
+      (replayDataHash.length > 0 || clientDataHash.length > 0) &&
+      replayDataHash !== clientDataHash
+    ) {
+      session.sendError(
+        'DATA_HASH_MISMATCH',
+        `数据补丁不一致（本机 ${clientDataHash || '原版'}，录像 ${replayDataHash || '原版'}），请同步 data-overlay 后再重连`,
+        MsgType.RECONNECT_REQ,
+      );
+      return;
+    }
+
     if (vroom.idleExpireTimer !== null) {
       clearTimeout(vroom.idleExpireTimer);
       vroom.idleExpireTimer = null;
+    }
+    if (vroom.session && vroom.session !== session) {
+      const oldSession = vroom.session;
+      oldSession.roomCode = null;
+      oldSession.playerId = null;
+      oldSession.close('session_replaced');
     }
     vroom.session = session;
     vroom.connected = true;
@@ -1102,6 +1240,10 @@ export class ReplayRunner {
     if (!vroom) {
       return;
     }
+    if (vroom.session === session) {
+      vroom.session = null;
+      vroom.connected = false;
+    }
     const resp: LeaveRoomResp = {
       ok: true,
       room_code: vroom.roomCode,
@@ -1136,6 +1278,10 @@ export class ReplayRunner {
     vroom.loaded = true;
     if (vroom.state !== 'LOADING') {
       return;
+    }
+    if (vroom.loadTimeoutTimer !== null) {
+      clearTimeout(vroom.loadTimeoutTimer);
+      vroom.loadTimeoutTimer = null;
     }
 
     vroom.state = 'IN_BATTLE';
@@ -1390,6 +1536,22 @@ export class ReplayRunner {
     vroom.state = 'LOADING';
     const matchInit = this.buildVirtualMatchInit(vroom);
     session.sendJson(MsgType.MATCH_INIT, matchInit);
+
+    if (vroom.loadTimeoutTimer !== null) {
+      clearTimeout(vroom.loadTimeoutTimer);
+      vroom.loadTimeoutTimer = null;
+    }
+    vroom.loadTimeoutTimer = setTimeout(() => {
+      vroom.loadTimeoutTimer = null;
+      if (
+        !this.shuttingDown &&
+        vroom.state === 'LOADING' &&
+        this.virtualRooms.has(vroom.roomCode)
+      ) {
+        this.destroyVirtualRoom(vroom, 'virtual_room_load_timeout');
+      }
+    }, this.config.loadTimeoutMs);
+    vroom.loadTimeoutTimer.unref();
   }
 
   private buildVirtualMatchInit(vroom: VirtualReplayRoom): MatchInitPayload {
@@ -1625,6 +1787,7 @@ export class ReplayRunner {
         targetSlot: pass2Slot,
         targetTeam: 2,
         clientBuild: vroom.clientBuild,
+        dataHash: vroom.dataHash,
         baseRoster: vroom.baseRoster,
         matchId: pass2MatchId,
         recordedFrames: framesForPass2,
@@ -1667,6 +1830,7 @@ export class ReplayRunner {
               matchId: vroom.jobId,
               roomCode: vroom.roomCode,
               clientBuild: vroom.clientBuild,
+              dataHash: vroom.dataHash || undefined,
               createdAtMs: vroom.createdAtMs,
               battleStartedAtMs: vroom.battleStartedAtMs,
               endedAtMs: Date.now(),
@@ -1719,6 +1883,7 @@ export class ReplayRunner {
               matchId: vroom.jobId,
               roomCode: vroom.roomCode,
               clientBuild: vroom.clientBuild,
+              dataHash: vroom.dataHash || undefined,
               createdAtMs: vroom.createdAtMs,
               battleStartedAtMs: vroom.battleStartedAtMs,
               endedAtMs: Date.now(),
@@ -1766,6 +1931,7 @@ export class ReplayRunner {
           const nextBatchRoom = this.createAutotestPass1VirtualRoom(
             suite,
             vroom.clientBuild,
+            vroom.dataHash,
             vroom.playerId,
             vroom.nickname,
           );
@@ -1793,7 +1959,11 @@ export class ReplayRunner {
     }
 
     vroom.state = 'LOBBY';
-    if (vroom.session && !vroom.session.closed) {
+    if (
+      vroom.session &&
+      !vroom.session.closed &&
+      vroom.session.roomCode === vroom.roomCode
+    ) {
       const endedPayload: MatchEndedPayload = {
         room_code: vroom.roomCode,
         match_id: vroom.matchId,
@@ -1860,6 +2030,10 @@ export class ReplayRunner {
 
   private stopAllVirtualTimers(vroom: VirtualReplayRoom): void {
     this.stopFeedTimersOnly(vroom);
+    if (vroom.loadTimeoutTimer !== null) {
+      clearTimeout(vroom.loadTimeoutTimer);
+      vroom.loadTimeoutTimer = null;
+    }
     if (vroom.diagWaitTimer !== null) {
       clearTimeout(vroom.diagWaitTimer);
       vroom.diagWaitTimer = null;

@@ -46,7 +46,7 @@ namespace WemobaLan
     public static class LanBuildInfo
     {
         // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
-        public const int CLIENT_BUILD_VERSION = 11;
+        public const int CLIENT_BUILD_VERSION = 15;
     }
 
     public static class ExtCmdId
@@ -59,6 +59,8 @@ namespace WemobaLan
         public const int SET_AUTO_AI = 21;
         public const int CAST_JIAXUE = 22;
         public const int ADJUST_SKILL_DIR = 23;
+        public const int SURRENDER_VOTE = 24;
+        public const int SET_SLOT_VOTE_ACTIVE = 25;
     }
 
     public sealed class RawWirePacket
@@ -126,6 +128,7 @@ namespace WemobaLan
         public int ResolvedHeroId;
         public int ResolvedSkinId;
         public bool AutoAiEnabled;
+        public bool VoteExcluded;
     }
 
     public sealed class ReplayControlData

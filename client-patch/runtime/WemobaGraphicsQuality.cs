@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using MAMI;
 using Moba;
 using UnityEngine;
@@ -25,6 +26,12 @@ namespace WemobaLan
         private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
 
         private static bool _applyingQuality = false;
+
+        private static readonly List<GameObject> _trimmedGameObjects = new List<GameObject>();
+        private static readonly List<Behaviour> _trimmedBehaviours = new List<Behaviour>();
+        private static readonly List<Collider> _trimmedColliders = new List<Collider>();
+        private static readonly List<ParticleSystem> _trimmedParticles = new List<ParticleSystem>();
+        private static readonly List<Renderer> _trimmedRenderers = new List<Renderer>();
 
         private static int SanitizePictureToggle(int val)
         {
@@ -89,7 +96,19 @@ namespace WemobaLan
             {
             }
 
-            ApplyGraphicsQuality(false);
+            ActorDisplayCtrl.IsLowRoleModel = (clean == 2 || clean == 0);
+            try
+            {
+                if (ResProxy.Res != null)
+                {
+                    ResProxy.Res.SetLOD(clean == 2 ? 2 : (clean == 0 ? 1 : 0));
+                }
+            }
+            catch
+            {
+            }
+
+            EnsureEffectPoolCaps();
             LanHooks.ApplyFrameRateAndVSync();
         }
 
@@ -180,9 +199,17 @@ namespace WemobaLan
             }
 
             string normalized = sceneName;
-            if (normalized == "moba2_s")
+            if (normalized == "moba2_y" || normalized == "moba2_s")
             {
                 normalized = "moba2";
+            }
+            else if (normalized == "map1_y")
+            {
+                normalized = "map1";
+            }
+            else if (normalized == "moba_y")
+            {
+                normalized = "moba";
             }
             else if (normalized == "moba3_s" || normalized == "moba3_new_s")
             {
@@ -205,6 +232,39 @@ namespace WemobaLan
             }
 
             return normalized;
+        }
+
+        public static bool EnsureEmbeddedHdResources()
+        {
+            try
+            {
+                return HDSceneController.HDEnabled() && HDSceneController.HDPackageExists();
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool EnsureOnlineHdMapReady(int canonicalMapId)
+        {
+            if (canonicalMapId != 1901 && canonicalMapId != 1902 && canonicalMapId != 1913 && canonicalMapId != 1914)
+            {
+                return true;
+            }
+            bool ready = EnsureEmbeddedHdResources();
+            if (!ready)
+            {
+                try
+                {
+                    WemobaLanNativeRoomUI.ShowToast("缺少高清地图资源包，无法开启联机对局");
+                }
+                catch
+                {
+                }
+                return false;
+            }
+            return true;
         }
 
         public static void EnsureEffectPoolCaps()
@@ -250,6 +310,7 @@ namespace WemobaLan
                 if (lod != null)
                 {
                     lod.mForceLOD = true;
+
                     if (pic == 2 || pic == 0)
                     {
                         // Low (2) & Middle (0): pure render degradation without touching RefreshRateCtrl (keeps user's 30/60fps choice)
@@ -257,7 +318,6 @@ namespace WemobaLan
                         lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.DISABLE);
-                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.DISABLE);
@@ -277,7 +337,6 @@ namespace WemobaLan
                         lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.ENABLE);
@@ -297,7 +356,6 @@ namespace WemobaLan
                         lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.ENABLE);
@@ -314,7 +372,6 @@ namespace WemobaLan
                     if (inBattleScene)
                     {
                         // Explicitly re-apply because LODManager.SetLod skips notifications when state didn't change since lobby.
-                        lod.NotifyGlobalQuality();
                         lod.NotifyShaderLod();
                         lod.NotifyDistort();
                         lod.NotifyPostEffect();
@@ -327,6 +384,10 @@ namespace WemobaLan
                 {
                     ApplyBattleSceneVisualTrim(pic);
                 }
+                else
+                {
+                    ClearTrimmedBattleVisualCaches();
+                }
             }
             catch (Exception ex)
             {
@@ -338,8 +399,71 @@ namespace WemobaLan
             }
         }
 
+        public static void ClearTrimmedBattleVisualCaches()
+        {
+            _trimmedGameObjects.Clear();
+            _trimmedBehaviours.Clear();
+            _trimmedColliders.Clear();
+            _trimmedParticles.Clear();
+            _trimmedRenderers.Clear();
+        }
+
+        private static void RestoreTrimmedBattleVisuals()
+        {
+            for (int i = 0; i < _trimmedGameObjects.Count; i++)
+            {
+                GameObject go = _trimmedGameObjects[i];
+                if (go != null)
+                {
+                    try { go.SetActive(true); } catch { }
+                }
+            }
+            _trimmedGameObjects.Clear();
+
+            for (int i = 0; i < _trimmedBehaviours.Count; i++)
+            {
+                Behaviour b = _trimmedBehaviours[i];
+                if (b != null)
+                {
+                    try { b.enabled = true; } catch { }
+                }
+            }
+            _trimmedBehaviours.Clear();
+
+            for (int i = 0; i < _trimmedColliders.Count; i++)
+            {
+                Collider c = _trimmedColliders[i];
+                if (c != null)
+                {
+                    try { c.enabled = true; } catch { }
+                }
+            }
+            _trimmedColliders.Clear();
+
+            for (int i = 0; i < _trimmedParticles.Count; i++)
+            {
+                ParticleSystem ps = _trimmedParticles[i];
+                if (ps != null)
+                {
+                    try { ps.Play(); } catch { }
+                }
+            }
+            _trimmedParticles.Clear();
+
+            for (int i = 0; i < _trimmedRenderers.Count; i++)
+            {
+                Renderer r = _trimmedRenderers[i];
+                if (r != null)
+                {
+                    try { r.enabled = true; } catch { }
+                }
+            }
+            _trimmedRenderers.Clear();
+        }
+
         private static void ApplyBattleSceneVisualTrim(int pic)
         {
+            RestoreTrimmedBattleVisuals();
             if (pic == 3)
             {
                 return;
@@ -351,9 +475,10 @@ namespace WemobaLan
                 try
                 {
                     GameObject lod0 = GameObject.Find("scene/scene_lod0");
-                    if (lod0 != null)
+                    if (lod0 != null && lod0.activeSelf)
                     {
                         lod0.SetActive(false);
+                        _trimmedGameObjects.Add(lod0);
                     }
                 }
                 catch
@@ -372,16 +497,21 @@ namespace WemobaLan
                     {
                         TouchBlend tb = blends[i] as TouchBlend;
                         if (tb == null) continue;
-                        tb.enabled = false;
+                        if (tb.enabled)
+                        {
+                            tb.enabled = false;
+                            _trimmedBehaviours.Add(tb);
+                        }
                         GameObject go = tb.gameObject;
                         if (go != null &&
                             go.GetComponent(typeof(GrassTriggerObj)) == null &&
                             go.GetComponent(typeof(CtrlElement)) == null)
                         {
                             CapsuleCollider cap = go.GetComponent(typeof(CapsuleCollider)) as CapsuleCollider;
-                            if (cap != null)
+                            if (cap != null && cap.enabled)
                             {
                                 cap.enabled = false;
+                                _trimmedColliders.Add(cap);
                             }
                         }
                     }
@@ -402,9 +532,10 @@ namespace WemobaLan
                         for (int i = 0; i < plants.Length; i++)
                         {
                             T4MPlantObjSC p = plants[i] as T4MPlantObjSC;
-                            if (p != null)
+                            if (p != null && p.enabled)
                             {
                                 p.enabled = false;
+                                _trimmedBehaviours.Add(p);
                             }
                         }
                     }
@@ -428,16 +559,22 @@ namespace WemobaLan
                             if (ctrl == null || ctrl.gameObject == null) continue;
                             if (!IsAmbientSceneDecorationNode(ctrl.transform)) continue;
 
-                            ctrl.enabled = false;
+                            if (ctrl.enabled)
+                            {
+                                ctrl.enabled = false;
+                                _trimmedBehaviours.Add(ctrl);
+                            }
                             ParticleSystem ps = ctrl.GetComponent(typeof(ParticleSystem)) as ParticleSystem;
-                            if (ps != null)
+                            if (ps != null && !ps.isPaused)
                             {
                                 ps.Pause();
+                                _trimmedParticles.Add(ps);
                             }
                             Renderer psRen = ctrl.GetComponent(typeof(Renderer)) as Renderer;
-                            if (psRen != null)
+                            if (psRen != null && psRen.enabled)
                             {
                                 psRen.enabled = false;
+                                _trimmedRenderers.Add(psRen);
                             }
                         }
                     }

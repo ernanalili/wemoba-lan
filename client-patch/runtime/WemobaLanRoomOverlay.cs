@@ -47,6 +47,7 @@ namespace WemobaLan
             WemobaOfflineCustomRoom.Tick();
             LanHooks.TickPendingColdStartNotice();
             LanHooks.TickHoldNormalAttack();
+            LanHooks.TickPostBattleExitWatchdog();
             TickNativeInBattlePingHud();
         }
 

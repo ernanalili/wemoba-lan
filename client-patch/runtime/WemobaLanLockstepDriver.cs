@@ -98,6 +98,7 @@ namespace WemobaLan
         private float _postMatchTotalElapsed = 0f;
         private bool _forcedResultFrame = false;
         private bool _forcedLobbyExit = false;
+        private bool _wasCatchingUp = false;
         private bool _remoteSettlementApplied = false;
         private int _pendingExplicitPickActorId = 0;
         private int _prePickAimActorId = 0;
@@ -320,6 +321,7 @@ namespace WemobaLan
             if (mBattle == null || init == null)
             {
                 base.Start();
+            WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(mBattle);
                 return;
             }
             if (string.IsNullOrEmpty(_boundMatchId) && !string.IsNullOrEmpty(init.MatchId))
@@ -464,6 +466,7 @@ namespace WemobaLan
             }
 
             base.Start();
+            WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(mBattle);
 
             // Re-align deterministic RNG barrier right after all scene singletons, BattleActors,
             // and EliteSkillMgr nodes finish initializing so cold-start & warm-second-match start Frame 1 identically.
@@ -524,6 +527,12 @@ namespace WemobaLan
         {
             base.OnUpdate();
             WemobaLanSession.PollNetwork();
+
+            if (WemobaLanSession.ForceImmediateLobbyAbort)
+            {
+                ForceExitBattleToLobby();
+                return;
+            }
 
             if ((WemobaLanSession.IsBattleStarted || WemobaLanSession.MatchEndReported) &&
                 !m_bBattleRuning &&
@@ -1008,7 +1017,7 @@ namespace WemobaLan
             }
 
             int extStartIdx = _outgoingBatch.Count;
-            WemobaLanSession.DrainPendingExtCommands(_outgoingBatch);
+            WemobaLanSession.DrainPendingExtCommands(_outgoingBatch, 16);
             DeduplicateDrainedExtCommands(_outgoingBatch, extStartIdx);
 
             int batchCount = _outgoingBatch.Count;
@@ -1091,6 +1100,11 @@ namespace WemobaLan
 
         private void StepLockstepFrames()
         {
+            if (WemobaLanSession.ForceImmediateLobbyAbort)
+            {
+                ForceExitBattleToLobby();
+                return;
+            }
             if (CurrentBattle == null) return;
             ForceDisableHalveFrame();
 
@@ -1350,6 +1364,11 @@ namespace WemobaLan
             // never on normal 2..3-frame WiFi micro-jitter; during replay fast-forward keep isCatchingUp=false
             // when stepping within normalQuota so regular smooth interpolation paths are exercised.
             bool isCatchingUp = replayFast ? (backlog > 90L) : (backlog >= 10L);
+            if (_wasCatchingUp && !isCatchingUp)
+            {
+                WemobaSurrenderAndModeRules.ReconcileLocalUiAfterCatchUp((uint)_currFrame);
+            }
+            _wasCatchingUp = isCatchingUp;
             float frameStepBudgetSec = (backlog > 45L) ? 0.022f : MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC;
             float unscaledDt = Time.unscaledDeltaTime;
             if (unscaledDt < 0f) unscaledDt = 0f;
@@ -1472,7 +1491,7 @@ namespace WemobaLan
             {
                 return;
             }
-            if (LanHooks.IsResultFrameOpenOrLoading())
+            if (LanHooks.IsPostBattleExitArmed() || LanHooks.IsResultFrameOpenOrLoading())
             {
                 _forcedLobbyExit = true;
                 m_bBattleRuning = false;
@@ -1502,6 +1521,7 @@ namespace WemobaLan
             {
                 if (CoreEntry.transActionMgr != null)
                 {
+                    LanHooks.ArmPostBattleExitWatchdog(true);
                     CoreEntry.transActionMgr.ChangeScene(
                         (SceneType)1,
                         "mainmenu",
@@ -1509,7 +1529,7 @@ namespace WemobaLan
                         true,
                         (SceneUtilsType)11,
                         null,
-                        BattleServerLogicCtrl.pvpModeTypeForJumpEntry);
+                        (int)BattleServerLogicCtrl.pvpModeTypeForJumpEntry);
                 }
             }
             catch
@@ -1719,9 +1739,9 @@ namespace WemobaLan
                                 mLastInputCollection.Append(bi);
                             }
                         }
-                        else if (cs.cmd_id >= 16 && cs.cmd_id <= ExtCmdId.ADJUST_SKILL_DIR)
+                        else if (cs.cmd_id >= 16 && cs.cmd_id <= ExtCmdId.SET_SLOT_VOTE_ACTIVE)
                         {
-                            ExecuteExtendedFrameCommand((int)sc.PlayerSlot, cs);
+                            ExecuteExtendedFrameCommand((int)sc.PlayerSlot, cs, isCatchingUp);
                         }
                     }
                 }
@@ -1756,6 +1776,7 @@ namespace WemobaLan
                 _syncCmd.mSyncCmd.AfterLogicUpdate();
                 WemobaLanDesyncBlackbox.SampleSubPhaseCrc(CurrentBattle, fb.FrameNo, 3);
                 LanHooks.TickAuthoritativeBattleTimer(CurrentBattle, (int)fb.FrameNo);
+                WemobaSurrenderAndModeRules.TickAuthoritativeFrame(fb.FrameNo, isCatchingUp);
                 WemobaLanDesyncBlackbox.SampleSubPhaseCrc(CurrentBattle, fb.FrameNo, 4);
                 EnforceHumanHeroesNoAutoAI();
                 WemobaLanDeterministicMoveAgent.CommitLogicPositionsAfterTick(isCatchingUp);
@@ -1838,12 +1859,29 @@ namespace WemobaLan
 
                 if (at == 0)
                 {
+                    int curMp = (ai.attrib != null) ? ai.attrib.GetAttrValue(MobaResDBMeta.AttrType.EN_ATTR_MP) : 0;
+                    int skillPts = (ai.RoleData != null) ? (int)ai.RoleData.SpellPoint : 0;
+                    int equipCount = 0;
+                    if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
+                    {
+                        int objId = (ai.behavior != null) ? ai.behavior.objID : aid;
+                        List<MOBAProtocol.CSArmDataOne> armList = CoreEntry.gameContext.battleInfo.GetArmList(objId);
+                        if (armList != null) equipCount = armList.Count;
+                    }
+                    ActorBehavior beh = (a.behavior != null) ? a.behavior : ai.behavior;
+                    int buffCount = (beh != null && beh.lstBuff != null) ? beh.lstBuff.Count : 0;
+
+                    hpH = FnvMixInt32(hpH, curMp);
+                    hpH = FnvMixInt32(hpH, buffCount);
+
                     goldH = FnvMixInt32(goldH, aid);
                     goldH = FnvMixInt32(goldH, ai.Money);
                     int lvl = (ai.RoleData != null) ? (int)ai.RoleData.Level : 0;
                     goldH = FnvMixInt32(goldH, lvl);
                     goldH = FnvMixInt32(goldH, ai.AllMoney);
                     goldH = FnvMixInt32(goldH, ai.ConsumeMoney);
+                    goldH = FnvMixInt32(goldH, skillPts);
+                    goldH = FnvMixInt32(goldH, equipCount);
                 }
             }
         }
@@ -1962,6 +2000,21 @@ namespace WemobaLan
                     if (hero == localActor && _pendingExplicitPickActorId == 0)
                     {
                         _lastSyncedAimActorId = 0;
+                    }
+                }
+                else if (!WemobaLanSession.ShouldActorUseAutoAI(hero) && hero.AIActorAIVisual != null)
+                {
+                    // v15 Authoritative Sync: Keep human heroes' AIActorAIVisual locked onto their authoritative
+                    // curAim unless taunted, preventing BEV_SEMI_AUTO vision drift from swinging basic attacks at
+                    // nearby minions while locked onto an enemy hero.
+                    bool canSwitch = (hero.mTomatoMgr == null) || hero.mTomatoMgr.CanAISwitchTarget();
+                    if (canSwitch &&
+                        (hero.AIActorAIVisual.GetTarget() != prevAim ||
+                         hero.AIActorAIVisual.m_LockTargetType != AILockTargetType.LOCK_OUTVISUAL))
+                    {
+                        hero.AIActorAIVisual.LockTarget(prevAim, AILockTargetType.LOCK_OUTVISUAL, AITargetInputType.TARGET_INTPUT_NONE);
+                        hero.AIActorAIVisual.m_LastCmdTarget = prevAim;
+                        hero.AIActorAIVisual.m_bTrigLockCmdTarget = false;
                     }
                 }
             }
@@ -2142,6 +2195,7 @@ namespace WemobaLan
                 totalH = FnvMixUInt64(totalH, hpH);
                 totalH = FnvMixUInt64(totalH, goldH);
                 totalH = FnvMixUInt64(totalH, rngH);
+                totalH = FnvMixInt32(totalH, (int)WemobaLanDesyncBlackbox.GetLatestCompositeSubCrc());
 
                 WemobaLanSession.SendFrameStateHash(frameNo, totalH, posH, hpH, goldH, rngH);
             }
@@ -2150,8 +2204,22 @@ namespace WemobaLan
             }
         }
 
-        private void ExecuteExtendedFrameCommand(int slotIndex, comm_sync_struct cs)
+        private void ExecuteExtendedFrameCommand(int slotIndex, comm_sync_struct cs, bool isCatchingUp)
         {
+            if (cs.cmd_id == ExtCmdId.SURRENDER_VOTE)
+            {
+                WemobaLanDesyncBlackbox.RecordDirectEvent((uint)_currFrame, slotIndex + 1, 1, 8, cs.cmd_id, cs.t1, cs.t2);
+                WemobaSurrenderAndModeRules.HandleSurrenderVoteExtCmd(slotIndex, cs.t1, (uint)_currFrame, isCatchingUp);
+                return;
+            }
+            if (cs.cmd_id == ExtCmdId.SET_SLOT_VOTE_ACTIVE)
+            {
+                WemobaLanDesyncBlackbox.RecordDirectEvent((uint)_currFrame, slotIndex + 1, 1, 8, cs.cmd_id, cs.t1, cs.t2);
+                bool excluded = (cs.t1 != 0);
+                WemobaLanSession.SetOnlineSlotVoteExcluded(slotIndex, excluded);
+                WemobaSurrenderAndModeRules.OnSlotVoteEligibilityChanged(slotIndex, !excluded, (uint)_currFrame, isCatchingUp);
+                return;
+            }
             if (CurrentBattle == null || CurrentBattle.PlayerManager == null) return;
             int playerId = slotIndex + 1;
             BattlePlayer bp = CurrentBattle.PlayerManager.GetPlayerById(playerId);
@@ -2170,6 +2238,10 @@ namespace WemobaLan
                 {
                     case ExtCmdId.BUY_ARM:
                     {
+                        if (!WemobaSurrenderAndModeRules.CanHeroTradeInAram(actor))
+                        {
+                            break;
+                        }
                         uint armId = (uint)cs.t1;
                         uint money = (uint)Math.Max(0, aInfo.Money);
                         BattleInfo bInfo = CoreEntry.gameContext != null ? CoreEntry.gameContext.battleInfo : null;
@@ -2194,6 +2266,10 @@ namespace WemobaLan
                     }
                     case ExtCmdId.SELL_ARM:
                     {
+                        if (!WemobaSurrenderAndModeRules.CanHeroTradeInAram(actor))
+                        {
+                            break;
+                        }
                         uint armId = (uint)cs.t1;
                         uint money = (uint)Math.Max(0, aInfo.Money);
                         BattleInfo bInfo = CoreEntry.gameContext != null ? CoreEntry.gameContext.battleInfo : null;
@@ -2213,6 +2289,10 @@ namespace WemobaLan
                     }
                     case ExtCmdId.BUY_ATTR_ARM:
                     {
+                        if (!WemobaSurrenderAndModeRules.CanHeroTradeInAram(actor))
+                        {
+                            break;
+                        }
                         uint attrArmId = (uint)cs.t1;
                         uint money = (uint)Math.Max(0, aInfo.Money);
                         BattleInfo bInfo = CoreEntry.gameContext != null ? CoreEntry.gameContext.battleInfo : null;
@@ -2304,6 +2384,7 @@ namespace WemobaLan
                             actor.m_AISystem.SetAIAutoHostMode((Bev_AIAutoHostMode)0);
                         }
                         LanHooks.SyncSingleActorArmAI(CurrentBattle.GetBattleEquipSystem(), actor.ActorId, enable);
+                        WemobaSurrenderAndModeRules.OnSlotVoteEligibilityChanged(slotIndex, !enable, (uint)_currFrame, isCatchingUp);
                         break;
                     }
                     case ExtCmdId.CAST_JIAXUE:
@@ -2340,7 +2421,8 @@ namespace WemobaLan
             return cmdId == ExtCmdId.BUY_ARM ||
                    cmdId == ExtCmdId.SELL_ARM ||
                    cmdId == ExtCmdId.BUY_ATTR_ARM ||
-                   cmdId == ExtCmdId.UPGRADE_SKILL;
+                   cmdId == ExtCmdId.UPGRADE_SKILL ||
+                   cmdId == ExtCmdId.SURRENDER_VOTE;
         }
 
         private static void DeduplicateDrainedExtCommands(List<comm_sync_struct> batch, int startIndex)
@@ -2348,6 +2430,25 @@ namespace WemobaLan
             if (batch == null || (batch.Count - startIndex) <= 1)
             {
                 return;
+            }
+            // Fold SET_AUTO_AI (21): keep only the last entry in this batch
+            int lastAutoAiIdx = -1;
+            for (int i = startIndex; i < batch.Count; i++)
+            {
+                if (batch[i].cmd_id == ExtCmdId.SET_AUTO_AI)
+                {
+                    lastAutoAiIdx = i;
+                }
+            }
+            if (lastAutoAiIdx >= startIndex)
+            {
+                for (int i = lastAutoAiIdx - 1; i >= startIndex; i--)
+                {
+                    if (batch[i].cmd_id == ExtCmdId.SET_AUTO_AI)
+                    {
+                        batch.RemoveAt(i);
+                    }
+                }
             }
             for (int i = startIndex + 1; i < batch.Count; i++)
             {

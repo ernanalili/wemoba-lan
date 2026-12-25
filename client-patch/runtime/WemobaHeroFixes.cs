@@ -62,6 +62,16 @@ namespace WemobaLan
                 {
                 }
             }
+            string flowName = node.owner.name;
+            if (!string.IsNullOrEmpty(flowName) &&
+                (string.Equals(flowName, "h_shuangzizuo_skill022", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(flowName, "H_zhihuinvshen_skilla03_fire", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(flowName, "H_luxifa_skilla03_fire", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(flowName, "h_sibada_skilla01_fire", StringComparison.OrdinalIgnoreCase)))
+            {
+                node.LogicEnterQiaoYao();
+                return;
+            }
             int sid = node.owner.skillData.iSkillId;
             if (sid == 1273000 || sid == 1273001 ||
                 sid == 1503001 ||
@@ -588,6 +598,16 @@ namespace WemobaLan
                 return;
             }
 
+            // 2b. #98 小丑傀儡师 傀儡回收/消失子技能 (1980500):
+            // Uses H_Default_Skilla (no SNAttack/OnFinishQianYao) with iCapIndex=300 & CDT_NORMAL(0),
+            // which locked CommCD for 45 frames (~2-3s), blocking normal attack (0) and Skill 1 (10)!
+            // Setting CDT_PUSH ensures PlaySkill immediately invokes DoSkillConsume() -> mCommCD.ClearCD().
+            if (sid == 1980500)
+            {
+                data.mCoolDownType = CoolDownType.CDT_PUSH;
+                return;
+            }
+
             // 3. #27 地精之神 被动强化普攻炸弹 & 溅射 (1273000, 1273001):
             // Pure AP mage passive bomb had bDmgType=0 (Physical) instead of 1 (Magic).
             if (sid == 1273000 || sid == 1273001)
@@ -628,11 +648,13 @@ namespace WemobaLan
                 return;
             }
 
-            // 5. #90 吞神童子 印生花 (1900200..204), #91 野性之力 烈风旋杀 (1910200..204),
+            // 5. #28 精灵女神 2技能 (1280100..104), #90 吞神童子 印生花 (1900200..204),
+            //    #91 野性之力 烈风旋杀 (1910200..204),
             //    #62 斯巴达之王 勇士之矛 (1620100..104) & 无畏冲锋 (1620200..204),
             //    #41 圣战神 旋风斩 (1411010..14):
             // Align physical header label & disable unintended random 200%+ physical skill crits (iCriCoe: 0 -> 1).
-            if ((sid >= 1900200 && sid <= 1900204) ||
+            if ((sid >= 1280100 && sid <= 1280104) ||
+                (sid >= 1900200 && sid <= 1900204) ||
                 (sid >= 1910200 && sid <= 1910204) ||
                 (sid >= 1620100 && sid <= 1620104) ||
                 (sid >= 1620200 && sid <= 1620204) ||
@@ -771,10 +793,15 @@ namespace WemobaLan
 
         // Bugfix #5A: Set mCommCD BEFORE ParseAndPlaySkillFlowByLowerName so QianYao==0 skills
         // (e.g. Clown #98 Skill2) clear mCommCD synchronously inside OnStart instead of getting locked for 3.0s.
+        // Skip Clown #98 puppet despawn sub-skill (1980500, iCapIndex=300, H_Default_Skilla) so it never locks AA/Skill1.
         public static void OnBeforeParseAndPlaySkillFlow(MobaSkill skill)
         {
             if (skill == null || skill.owner == null || skill.owner.battleActor == null ||
                 skill.owner.battleActor.mCommCD == null || skill.skillData == null)
+            {
+                return;
+            }
+            if (skill.skillData.iSkillId == 1980500)
             {
                 return;
             }
@@ -871,6 +898,133 @@ namespace WemobaLan
             stp.bIsSetAttackState = false;
             mobaSkill.CastSkill(stp);
             return true;
+        }
+
+        // Bugfix #7: Clown (#98) Puppet (7300..7304, BattleSyncSummon) deterministic 20m leash & caller-death despawn.
+        // Vanilla CheckSummonDistLocal.FindSummoner() gated on sceneObj.activeInHierarchy (broken in fog-of-war & causes
+        // online lockstep desync across teams) and routed despawn through hidden skill 1980500 (blocked by CC/casting/dead).
+        // Pure D4 integer math (0 floats), symmetric offline & online.
+        private const long CLOWN_PUPPET_MAX_DIST_D4 = 200000L;
+        private const long CLOWN_PUPPET_MAX_DIST_SQ = CLOWN_PUPPET_MAX_DIST_D4 * CLOWN_PUPPET_MAX_DIST_D4;
+
+        private static void KillSyncSummonCleanly(BattleSyncSummon summon, BattleActor caller)
+        {
+            if (summon == null) return;
+            if (caller != null && caller.mSummonCtrl != null && summon.actorInfo != null)
+            {
+                caller.mSummonCtrl.RemoveSummonByResId(summon.actorInfo.iRole);
+            }
+            if (summon.actorInfo != null && summon.actorInfo.attrib != null)
+            {
+                summon.actorInfo.attrib.SetAttrBase(AttrType.EN_ATTR_HP, 0);
+            }
+            if (summon.behavior != null)
+            {
+                summon.behavior.bKillSelf = true;
+                summon.behavior.mDieReason = 4;
+            }
+        }
+
+        public static void EnforceSyncSummonLeash(BattleSyncSummon summon)
+        {
+            if (summon == null || summon.IsInvalid || summon.actorInfo == null)
+            {
+                return;
+            }
+            if (summon.actorInfo.iRole / 100 != 73)
+            {
+                return;
+            }
+            if (summon.actorInfo.IsDead() || (summon.behavior != null && summon.behavior.bKillSelf))
+            {
+                return;
+            }
+
+            BattleActor caller = summon.GetCaller();
+            if (caller == null || caller == summon)
+            {
+                caller = summon.GetStatisticsActor();
+            }
+            if (caller == null || caller == summon || caller.IsInvalid || caller.actorInfo == null || caller.actorInfo.IsDead())
+            {
+                KillSyncSummonCleanly(summon, caller);
+                return;
+            }
+
+            if (summon.actorInfo.Transform == null || caller.actorInfo.Transform == null)
+            {
+                return;
+            }
+            LogicVector3 sPos = summon.actorInfo.Transform.position;
+            LogicVector3 cPos = caller.actorInfo.Transform.position;
+            long dx = (long)sPos.x - (long)cPos.x;
+            long dz = (long)sPos.z - (long)cPos.z;
+            if (dx * dx + dz * dz > CLOWN_PUPPET_MAX_DIST_SQ)
+            {
+                KillSyncSummonCleanly(summon, caller);
+            }
+        }
+
+        public static void EnforceCheckSummonDistFrameTick(CheckSummonDistLocal check)
+        {
+            if (check == null || check.owner == null || check.owner.battleActor == null || check.owner.battleActor.Team == null)
+            {
+                return;
+            }
+            BattleActor ownerActor = check.owner.battleActor;
+            List<BattleActor> members = ownerActor.Team.Members;
+            if (members == null)
+            {
+                return;
+            }
+            bool ownerDead = check.owner.IsDead();
+            LogicVector3 ownerPos = (check.owner.Transform != null) ? check.owner.Transform.position : LogicVector3.zero;
+            long maxDistSq = check.mDistanceSq > 0L ? check.mDistanceSq : CLOWN_PUPPET_MAX_DIST_SQ;
+
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleSyncSummon sym = members[i] as BattleSyncSummon;
+                if (sym == null || sym.IsInvalid || sym.actorInfo == null || sym.behavior == null) continue;
+                if (sym.GetStatisticsActor() != ownerActor) continue;
+                if (sym.behavior.bKillSelf || sym.actorInfo.IsDead()) continue;
+
+                bool shouldRemove = ownerDead;
+                if (!shouldRemove && sym.actorInfo.Transform != null && check.owner.Transform != null)
+                {
+                    LogicVector3 sPos = sym.actorInfo.Transform.position;
+                    long dx = (long)sPos.x - (long)ownerPos.x;
+                    long dz = (long)sPos.z - (long)ownerPos.z;
+                    if (dx * dx + dz * dz > maxDistSq)
+                    {
+                        shouldRemove = true;
+                    }
+                }
+                if (shouldRemove)
+                {
+                    KillSyncSummonCleanly(sym, ownerActor);
+                }
+            }
+        }
+
+        public static void EnforceCheckSummonDistOnExit(CheckSummonDistLocal check)
+        {
+            if (check == null || check.owner == null || check.owner.battleActor == null || check.owner.battleActor.Team == null)
+            {
+                return;
+            }
+            BattleActor ownerActor = check.owner.battleActor;
+            List<BattleActor> members = ownerActor.Team.Members;
+            if (members != null)
+            {
+                for (int i = 0; i < members.Count; i++)
+                {
+                    BattleSyncSummon sym = members[i] as BattleSyncSummon;
+                    if (sym == null || sym.IsInvalid || sym.actorInfo == null || sym.behavior == null) continue;
+                    if (sym.GetStatisticsActor() != ownerActor) continue;
+                    if (sym.behavior.bKillSelf || sym.actorInfo.IsDead()) continue;
+                    KillSyncSummonCleanly(sym, ownerActor);
+                }
+            }
         }
     }
 }

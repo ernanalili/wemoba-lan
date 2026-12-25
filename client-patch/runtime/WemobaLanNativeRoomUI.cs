@@ -54,9 +54,10 @@ namespace WemobaLan
         private static readonly Dictionary<int, bool> _teammateGrayedIconIds = new Dictionary<int, bool>();
         private static readonly UIEventListener.VoidDelegate _onlineHeroIconClickDelegate = new UIEventListener.VoidDelegate(OnOnlineHeroIconClicked);
 
-        // Zero-MethodSpec reflection bridge for Messenger.Broadcast<EventDelegate.Callback>("UI_RegBackImp", cb)
+        // Zero-MethodSpec reflection bridge for Messenger.Broadcast<T>(...)
         private static bool _regBackMethodProbed = false;
         private static MethodInfo _closedRegBackBroadcast = null;
+        private static MethodInfo _closedBoolBroadcast = null;
         private static readonly EventDelegate.Callback _roomBackCallback = new EventDelegate.Callback(OnNativeRoomBackClicked);
         private static readonly EventDelegate.Callback _heroSelectBackCallback = new EventDelegate.Callback(OnNativeHeroSelectBackClicked);
 
@@ -88,6 +89,11 @@ namespace WemobaLan
         internal static void HideUnderlyingLobbyPanelsBeforeRoomPublic()
         {
             HideUnderlyingLobbyPanelsBeforeRoom();
+        }
+
+        internal static void EnsureUiBgBackdropHostAlivePublic()
+        {
+            EnsureUiBgBackdropHostAlive();
         }
 
         internal static void EnsureRoomBackdropAndCleanForegroundPublic(PVPTeamPanelCtrl panel)
@@ -127,6 +133,7 @@ namespace WemobaLan
                             mi.GetGenericArguments().Length == 1 && mi.GetParameters().Length == 2)
                         {
                             _closedRegBackBroadcast = mi.MakeGenericMethod(new Type[] { typeof(EventDelegate.Callback) });
+                            _closedBoolBroadcast = mi.MakeGenericMethod(new Type[] { typeof(bool) });
                             break;
                         }
                     }
@@ -134,6 +141,24 @@ namespace WemobaLan
                 if (_closedRegBackBroadcast != null)
                 {
                     _closedRegBackBroadcast.Invoke(null, new object[] { "UI_RegBackImp", cb });
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void BroadcastDisableBack(bool disabled)
+        {
+            try
+            {
+                if (!_regBackMethodProbed)
+                {
+                    BroadcastRegBackImp(null);
+                }
+                if (_closedBoolBroadcast != null)
+                {
+                    _closedBoolBroadcast.Invoke(null, new object[] { "UI_DisableBack", disabled });
                 }
             }
             catch
@@ -261,7 +286,7 @@ namespace WemobaLan
                         break;
                     case 1: // PVPMODE_TYPE_3v3
                         mode = "3v3";
-                        mapId = WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 3);
+                        mapId = WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 1);
                         break;
                     case 2: // PVPMODE_TYPE_5v5 (Classic Small 5v5)
                         mode = "5v5";
@@ -1846,6 +1871,13 @@ namespace WemobaLan
                     panel.playerId.text = FormatRoomHeaderText(snap);
                 }
 
+                if (panel.mapIcon != null)
+                {
+                    panel.mapIcon.spriteName = (teamSize < 5) ? "1v1-3v3"
+                        : ((mapId == 1908) ? "5v5daluandou"
+                        : ((mapId == 1901) ? "5v5" : "5v5daditu"));
+                }
+
                 if (panel.mapTxt != null)
                 {
                     string mapLabel = (teamSize == 1) ? "单挑峡谷"
@@ -2235,7 +2267,10 @@ namespace WemobaLan
             WemobaLanSession.HostWaitingAutoStart = false;
             if (roomMapId == 1908)
             {
-                WemobaLanSession.RequestSelectHero(0, 0, false, 1);
+                RoomPlayerView localMe = FindLocalPlayerInSnapshot(snap);
+                int keepHero = (localMe != null && localMe.HeroId > 0) ? localMe.HeroId : WemobaLanSession.SelectedHeroId;
+                int keepSkin = (keepHero > 0) ? ((localMe != null && localMe.HeroId == keepHero) ? localMe.SkinId : WemobaLanSession.SelectedSkinId) : 0;
+                WemobaLanSession.RequestSelectHero(keepHero > 0 ? keepHero : 0, keepHero > 0 ? keepSkin : 0, false, 1);
             }
             else
             {
@@ -2847,6 +2882,95 @@ namespace WemobaLan
             return null;
         }
 
+        public static void EnsureHeroSelectBackBtnAboveSkinList(PVPHeroSelectCtrl ctrl)
+        {
+            if (ctrl == null)
+            {
+                return;
+            }
+            try
+            {
+                if (ctrl.backBtn != null)
+                {
+                    // UI_PVPHeroSelect lives on UILayer.Interface2 (base depth 2000; Black=2200, HeroList=2006, skin=2002, pvpStone=4002).
+                    // Place backBtn's UIPanel above all non-popup panels (< 3000) so it renders and raycasts above skin/HeroList/Black,
+                    // while staying below pvpStone (4002) and modal dialogs (5000+).
+                    int maxContentPanelDepth = 2200;
+                    Component[] panels = ctrl.gameObject.GetComponentsInChildren(typeof(UIPanel), true);
+                    if (panels != null)
+                    {
+                        for (int i = 0; i < panels.Length; i++)
+                        {
+                            UIPanel p = panels[i] as UIPanel;
+                            if (p != null && p.gameObject != ctrl.backBtn && p.depth < 3000 && p.depth > maxContentPanelDepth)
+                            {
+                                maxContentPanelDepth = p.depth;
+                            }
+                        }
+                    }
+
+                    UIPanel bp = ctrl.backBtn.GetComponent(typeof(UIPanel)) as UIPanel;
+                    if (bp == null)
+                    {
+                        bp = ctrl.backBtn.AddComponent(typeof(UIPanel)) as UIPanel;
+                    }
+                    if (bp != null)
+                    {
+                        bp.depth = Math.Max(2500, maxContentPanelDepth + 50);
+                        bp.clipping = UIDrawCall.Clipping.None;
+                    }
+
+                    Component[] widgets = ctrl.backBtn.GetComponentsInChildren(typeof(UIWidget), true);
+                    if (widgets != null && widgets.Length > 0)
+                    {
+                        int minDepth = int.MaxValue;
+                        for (int i = 0; i < widgets.Length; i++)
+                        {
+                            UIWidget w = widgets[i] as UIWidget;
+                            if (w != null && w.depth < minDepth)
+                            {
+                                minDepth = w.depth;
+                            }
+                        }
+                        int delta = (minDepth < 300) ? (300 - minDepth) : 0;
+                        if (delta > 0)
+                        {
+                            for (int i = 0; i < widgets.Length; i++)
+                            {
+                                UIWidget w = widgets[i] as UIWidget;
+                                if (w != null)
+                                {
+                                    w.depth += delta;
+                                }
+                            }
+                        }
+                    }
+
+                    BoxCollider bc = ctrl.backBtn.GetComponent(typeof(BoxCollider)) as BoxCollider;
+                    if (bc != null)
+                    {
+                        bc.enabled = true;
+                        if (bc.size.x < 120f || bc.size.y < 48f)
+                        {
+                            bc.size = new Vector3(166f, 60f, 0f);
+                        }
+                    }
+
+                    // Restore native prefab localPosition (279, -285, 0) clear of the left hero portrait column.
+                    ctrl.backBtn.transform.localPosition = new Vector3(279f, -285f, 0f);
+                }
+
+                if (ctrl.skinList != null)
+                {
+                    ctrl.skinList.transform.localPosition = new Vector3(-295f, -34f, 0f);
+                    ctrl.skinList.transform.localScale = new Vector3(0.84f, 0.84f, 1f);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         public static void OnHeroSelectShown(PVPHeroSelectCtrl ctrl)
         {
             if (ctrl == null)
@@ -2860,6 +2984,15 @@ namespace WemobaLan
                 try
                 {
                     RestoreAllTeammateGrayedHeroIcons(ctrl);
+                    if (!WemobaOfflineCustomRoom.IsActive)
+                    {
+                        BroadcastRegBackImp(null);
+                        BroadcastDisableBack(false);
+                        if (ctrl.backBtn != null)
+                        {
+                            ctrl.backBtn.SetActive(true);
+                        }
+                    }
                     if (ctrl.chatBtn != null)
                     {
                         ctrl.chatBtn.inRoom = false;
@@ -2881,6 +3014,7 @@ namespace WemobaLan
                     {
                         ctrl.TalentSkillChooseCtrl.ItemCtrlList[1].gameObject.SetActive(BattleServerLogicCtrl.iMapID != 1901);
                     }
+                    EnsureHeroSelectBackBtnAboveSkinList(ctrl);
                 }
                 catch
                 {
@@ -2971,7 +3105,8 @@ namespace WemobaLan
                 }
 
                 AdaptHeroSelect21x9(ctrl);
-                EnsureOnlineHeroSelectGemAndDefineEquip(ctrl);
+                EnsureHeroSelectBackBtnAboveSkinList(ctrl);
+                EnsureOnlineHeroSelectGem(ctrl);
                 RefreshHeroSelectStage(ctrl);
             }
             catch (Exception ex)
@@ -2980,16 +3115,13 @@ namespace WemobaLan
             }
         }
 
-        private static bool _editingDefineEquipInHeroSelect = false;
-        private static GameObject _heroSelectDefineEquipBtn = null;
-
-        private static void EnsureOnlineHeroSelectGemAndDefineEquip(PVPHeroSelectCtrl ctrl)
+        private static void EnsureOnlineHeroSelectGem(PVPHeroSelectCtrl ctrl)
         {
-            _editingDefineEquipInHeroSelect = false;
             if (ctrl == null) return;
             try
             {
-                // M2: Keep native stoneCtrl visible and synced to selected hero's clamped Lv5 gem page
+                // Keep native stoneCtrl visible and synced to selected hero's clamped Lv5 gem page.
+                // Custom equipment builds & gem page presets live in the native outer lobby UI (UIEntryFun.PVPPlayerDefineEquip / PVPSTONE_ENTRY).
                 WemobaShopAndGems.ClampPlayerGemPagesToMaxLv5();
                 if (ctrl.stoneCtrl != null && ctrl.stoneCtrl.gameObject != null)
                 {
@@ -3000,86 +3132,27 @@ namespace WemobaLan
                         ctrl.stoneCtrl.ChangeHeroUseShceme(curHero);
                     }
                 }
-
-                // M3: Add a direct "出装预设" shortcut button next to startBtn/stoneCtrl inside online hero select
-                if (_heroSelectDefineEquipBtn == null && ctrl.startBtn != null && ctrl.startBtn.transform != null && ctrl.startBtn.transform.parent != null)
+                if (ctrl.startBtn != null && ctrl.startBtn.transform != null && ctrl.startBtn.transform.parent != null)
                 {
-                    Transform existing = ctrl.startBtn.transform.parent.Find("WemobaDefineEquipBtn");
-                    if (existing != null)
+                    Transform leftover = ctrl.startBtn.transform.parent.Find("WemobaDefineEquipBtn");
+                    if (leftover != null && leftover.gameObject != null)
                     {
-                        _heroSelectDefineEquipBtn = existing.gameObject;
+                        leftover.gameObject.SetActive(false);
                     }
-                    else
-                    {
-                        GameObject clone = UnityEngine.Object.Instantiate(ctrl.startBtn) as GameObject;
-                        if (clone != null)
-                        {
-                            clone.name = "WemobaDefineEquipBtn";
-                            clone.transform.parent = ctrl.startBtn.transform.parent;
-                            clone.transform.localScale = ctrl.startBtn.transform.localScale * 0.72f;
-                            Vector3 sp = ctrl.startBtn.transform.localPosition;
-                            clone.transform.localPosition = new Vector3(sp.x, sp.y + 68f, sp.z);
-                            _heroSelectDefineEquipBtn = clone;
-                        }
-                    }
-                }
-                if (_heroSelectDefineEquipBtn != null)
-                {
-                    _heroSelectDefineEquipBtn.SetActive(true);
-                    UILabel lbl = _heroSelectDefineEquipBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
-                    if (lbl != null)
-                    {
-                        lbl.text = "出装预设";
-                    }
-                    UIEventListener.Get(_heroSelectDefineEquipBtn).onClick = OnClickHeroSelectDefineEquip;
                 }
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[WemobaLan] EnsureOnlineHeroSelectGemAndDefineEquip error: " + ex.Message);
-            }
-        }
-
-        private static void OnClickHeroSelectDefineEquip(GameObject go)
-        {
-            PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
-            int heroId = (ctrl != null && ctrl.heroModel != null && ctrl.heroModel.heroId > 0)
-                ? ctrl.heroModel.heroId
-                : (WemobaLanSession.SelectedHeroId > 0 ? WemobaLanSession.SelectedHeroId : 41);
-            try
-            {
-                if (ctrl != null && ctrl.stoneCtrl != null && heroId > 0)
-                {
-                    ctrl.stoneCtrl.SaveHeroUseShceme(heroId);
-                }
-                if (UIEntryMgr.Instance != null)
-                {
-                    _editingDefineEquipInHeroSelect = true;
-                    UIEntryMgr.Instance.Entry(UIEntryFun.PVPPlayerDefineEquip, heroId);
-                }
-            }
-            catch (Exception ex)
-            {
-                _editingDefineEquipInHeroSelect = false;
-                Debug.LogWarning("[WemobaLan] Open PVPPlayerDefineEquip failed: " + ex.Message);
+                Debug.LogWarning("[WemobaLan] EnsureOnlineHeroSelectGem error: " + ex.Message);
             }
         }
 
         public static void OnHeroSelectHidden(PVPHeroSelectCtrl ctrl)
         {
             RestoreAllTeammateGrayedHeroIcons(ctrl);
-            if (_heroSelectDefineEquipBtn != null)
-            {
-                _heroSelectDefineEquipBtn.SetActive(false);
-            }
             if (ActiveHeroSelectPanel == ctrl)
             {
                 ActiveHeroSelectPanel = null;
-            }
-            if (_editingDefineEquipInHeroSelect)
-            {
-                // Returning from PVPPlayerDefineEquip will re-show UI_PVPHeroSelect without leaving the LAN room
-                return;
             }
             if (WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame && WemobaLanSession.PickingHeroViaNativeUI)
             {
@@ -3544,6 +3617,10 @@ namespace WemobaLan
             // Host clicking again after locking (including when promoted to host mid-hero-select!) immediately starts match
             if (WemobaLanSession.IsHost() && (WemobaLanSession.HostWaitingAutoStart || alreadyReady))
             {
+                if (!WemobaGraphicsQuality.EnsureOnlineHdMapReady(roomMapId))
+                {
+                    return true;
+                }
                 WemobaLanSession.HostWaitingAutoStart = false;
                 WemobaLanSession.RequestStartMatch();
                 return true;
@@ -3566,6 +3643,11 @@ namespace WemobaLan
                 WemobaLanSession.HostWaitingAutoStart = true;
                 if (WemobaLanSession.AreAllOtherConnectedHumansReady())
                 {
+                    if (!WemobaGraphicsQuality.EnsureOnlineHdMapReady(roomMapId))
+                    {
+                        WemobaLanSession.HostWaitingAutoStart = false;
+                        return true;
+                    }
                     WemobaLanSession.HostWaitingAutoStart = false;
                     WemobaLanSession.RequestStartMatch();
                 }

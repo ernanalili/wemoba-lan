@@ -1,10 +1,11 @@
 import process from 'node:process';
 import { loadConfigFromEnv, resolveActiveCreateRoomSecret } from './config.ts';
-import { logger } from './logger.ts';
+import { closeFileLogging, configureFileLogging, logger } from './logger.ts';
 import { WeMobaLanServer } from './server.ts';
 
 async function main(): Promise<void> {
   const config = loadConfigFromEnv(process.env);
+  configureFileLogging(config.logDir, config.logRetentionDays);
   const server = new WeMobaLanServer(config);
 
   const bound = await server.start();
@@ -14,11 +15,14 @@ async function main(): Promise<void> {
     tickMs: config.tickMs,
     loadTimeoutMs: config.loadTimeoutMs,
     heartbeatTimeoutMs: config.heartbeatTimeoutMs,
+    lobbyDisconnectGraceMs: config.lobbyDisconnectGraceMs,
     autoAiGraceMs: config.autoAiGraceMs,
     abandonedMatchTtlMs: config.abandonedMatchTtlMs,
     maxRooms: config.maxRooms,
     maxConnsPerIp: config.maxConnsPerIp,
     minClientBuild: config.minClientBuild,
+    logDir: config.logDir || 'stdout_only',
+    logRetentionDays: config.logRetentionDays,
     createSecret:
       resolveActiveCreateRoomSecret(config).length > 0 ? 'enabled' : 'disabled',
     createSecretMode:
@@ -45,6 +49,7 @@ async function main(): Promise<void> {
     await server.stop();
     clearTimeout(forceExitTimer);
     logger.info('SERVER', 'server_stopped', { signal });
+    closeFileLogging();
     process.exit(0);
   };
 

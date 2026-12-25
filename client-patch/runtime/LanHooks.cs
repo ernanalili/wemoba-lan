@@ -643,6 +643,21 @@ namespace WemobaLan
             WemobaOfflineCustomRoom.ResetAllState(true);
             WemobaHeroFixes.ResetMatchTransientState();
             WemobaSmartAiV2.ResetMatchState();
+            WemobaSurrenderAndModeRules.OnBattleReset();
+            WemobaPracticeSandbox.ResetOnBattleExit();
+            try { LoadingArtwork.EndOfflineAdventure(); } catch { }
+            try { GodxModesLocal.Reset(); } catch { }
+            try
+            {
+                if (CoreEntry.gameContext != null)
+                {
+                    CoreEntry.gameContext.blueHeroSeekPath = null;
+                    CoreEntry.gameContext.redHeroSeekPath = null;
+                }
+            }
+            catch
+            {
+            }
             try
             {
                 GodxRankedLocal.Clear();
@@ -654,6 +669,8 @@ namespace WemobaLan
             {
                 BattleServerLogicCtrl.Default = false;
                 BattleServerLogicCtrl.PVPResult = null;
+                BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
+                BattleServerLogicCtrl.iMapID = 0;
                 if (WemobaLanSession.IsOnlineRoom ||
                     WemobaLanSession.IsOnlineGame ||
                     WemobaLanSession.MatchEndReported ||
@@ -677,7 +694,7 @@ namespace WemobaLan
         public static bool OnClickCreateRoom3v3()
         {
             EnsureBootstrap();
-            int map3 = WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 3);
+            int map3 = WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 1);
             WemobaLanNativeRoomUI.StartCreateRoomFlow("3v3", map3);
             return true;
         }
@@ -1331,10 +1348,6 @@ namespace WemobaLan
                                     FmodMgr.Instance.PlayOneShot(snd);
                                 }
                             }
-                            if (!isMe)
-                            {
-                                WemobaLanNativeRoomUI.ShowToast("[" + senderName + "]: " + chat.Text, 2.2f);
-                            }
                         }
                     }
                     catch (Exception ex)
@@ -1452,6 +1465,11 @@ namespace WemobaLan
                 WemobaOfflineCustomRoom.OnHeroSelectShown(ctrl);
                 return;
             }
+            if (!WemobaLanSession.IsOnlineRoom && ctrl != null && ctrl.boxRJ != null)
+            {
+                ctrl.boxRJ.SetActive(true);
+            }
+            WemobaLanNativeRoomUI.EnsureHeroSelectBackBtnAboveSkinList(ctrl);
             WemobaLanNativeRoomUI.OnHeroSelectShown(ctrl);
         }
 
@@ -2913,6 +2931,11 @@ namespace WemobaLan
 
         private static PVPNatureGrowthDesc GetNatureGrowthDescNoGeneric(int mainlandId)
         {
+            mainlandId = ResolveNatureGrowthMainlandId(mainlandId);
+            if (mainlandId != 1901)
+            {
+                return null;
+            }
             if (mainlandId == _cachedNatureGrowthMainlandId && _cachedNatureGrowthDesc != null)
             {
                 return _cachedNatureGrowthDesc;
@@ -4074,20 +4097,29 @@ namespace WemobaLan
                     int atkRangeTol = atkRangeTolGlobal;
                     bool curAimValid = WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, myActor.curAim);
                     int curAimDist = curAimValid ? GetEdgeDistanceD4(myActor, myActor.curAim) : int.MaxValue;
+                    bool curAimIsHero = curAimValid && myActor.curAim != null && IsHeroCandidateType(myActor.curAim.ActorType);
+                    int heroLockLimit = Math.Max(visRange, BattleActorPicker.outViewRange);
                     int maxLockRange = (myActor.curAim != null && myActor.curAim.Team != null &&
                                         myActor.curAim.Team.m_TeamType == BattleTeamType.TeamType_White)
-                        ? whiteLimit : visRange;
+                        ? whiteLimit
+                        : (curAimIsHero ? heroLockLimit : visRange);
                     bool isExplicitUserTarget = curAimValid && _explicitUserLockedTargetId > 0 &&
                                                 myActor.curAim != null && myActor.curAim.ActorId == _explicitUserLockedTargetId;
-                    // Bugfix #2B: Allow chasing explicitly locked target up to >=11m (or atkRange + 8m) within vision
-                    int explicitChaseLimit = Math.Min(maxLockRange, Math.Max(atkRange + 80000, 110000));
+                    // v15 Target-Lock Fix: Explicitly locked enemy heroes (from portrait click / 3D tap / Hero Lock)
+                    // remain locked across full enemy-icon vision (26m) instead of dropping onto nearby minions past 11m.
+                    int explicitChaseLimit = curAimIsHero
+                        ? maxLockRange
+                        : Math.Min(maxLockRange, Math.Max(atkRange + 80000, 110000));
                     bool keepExplicitShortChase = isExplicitUserTarget && curAimDist <= explicitChaseLimit;
-                    if (!isExplicitUserTarget || curAimDist > maxLockRange)
+                    bool keepCloseLockedHero = curAimIsHero && curAimDist <= Math.Min(maxLockRange, Math.Max(atkRange + 35000, 65000));
+                    bool explicitPickInFlight = _explicitUserLockedTargetId > 0 &&
+                                                WemobaLanLockstepDriver.HasInFlightExplicitPick(_explicitUserLockedTargetId);
+                    if (!explicitPickInFlight && (!isExplicitUserTarget || curAimDist > maxLockRange))
                     {
                         _explicitUserLockedTargetId = 0;
                     }
 
-                    if (keepExplicitShortChase || (curAimValid && curAimDist <= atkRangeTol))
+                    if (keepExplicitShortChase || keepCloseLockedHero || (curAimValid && curAimDist <= atkRangeTol))
                     {
                         chosen = myActor.curAim;
                     }
@@ -4324,6 +4356,8 @@ namespace WemobaLan
             _origUiLocalPositions.Clear();
             _origUiStretchRelSizes.Clear();
             WemobaShopAndGems.ResetInBattlePreOrder();
+            WemobaSurrenderAndModeRules.OnBattleReset();
+            WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(battle);
             ResetOnlineBattleHooksState();
             EnsureBattleEffectPoolCaps();
             WemobaGraphicsQuality.ApplyGraphicsQuality(true);
@@ -4474,6 +4508,28 @@ namespace WemobaLan
                 tower.m_AISystem.m_bOpenVisual = true;
                 tower.EnableAI(true);
                 tower.EnableAutoAI(true);
+
+                // Bugfix: Blue_tower_pre uniquely ships an enabled Unity NavMeshAgent component that
+                // binds to moba4's tighter obstacle hole and shoves/displaces Blue outer tower 2548 off its pedestal!
+                if (tower.actorInfo != null && tower.actorInfo.sceneObj != null)
+                {
+                    Component[] navAgents = tower.actorInfo.sceneObj.GetComponentsInChildren(typeof(UnityEngine.NavMeshAgent), true);
+                    if (navAgents != null)
+                    {
+                        for (int i = 0; i < navAgents.Length; i++)
+                        {
+                            UnityEngine.NavMeshAgent ag = navAgents[i] as UnityEngine.NavMeshAgent;
+                            if (ag != null && ag.enabled)
+                            {
+                                ag.enabled = false;
+                            }
+                        }
+                    }
+                    if (tower.actorInfo.Transform != null)
+                    {
+                        tower.actorInfo.sceneObj.transform.position = tower.actorInfo.Transform.position.ToFloat();
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -5240,6 +5296,10 @@ namespace WemobaLan
             }
 
             WemobaLanSession.ReportEndMatch(winTeam, "BASE_DESTROYED");
+            if (WemobaLanSession.IsOnlineGame && !WemobaLanSession.IsReplayMode)
+            {
+                RecordCompletedOnlineMatchToCareer(winTeam);
+            }
         }
 
         public static bool IsResultFrameOpenOrLoading()
@@ -5554,9 +5614,171 @@ namespace WemobaLan
             return false;
         }
 
+        private static bool _postBattleExitArmed = false;
+        private static float _postBattleExitArmedAt = -100f;
+        private static bool _postBattleChangeSceneFallbackSent = false;
+        private static float _mainmenuLoadingStuckSince = -1f;
+
+        public static bool IsPostBattleExitArmed()
+        {
+            return _postBattleExitArmed;
+        }
+
+        public static void ArmPostBattleExitWatchdog(bool changeSceneAlreadyTriggered)
+        {
+            _postBattleExitArmed = true;
+            _postBattleExitArmedAt = Time.realtimeSinceStartup;
+            _postBattleChangeSceneFallbackSent = changeSceneAlreadyTriggered;
+            _mainmenuLoadingStuckSince = -1f;
+        }
+
+        public static void DisarmPostBattleExitWatchdog()
+        {
+            _postBattleExitArmed = false;
+            _postBattleChangeSceneFallbackSent = false;
+            _mainmenuLoadingStuckSince = -1f;
+        }
+
         public static bool GuardResultClickContinue(ResultFrameCtrl ctrl)
         {
-            return ctrl != null && ctrl.m_bReadyExit;
+            if (ctrl == null) return false;
+            if (ctrl.m_bReadyExit) return true;
+            // Fast-track legacy 90-frame GameType.SINGLE wait (6..15s frozen Loading screen on low-FPS 5v5)
+            // down to 2 render frames so "Loading" paints cleanly and immediately starts ChangeScene("mainmenu").
+            if (MobaGameType.gameType == GameType.SINGLE)
+            {
+                if (ctrl.m_FrameIndex < 88)
+                {
+                    ctrl.m_FrameIndex = 88;
+                }
+                ArmPostBattleExitWatchdog(false);
+            }
+            return false;
+        }
+
+        public static void TickPostBattleExitWatchdog()
+        {
+            try
+            {
+                string sceneName = Application.loadedLevelName ?? string.Empty;
+                if (sceneName == "MobaEntry" || sceneName == "Login")
+                {
+                    DisarmPostBattleExitWatchdog();
+                    return;
+                }
+
+                float now = Time.realtimeSinceStartup;
+
+                // Stage 1: If ResultFrameCtrl::Update() failed to start ChangeScene("mainmenu") within 2.0s wall-clock
+                // after ClickContinue (e.g., ResultFrame disabled/destroyed or low-FPS stall), trigger it directly.
+                if (_postBattleExitArmed && sceneName != "mainmenu")
+                {
+                    float elapsed = now - _postBattleExitArmedAt;
+                    if (!_postBattleChangeSceneFallbackSent && elapsed >= 2.0f)
+                    {
+                        _postBattleChangeSceneFallbackSent = true;
+                        Debug.LogWarning("[WemobaLan] ResultFrame exit watchdog triggered ChangeScene(mainmenu) fallback after " + elapsed.ToString("F1") + "s");
+                        if (CoreEntry.transActionMgr != null)
+                        {
+                            CoreEntry.transActionMgr.ChangeScene(
+                                SceneType.Mainmenu,
+                                "mainmenu",
+                                false,
+                                true,
+                                SceneUtilsType.MenuGotoPVP,
+                                null,
+                                (int)BattleServerLogicCtrl.pvpModeTypeForJumpEntry);
+                        }
+                    }
+                    else if (elapsed >= 25.0f)
+                    {
+                        DisarmPostBattleExitWatchdog();
+                    }
+                    return;
+                }
+
+                // Stage 2: Once mainmenu scene is loaded, ensure progress-bar-less "Loading" panel never hangs forever.
+                if (sceneName == "mainmenu")
+                {
+                    UIManager uiMgr = UIManager.Instance;
+                    UIInterface loadingUi = null;
+                    bool loadingActive = false;
+                    if (uiMgr != null && uiMgr._interface != null &&
+                        uiMgr._interface.TryGetValue("Loading", out loadingUi) &&
+                        loadingUi != null && !loadingUi.Destroyed &&
+                        loadingUi.go != null && loadingUi.go.activeInHierarchy)
+                    {
+                        loadingActive = true;
+                    }
+
+                    if (!loadingActive)
+                    {
+                        if (_postBattleExitArmed || _mainmenuLoadingStuckSince >= 0f)
+                        {
+                            DisarmPostBattleExitWatchdog();
+                        }
+                        return;
+                    }
+
+                    // Do not interfere if a battle load is actively starting.
+                    if (TransAction.IsLoading)
+                    {
+                        _mainmenuLoadingStuckSince = -1f;
+                        return;
+                    }
+
+                    if (_mainmenuLoadingStuckSince < 0f)
+                    {
+                        _mainmenuLoadingStuckSince = now;
+                        return;
+                    }
+
+                    if (now - _mainmenuLoadingStuckSince >= 4.5f)
+                    {
+                        Debug.LogWarning("[WemobaLan] Stuck Loading panel in mainmenu recovered by watchdog.");
+                        DisarmPostBattleExitWatchdog();
+                        try
+                        {
+                            uiMgr.EnableInterface("UIBG", null, null, false);
+                        }
+                        catch
+                        {
+                        }
+                        try
+                        {
+                            uiMgr.DisableInterface("Loading", null, false);
+                        }
+                        catch
+                        {
+                        }
+                        try
+                        {
+                            if (loadingUi != null && loadingUi.go != null)
+                            {
+                                UnityEngine.Object.DestroyImmediate(loadingUi.go);
+                                loadingUi.go = null;
+                                loadingUi.bIsLoadWaiting = false;
+                            }
+                        }
+                        catch
+                        {
+                        }
+                        UICamera.ProhibitUI = false;
+                        if (CoreEntry.transActionMgr != null)
+                        {
+                            CoreEntry.transActionMgr.currentSceneType = SceneType.Mainmenu;
+                            CoreEntry.transActionMgr.currentSceneName = "mainmenu";
+                        }
+                        if (UIEntryMgr.Instance != null && UIEntryMgr.Instance.CurrentEntryLogic == null)
+                        {
+                            UIEntryMgr.Instance.Entry(UIEntryFun.START_ENTRY, null);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         // ---------------- Auto-Buy & Auto-Skill-Point Filtering ----------------
@@ -5730,9 +5952,12 @@ namespace WemobaLan
                 {
                     if (BattleUitls.IsRANDOMPVP())
                     {
-                        return CoreEntry.gameContext != null &&
-                               CoreEntry.gameContext.battleInfo != null &&
-                               CoreEntry.gameContext.battleInfo.m_bPVPCanBuyWare;
+                        bool canTrade = WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor());
+                        if (!canTrade)
+                        {
+                            BattleTips.bubbleColorText("大乱斗离开基地后需阵亡才可购买装备", BattleTips.ColorTextBG.Blue);
+                        }
+                        return canTrade;
                     }
                     return true;
                 }
@@ -5858,7 +6083,17 @@ namespace WemobaLan
 
                 public static bool InterceptQuickBuyArm(uint armId)
                 {
-                    if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+                    if (!WemobaLanSession.IsOnlineGame)
+                    {
+                        if (WemobaSurrenderAndModeRules.IsAramMode() &&
+                            !WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor()))
+                        {
+                            ShowShopCenterBlockedTip("1612", "离开泉水后阵亡才可购买装备");
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (WemobaLanSession.IsExecutingFrameCmd)
                     {
                         return false;
                     }
@@ -5896,7 +6131,17 @@ namespace WemobaLan
 
                 public static bool InterceptShopBuy(GameShopingPanelCtrl shop)
                 {
-                    if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+                    if (!WemobaLanSession.IsOnlineGame)
+                    {
+                        if (WemobaSurrenderAndModeRules.IsAramMode() &&
+                            !WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor()))
+                        {
+                            ShowShopCenterBlockedTip("1612", "离开泉水后阵亡才可购买装备");
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (WemobaLanSession.IsExecutingFrameCmd)
                     {
                         return false;
                     }
@@ -5937,7 +6182,17 @@ namespace WemobaLan
 
                 public static bool InterceptShopSell(GameShopingPanelCtrl shop)
                 {
-                    if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+                    if (!WemobaLanSession.IsOnlineGame)
+                    {
+                        if (WemobaSurrenderAndModeRules.IsAramMode() &&
+                            !WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor()))
+                        {
+                            ShowShopCenterBlockedTip("1617", "离开泉水后阵亡才可出售装备");
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (WemobaLanSession.IsExecutingFrameCmd)
                     {
                         return false;
                     }
@@ -5964,7 +6219,17 @@ namespace WemobaLan
 
                 public static bool InterceptShopBuyAttr(GameShopingPanelCtrl shop)
                 {
-                    if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+                    if (!WemobaLanSession.IsOnlineGame)
+                    {
+                        if (WemobaSurrenderAndModeRules.IsAramMode() &&
+                            !WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor()))
+                        {
+                            ShowShopCenterBlockedTip("1612", "离开泉水后阵亡才可购买属性");
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (WemobaLanSession.IsExecutingFrameCmd)
                     {
                         return false;
                     }
@@ -7887,7 +8152,6 @@ namespace WemobaLan
                 case "EffectFlyNode":
                 case "EffectRandomPlay":
                 case "SkillEffectWithPos":
-                case "LineEffect":
                 case "SpeedEffect":
                 case "CreateDirEff":
                 case "CreateMoveEff":
@@ -8318,6 +8582,155 @@ namespace WemobaLan
             }
             _lastOnlinePickInputTargetId = 0;
             V.M.CreatePickInput(target.ActorId);
+            return true;
+        }
+
+        private static ActorInfo ResolveEnemyItemActiveTargetInfo(BattleActor owner)
+        {
+            if (owner == null || owner.IsInvalid || owner.actorInfo == null || owner.actorInfo.IsDead())
+            {
+                return null;
+            }
+            if (WemobaLanSession.IsOnlineGame &&
+                _localVisualPreviewTargetId > 0 &&
+                WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId))
+            {
+                Battle battle = (owner.OwnerBattle != null) ? owner.OwnerBattle : BattleUitls.CurrentBattle;
+                BattleActor preview = FindBattleActorByIdInBattle(battle, _localVisualPreviewTargetId);
+                if (preview != null && !preview.IsInvalid && preview.actorInfo != null && !preview.actorInfo.IsDead())
+                {
+                    return preview.actorInfo;
+                }
+            }
+            if (owner.curAim != null && !owner.curAim.IsInvalid && owner.curAim.actorInfo != null && !owner.curAim.actorInfo.IsDead())
+            {
+                return owner.curAim.actorInfo;
+            }
+            return null;
+        }
+
+        public static void OnPreEnemyItemLateUpdate(Moba.EnemyItem item)
+        {
+            if (item == null || item.actorInfo == null)
+            {
+                return;
+            }
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            ActorInfo activeInfo = ResolveEnemyItemActiveTargetInfo(owner);
+            bool shouldSelect = (activeInfo != null && item.actorInfo == activeInfo);
+            if (item.bSelected != shouldSelect)
+            {
+                item.TargetChanged(activeInfo);
+            }
+        }
+
+        public static bool InterceptEnemyItemUpdateLinkTarget(Moba.EnemyItem item)
+        {
+            if (item == null)
+            {
+                return true;
+            }
+            if (item.Mode != 0)
+            {
+                return true;
+            }
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            ActorInfo activeInfo = ResolveEnemyItemActiveTargetInfo(owner);
+            BattleActor itemTarget = (item.actorInfo != null) ? item.actorInfo.battleActor : null;
+
+            bool lost = (owner == null || owner.IsInvalid || activeInfo == null ||
+                         itemTarget == null || itemTarget.IsInvalid ||
+                         item.actorInfo != activeInfo ||
+                         itemTarget.actorInfo == null || itemTarget.actorInfo.IsDead());
+            if (!lost && itemTarget.m_HideController != null &&
+                itemTarget.m_HideController.GetHideState(owner) == HiddinState.Hiddin)
+            {
+                lost = true;
+            }
+            if (lost)
+            {
+                item.DisableLinkTarget();
+                return true;
+            }
+
+            item.EnableLinkTarget();
+
+            Transform anchor = item.targetSpineTrans;
+            bool fallbackToRoot = false;
+            if (anchor == null)
+            {
+                if (item.actorInfo.behavior != null &&
+                    item.actorInfo.behavior.actorMovement != null &&
+                    item.actorInfo.behavior.actorMovement.ActorEff != null)
+                {
+                    anchor = item.actorInfo.behavior.actorMovement.ActorEff.GetAnchor("e_spine[pos]");
+                }
+                if (anchor != null)
+                {
+                    item.targetSpineTrans = anchor;
+                }
+                else if (item.actorInfo.sceneObj != null)
+                {
+                    anchor = item.actorInfo.sceneObj.transform;
+                    fallbackToRoot = true;
+                }
+            }
+
+            Camera mainCam = (BattleCamera.Instance != null && BattleCamera.Instance.camera != null)
+                ? BattleCamera.Instance.camera
+                : Camera.main;
+            Camera uiCam = NGUITools.FindCameraForLayer(item.gameObject.layer);
+            if (uiCam == null) uiCam = UICamera.currentCamera;
+            if (uiCam == null) uiCam = UICamera.mainCamera;
+
+            if (mainCam == null || uiCam == null || anchor == null || item.cachedTransform == null)
+            {
+                return true;
+            }
+
+            Vector3 worldPos = fallbackToRoot ? (anchor.position + new Vector3(0f, 1.0f, 0f)) : anchor.position;
+            Vector3 vp = mainCam.WorldToViewportPoint(worldPos);
+            if (vp.z <= 0.01f)
+            {
+                item.DisableLinkTarget();
+                return true;
+            }
+
+            Vector3 endPos = uiCam.ViewportToScreenPoint(vp);
+            Vector3 startPos = uiCam.WorldToScreenPoint(item.cachedTransform.position);
+            Vector3 toDir = endPos - startPos;
+            toDir.z = 0f;
+            float mag = toDir.magnitude;
+            if (mag <= 45f)
+            {
+                if (item.line != null && item.line.enabled)
+                {
+                    item.line.enabled = false;
+                }
+                return true;
+            }
+
+            if (item.line != null)
+            {
+                if (!item.line.enabled)
+                {
+                    item.line.enabled = true;
+                }
+                Rect uv = item.line.uvRect;
+                uv.width = mag * (1f / 12f);
+                item.line.uvRect = uv;
+                float rootScale = (UIKeepScale.RootScale > 0.05f)
+                    ? UIKeepScale.RootScale
+                    : ((Screen.height > 0) ? (720f / (float)Screen.height) : 1f);
+                int dimW = Mathf.RoundToInt((mag - 45f) * rootScale);
+                if (dimW < 4) dimW = 4;
+                item.line.SetDimensions(dimW, item.line.height);
+            }
+            if (item.dir != null)
+            {
+                toDir.Normalize();
+                item.dir.cachedTransform.localRotation = Quaternion.FromToRotation(Vector3.up, toDir);
+            }
             return true;
         }
 
@@ -9331,11 +9744,15 @@ namespace WemobaLan
         // GetDogfaceHPRatio to return 0 and wiped Tower/Base/Minion HP & ATK on all non-1913 maps!
         public static int TryGetOnlineFightMode()
         {
-            if (!WemobaLanSession.IsOnlineGame)
+            bool isOnline = WemobaLanSession.IsOnlineGame;
+            bool isOfflinePvp = !isOnline &&
+                MobaGameType.gameType == GameType.SINGLE &&
+                !BattleUitls.IsPVEMode();
+            if (!isOnline && !isOfflinePvp)
             {
                 return -1;
             }
-            MatchInitData init = WemobaLanSession.CurrentMatchInit;
+            MatchInitData init = isOnline ? WemobaLanSession.CurrentMatchInit : null;
             int mapId = (init != null && init.MapId > 0) ? init.MapId : BattleServerLogicCtrl.iMapID;
 
             if (BattleUitls.IsUNLIMITED() || mapId == 1913)
@@ -9370,6 +9787,21 @@ namespace WemobaLan
                 return 6;  // 3v3 PVP (official FightDistributeDesc, all ratios 100%)
             }
             return 2;      // Guaranteed valid fallback (5v5 PVC, all ratios 100%, never 0)
+        }
+
+        public static int OverrideBattleExpIncreaseRatio(int mode, int orig)
+        {
+            return WemobaSurrenderAndModeRules.OverrideExpIncreaseRatio(mode, orig);
+        }
+
+        public static int OverrideBattleExpAssignFactor(int heroCount, int orig)
+        {
+            return WemobaSurrenderAndModeRules.OverrideExpAssignFactor(heroCount, orig);
+        }
+
+        public static void PostProcessPvpGroupSpawnDesc(MobaResDBMeta.GroupSpawnDesc desc, string mapName)
+        {
+            WemobaSurrenderAndModeRules.NormalizeAramGroupSpawnPaths(desc, mapName);
         }
 
         // --- Item 4: Fixed Deterministic BattleActorPicker.outViewRange Online ---
@@ -9793,10 +10225,6 @@ namespace WemobaLan
 
         public static int TryGetOnlineMainlandIdByGameType(int gtype, int mtype, int mapid)
         {
-            if (!WemobaLanSession.IsOnlineGame && !WemobaLanSession.IsOnlineRoom)
-            {
-                return -1;
-            }
             if (gtype == 11)
             {
                 if (mapid == 1914 || mtype == 8)
@@ -9817,10 +10245,6 @@ namespace WemobaLan
 
         public static int TryGetOnlineFriendMonsterPathId(BattleTeamType teamType)
         {
-            if (!WemobaLanSession.IsOnlineGame)
-            {
-                return int.MinValue;
-            }
             int mid = ChapterDataCache.CurMainlandID;
             if (mid <= 0)
             {
@@ -9842,7 +10266,7 @@ namespace WemobaLan
 
         public static void OnAfterAIMapPathSystemInitMapPathId(AIMapPathSystem sys)
         {
-            if (!WemobaLanSession.IsOnlineGame || sys == null)
+            if (sys == null)
             {
                 return;
             }
@@ -10814,7 +11238,7 @@ namespace WemobaLan
 
         public static int OverrideBattleUitlsIsPlayer(BattleActor actor)
         {
-            if (!WemobaOfflineCustomRoom.IsInBattle)
+            if (!WemobaOfflineCustomRoom.IsInBattle && !WemobaLanSession.IsOnlineGame)
             {
                 return -1;
             }
@@ -10953,6 +11377,660 @@ namespace WemobaLan
         public static void OnShopListStatusUpdated()
         {
             WemobaShopAndGems.CheckPreOrderCompletedAndSyncOwnerId();
+        }
+
+        // ==================== v12: LineEffect P0, NavMesh Seal, Surrender Plan 1, ARAM 1908, Map Modes & #102 ====================
+
+        public static bool HandleLineEffectMissingVisual(Moba.Skill.LineEffect node)
+        {
+            if (node == null || node.mBeginPoint == null || node.mEndPoint == null)
+            {
+                return false;
+            }
+            node.mState = Moba.Skill.LineEffect.LEState.GrowEffect;
+            node.mNowTime = 0;
+            node.mNowScale = 0f;
+            node.mGrowNowTime = 0f;
+            node.mGrowMaxTime = (float)node.mEffectGrowTime * 1f / 10000f;
+            return true;
+        }
+
+        public static bool ShouldSkipOnlineNavMeshObstructAvoid()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static bool InterceptSurrenderInit(SurrenderAI ai)
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            WemobaSurrenderAndModeRules.OnOnlineSurrenderInit(ai);
+            return true;
+        }
+
+        public static bool InterceptSurrenderButtonClick()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                WemobaPracticeSandbox.OnSurrenderOrMatchEnding();
+                return false;
+            }
+            WemobaSurrenderAndModeRules.HandleOnlineSurrenderButtonClick();
+            return true;
+        }
+
+        public static bool InterceptSurrenderConfirmYes()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                WemobaPracticeSandbox.OnSurrenderOrMatchEnding();
+                return false;
+            }
+            WemobaSurrenderAndModeRules.HandleOnlineSurrenderVoteClick(1);
+            return true;
+        }
+
+        public static bool InterceptSurrenderConfirmNo()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            WemobaSurrenderAndModeRules.HandleOnlineSurrenderVoteClick(2);
+            return true;
+        }
+
+        public static bool InterceptSurrenderAiTick()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static int ResolveInitialHeroLevel(int defaultLevel)
+        {
+            return WemobaSurrenderAndModeRules.ResolveInitialHeroLevel(defaultLevel);
+        }
+
+        public static void OnHeroRespawnOrReborn(Moba.BattleHero hero)
+        {
+            if (hero != null)
+            {
+                WemobaSurrenderAndModeRules.OnHeroRespawnOrReborn(hero.ActorId);
+            }
+        }
+
+        public static bool OverrideAramCanBuyArm(Moba.AIPVPArm aiArm, bool origResult)
+        {
+            if (!BattleUitls.IsRANDOMPVP())
+            {
+                return origResult;
+            }
+            if (aiArm == null || aiArm.mActorInfo == null)
+            {
+                return origResult;
+            }
+            if (!origResult &&
+                aiArm.mActorType == Moba.AIActorType.Tuoguan &&
+                aiArm.mRequestBuyItems != null &&
+                aiArm.mRequestBuyItems.Count > 0)
+            {
+                return false;
+            }
+            BattleActor actor = aiArm.mActorInfo.battleActor;
+            if (actor == null && BattleUitls.CurrentBattle != null && BattleUitls.CurrentBattle.ActorManager != null)
+            {
+                actor = BattleUitls.CurrentBattle.ActorManager.GetActorById(aiArm.GetObjID());
+            }
+            return WemobaSurrenderAndModeRules.CanHeroTradeInAram(actor);
+        }
+
+        public static bool OverrideIs5V5BigMap(bool origResult)
+        {
+            if (!BattleUitls.Is5v5Mode())
+            {
+                return false;
+            }
+            int mid = ChapterDataCache.CurMainlandID;
+            if (mid == 1902 || mid == 1913 || mid == 1914)
+            {
+                return true;
+            }
+            return origResult;
+        }
+
+        public static int RemapMapAdjustStageId(int mapId)
+        {
+            return (mapId == 1914) ? 1902 : mapId;
+        }
+
+        public static int ResolveNatureGrowthMainlandId(int mainlandId)
+        {
+            return (mainlandId == 1902 || mainlandId == 1914) ? 1901 : mainlandId;
+        }
+
+        public static int ResolveCloneMainlandIdForTables(int mainlandId)
+        {
+            return (mainlandId == 1914) ? 1902 : mainlandId;
+        }
+
+        public static bool ShouldForceSymmetricNonPlayerOnline()
+        {
+            return WemobaLanSession.IsOnlineGame;
+        }
+
+        public static bool ResolveOnlineInitArmShopPlayerFlag(bool origPlayer)
+        {
+            return WemobaLanSession.IsOnlineGame ? false : origPlayer;
+        }
+
+        public static uint ResolveInitialSpellPoints(ActorInfo actorInfo)
+        {
+            if (actorInfo != null && actorInfo.RoleData != null && actorInfo.RoleData.Level > 1)
+            {
+                return (uint)actorInfo.RoleData.Level;
+            }
+            return 1u;
+        }
+
+        public static void OnAfterBattleStageTeamsCreated(Moba.BattleCreator creator)
+        {
+            if (creator != null && creator.mSavedBattle != null)
+            {
+                WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(creator.mSavedBattle);
+            }
+        }
+
+        public static void OnOfflineBattleFrameTick()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                WemobaSurrenderAndModeRules.TickOfflineFrame();
+            }
+        }
+
+        public static void PrepareMap1SymmetricHeroPaths(Moba.BattleCreator creator)
+        {
+            if (creator == null || creator.mSavedBattle == null)
+            {
+                return;
+            }
+            if (creator.mSavedBattle.IsPveMobaMode())
+            {
+                WemobaSingleplayerCampaign.PopulatePveMobaBirthPositions(creator.mSavedBattle, creator.mSavedBattle.Stage);
+                return;
+            }
+            if (creator.mSavedBattle.IsPVC55Mode())
+            {
+                return;
+            }
+            if (CoreEntry.gameContext == null ||
+                CoreEntry.gameContext.redHeroSeekPath != null ||
+                CoreEntry.gameContext.blueHeroSeekPath != null)
+            {
+                return;
+            }
+            if (MobaGameType.gameType != GameType.SINGLE)
+            {
+                return;
+            }
+            int mid = ChapterDataCache.CurMainlandID;
+            if (mid == 1 || mid == 2 || mid == 3 || mid == 1900 || BattleServerLogicCtrl.iMapID == 1)
+            {
+                CoreEntry.gameContext.blueHeroSeekPath = new int[] { 1, 2, 1, 2, 1 };
+                CoreEntry.gameContext.redHeroSeekPath = new int[] { 3, 4, 3, 4, 3 };
+            }
+        }
+
+        public static bool InitSpellPointWithCount(Moba.BattleSkillPtSystem sys, ActorInfo actorInfo, uint spellPoint, bool player)
+        {
+            if (sys == null || actorInfo == null)
+            {
+                return false;
+            }
+            uint pts = (spellPoint > 0u) ? spellPoint : 1u;
+            sys.AddSpellPoint(actorInfo, pts, player);
+            if (!player)
+            {
+                for (uint i = 0u; i < pts; i++)
+                {
+                    sys.AIUseSkillPoint(actorInfo, 1u);
+                }
+            }
+            return true;
+        }
+
+        public static bool SellArmDeterministicInt(BattleInfo battleInfo, BattleActor owner, uint armId)
+        {
+            if (battleInfo == null || owner == null || owner.actorInfo == null || armId == 0u)
+            {
+                return false;
+            }
+            int objId = (owner.actorInfo.behavior != null) ? owner.actorInfo.behavior.objID : owner.ActorId;
+            uint realPrice = battleInfo.GetItemRealPrice(objId, armId);
+            uint curMoney = (uint)Math.Max(0, owner.actorInfo.Money);
+            int ignoredMoney = 0;
+            if (!battleInfo.SellArm(armId, owner.actorInfo, curMoney, ref ignoredMoney))
+            {
+                return false;
+            }
+            int refund = (int)(((ulong)realPrice * 3uL) / 4uL);
+            if (refund > 0)
+            {
+                owner.actorInfo.SellMoney += refund;
+            }
+            return true;
+        }
+
+        public static bool InterceptNotifySceneEffect()
+        {
+            return true;
+        }
+
+        private static void RecordCompletedOnlineMatchToCareer(int winTeam)
+        {
+            try
+            {
+                BattleInfo bi = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
+                PvpBattleStatistic stat = (bi != null) ? bi.GetPVCBattleStatistic() : null;
+                BattleActor me = BattleUitls.GetOwnerControlledActor();
+                bool isWin = (winTeam > 0 && winTeam == WemobaLanSession.MyTeam);
+                int durSec = (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.gamePlayData != null)
+                    ? (int)CoreEntry.uiMgr.DataRoot.gamePlayData.BattleTimeSec : 0;
+                if (stat != null)
+                {
+                    WemobaCareerAndReplay.RecordCompletedMatch(stat, isWin, BattleServerLogicCtrl.iMapID, (int)BattleServerLogicCtrl.matchType, durSec);
+                }
+                if (me != null && me.actorInfo != null && me.actorInfo.RoleData != null)
+                {
+                    int maxMulti = 1;
+                    if (me.actorInfo.FiveKill > 0) maxMulti = 5;
+                    else if (me.actorInfo.FourKill > 0) maxMulti = 4;
+                    else if (me.actorInfo.TripleKill > 0) maxMulti = 3;
+                    else if (me.actorInfo.DoubleKill > 0) maxMulti = 2;
+                    WemobaCareerAndReplay.AccumulateCareerAchievements(
+                        isWin, me.actorInfo.MVP,
+                        (int)me.actorInfo.RoleData.KillHeroNum,
+                        (int)me.actorInfo.RoleData.DeathNum,
+                        (int)me.actorInfo.RoleData.AssistNum,
+                        maxMulti, me.actorInfo.GodLikeNum > 0);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // ==================== Stage C [Pkg 3: SmartAiV3 & Singleplayer Full Suite] ====================
+
+        public static bool InterceptGankGroupFixedUpdate(Moba.BattleAIGankGroupSystem sys)
+        {
+            return WemobaAiMacroAndBuild.InterceptGankGroupFixedUpdate(sys);
+        }
+
+        public static int OverrideSpecificSkillGroup(Moba.BevCondSpecificSkillGroup cond, Moba.BevNodeInputParam input)
+        {
+            return WemobaAiSkillAndSummoner.OverrideSpecificSkillGroup(cond, input);
+        }
+
+        public static void OnBotPreAutoBuy(Moba.AIPVPArm aiArm)
+        {
+            WemobaAiMacroAndBuild.OnBotPreAutoBuy(aiArm);
+        }
+
+        public static void OnPostBattleHeroInit(Moba.BattleHero hero)
+        {
+            WemobaAiSkillAndSummoner.EnsureBotSummonerSkills(hero);
+            WemobaOfflineCustomRoom.ApplyBossRaidMultiplierIfEnabled(hero);
+        }
+
+        public static bool ShouldSkipLocalDriverUpdate()
+        {
+            return WemobaPracticeSandbox.ShouldSkipLocalDriverUpdate();
+        }
+
+        public static void OnLocalDriverTick()
+        {
+            WemobaPracticeSandbox.OnLocalDriverTick();
+            WemobaSingleplayerCampaign.TickOfflineAllyAfkHandicap();
+        }
+
+        public static void OnLocalDriverDeInit()
+        {
+            WemobaPracticeSandbox.ResetOnBattleExit();
+            WemobaSingleplayerCampaign.ResetOfflineAllyAfkMatchState();
+            try
+            {
+                if (CoreEntry.gameContext != null)
+                {
+                    CoreEntry.gameContext.blueHeroSeekPath = null;
+                    CoreEntry.gameContext.redHeroSeekPath = null;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void OnGamePlayAwakeSandbox(GamePlay gp)
+        {
+            WemobaPracticeSandbox.OnGamePlayAwake(gp);
+        }
+
+        public static void OnGamePlayUpdate()
+        {
+            WemobaPracticeSandbox.TickUi();
+        }
+
+        public static void OnMainEntryShowPkg3(MainEntryCtrl ctrl)
+        {
+            WemobaSingleplayerCampaign.SanitizeBotNamePool();
+            WemobaSingleplayerCampaign.CleanMainEntryDeadButtons(ctrl);
+        }
+
+        public static void OnQualifyingShowPkg3(QualifyingSystemCtrl ctrl)
+        {
+            WemobaSingleplayerCampaign.CleanQualifyingDeadButtons(ctrl);
+        }
+
+        public static void OnChallengePanelShow(ChallengePanelCtrl ctrl)
+        {
+            WemobaSingleplayerCampaign.OnChallengePanelShow(ctrl);
+        }
+
+        public static void OnSystemSettingsShow(SystemSetingsCtrl ctrl)
+        {
+            WemobaSingleplayerCampaign.OnSystemSettingsShow(ctrl);
+        }
+
+        public static bool InterceptSectionSaodang(SectionInfoCtrl ctrl)
+        {
+            return WemobaSingleplayerCampaign.InterceptSectionSaodang(ctrl, 1);
+        }
+
+        public static bool InterceptSectionSaodangTen(SectionInfoCtrl ctrl)
+        {
+            return WemobaSingleplayerCampaign.InterceptSectionSaodang(ctrl, 10);
+        }
+
+        public static void OnPveMobaBeginBattle(Moba.PVEMobaBattle battle)
+        {
+            WemobaSingleplayerCampaign.OnPveMobaBeginBattle(battle);
+        }
+
+        public static void OnPveMobaFixedUpdate(Moba.PVEMobaBattle battle)
+        {
+            WemobaSingleplayerCampaign.OnPveMobaFixedUpdate(battle);
+        }
+
+        public static void OnPveMobaDeInit(Moba.PVEMobaBattle battle)
+        {
+            WemobaSingleplayerCampaign.OnPveMobaDeInit(battle);
+        }
+
+        public static bool InterceptSendGetRecordData()
+        {
+            return WemobaCareerAndReplay.InterceptSendGetRecordData();
+        }
+
+        public static bool InterceptSendSaveRecordData(int recordIdx, bool save)
+        {
+            return WemobaCareerAndReplay.InterceptSendSaveRecordData(recordIdx, save);
+        }
+
+        public static void OnPostRoleInfoUpdate(PVPRoleInfoCtrl ctrl)
+        {
+            if (RoleInfoCache.PvpAchievementInfo != null)
+            {
+                WemobaCareerAndReplay.HydrateRoleAchievementInfo(RoleInfoCache.PvpAchievementInfo);
+            }
+        }
+
+        public static void OnPostQualifyingSetRankInfo()
+        {
+            if (RoleInfoCache.PvpAchievementInfo != null)
+            {
+                WemobaCareerAndReplay.HydrateRoleAchievementInfo(RoleInfoCache.PvpAchievementInfo);
+            }
+        }
+
+        public static void OnPostRankedLocalLoad(PvpAchievementInfoCS info)
+        {
+            if (info != null)
+            {
+                WemobaCareerAndReplay.HydrateRoleAchievementInfo(info);
+            }
+        }
+
+        public static bool InterceptOpenNewLearn()
+        {
+            return WemobaSingleplayerCampaign.InterceptSchoolEntryClick();
+        }
+
+        public static void OnLocalMiniMapSignal(int signalId, int posX_D4, int posZ_D4)
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            BattleActor player = BattleUitls.GetOwnerControlledActor();
+            if (player == null || player.Team == null) return;
+            WemobaAiMacroAndBuild.NotifyTeamSignal((int)player.Team.m_TeamType, player.ActorId, signalId, posX_D4, posZ_D4);
+        }
+
+        public static void OnLocalFastChatSignal(int signalId)
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            BattleActor player = BattleUitls.GetOwnerControlledActor();
+            if (player == null || player.Team == null || player.actorInfo == null) return;
+            LogicVector3 p = player.actorInfo.Position;
+            WemobaAiMacroAndBuild.NotifyTeamSignal((int)player.Team.m_TeamType, player.ActorId, signalId, p.x, p.z);
+        }
+
+        public static void OnPrePvcBattleFinished()
+        {
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                WemobaPracticeSandbox.CleanupBeforeSettlement();
+            }
+        }
+
+        public static void OnPostPvcBattleFinished(Moba.BattlePvcMobaResultEvaluator eval)
+        {
+            if (WemobaLanSession.IsOnlineGame || eval == null) return;
+            if (WemobaPracticeSandbox.IsSandboxSession || WemobaPracticeSandbox.HasUsedCheatThisMatch) return;
+            try
+            {
+                BattleInfo bi = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
+                PvpBattleStatistic stat = (bi != null) ? bi.GetPVCBattleStatistic() : null;
+                BattleActor me = BattleUitls.GetOwnerControlledActor();
+                bool isWin = false;
+                if (eval.Result != null && me != null && me.Team != null)
+                {
+                    if (me.Team.m_TeamType == BattleTeamType.TeamType_Blue)
+                        isWin = (eval.Result.ResultType == BattleResultType.BlueWin);
+                    else
+                        isWin = (eval.Result.ResultType == BattleResultType.RedWin);
+                }
+                int durSec = (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.gamePlayData != null)
+                    ? (int)CoreEntry.uiMgr.DataRoot.gamePlayData.BattleTimeSec : 0;
+                if (stat != null)
+                {
+                    WemobaCareerAndReplay.RecordCompletedMatch(stat, isWin, BattleServerLogicCtrl.iMapID, (int)BattleServerLogicCtrl.matchType, durSec);
+                }
+                if (me != null && me.actorInfo != null && me.actorInfo.RoleData != null)
+                {
+                    int maxMulti = 1;
+                    if (me.actorInfo.FiveKill > 0) maxMulti = 5;
+                    else if (me.actorInfo.FourKill > 0) maxMulti = 4;
+                    else if (me.actorInfo.TripleKill > 0) maxMulti = 3;
+                    else if (me.actorInfo.DoubleKill > 0) maxMulti = 2;
+                    WemobaCareerAndReplay.AccumulateCareerAchievements(
+                        isWin, me.actorInfo.MVP,
+                        (int)me.actorInfo.RoleData.KillHeroNum,
+                        (int)me.actorInfo.RoleData.DeathNum,
+                        (int)me.actorInfo.RoleData.AssistNum,
+                        maxMulti, me.actorInfo.GodLikeNum > 0);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void OnPostTickAdventureSettlement(Moba.Battle battle)
+        {
+            if (battle == null || CoreEntry.gameContext == null || CoreEntry.gameContext.battleInfo == null) return;
+            if (WemobaSingleplayerCampaign.CheckProtectFriendlyDefeat(battle))
+            {
+                return;
+            }
+            MOBAProtocol.CSMainlandFinishRes res = CoreEntry.gameContext.battleInfo.mainlandFinishRes;
+            if (res != null && res.bStar > 0)
+            {
+                int starMask = WemobaSingleplayerCampaign.ResolveAdventureStarMask(battle, (int)res.wMainlandID);
+                if (starMask > (int)res.bStar)
+                {
+                    res.bStar = (byte)starMask;
+                }
+            }
+        }
+
+        public static void OnPostRestoreAdventureProgress()
+        {
+            WemobaSingleplayerCampaign.ApplySavedStarsOnRestore();
+        }
+
+        public static bool ShouldBlockPvcSpawnMinion(int actorType)
+        {
+            return actorType == 1 && !WemobaLanSession.IsOnlineGame && WemobaPracticeSandbox.ShouldBlockMinionSpawn();
+        }
+
+        public static int ResolvePveMobaMonsterHeroId(int actorType, int resId)
+        {
+            if (actorType == 0 && resId >= 1000)
+            {
+                return WemobaSingleplayerCampaign.ResolvePveMobaHeroRoleId(resId);
+            }
+            return resId;
+        }
+
+        public static bool OverrideSavedMatchListFull(bool origResult)
+        {
+            return WemobaCareerAndReplay.IsSavedMatchListFull();
+        }
+
+        public static string OverrideResMapDictXml(string origXml)
+        {
+            string ov;
+            if (WemobaDataOverlay.TryGetMapDictXmlOverride(out ov) && !string.IsNullOrEmpty(ov))
+            {
+                return ov;
+            }
+            return origXml;
+        }
+
+        public static void OnPostRestoreLocalBuilds(DefineEquipMgr mgr)
+        {
+            WemobaShopAndGems.EnsureExtraHeroLocalBuildsRestored(mgr);
+        }
+
+        // ==================== Batch 6-Bug Fixes: Jungle LOS, Tower Escape Recovery, Clown Puppet, Challenge Jump ====================
+
+        public static bool HasWallObstructBetween(BattleActor a, BattleActor b)
+        {
+            if (a == null || b == null || a.actorInfo == null || b.actorInfo == null ||
+                a.OwnerBattle == null || a.OwnerBattle.mMeshMap == null)
+            {
+                return false;
+            }
+            try
+            {
+                return a.OwnerBattle.mMeshMap.HasObstructBetween(
+                    a.actorInfo.Position.ToFloat(),
+                    b.actorInfo.Position.ToFloat());
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static int OverrideHeroCondSeekTarget(Moba.BevHeroCondSeekTarget cond, Moba.BevNodeInputParam input)
+        {
+            return WemobaSmartAiV2.OverrideHeroCondSeekTarget(cond, input);
+        }
+
+        public static void OnBevActionEscapeExecute(Moba.BevActionEscape node, Moba.BevNodeInputParam input)
+        {
+            WemobaSmartAiV2.TickEscapeStallRecovery(node, input);
+        }
+
+        public static void OnSyncSummonFrameTick(Moba.BattleSyncSummon summon)
+        {
+            WemobaHeroFixes.EnforceSyncSummonLeash(summon);
+        }
+
+        public static void EnforceCheckSummonDistFrameTick(MAMI_Logic.CheckSummonDistLocal check)
+        {
+            WemobaHeroFixes.EnforceCheckSummonDistFrameTick(check);
+        }
+
+        public static void EnforceCheckSummonDistOnExit(MAMI_Logic.CheckSummonDistLocal check)
+        {
+            WemobaHeroFixes.EnforceCheckSummonDistOnExit(check);
+        }
+
+        public static void OnPostGodxRestoreChallenge()
+        {
+            WemobaSingleplayerCampaign.RestoreChallengeProgressOffline();
+        }
+
+        public static int OverrideGodxStartChallenge(PVEHeroSelecetCtrl ctrl)
+        {
+            return WemobaSingleplayerCampaign.OverrideGodxStartChallenge(ctrl);
+        }
+
+        public static bool InterceptGodxFinishChallenge()
+        {
+            return WemobaSingleplayerCampaign.InterceptGodxFinishChallenge();
+        }
+
+        public static void OnPostGodxReset()
+        {
+            WemobaSingleplayerCampaign.OnGodxResetChallenge();
+        }
+
+        public static int OverrideChallengeJumpStartDestID()
+        {
+            return WemobaSingleplayerCampaign.ResolveOfflineChallengeJumpDestId();
+        }
+
+        public static int OverrideChallengeJumpGetScore()
+        {
+            return WemobaSingleplayerCampaign.ResolveOfflineChallengeJumpScore();
+        }
+
+        public static int OverrideChallengeJumpStartDestGroup()
+        {
+            return WemobaSingleplayerCampaign.ResolveOfflineChallengeJumpGroup();
+        }
+
+        public static int OverrideChallengeJumpStartDestSubGroup()
+        {
+            return WemobaSingleplayerCampaign.ResolveOfflineChallengeJumpSubGroup();
+        }
+
+        public static void OnPostPveHeroSelectUpdateToolPanel(PVEHeroSelecetCtrl ctrl)
+        {
+            WemobaSingleplayerCampaign.OnPostPveHeroSelectUpdateToolPanel(ctrl);
+        }
+
+        public static bool InterceptPveToolItemOnBuy(PVEToolItemCtrl ctrl, GameObject go)
+        {
+            return WemobaSingleplayerCampaign.InterceptPveToolItemOnBuy(ctrl, go);
+        }
+
+        public static bool InterceptBacktMatchRes(ulong roomId, string url)
+        {
+            return WemobaSingleplayerCampaign.TryConsumeOfflineChallengeJump();
         }
     }
 }

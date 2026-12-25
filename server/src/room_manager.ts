@@ -8,13 +8,21 @@ import {
   type ServerConfig,
 } from './config.ts';
 import {
+  REAL_BOT_HERO_BY_ID,
   REAL_BOT_HERO_ROSTER,
   type VerifiedBotHeroEntry,
 } from './hero_roster.ts';
-import { formatOpcode, type LogFields, logger, sanitizeLogString } from './logger.ts';
+import {
+  appendMatchSummary,
+  formatOpcode,
+  type LogFields,
+  logger,
+  sanitizeLogString,
+} from './logger.ts';
 import {
   type BattleLoadedReq,
   type BattleStartPayload,
+  CMD_EXT_SET_SLOT_VOTE_ACTIVE,
   type ChatScope,
   type CreateRoomReq,
   type CreateRoomResp,
@@ -22,6 +30,7 @@ import {
   decodeFrameStateHashPayload,
   decodeReplayReqPayload,
   encodeCommSyncAutoAiCmd,
+  encodeCommSyncSlotVoteActiveCmd,
   encodeFrameBroadcastPayload,
   encodeJsonPacket,
   encodePacket,
@@ -134,8 +143,40 @@ const CHAT_RATE_WINDOW_MS = 5000;
 const CHAT_RATE_LIMIT = 5;
 
 const LOBBY_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes max idle for zombie LOBBY rooms
+const DETACHED_IDLE_TTL_MS = 10 * 60 * 1000; // 10 minutes max idle for detached keep-alive sessions
 const FRAME_INPUT_LOG_THROTTLE_MS = 5000;
 const HERO_BROWSE_LOG_THROTTLE_MS = 1000;
+const DATA_HASH_RE = /^[0-9a-f]{0,64}$/i;
+
+function parseValidDataHash(raw: unknown): string | null {
+  if (raw === undefined || raw === null) {
+    return '';
+  }
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!DATA_HASH_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function sanitizeValidHeroId(raw: unknown, fallback: number): number {
+  const cleanFallback =
+    fallback === 0 || REAL_BOT_HERO_BY_ID.has(fallback) ? fallback : 0;
+  const candidate = sanitizeNonNegInt(raw, cleanFallback);
+  if (candidate === 0 || REAL_BOT_HERO_BY_ID.has(candidate)) {
+    return candidate;
+  }
+  return cleanFallback;
+}
+
+function pickAiSummonerSkill(rng: () => number): number {
+  const idx0 = Math.floor(rng() * 9);
+  const idx1 = (idx0 + 1 + Math.floor(rng() * 8)) % 9;
+  return 100 + idx0 * 10 + idx1;
+}
 
 function sanitizeChatText(raw: unknown): string {
   if (typeof raw !== 'string') {
@@ -205,9 +246,19 @@ const BLACKLISTED_SKIN_IDS = new Set<number>([
 
 const VALID_MAP_IDS_BY_MODE: Record<MatchMode, ReadonlySet<number>> = {
   '1v1': new Set<number>([1]),
-  '3v3': new Set<number>([1, 3]),
+  '3v3': new Set<number>([1]),
   '5v5': new Set<number>([1901, 1902, 1908, 1913, 1914]),
 };
+
+function defaultSkinIdForHero(heroId: number): number {
+  if (heroId <= 0) {
+    return 0;
+  }
+  // Verified across all 101 HeroDesc records: Hero #101 (睡眠之神) uses default skin 1036 (1101 is blacklisted);
+  // all other 100 heroes use 1000 + heroId.
+  const defId = heroId === 101 ? 1036 : 1000 + heroId;
+  return BLACKLISTED_SKIN_IDS.has(defId) ? 0 : defId;
+}
 
 function sanitizeSkinId(raw: unknown, fallback: number): number {
   const cleanFallback = BLACKLISTED_SKIN_IDS.has(fallback) ? 0 : fallback;
@@ -225,6 +276,9 @@ function sanitizeMapIdForMode(
     ? fallback
     : MODE_SPECS[mode].defaultMapId;
   const candidate = sanitizePositiveInt(raw, safeFallback);
+  if (mode === '3v3' && candidate === 3) {
+    return 1;
+  }
   return validSet.has(candidate) ? candidate : safeFallback;
 }
 
@@ -279,6 +333,7 @@ export class ClientSession {
   private readonly maxPacketBytes: number;
 
   lastSeenMs: number;
+  detachedAtMs: number | null = null;
   rttMs = 0;
   roomCode: string | null = null;
   playerId: string | null = null;
@@ -358,11 +413,17 @@ export class ClientSession {
     this.sendRaw(pkt);
   }
 
-  sendError(code: string, message: string, reqMsgType?: number): void {
+  sendError(
+    code: string,
+    message: string,
+    reqMsgType?: number,
+    extraPayload?: Record<string, unknown>,
+  ): void {
     this.sendJson(MsgType.ERROR, {
       code,
       message,
       ...(reqMsgType !== undefined ? { req_msg_type: reqMsgType } : {}),
+      ...(extraPayload ?? {}),
     });
   }
 
@@ -405,6 +466,8 @@ interface RoomPlayer {
   lastClientIp: string;
   autoAiHosted: boolean;
   pendingAutoAiRestore: boolean;
+  voteExcluded: boolean;
+  pendingVoteActiveRestore: boolean;
   session: ClientSession | null;
 }
 
@@ -510,6 +573,21 @@ export class RoomManager {
     this.replayStore = new ReplayStore(config);
     this.replayRunner = new ReplayRunner(config, this.replayStore, {
       isRoomCodeInUse: (roomCode: string): boolean => this.rooms.has(roomCode),
+      canLaunchVirtualFromOriginLobby: (
+        originRoomCode: string,
+        hostSession: ClientSession,
+      ): boolean => {
+        const originRoom = this.rooms.get(originRoomCode);
+        if (!originRoom || originRoom.state !== 'LOBBY') {
+          return false;
+        }
+        for (const p of originRoom.slots.values()) {
+          if (!p.isAi && p.playerId !== hostSession.playerId) {
+            return false;
+          }
+        }
+        return true;
+      },
       evictOriginLobbyForVirtualLaunch: (
         originRoomCode: string,
         hostSession: ClientSession,
@@ -621,6 +699,21 @@ export class RoomManager {
         });
         session.close('heartbeat_timeout');
         this.handleDisconnect(session, 'heartbeat_timeout');
+      } else if (session.roomCode === null && session.playerId === null) {
+        if (session.detachedAtMs === null) {
+          session.detachedAtMs = nowMs;
+        } else if (nowMs - session.detachedAtMs > DETACHED_IDLE_TTL_MS) {
+          evicted += 1;
+          logger.info('CONN', 'session_evicted_idle_detached', {
+            sessionId: session.sessionId,
+            remoteAddr: session.remoteAddr,
+            detachedMs: nowMs - session.detachedAtMs,
+          });
+          session.close('idle_detached_timeout');
+          this.handleDisconnect(session, 'idle_detached_timeout');
+        }
+      } else {
+        session.detachedAtMs = null;
       }
     }
 
@@ -839,6 +932,10 @@ export class RoomManager {
     player.disconnectedAtMs = Date.now();
     player.lastClientIp = session.clientIp;
     player.pendingAutoAiRestore = false;
+    player.pendingVoteActiveRestore = false;
+    if (room.state === 'LOADING') {
+      player.loaded = false;
+    }
 
     const connectedHumans = this.countConnectedHumans(room);
     logger.warn('MATCH', 'player_disconnected_in_match', {
@@ -930,6 +1027,7 @@ export class RoomManager {
     code: string,
     message: string,
     extra?: LogFields,
+    extraPayload?: Record<string, unknown>,
   ): void {
     logger.warn('PROTO', 'request_rejected', {
       sessionId: session.sessionId,
@@ -942,7 +1040,7 @@ export class RoomManager {
       playerId: session.playerId,
       ...extra,
     });
-    session.sendError(code, message, msgType);
+    session.sendError(code, message, msgType, extraPayload);
   }
 
   private handlePing(session: ClientSession, payload: Buffer): void {
@@ -1134,12 +1232,32 @@ export class RoomManager {
       if (
         !verifyCreateSecret(activeCreateSecret, req.create_secret)
       ) {
+        const hasSecretField =
+          typeof req.create_secret === 'string' &&
+          req.create_secret.trim().length > 0;
+        // Strictly never log req.create_secret plaintext or length.
+        // P1-3: Initial client probe without secret field triggers prompt dialog only — log INFO and do NOT penalize authFailCount.
+        if (!hasSecretField) {
+          logger.info('PROTO', 'create_secret_prompted', {
+            sessionId: session.sessionId,
+            remoteAddr: session.remoteAddr,
+            opcode: formatOpcode(MsgType.CREATE_ROOM_REQ),
+            payloadBytes: payload.length,
+            ip: session.clientIp,
+            hasSecretField: false,
+          });
+          session.sendError(
+            'INVALID_CREATE_SECRET',
+            '需要正确的开房口令',
+            MsgType.CREATE_ROOM_REQ,
+          );
+          return;
+        }
         const failCount = this.recordFailureInBucket(
           this.authFailuresByIp,
           session.clientIp,
           nowMs,
         );
-        // Strictly never log req.create_secret plaintext or length
         this.rejectWithLog(
           session,
           MsgType.CREATE_ROOM_REQ,
@@ -1148,9 +1266,7 @@ export class RoomManager {
           '需要正确的开房口令',
           {
             ip: session.clientIp,
-            hasSecretField:
-              typeof req.create_secret === 'string' &&
-              req.create_secret.trim().length > 0,
+            hasSecretField: true,
             authFailCount: failCount,
             authFailLimit: this.config.authFailLimit,
           },
@@ -1178,14 +1294,33 @@ export class RoomManager {
     const playerId = this.resolvePlayerId(req.player_id);
     this.reclaimStaleSameIpLobbyGhosts(playerId, session.clientIp, session);
 
-    if (this.rooms.size >= this.config.maxRooms) {
+    const clientDataHash = parseValidDataHash(req.data_hash);
+    if (clientDataHash === null) {
+      this.rejectWithLog(
+        session,
+        MsgType.CREATE_ROOM_REQ,
+        payload.length,
+        'BAD_DATA_HASH',
+        'Invalid data_hash format (expected 0-64 hex characters)',
+      );
+      return;
+    }
+
+    if (
+      this.rooms.size + this.replayRunner.getVirtualRoomCount() >=
+      this.config.maxRooms
+    ) {
       this.rejectWithLog(
         session,
         MsgType.CREATE_ROOM_REQ,
         payload.length,
         'SERVER_FULL',
         `Maximum active rooms (${this.config.maxRooms}) reached`,
-        { activeRooms: this.rooms.size, maxRooms: this.config.maxRooms },
+        {
+          activeRooms:
+            this.rooms.size + this.replayRunner.getVirtualRoomCount(),
+          maxRooms: this.config.maxRooms,
+        },
       );
       return;
     }
@@ -1204,9 +1339,9 @@ export class RoomManager {
       nickname,
       isAi: false,
       aiDifficulty: 0,
-      heroId: sanitizeNonNegInt(req.hero_id, 0),
+      heroId: sanitizeValidHeroId(req.hero_id, 0),
       skinId: sanitizeSkinId(req.skin_id, 0),
-      summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 1),
+      summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 101),
       summonerSkill2: sanitizeNonNegInt(req.summoner_skill_2, 0),
       stoneIds: normalizeStoneIds(req.stone_ids),
       ready: true,
@@ -1220,6 +1355,8 @@ export class RoomManager {
       lastClientIp: session.clientIp,
       autoAiHosted: false,
       pendingAutoAiRestore: false,
+      voteExcluded: false,
+      pendingVoteActiveRestore: false,
       session,
     };
 
@@ -1233,13 +1370,9 @@ export class RoomManager {
       state: 'LOBBY',
       hostPlayerId: playerId,
       clientBuild,
-      dataHash: typeof req.data_hash === 'string' ? req.data_hash.trim().slice(0, 64) : '',
+      dataHash: clientDataHash,
       mapId: sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId),
-      mainlandPlayType: sanitizePositiveInt(
-        req.mainland_play_type,
-        spec.defaultMainlandPlayType,
-        255,
-      ),
+      mainlandPlayType: spec.defaultMainlandPlayType,
       joinSeqCounter: 1,
       slots: new Map<number, RoomPlayer>([[0, hostPlayer]]),
       matchId: null,
@@ -1389,7 +1522,18 @@ export class RoomManager {
       return;
     }
 
-    const clientDataHash = typeof req.data_hash === 'string' ? req.data_hash.trim().slice(0, 64) : '';
+    const clientDataHash = parseValidDataHash(req.data_hash);
+    if (clientDataHash === null) {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'BAD_DATA_HASH',
+        'Invalid data_hash format (expected 0-64 hex characters)',
+        { targetRoom: roomCode },
+      );
+      return;
+    }
     if (room.dataHash !== clientDataHash) {
       this.rejectWithLog(
         session,
@@ -1445,13 +1589,34 @@ export class RoomManager {
     }
 
     if (room.state !== 'LOBBY') {
+      const reqPlayerId =
+        typeof req.player_id === 'string' ? req.player_id.trim() : '';
+      const canReconnect = Boolean(
+        reqPlayerId.length > 0 && this.findHumanById(room, reqPlayerId),
+      );
       this.rejectWithLog(
         session,
         MsgType.JOIN_ROOM_REQ,
         payload.length,
         'MATCH_ALREADY_STARTED',
         `Room ${roomCode} is currently in ${room.state} phase`,
-        { targetRoom: roomCode, roomState: room.state },
+        { targetRoom: roomCode, roomState: room.state, canReconnect },
+        { can_reconnect: canReconnect },
+      );
+      return;
+    }
+
+    // Lock new joiners as soon as the host enters Hero Select (existing members already handled above)
+    const hostPlayer = this.findHumanById(room, room.hostPlayerId);
+    if (hostPlayer && hostPlayer.summonerSkill2 === 1) {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'MATCH_ALREADY_STARTED',
+        '房主已进入选英雄阶段，无法加入房间',
+        { targetRoom: roomCode, roomState: 'HERO_SELECT', canReconnect: false },
+        { can_reconnect: false },
       );
       return;
     }
@@ -1489,9 +1654,12 @@ export class RoomManager {
 
     room.joinSeqCounter += 1;
     room.lastActivityAtMs = nowMs;
-    let initHeroId = sanitizeNonNegInt(req.hero_id, 0);
+    let initHeroId = sanitizeValidHeroId(req.hero_id, 0);
     let initSkinId = sanitizeSkinId(req.skin_id, 0);
-    if (this.isHeroTakenOnTeam(room, team, initHeroId, playerId)) {
+    if (room.mapId === 1908) {
+      initHeroId = 0;
+      initSkinId = 0;
+    } else if (this.isHeroTakenOnTeam(room, team, initHeroId, playerId)) {
       initHeroId = 0;
       initSkinId = 0;
     }
@@ -1504,7 +1672,7 @@ export class RoomManager {
       aiDifficulty: 0,
       heroId: initHeroId,
       skinId: initSkinId,
-      summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 1),
+      summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 101),
       summonerSkill2: sanitizeNonNegInt(req.summoner_skill_2, 0),
       stoneIds: normalizeStoneIds(req.stone_ids),
       ready: false,
@@ -1518,6 +1686,8 @@ export class RoomManager {
       lastClientIp: session.clientIp,
       autoAiHosted: false,
       pendingAutoAiRestore: false,
+      voteExcluded: false,
+      pendingVoteActiveRestore: false,
       session,
     };
 
@@ -1869,6 +2039,17 @@ export class RoomManager {
     let candidateHeroId = player.heroId;
     if (req.hero_id !== undefined) {
       candidateHeroId = sanitizeNonNegInt(req.hero_id, player.heroId);
+      if (candidateHeroId > 0 && !REAL_BOT_HERO_BY_ID.has(candidateHeroId)) {
+        this.rejectWithLog(
+          session,
+          MsgType.SELECT_HERO_REQ,
+          payload.length,
+          'INVALID_HERO_ID',
+          `Invalid hero_id ${candidateHeroId}`,
+          { heroId: candidateHeroId },
+        );
+        return;
+      }
       // Clone mode (mapId === 1914) explicitly allows duplicate heroes on the same team.
       if (this.isHeroTakenOnTeam(room, player.team, candidateHeroId, player.playerId)) {
         const conflict = this.findTeamHeroConflict(
@@ -1896,6 +2077,10 @@ export class RoomManager {
     }
     if (req.skin_id !== undefined) {
       player.skinId = sanitizeSkinId(req.skin_id, player.skinId);
+    }
+    // P2-1: Normalize skinId=0 to the hero's real default skin when a valid hero is picked
+    if (player.heroId > 0 && player.skinId <= 0) {
+      player.skinId = defaultSkinIdForHero(player.heroId);
     }
     if (req.summoner_skill_id !== undefined) {
       player.summonerSkillId = sanitizeNonNegInt(
@@ -2047,6 +2232,7 @@ export class RoomManager {
         room.hostPlayerId === player.playerId,
         this.countHumans(room),
         room.clientBuild > 0 ? room.clientBuild : this.config.minClientBuild,
+        room.dataHash,
         player.playerId,
         player.nickname,
         text,
@@ -2171,13 +2357,7 @@ export class RoomManager {
     if (req.map_id !== undefined) {
       room.mapId = sanitizeMapIdForMode(room.mode, req.map_id, room.mapId);
     }
-    if (req.mainland_play_type !== undefined) {
-      room.mainlandPlayType = sanitizePositiveInt(
-        req.mainland_play_type,
-        room.mainlandPlayType,
-        255,
-      );
-    }
+    room.mainlandPlayType = MODE_SPECS[room.mode].defaultMainlandPlayType;
 
     const fillAi = req.fill_ai !== false; // Default true per specification
     const randomSeed =
@@ -2211,7 +2391,7 @@ export class RoomManager {
       1: new Set<number>(),
       2: new Set<number>(),
     };
-    const enforceTeamUnique = room.mapId !== 1914 && room.mapId !== 1908;
+    const enforceTeamUnique = room.mapId !== 1914;
     const humansOrdered = Array.from(room.slots.values())
       .filter((p) => !p.isAi)
       .sort((a, b) => {
@@ -2224,8 +2404,14 @@ export class RoomManager {
       p.leftExplicitly = false;
       p.autoAiHosted = false;
       p.pendingAutoAiRestore = false;
+      p.voteExcluded = false;
+      p.pendingVoteActiveRestore = false;
     }
     for (const p of humansOrdered) {
+      if (p.heroId > 0 && !REAL_BOT_HERO_BY_ID.has(p.heroId)) {
+        p.heroId = 0;
+        p.skinId = 0;
+      }
       if (p.heroId > 0) {
         if (enforceTeamUnique && teamUsedHeroes[p.team].has(p.heroId)) {
           p.heroId = 0;
@@ -2263,15 +2449,46 @@ export class RoomManager {
       return { heroId: chosenHero.heroId, skinId: chosenSkinId };
     };
 
+    const createAiSlotPlayer = (slot: number, team: TeamId): RoomPlayer => {
+      const picked = pickDeterministicBotHeroAndSkin(team);
+      return {
+        slot,
+        team,
+        playerId: `ai_slot_${slot}`,
+        nickname: `超神人机${slot + 1}号`,
+        isAi: true,
+        aiDifficulty: 2,
+        heroId: picked.heroId,
+        skinId: picked.skinId,
+        summonerSkillId: pickAiSummonerSkill(rng),
+        summonerSkill2: 0,
+        stoneIds: [0, 0, 0, 0, 0, 0],
+        ready: true,
+        loaded: true,
+        connected: true,
+        leftExplicitly: false,
+        joinedOrder: 1000 + slot,
+        disconnectedAtMs: null,
+        disconnectGraceDeadlineMs: null,
+        lobbyGraceTimer: null,
+        lastClientIp: '',
+        autoAiHosted: false,
+        pendingAutoAiRestore: false,
+        voteExcluded: false,
+        pendingVoteActiveRestore: false,
+        session: null,
+      };
+    };
+
     // Preserve human selections (hero_id, skin_id, stone_ids) verbatim.
-    // For 1908 大乱斗 (ARAM), preserve heroId === 0 so client WemobaLanDetRandom rolls across
-    // the full ResDB playable hero catalog deterministically instead of only the 56-hero bot subset.
+    // For 1914 Clone Mode, skip pre-filling unselected humans before majority vote counting.
+    // For 1908 ARAM and normal modes, authoritatively assign heroId & random skin to heroId === 0 slots.
     for (let slot = 0; slot < room.maxPlayers; slot++) {
       const existing = room.slots.get(slot);
       if (existing && !existing.isAi) {
         existing.stoneIds = normalizeStoneIds(existing.stoneIds);
         existing.skinId = sanitizeSkinId(existing.skinId, 0);
-        if (existing.heroId === 0 && room.mapId !== 1908) {
+        if (existing.heroId === 0 && room.mapId !== 1914) {
           const autoPicked = pickDeterministicBotHeroAndSkin(existing.team);
           existing.heroId = autoPicked.heroId;
           if (existing.skinId === 0) {
@@ -2286,43 +2503,27 @@ export class RoomManager {
       for (let slot = 0; slot < room.maxPlayers; slot++) {
         if (!room.slots.has(slot)) {
           const team: TeamId = slot < room.teamSize ? 1 : 2;
-          const picked =
-            room.mapId === 1908
-              ? { heroId: 0, skinId: 0 }
-              : pickDeterministicBotHeroAndSkin(team);
-          const aiPlayer: RoomPlayer = {
-            slot,
-            team,
-            playerId: `ai_slot_${slot}`,
-            nickname: `超神人机${slot + 1}号`,
-            isAi: true,
-            aiDifficulty: 2,
-            heroId: picked.heroId,
-            skinId: picked.skinId,
-            summonerSkillId: 1 + Math.floor(rng() * 3),
-            summonerSkill2: 0,
-            stoneIds: [0, 0, 0, 0, 0, 0],
-            ready: true,
-            loaded: true,
-            connected: true,
-            leftExplicitly: false,
-            joinedOrder: 1000 + slot,
-            disconnectedAtMs: null,
-            disconnectGraceDeadlineMs: null,
-            lobbyGraceTimer: null,
-            lastClientIp: '',
-            autoAiHosted: false,
-            pendingAutoAiRestore: false,
-            session: null,
-          };
-          room.slots.set(slot, aiPlayer);
+          room.slots.set(slot, createAiSlotPlayer(slot, team));
+        }
+      }
+    } else {
+      // When fillAi is false and a team has 0 players, authoritatively inject 1 guard AI on that team
+      for (const team of [1, 2] as const) {
+        let teamCount = 0;
+        for (const p of room.slots.values()) {
+          if (p.team === team) {
+            teamCount += 1;
+          }
+        }
+        if (teamCount === 0) {
+          const guardSlot = team === 1 ? 0 : room.teamSize;
+          room.slots.set(guardSlot, createAiSlotPlayer(guardSlot, team));
         }
       }
     }
 
-    // For 1914 克隆模式 (Clone Mode), align all AI bots on each team to deterministic majority vote
-    // among explicit human picks (ties broken by Mix32(randomSeed ^ (team * 0xC2B2AE35) ^ 0x1914))
-    // matching client WemobaLanDetRandom.ResolveTeamCloneHeroDeterministically 1:1.
+    // For 1914 克隆模式 (Clone Mode), align all human and AI slots on each team to deterministic
+    // majority vote among explicit human picks (heroId > 0), falling back to the team's first random hero.
     if (room.mapId === 1914) {
       const resolveTeamCloneHero = (team: TeamId): number => {
         const voteCounts = new Map<number, number>();
@@ -2360,15 +2561,15 @@ export class RoomManager {
             return p.heroId;
           }
         }
-        return 0;
+        return pickDeterministicBotHeroAndSkin(team).heroId;
       };
       const team1Clone = resolveTeamCloneHero(1);
       const team2Clone = resolveTeamCloneHero(2);
       for (const p of room.slots.values()) {
         const cloneHero = p.team === 1 ? team1Clone : team2Clone;
-        if (cloneHero > 0 && p.isAi && p.heroId !== cloneHero) {
+        if (cloneHero > 0 && p.heroId !== cloneHero) {
           p.heroId = cloneHero;
-          p.skinId = 0; // Client ResolveDeterministicSlotSkin picks varied per-slot non-default skin
+          p.skinId = 0;
         }
       }
     }
@@ -2544,6 +2745,10 @@ export class RoomManager {
     }
 
     if (room.state === 'IN_BATTLE') {
+      if (player.voteExcluded) {
+        player.voteExcluded = false;
+        player.pendingVoteActiveRestore = true;
+      }
       if (!player.loaded) {
         player.loaded = true;
         room.lastActivityAtMs = Date.now();
@@ -2695,7 +2900,18 @@ export class RoomManager {
       return;
     }
 
-    const clientDataHash = typeof req.data_hash === 'string' ? req.data_hash.trim().slice(0, 64) : '';
+    const clientDataHash = parseValidDataHash(req.data_hash);
+    if (clientDataHash === null) {
+      this.rejectWithLog(
+        session,
+        MsgType.RECONNECT_REQ,
+        payload.length,
+        'BAD_DATA_HASH',
+        'Invalid data_hash format (expected 0-64 hex characters)',
+        { requestedRoom: roomCode },
+      );
+      return;
+    }
     if (room.dataHash !== clientDataHash) {
       this.rejectWithLog(
         session,
@@ -2732,7 +2948,7 @@ export class RoomManager {
         : 0;
     const clientLastFrame = sanitizeNonNegInt(req.last_synced_frame, 0);
 
-    this.bindSessionToExistingPlayer(room, player, session);
+    this.bindSessionToExistingPlayer(room, player, session, clientLastFrame);
     room.lastActivityAtMs = Date.now();
 
     logger.info('MATCH', 'player_reconnected', {
@@ -2828,6 +3044,25 @@ export class RoomManager {
         'MSG_FRAME_INPUT command bytes cannot be empty',
       );
       return;
+    }
+    if (
+      decoded.rawCmd.length >= 4 &&
+      decoded.rawCmd.readInt32LE(0) === CMD_EXT_SET_SLOT_VOTE_ACTIVE
+    ) {
+      logger.warn('PROTO', 'frame_input_spoofed_vote_active_dropped', {
+        sessionId: session.sessionId,
+        remoteAddr: session.remoteAddr,
+        roomCode: room.roomCode,
+        matchId: room.matchId,
+        playerId: player.playerId,
+        slot: player.slot,
+        frame: room.currentFrame,
+      });
+      return;
+    }
+    if (player.voteExcluded) {
+      player.voteExcluded = false;
+      player.pendingVoteActiveRestore = true;
     }
     room.pendingCmdCountBySlot.set(player.slot, slotCount + 1);
     room.pendingInputs.push({
@@ -3086,25 +3321,32 @@ export class RoomManager {
 
     if (room.state === 'IN_BATTLE') {
       if (reason === 'SURRENDER') {
-        const expectedEnemyWin: TeamId = player.team === 1 ? 2 : 1;
-        if (winningTeam !== expectedEnemyWin) {
+        const losingTeam: TeamId | null =
+          winningTeam === 1 ? 2 : winningTeam === 2 ? 1 : null;
+        let losingTeamHasHuman = false;
+        if (losingTeam !== null) {
+          for (const p of room.slots.values()) {
+            if (!p.isAi && p.team === losingTeam) {
+              losingTeamHasHuman = true;
+              break;
+            }
+          }
+        }
+        if (losingTeam === null || !losingTeamHasHuman) {
           this.rejectWithLog(
             session,
             MsgType.END_MATCH_REQ,
             payload.length,
             'INVALID_SURRENDER_RESULT',
-            'Surrender must award victory to the opposing team',
-            { playerTeam: player.team, gotWinningTeam: winningTeam },
+            'Surrender requires a valid losing team with at least one human player',
+            { playerTeam: player.team, gotWinningTeam: winningTeam, losingTeam },
           );
           return;
         }
       }
 
       const onlineHumans = this.countConnectedHumans(room);
-      if (
-        reason !== 'SURRENDER' &&
-        (onlineHumans >= 2 || room.pendingEndMatchVotes.size > 0)
-      ) {
+      if (onlineHumans >= 2 || room.pendingEndMatchVotes.size > 0) {
         room.pendingEndMatchVotes.set(player.slot, {
           winningTeam,
           reason,
@@ -3344,6 +3586,38 @@ export class RoomManager {
           slot: p.slot,
         });
       }
+
+      // Authoritative surrender vote denominator sync (independent of allowHumanAutoAiTakeover)
+      if (
+        !p.connected &&
+        !p.voteExcluded &&
+        (p.leftExplicitly ||
+          (p.disconnectedAtMs !== null &&
+            nowMs - p.disconnectedAtMs >= this.config.autoAiGraceMs))
+      ) {
+        p.voteExcluded = true;
+        p.pendingVoteActiveRestore = false;
+        drained.push({
+          slot: p.slot,
+          seq: room.nextInputSeq++,
+          rawCmd: encodeCommSyncSlotVoteActiveCmd(
+            p.slot + 1,
+            room.currentFrame,
+            true,
+          ),
+        });
+      } else if (p.connected && p.pendingVoteActiveRestore) {
+        p.pendingVoteActiveRestore = false;
+        drained.push({
+          slot: p.slot,
+          seq: -1,
+          rawCmd: encodeCommSyncSlotVoteActiveCmd(
+            p.slot + 1,
+            room.currentFrame,
+            false,
+          ),
+        });
+      }
     }
 
     let orderedCommands: SlotCommand[] = [];
@@ -3432,12 +3706,20 @@ export class RoomManager {
       } else {
         p.ready = p.playerId === room.hostPlayerId;
         p.loaded = false;
+        p.summonerSkill2 = 0;
+        if (room.mapId === 1908) {
+          p.heroId = 0;
+          p.skinId = 0;
+        }
         p.autoAiHosted = false;
         p.pendingAutoAiRestore = false;
+        p.voteExcluded = false;
+        p.pendingVoteActiveRestore = false;
       }
     }
 
     const remainingConnected = this.countConnectedHumans(room);
+    const totalHumans = this.countHumans(room);
     logger.info('MATCH', 'match_ended', {
       roomCode: room.roomCode,
       matchId: endedMatchId,
@@ -3449,6 +3731,21 @@ export class RoomManager {
       finalFrame,
       durationSec,
       remainingConnectedHumans: remainingConnected,
+    });
+    appendMatchSummary({
+      ts: new Date(nowMs).toISOString(),
+      matchId: endedMatchId,
+      roomCode: room.roomCode,
+      mode: room.mode,
+      mapId: room.mapId,
+      humans: totalHumans,
+      winningTeam,
+      reason,
+      reportedBy,
+      finalFrame,
+      durationSec,
+      desyncCount: room.desyncReportCount,
+      firstDesyncFrame: room.firstDesyncFrame,
     });
 
     room.state = 'LOBBY';
@@ -3508,6 +3805,7 @@ export class RoomManager {
     room: Room,
     player: RoomPlayer,
     newSession: ClientSession,
+    clientLastFrame?: number,
   ): void {
     if (player.session && player.session !== newSession) {
       const oldSession = player.session;
@@ -3518,6 +3816,7 @@ export class RoomManager {
     }
 
     const wasAutoAiHosted = player.autoAiHosted;
+    const wasVoteExcluded = player.voteExcluded;
     this.clearPlayerLobbyGraceTimer(player);
     player.session = newSession;
     player.lastClientIp = newSession.clientIp;
@@ -3530,6 +3829,22 @@ export class RoomManager {
     } else {
       player.autoAiHosted = false;
       player.pendingAutoAiRestore = false;
+    }
+    if (room.state === 'IN_BATTLE' && wasVoteExcluded) {
+      const isNearLive =
+        player.loaded &&
+        clientLastFrame !== undefined &&
+        Math.max(0, room.currentFrame - clientLastFrame) < 300;
+      if (isNearLive) {
+        player.voteExcluded = false;
+        player.pendingVoteActiveRestore = true;
+      } else {
+        player.voteExcluded = true;
+        player.pendingVoteActiveRestore = false;
+      }
+    } else {
+      player.voteExcluded = false;
+      player.pendingVoteActiveRestore = false;
     }
 
     newSession.roomCode = room.roomCode;
@@ -3638,6 +3953,7 @@ export class RoomManager {
     player.session = null;
     player.disconnectedAtMs = Date.now();
     player.pendingAutoAiRestore = false;
+    player.pendingVoteActiveRestore = false;
 
     const nonLeftHumans = this.countNonLeftHumans(room);
     const connectedHumans = this.countConnectedHumans(room);
@@ -3657,6 +3973,40 @@ export class RoomManager {
 
     if (nonLeftHumans === 0 || connectedHumans === 0) {
       if (nonLeftHumans === 0) {
+        if (room.state === 'IN_BATTLE' && room.pendingEndMatchVotes.size > 0) {
+          const counts = new Map<number, number>();
+          let firstVote: {
+            winningTeam: number;
+            reason: string;
+            reportedBy: string;
+          } | null = null;
+          for (const v of room.pendingEndMatchVotes.values()) {
+            if (!firstVote) firstVote = v;
+            counts.set(v.winningTeam, (counts.get(v.winningTeam) ?? 0) + 1);
+          }
+          if (firstVote) {
+            let bestWinTeam = firstVote.winningTeam;
+            let bestVotes = 0;
+            let bestReason = firstVote.reason;
+            let bestReporter = firstVote.reportedBy;
+            for (const v of room.pendingEndMatchVotes.values()) {
+              const c = counts.get(v.winningTeam) ?? 0;
+              if (c > bestVotes) {
+                bestVotes = c;
+                bestWinTeam = v.winningTeam;
+                bestReason = v.reason;
+                bestReporter = v.reportedBy;
+              }
+            }
+            this.finishMatchAndResetToLobby(
+              room,
+              bestWinTeam,
+              bestReason,
+              `${bestReporter}(last_human_left)`,
+            );
+            return;
+          }
+        }
         this.destroyRoom(room, 'all_humans_left_match');
         return;
       }
@@ -4136,7 +4486,7 @@ export class RoomManager {
     heroId: number,
     excludePlayerId: string,
   ): RoomPlayer | null {
-    if (room.mapId === 1914 || room.mapId === 1908 || heroId <= 0) {
+    if (room.mapId === 1914 || heroId <= 0) {
       return null;
     }
     for (const other of room.slots.values()) {
@@ -4190,6 +4540,14 @@ export class RoomManager {
     }
 
     if (
+      player.voteExcluded &&
+      Math.max(0, room.currentFrame - frameNo) < 300
+    ) {
+      player.voteExcluded = false;
+      player.pendingVoteActiveRestore = true;
+    }
+
+    if (
       !room.recordedHashHistory.has(frameNo) &&
       room.recordedHashHistory.size < 4096
     ) {
@@ -4221,13 +4579,35 @@ export class RoomManager {
     };
     bucket.set(player.slot, sample);
 
-    // Compare against first recorded slot in the same frame bucket
+    // Compare against majority-vote baseline when bucket.size >= 3 (else first recorded slot)
     if (bucket.size >= 2) {
       let baseline: FrameHashSample | null = null;
+      if (bucket.size >= 3) {
+        const hexCounts = new Map<string, number>();
+        for (const entry of bucket.values()) {
+          hexCounts.set(entry.totalHex, (hexCounts.get(entry.totalHex) ?? 0) + 1);
+        }
+        let majorityHex = '';
+        let maxCount = 0;
+        for (const [hex, count] of hexCounts.entries()) {
+          if (count > maxCount) {
+            maxCount = count;
+            majorityHex = hex;
+          }
+        }
+        for (const entry of bucket.values()) {
+          if (entry.totalHex === majorityHex) {
+            baseline = entry;
+            break;
+          }
+        }
+      } else {
+        baseline = bucket.values().next().value ?? null;
+      }
+
       let allMatch = true;
       for (const entry of bucket.values()) {
-        if (!baseline) {
-          baseline = entry;
+        if (!baseline || entry.slot === baseline.slot) {
           continue;
         }
         if (entry.totalHex !== baseline.totalHex) {
@@ -4239,7 +4619,8 @@ export class RoomManager {
           if (entry.rngHex !== baseline.rngHex) diffFields.push('rng');
           if (diffFields.length === 0) diffFields.push('other');
 
-          const isFirst = room.firstDesyncFrame === null;
+          const isFirst =
+            room.firstDesyncFrame === null || frameNo < room.firstDesyncFrame;
           if (isFirst) {
             room.firstDesyncFrame = frameNo;
             room.mustPersistReplay = true;
@@ -4385,6 +4766,7 @@ export class RoomManager {
       roomCode: room.roomCode,
       clientBuild:
         room.clientBuild > 0 ? room.clientBuild : this.config.minClientBuild,
+      dataHash: room.dataHash || undefined,
       createdAtMs: room.createdAtMs,
       battleStartedAtMs: room.battleStartedAtMs,
       endedAtMs,

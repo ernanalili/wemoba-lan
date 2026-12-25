@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -648,7 +649,7 @@ RULE2_TIME_METHODS = {
 def classify_rule2_nondet_call(callee_type: str, callee_name: str) -> Optional[str]:
     if callee_type == "UnityEngine.Time" and callee_name in RULE2_TIME_METHODS:
         return f"Time:{callee_type}::{callee_name}"
-    if callee_type == "ServerTime" and callee_name == "get_CurrentTime":
+    if callee_type in ("ServerTime", "MAMI.ServerTime") and callee_name == "get_CurrentTime":
         return "Time:ServerTime::get_CurrentTime"
     if callee_type == "UnityEngine.Transform" and callee_name in (
         "get_position",
@@ -661,8 +662,15 @@ def classify_rule2_nondet_call(callee_type: str, callee_name: str) -> Optional[s
         return "RenderTrans:ActorMovement::GetTrans"
     if callee_type == "MAMI_Logic.ActorInfo" and callee_name == "get_sceneObjTransform":
         return "RenderTrans:MAMI_Logic.ActorInfo::get_sceneObjTransform"
-    if callee_type == "Mediator" and callee_name == "IsVisible":
+    if callee_type == "Mediator" and callee_name in ("IsVisible", "get_IsVisible"):
         return "CameraVis:Mediator::IsVisible(V.M.IsVisible)"
+    if callee_type == "Moba.Skill.LineEffect" and callee_name in ("IsVisible", "get_IsVisible"):
+        return "CameraVis:Moba.Skill.LineEffect::IsVisible(V.M.IsVisible)"
+    if callee_type == "UnityEngine.NavMesh" and callee_name in (
+        "SamplePosition",
+        "Raycast",
+    ):
+        return f"NavMesh:{callee_type}::{callee_name}"
     if callee_type == "UnityEngine.Random" and callee_name in (
         "Range",
         "get_value",
@@ -844,6 +852,7 @@ def is_rule2_logic_source_method(type_full_name: str, method_name: str) -> bool:
         "OnEnter",
         "OnLeave",
         "OnEnd",
+        "Exit",
         "Run",
         "PlaySkill",
         "SetDead",
@@ -944,6 +953,7 @@ def run_audit(
     patcher_path: str,
     max_depth: int = 6,
     resolve_lines_top: int = 40,
+    patched_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     t_start = time.perf_counter()
 
@@ -1258,7 +1268,7 @@ def run_audit(
         if mn in (".ctor", ".cctor"):
             continue
 
-        if tf in skill_node_types and ("GraphicUpate" in mn or "GraphicUpdate" in mn):
+        if tf in skill_node_types and mn in ("OnGraphicUpate", "OnGraphicUpdate"):
             if tf != "Moba.Skill.SkillNode":
                 r4_sources.append(mid)
 
@@ -1506,6 +1516,11 @@ def run_audit(
 
     total_ms = (time.perf_counter() - t_start) * 1000.0
 
+    runtime_dll_info: Optional[Dict[str, Any]] = None
+    if patched_dir:
+        runtime_dll_info = scan_runtime_dll_rule2(patched_dir, max_depth=max_depth)
+        findings_by_rule["R2_RUNTIME_DLL_AUTH"] = runtime_dll_info["findings"]
+
     rule_summaries: Dict[str, Dict[str, int]] = {}
     grand_total = 0
     grand_patched = 0
@@ -1527,6 +1542,15 @@ def run_audit(
         grand_patched += pat
         grand_unpatched += unp
 
+    sources_scanned = {
+        "R1_RENDER_WRITE_AUTH": len(r1_sources),
+        "R2_LOGIC_READ_NONDET": len(r2_sources),
+        "R3_LOCAL_ASYM_WRITE_AUTH": len(r3_filtered_sources),
+        "R4_SKILL_GRAPHIC_MUTATION": len(r4_sources),
+    }
+    if runtime_dll_info is not None:
+        sources_scanned["R2_RUNTIME_DLL_AUTH"] = runtime_dll_info["sources_count"]
+
     return {
         "metrics": {
             "total_ms": round(total_ms, 2),
@@ -1544,12 +1568,7 @@ def run_audit(
             "patcher_entry_intercepted_methods": len(whitelist.entry_intercepted_mids),
             "patcher_site_patched_methods": len(whitelist.site_patched_mids),
             "patcher_total_patched_methods": len(whitelist.all_patched_mids),
-            "sources_scanned": {
-                "R1_RENDER_WRITE_AUTH": len(r1_sources),
-                "R2_LOGIC_READ_NONDET": len(r2_sources),
-                "R3_LOCAL_ASYM_WRITE_AUTH": len(r3_filtered_sources),
-                "R4_SKILL_GRAPHIC_MUTATION": len(r4_sources),
-            },
+            "sources_scanned": sources_scanned,
             "summary_by_rule": rule_summaries,
             "grand_total_paths": grand_total,
             "grand_patched_paths": grand_patched,
@@ -1566,9 +1585,255 @@ def run_audit(
 RULE_TITLES = {
     "R1_RENDER_WRITE_AUTH": "规则 1：渲染/UI/输入/触发器回调写入权威战斗状态",
     "R2_LOGIC_READ_NONDET": "规则 2：逻辑层非法读取真实时间/帧数/渲染位置/可见性/引擎随机数",
+    "R2_RUNTIME_DLL_AUTH": "规则 2 (Runtime DLL)：WemobaLanRuntime.dll 权威逻辑非法读取非确定性 API",
     "R3_LOCAL_ASYM_WRITE_AUTH": "规则 3：本地玩家/阵营/槽位非对称分支写入权威战斗状态",
     "R4_SKILL_GRAPHIC_MUTATION": "规则 4：SkillNode::OnGraphicUpate 触发逻辑端口输出或权威状态变更",
 }
+
+
+# ---------------------------------------------------------------------------
+# 4.5 Patched Runtime DLL (monodis) Real IL Scanner for R2_RUNTIME_DLL_AUTH
+# ---------------------------------------------------------------------------
+
+RUNTIME_AUTH_EXACT_SOURCES: Set[Tuple[str, str]] = {
+    ("WemobaLan.WemobaLanLockstepDriver", "TickAuthoritativeFrame"),
+    ("WemobaLan.WemobaLanLockstepDriver", "ExecuteExtendedFrameCommand"),
+    ("WemobaLan.LanHooks", "TickAuthoritativeBattleTimer"),
+}
+
+RUNTIME_AUTH_TYPE_PREFIXES: Tuple[str, ...] = (
+    "WemobaLan.WemobaSurrenderAndModeRules",
+)
+
+RUNTIME_UI_OR_LOG_WHITELIST_METHODS: Set[str] = {
+    "Update",
+    "LateUpdate",
+    "OnGUI",
+    "OnEnable",
+    "OnDisable",
+    "Awake",
+    "Start",
+    "OnDestroy",
+    "Log",
+    "LogInfo",
+    "LogWarn",
+    "LogError",
+    "WriteLog",
+    "AppendLog",
+}
+
+RUNTIME_LOG_WHITELIST_TYPES: Set[str] = {
+    "UnityEngine.Debug",
+    "WemobaLan.LanLog",
+}
+
+_MONODIS_CALL_RE = re.compile(
+    r"\b(?:call|callvirt)\b.*?\s+([^\s(]+)::([^\s(]+)\s*\("
+)
+_MONODIS_FIELD_RE = re.compile(
+    r"\b(ldfld|ldsfld|stfld|stsfld)\b.*?\s+([^\s]+)::([^\s]+)\s*$"
+)
+
+
+def _clean_il_type(raw_type: str) -> str:
+    t = raw_type.strip()
+    t = re.sub(r"^\[[^\]]+\]", "", t)
+    t = t.replace("'", "")
+    t = re.sub(r"<.*>$", "", t)
+    return t.strip()
+
+
+def _clean_il_member(raw_name: str) -> str:
+    n = raw_name.strip().replace("'", "")
+    n = re.sub(r"<.*>$", "", n)
+    return n.strip()
+
+
+def parse_monodis_dll(dll_path: str) -> Dict[str, Any]:
+    """Parse a compiled .NET DLL via `monodis` into method definitions and call/field edges."""
+    if not os.path.isfile(dll_path):
+        raise FileNotFoundError(f"Patched DLL not found: {dll_path}")
+    proc = subprocess.run(
+        ["monodis", dll_path],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    il_text = proc.stdout or ""
+    if proc.returncode != 0 and not il_text.strip():
+        raise RuntimeError(f"monodis failed on {dll_path}: {proc.stderr.strip()}")
+
+    methods: Dict[str, Dict[str, Any]] = {}
+    call_edges: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    field_edges: Dict[str, List[Tuple[str, str, str]]] = defaultdict(list)
+
+    ns_stack: List[str] = []
+    cls_stack: List[str] = []
+    brace_depth = 0
+    ns_depths: List[int] = []
+    cls_depths: List[int] = []
+
+    in_method = False
+    cur_method_key: Optional[str] = None
+    pending_ns: Optional[str] = None
+    pending_cls: Optional[str] = None
+    in_method_header = False
+    method_header_buf: List[str] = []
+
+    for raw_line in il_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        if not in_method:
+            m_ns = re.match(r"^\.namespace\s+([^\s{]+)", line)
+            if m_ns:
+                pending_ns = m_ns.group(1).replace("'", "")
+            m_cls = re.match(r"^\.class\b.*?\s+([^\s{]+)\s*$", line)
+            if m_cls and not line.startswith(".class extern"):
+                pending_cls = m_cls.group(1).replace("'", "")
+            if line.startswith(".method "):
+                in_method_header = True
+                method_header_buf = [line]
+
+            if in_method_header and not line.startswith(".method "):
+                method_header_buf.append(line)
+
+            if "{" in line:
+                brace_depth += line.count("{")
+                if pending_ns is not None:
+                    ns_stack.append(pending_ns)
+                    ns_depths.append(brace_depth)
+                    pending_ns = None
+                elif pending_cls is not None:
+                    cls_stack.append(pending_cls)
+                    cls_depths.append(brace_depth)
+                    pending_cls = None
+                elif in_method_header:
+                    hdr = " ".join(method_header_buf)
+                    m_mname = re.search(r"([^\s(]+)\s*\(", hdr)
+                    mname = _clean_il_member(m_mname.group(1)) if m_mname else "unknown"
+                    ns_prefix = ".".join(ns_stack)
+                    cls_full = "/".join(cls_stack)
+                    tfull = f"{ns_prefix}.{cls_full}" if (ns_prefix and cls_full) else (cls_full or ns_prefix)
+                    cur_method_key = f"{tfull}::{mname}"
+                    methods[cur_method_key] = {
+                        "type_full_name": tfull,
+                        "name": mname,
+                    }
+                    in_method = True
+                    in_method_header = False
+                    method_header_buf = []
+
+            if "}" in line:
+                brace_depth -= line.count("}")
+                while cls_depths and brace_depth < cls_depths[-1]:
+                    cls_depths.pop()
+                    cls_stack.pop()
+                while ns_depths and brace_depth < ns_depths[-1]:
+                    ns_depths.pop()
+                    ns_stack.pop()
+        else:
+            if line.startswith("} // end of method"):
+                in_method = False
+                cur_method_key = None
+                brace_depth -= 1
+                continue
+            if cur_method_key is not None:
+                m_call = _MONODIS_CALL_RE.search(line)
+                if m_call:
+                    ctype = _clean_il_type(m_call.group(1))
+                    cname = _clean_il_member(m_call.group(2))
+                    call_edges[cur_method_key].append((ctype, cname))
+                else:
+                    m_fld = _MONODIS_FIELD_RE.search(line)
+                    if m_fld:
+                        op = m_fld.group(1)
+                        ftype = _clean_il_type(m_fld.group(2))
+                        fname = _clean_il_member(m_fld.group(3))
+                        kind = "write" if op.startswith("st") else "read"
+                        field_edges[cur_method_key].append((kind, ftype, fname))
+
+    return {
+        "methods": methods,
+        "call_edges": call_edges,
+        "field_edges": field_edges,
+    }
+
+
+def scan_runtime_dll_rule2(patched_dir: str, max_depth: int = 6) -> Dict[str, Any]:
+    dll_path = os.path.join(patched_dir, "WemobaLanRuntime.dll")
+    parsed = parse_monodis_dll(dll_path)
+    methods: Dict[str, Dict[str, Any]] = parsed["methods"]
+    call_edges: Dict[str, List[Tuple[str, str]]] = parsed["call_edges"]
+
+    def is_whitelisted_runtime_method(tfull: str, mname: str) -> bool:
+        if mname in (".ctor", ".cctor") or mname in RUNTIME_UI_OR_LOG_WHITELIST_METHODS:
+            return True
+        if tfull in RUNTIME_LOG_WHITELIST_TYPES or tfull.endswith(".LanLog"):
+            return True
+        return False
+
+    sources: List[str] = []
+    for mkey, meta in sorted(methods.items()):
+        tf, mn = meta["type_full_name"], meta["name"]
+        if is_whitelisted_runtime_method(tf, mn):
+            continue
+        if (tf, mn) in RUNTIME_AUTH_EXACT_SOURCES or any(
+            tf == pref or tf.startswith(pref + "/") for pref in RUNTIME_AUTH_TYPE_PREFIXES
+        ):
+            sources.append(mkey)
+
+    findings: List[Dict[str, Any]] = []
+    seen_canonical: Set[Tuple[str, str, str]] = set()
+
+    for src in sources:
+        q: deque[Tuple[str, Tuple[str, ...]]] = deque([(src, (src,))])
+        visited: Set[str] = {src}
+
+        while q:
+            cur, path = q.popleft()
+            for ctype, cname in call_edges.get(cur, ()):
+                if is_whitelisted_runtime_method(ctype, cname):
+                    continue
+                sink = classify_rule2_nondet_call(ctype, cname)
+                if sink:
+                    ck = (src, cur, sink)
+                    if ck not in seen_canonical:
+                        seen_canonical.add(ck)
+                        hops = len(path) - 1
+                        score = max(1, min(99, 87 - hops * 4))
+                        tier = "CRITICAL" if score >= 85 else ("HIGH" if score >= 70 else "MEDIUM")
+                        findings.append(
+                            {
+                                "rule": "R2_RUNTIME_DLL_AUTH",
+                                "status": "UNPATCHED",
+                                "patch_reasons": [],
+                                "severity_score": score,
+                                "severity_tier": tier,
+                                "hops": hops,
+                                "source": src,
+                                "leaf_site": cur,
+                                "sink": sink,
+                                "chain": list(path) + [f"[{sink}]"],
+                                "source_loc": dll_path,
+                                "leaf_loc": dll_path,
+                                "upstream_entry_count": 1,
+                                "sample_entries": [src],
+                            }
+                        )
+                nxt = f"{ctype}::{cname}"
+                if nxt in methods and nxt not in visited and len(path) - 1 < max_depth:
+                    visited.add(nxt)
+                    q.append((nxt, path + (nxt,)))
+
+    findings.sort(key=lambda r: (-r["severity_score"], r["hops"], r["source"], r["sink"]))
+    return {
+        "dll_path": dll_path,
+        "methods_parsed": len(methods),
+        "sources_count": len(sources),
+        "findings": findings,
+    }
 
 
 def print_human_report(report: Dict[str, Any], only_unpatched: bool, top_n: int) -> None:
@@ -1627,6 +1892,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="WeMOBA static IL taint & determinism boundary scanner")
     p.add_argument("--db", default=DEFAULT_DB_PATH, help="Path to ref-xref.sqlite")
     p.add_argument("--patcher", default=DEFAULT_PATCHER_PATH, help="Path to WemobaPatcher.cs")
+    p.add_argument("--patched-dir", default=None, help="Optional directory containing compiled WemobaLanRuntime.dll & Assembly-CSharp.dll")
     p.add_argument("--max-depth", type=int, default=6, help="Max interprocedural BFS depth (default: 6)")
     p.add_argument("--only-unpatched", action="store_true", help="Report only UNPATCHED findings")
     p.add_argument("--top", type=int, default=20, help="Max items shown per rule in human-readable mode (default: 20)")
@@ -1641,6 +1907,7 @@ def main() -> None:
         patcher_path=args.patcher,
         max_depth=args.max_depth,
         resolve_lines_top=max(args.top, 60),
+        patched_dir=args.patched_dir,
     )
     if args.only_unpatched:
         for rid in list(report["findings"].keys()):

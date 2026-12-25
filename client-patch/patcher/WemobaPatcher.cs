@@ -349,6 +349,10 @@ namespace WemobaPatcher
                 "Moba.BattleEquipSystem",
                 "Moba.BattlePvcMobaEquipSystem",
                 "Moba.AIPVPArm",
+                "Moba.Skill.LineEffect",
+                "SurrenderAI",
+                "Moba.Surrender",
+                "DefineEquipMgr",
                 "Moba.PvcMobaPhase_Running",
                 "Moba.PvcMobaPhase_Ready",
                 "Moba.PvcMobaPhase_Complete",
@@ -614,7 +618,65 @@ namespace WemobaPatcher
                 "MAMI_Logic.ActorBehavior",
                 "MAMI_Logic.LogicMovement",
                 "MAMI_Logic.LogicState",
-                "MAMI_Logic.LogicTransform"
+                "MAMI_Logic.LogicTransform",
+                // Stage C [Pkg 3: SmartAiV3 & Singleplayer Full Suite] (deduplicated)
+                "Moba.Skill.SkillFlowMgr",
+                "Moba.Skill.SkillFlow",
+                "Moba.Skill.CreateFlyArrow",
+                "Moba.Skill.ItemArrowActor",
+                "Moba.Skill.CreateHelixArrow",
+                "Moba.Skill.RangeHitInterval",
+                "Moba.MagicFieldActor",
+                "MAMI_Logic.MagicFieldBuffEffect",
+                "MagicField.MFBase",
+                "MagicField.MFShapeSearch",
+                "MagicField.MFShapeSearch/Searcher",
+                "Moba.Grass.ActorGrassInfo",
+                "GrassTriggerObj",
+                "Moba.Skill.PlayerSkillLoaderProxy",
+                "Moba.Skill.PlayerSkillLoaderProxyLocal",
+                "Moba.Skill.PlayerSkillProxy",
+                "Moba.BattleAIGankGroupSystem",
+                "Moba.GankGroupList",
+                "Moba.ArmRecommendRule",
+                "Moba.ArmRecommendRule/QuickBuyItem",
+                "Moba.BevCondSpecificSkillGroup",
+                "Moba.PVEMobaBattle",
+                "Moba.PVESingleBattle",
+                "PVEBattle",
+                "GodxModesLocal",
+                "SectionInfoCtrl",
+                "ChapterItemCtrl",
+                "ChapterInfo",
+                "PVPMatchRecordMgr",
+                "PVPMatchRecordCtrl",
+                "PVPMatchRecordItemCtrl",
+                "PVPRoleInfoCtrl",
+                "QualifyingSystemCtrl",
+                "MainEntryCtrl",
+                "EntryUI",
+                "PVPSystemCtrl",
+                "SchoolCtrl",
+                "Moba.FastChatSender",
+                "Moba.MobaMiniMap",
+                "Moba.BattlePvcMobaResultEvaluator",
+                "OffLineArenaCtrl",
+                "ChallengePanelCtrl",
+                // Batch 6-Bug Fixes: Jungle LOS, Tower Escape Stall, Clown Puppet Leash, Challenge Jump
+                "Moba.BevHeroCondSeekTarget",
+                "Moba.BevActionEscape",
+                "Moba.BevActionTp",
+                "Moba.BevActionRescueBase",
+                "UnitHeadInfo",
+                "Moba.BattleSyncSummon",
+                "MAMI_Logic.CheckSummonDistLocal",
+                "PVEHeroSelecetCtrl",
+                "PVEToolItemCtrl",
+                "ChallengeJumpFXCtrl",
+                "ChallengeDataCache",
+                "ChallengeManager",
+                "SignCache",
+                "GodxLeaderboards"
             };
 
             foreach (string typeName in fullTypePromotions)
@@ -798,6 +860,12 @@ namespace WemobaPatcher
 
                 // 2026-12-25 M1/M2/M4 (Lv9 Gem Isolation, Online Custom Lv5 Stones Sync, Shop Compose Links + Recipe Tree + In-Battle Pre-Order)
                 ApplyGemsEquipShopM1M4Hooks(mod, hooksType);
+
+                // v12 Unified Fixes: LineEffect P0, NavMesh Seal, 32-bit DBT C# Sanitization, Surrender Plan 1, ARAM 1908, BigMap/MiniMap/Growth/#102
+                ApplyV12UnifiedFixesAndDbtSanitization(mod, hooksType);
+
+                // Stage C [Pkg 3 Merged & Audited]: SmartAiV3, Practice Sandbox, PVE Campaign Revival, Lobby Cleanup & Career
+                ApplyStageCPkg3Hooks(mod, hooksType);
 
                 if (!string.IsNullOrEmpty(abiTxtOut) || !string.IsNullOrEmpty(abiSymbolsOut) || devHotfix != null)
                 {
@@ -2392,7 +2460,7 @@ namespace WemobaPatcher
                     }
                     else if (s == "moba3_s")
                     {
-                        ins.Operand = "moba3";
+                        ins.Operand = "moba3_new";
                         lowSceneNeutralized++;
                     }
                     else if (s == "moba3_new_s")
@@ -3533,7 +3601,51 @@ namespace WemobaPatcher
                 bil.InsertBefore(origFirst, retGuard);
             }
 
-            Console.WriteLine("[WemobaPatcher] Applied Clean Built-In Loading Artwork (4-layer pure-IL zero-frame xinshou_loading01..03 seal + 6 clean 1024x512 artworks + 21:9 full-bleed).");
+            // 6. Pure-IL root fix in MAMI.TransAction/<LoadScene>::MoveNext:
+            //    In offline/LAN mode LoginLogic.GetLoginStatus() is not LoginSuccess; if ChangeScene(Mainmenu)
+            //    ever runs when currentSceneType != SceneType.Battle (e.g. re-entry or abort from MobaEntry),
+            //    LoadScene silently skipped PreLoadMenuScene() and left "Loading" stuck on screen forever.
+            {
+                TypeDefinition taType = RequireType(mod, "MAMI.TransAction");
+                int patchedLoadScene = 0;
+                foreach (TypeDefinition nt in taType.NestedTypes)
+                {
+                    if (!nt.Name.StartsWith("<LoadScene>")) continue;
+                    MethodDefinition moveNextMd = RequireMethod(nt, "MoveNext", 0);
+                    ExpandShortBranches(moveNextMd.Body);
+                    var lIns = moveNextMd.Body.Instructions;
+                    for (int i = 0; i + 11 < lIns.Count; i++)
+                    {
+                        FieldReference frThis1 = lIns[i + 1].Operand as FieldReference;
+                        FieldReference frCurScene = lIns[i + 2].Operand as FieldReference;
+                        MethodReference mrPreLoad = lIns[i + 11].Operand as MethodReference;
+                        if (lIns[i].OpCode == OpCodes.Ldarg_0 &&
+                            lIns[i + 1].OpCode == OpCodes.Ldfld && frThis1 != null && frThis1.Name == "<>f__this" &&
+                            lIns[i + 2].OpCode == OpCodes.Ldfld && frCurScene != null && frCurScene.Name == "currentSceneType" &&
+                            lIns[i + 3].OpCode == OpCodes.Ldc_I4_2 &&
+                            (lIns[i + 4].OpCode == OpCodes.Bne_Un || lIns[i + 4].OpCode == OpCodes.Bne_Un_S) &&
+                            lIns[i + 11].OpCode == OpCodes.Call && mrPreLoad != null && mrPreLoad.Name == "PreLoadMenuScene")
+                        {
+                            // Keep instruction i as the branch target of LoginStatus!=LoginSuccess;
+                            // verify no branch targets interior instructions i+1..i+4, then NOP i..i+4.
+                            AssertNoExternalBranchTargetsRange(moveNextMd, i + 1, i + 4);
+                            for (int k = i; k <= i + 4; k++)
+                            {
+                                lIns[k].OpCode = OpCodes.Nop;
+                                lIns[k].Operand = null;
+                            }
+                            patchedLoadScene++;
+                            break;
+                        }
+                    }
+                }
+                if (patchedLoadScene != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 offline currentSceneType==Battle gate in MAMI.TransAction/<LoadScene>::MoveNext, patched " + patchedLoadScene);
+                }
+            }
+
+            Console.WriteLine("[WemobaPatcher] Applied Clean Built-In Loading Artwork (4-layer pure-IL zero-frame xinshou_loading01..03 seal + 6 clean 1024x512 artworks + 21:9 full-bleed + TransAction LoadScene Mainmenu unstick fix).");
         }
 
                 // ---------------- Feature K: Clean Lobby World Chat (Eliminate All Bot Dialogues, Keep User Notice Only) ----------------
@@ -4350,9 +4462,20 @@ namespace WemobaPatcher
                 ignoreSelectTarget,
                 Instruction.Create(OpCodes.Ldarg_1)
             );
+            TypeDefinition enemyItemType = RequireType(mod, "Moba.EnemyItem");
             PrependBoolInterceptVoid(
-                RequireMethod(RequireType(mod, "Moba.EnemyItem"), "SelectActor", 0),
+                RequireMethod(enemyItemType, "SelectActor", 0),
                 ImportHook(mod, hooksType, "InterceptOnlineEnemyItemSelect", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+            PrependVoidCall(
+                RequireMethod(enemyItemType, "LateUpdate", 0),
+                ImportHook(mod, hooksType, "OnPreEnemyItemLateUpdate", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(enemyItemType, "UpdateLinkTarget", 0),
+                ImportHook(mod, hooksType, "InterceptEnemyItemUpdateLinkTarget", 1),
                 Instruction.Create(OpCodes.Ldarg_0)
             );
 
@@ -4968,10 +5091,15 @@ namespace WemobaPatcher
                     if (ins[i].OpCode == OpCodes.Callvirt && mr != null && mr.Name == "TurnToDir" &&
                         mr.DeclaringType != null && mr.DeclaringType.FullName == "MAMI_Logic.LogicMovement")
                     {
+                        Instruction turnCall = ins[i];
                         Instruction ld0 = il.Create(OpCodes.Ldarg_0);
                         Instruction callHook = il.Create(OpCodes.Call, resolveDirHook);
-                        il.InsertBefore(ins[i], ld0);
-                        il.InsertBefore(ins[i], callHook);
+                        il.InsertBefore(turnCall, ld0);
+                        il.InsertBefore(turnCall, callHook);
+                        if (turnCall.Previous != callHook || callHook.Previous != ld0)
+                        {
+                            throw new InvalidOperationException("TeleportNode::DoTeleport IL order assertion failed");
+                        }
                         patched++;
                         break;
                     }
@@ -7762,6 +7890,7 @@ namespace WemobaPatcher
             // 1. GameDataMgr::OnTableLoadFinished(ErrorCode, string Name, byte[] dataBytes) -> replace arg3 in-place
             TypeDefinition gdmTd = RequireType(mod, "GameDataMgr");
             MethodDefinition onTableMd = RequireMethod(gdmTd, "OnTableLoadFinished", 3);
+            ExpandShortBranches(onTableMd.Body);
             ILProcessor gdmIl = onTableMd.Body.GetILProcessor();
             Instruction first = onTableMd.Body.Instructions[0];
             Instruction ldName = gdmIl.Create(OpCodes.Ldarg_2);
@@ -7786,6 +7915,7 @@ namespace WemobaPatcher
             // 3. Moba.BevTreeSerializer::LoadXml(int bevID, ref BevTreeEditorBevDcl) -> wrap Encoding::GetString(byte[])
             TypeDefinition bevTd = RequireType(mod, "Moba.BevTreeSerializer");
             MethodDefinition bevLoadMd = RequireMethod(bevTd, "LoadXml", 2);
+            ExpandShortBranches(bevLoadMd.Body);
             int bevHookCount = 0;
             ILProcessor bevIl = bevLoadMd.Body.GetILProcessor();
             for (int i = 0; i < bevLoadMd.Body.Instructions.Count; i++)
@@ -7829,6 +7959,7 @@ namespace WemobaPatcher
 
         private static int WrapTextAssetGetBytes(MethodDefinition md, MethodReference hookRef, bool passMapAndId, OpCode idArgOp = default(OpCode))
         {
+            ExpandShortBranches(md.Body);
             ILProcessor il = md.Body.GetILProcessor();
             int patched = 0;
             for (int i = 0; i < md.Body.Instructions.Count; i++)
@@ -7872,6 +8003,7 @@ namespace WemobaPatcher
             MethodReference overrideSfRef)
         {
             MethodDefinition md = RequireMethod(sfTd, methodName, paramCount);
+            ExpandShortBranches(md.Body);
             ILProcessor il = md.Body.GetILProcessor();
             int patched = 0;
             for (int i = 0; i < md.Body.Instructions.Count; i++)
@@ -8068,6 +8200,1078 @@ namespace WemobaPatcher
             );
 
             Console.WriteLine("[WemobaPatcher] Applied M1/M2/M4 hooks (Lv9 gem isolation, online custom Lv5 stone sync, shop compose links, recipe tree & Pre-Order).");
+        }
+
+        private static void NoOpVoidMethod(MethodDefinition md)
+        {
+            if (md == null || !md.HasBody) return;
+            md.Body.ExceptionHandlers.Clear();
+            md.Body.Variables.Clear();
+            md.Body.Instructions.Clear();
+            md.Body.GetILProcessor().Append(Instruction.Create(OpCodes.Ret));
+        }
+
+        private static int GetCilPopCount(MethodDefinition md, Instruction ins)
+        {
+            switch (ins.OpCode.StackBehaviourPop)
+            {
+                case StackBehaviour.Pop0:
+                    return 0;
+                case StackBehaviour.Pop1:
+                case StackBehaviour.Popi:
+                case StackBehaviour.Popref:
+                    return 1;
+                case StackBehaviour.Pop1_pop1:
+                case StackBehaviour.Popi_pop1:
+                case StackBehaviour.Popi_popi:
+                case StackBehaviour.Popi_popi8:
+                case StackBehaviour.Popi_popr4:
+                case StackBehaviour.Popi_popr8:
+                case StackBehaviour.Popref_pop1:
+                case StackBehaviour.Popref_popi:
+                    return 2;
+                case StackBehaviour.Popi_popi_popi:
+                case StackBehaviour.Popref_popi_popi:
+                case StackBehaviour.Popref_popi_popi8:
+                case StackBehaviour.Popref_popi_popr4:
+                case StackBehaviour.Popref_popi_popr8:
+                case StackBehaviour.Popref_popi_popref:
+                    return 3;
+                case StackBehaviour.Varpop:
+                    if (ins.OpCode.Code == Code.Ret)
+                    {
+                        return md.ReturnType.FullName == "System.Void" ? 0 : 1;
+                    }
+                    IMethodSignature sig = ins.Operand as IMethodSignature;
+                    if (sig != null)
+                    {
+                        int pops = sig.Parameters.Count;
+                        if (ins.OpCode.Code != Code.Newobj && sig.HasThis)
+                        {
+                            pops++;
+                        }
+                        if (ins.OpCode.Code == Code.Calli)
+                        {
+                            pops++;
+                        }
+                        return pops;
+                    }
+                    return 0;
+                default:
+                    return 0;
+            }
+        }
+
+        private static int GetCilPushCount(Instruction ins)
+        {
+            switch (ins.OpCode.StackBehaviourPush)
+            {
+                case StackBehaviour.Push0:
+                    return 0;
+                case StackBehaviour.Push1:
+                case StackBehaviour.Pushi:
+                case StackBehaviour.Pushi8:
+                case StackBehaviour.Pushr4:
+                case StackBehaviour.Pushr8:
+                case StackBehaviour.Pushref:
+                    return 1;
+                case StackBehaviour.Push1_push1:
+                    return 2;
+                case StackBehaviour.Varpush:
+                    IMethodSignature sig = ins.Operand as IMethodSignature;
+                    return (sig != null && sig.ReturnType != null && sig.ReturnType.FullName != "System.Void") ? 1 : 0;
+                default:
+                    return 0;
+            }
+        }
+
+        private static void VerifyPatchedMethodStackBalance(MethodDefinition md)
+        {
+            if (md == null || !md.HasBody || md.Body.Instructions.Count == 0) return;
+
+            MethodBody body = md.Body;
+            int maxArgSlots = md.Parameters.Count + (md.HasThis ? 1 : 0);
+            int maxLocSlots = body.Variables.Count;
+            foreach (Instruction chk in body.Instructions)
+            {
+                int argIdx = -1;
+                switch (chk.OpCode.Code)
+                {
+                    case Code.Ldarg_0: argIdx = 0; break;
+                    case Code.Ldarg_1: argIdx = 1; break;
+                    case Code.Ldarg_2: argIdx = 2; break;
+                    case Code.Ldarg_3: argIdx = 3; break;
+                    case Code.Ldarg:
+                    case Code.Ldarg_S:
+                    case Code.Ldarga:
+                    case Code.Ldarga_S:
+                    case Code.Starg:
+                    case Code.Starg_S:
+                        if (chk.Operand is ParameterDefinition)
+                        {
+                            ParameterDefinition pd = (ParameterDefinition)chk.Operand;
+                            argIdx = pd.Index + (md.HasThis ? 1 : 0);
+                        }
+                        break;
+                }
+                if (argIdx >= 0 && argIdx >= maxArgSlots)
+                {
+                    throw new InvalidOperationException(
+                        string.Format("CIL ldarg/starg out of bounds in {0} at {1}: slot={2}, maxArgSlots={3} (IsStatic={4})",
+                            md.FullName, chk, argIdx, maxArgSlots, md.IsStatic));
+                }
+                int locIdx = -1;
+                switch (chk.OpCode.Code)
+                {
+                    case Code.Ldloc_0: case Code.Stloc_0: locIdx = 0; break;
+                    case Code.Ldloc_1: case Code.Stloc_1: locIdx = 1; break;
+                    case Code.Ldloc_2: case Code.Stloc_2: locIdx = 2; break;
+                    case Code.Ldloc_3: case Code.Stloc_3: locIdx = 3; break;
+                    case Code.Ldloc: case Code.Ldloc_S: case Code.Ldloca: case Code.Ldloca_S:
+                    case Code.Stloc: case Code.Stloc_S:
+                        if (chk.Operand is VariableDefinition) locIdx = ((VariableDefinition)chk.Operand).Index;
+                        break;
+                }
+                if (locIdx >= 0 && locIdx >= maxLocSlots)
+                {
+                    throw new InvalidOperationException(
+                        string.Format("CIL ldloc/stloc out of bounds in {0} at {1}: slot={2}, maxLocSlots={3}",
+                            md.FullName, chk, locIdx, maxLocSlots));
+                }
+            }
+
+            var visited = new Dictionary<Instruction, int>();
+            var queue = new Queue<Instruction>();
+
+            Action<Instruction, int, string> enqueue = (target, expectedDepth, ctx) =>
+            {
+                if (target == null) return;
+                if (expectedDepth < 0)
+                {
+                    throw new InvalidOperationException(
+                        string.Format("CIL stack underflow in {0} at {1} ({2}): depth={3}", md.FullName, target, ctx, expectedDepth));
+                }
+                int prev;
+                if (visited.TryGetValue(target, out prev))
+                {
+                    if (prev != expectedDepth)
+                    {
+                        throw new InvalidOperationException(
+                            string.Format("CIL stack depth mismatch in {0} at {1} ({2}): prev={3}, new={4}", md.FullName, target, ctx, prev, expectedDepth));
+                    }
+                    return;
+                }
+                visited[target] = expectedDepth;
+                queue.Enqueue(target);
+            };
+
+            enqueue(body.Instructions[0], 0, "entry");
+            foreach (ExceptionHandler eh in body.ExceptionHandlers)
+            {
+                if (eh.HandlerStart != null)
+                {
+                    int hDepth = (eh.HandlerType == ExceptionHandlerType.Catch || eh.HandlerType == ExceptionHandlerType.Filter) ? 1 : 0;
+                    enqueue(eh.HandlerStart, hDepth, "eh-handler");
+                }
+                if (eh.FilterStart != null)
+                {
+                    enqueue(eh.FilterStart, 1, "eh-filter");
+                }
+            }
+
+            while (queue.Count > 0)
+            {
+                Instruction ins = queue.Dequeue();
+                int depth = visited[ins];
+
+                if (ins.OpCode.Code == Code.Ret)
+                {
+                    int expectedRet = md.ReturnType.FullName == "System.Void" ? 0 : 1;
+                    if (depth != expectedRet)
+                    {
+                        throw new InvalidOperationException(
+                            string.Format("CIL stack imbalance at ret in {0}: expected={1}, actual={2}", md.FullName, expectedRet, depth));
+                    }
+                    continue;
+                }
+
+                int nextDepth;
+                if (ins.OpCode.Code == Code.Leave || ins.OpCode.Code == Code.Leave_S || ins.OpCode.StackBehaviourPop == StackBehaviour.PopAll)
+                {
+                    nextDepth = 0;
+                }
+                else
+                {
+                    int pops = GetCilPopCount(md, ins);
+                    if (depth < pops)
+                    {
+                        throw new InvalidOperationException(
+                            string.Format("CIL stack underflow in {0} at {1}: depth={2}, pops={3}", md.FullName, ins, depth, pops));
+                    }
+                    nextDepth = depth - pops + GetCilPushCount(ins);
+                }
+
+                switch (ins.OpCode.FlowControl)
+                {
+                    case FlowControl.Branch:
+                        enqueue(ins.Operand as Instruction, nextDepth, "branch");
+                        break;
+                    case FlowControl.Cond_Branch:
+                        if (ins.Operand is Instruction)
+                        {
+                            enqueue((Instruction)ins.Operand, nextDepth, "cond-branch");
+                        }
+                        else if (ins.Operand is Instruction[])
+                        {
+                            foreach (Instruction t in (Instruction[])ins.Operand)
+                            {
+                                enqueue(t, nextDepth, "switch");
+                            }
+                        }
+                        enqueue(ins.Next, nextDepth, "fallthrough");
+                        break;
+                    case FlowControl.Return:
+                    case FlowControl.Throw:
+                        break;
+                    default:
+                        enqueue(ins.Next, nextDepth, "next");
+                        break;
+                }
+            }
+        }
+
+        private static void ApplyV12UnifiedFixesAndDbtSanitization(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            var verifiedMethods = new List<MethodDefinition>();
+
+            // 1. P0 Desync Fix: Moba.Skill.LineEffect::OnStart off-screen mEffectObj == null -> continue GrowEffect deterministically online
+            {
+                MethodDefinition leStart = RequireMethod(RequireType(mod, "Moba.Skill.LineEffect"), "OnStart", 1);
+                ExpandShortBranches(leStart.Body);
+                MethodReference handleMissing = ImportHook(mod, hooksType, "HandleLineEffectMissingVisual", 1);
+                ILProcessor il = leStart.Body.GetILProcessor();
+                var ins = leStart.Body.Instructions;
+                int patched = 0;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (ins[i].OpCode == OpCodes.Call && mr != null && mr.Name == "ErrorEnd")
+                    {
+                        if (patched == 1)
+                        {
+                            Instruction errCall = ins[i];
+                            Instruction errThis = errCall.Previous;
+                            if (errThis == null || errThis.OpCode != OpCodes.Ldarg_0)
+                            {
+                                throw new InvalidOperationException("Expected ldarg.0 before second ErrorEnd() in LineEffect::OnStart");
+                            }
+                            Instruction skipErr = errCall.Next;
+                            Instruction ld0 = il.Create(OpCodes.Ldarg_0);
+                            Instruction callHook = il.Create(OpCodes.Call, handleMissing);
+                            Instruction brTrue = il.Create(OpCodes.Brtrue, skipErr);
+                            il.InsertBefore(errThis, ld0);
+                            il.InsertBefore(errThis, callHook);
+                            il.InsertBefore(errThis, brTrue);
+                            RetargetBranches(leStart.Body, errThis, ld0);
+                            patched++;
+                            break;
+                        }
+                        patched++;
+                    }
+                }
+                if (patched != 2)
+                {
+                    throw new InvalidOperationException("Expected 2 ErrorEnd() calls in LineEffect::OnStart, patched=" + patched);
+                }
+                verifiedMethods.Add(leStart);
+            }
+
+            // 2. P1 NavMesh Seal: skip ActorObstructAvoid::DoObstructAvoid C++ NavMesh.SamplePosition during online lockstep
+            {
+                TypeDefinition avoidTd = RequireType(mod, "Moba.Move.ActorObstructAvoid");
+                MethodReference skipHook = ImportHook(mod, hooksType, "ShouldSkipOnlineNavMeshObstructAvoid", 0);
+                int avoidPatched = 0;
+                foreach (MethodDefinition m in avoidTd.Methods)
+                {
+                    if (m.Name == "DoObstructAvoid" && m.HasBody)
+                    {
+                        PrependBoolInterceptVoid(m, skipHook);
+                        verifiedMethods.Add(m);
+                        avoidPatched++;
+                    }
+                }
+                if (avoidPatched == 0)
+                {
+                    throw new InvalidOperationException("No ActorObstructAvoid::DoObstructAvoid methods found");
+                }
+            }
+
+            // 3. 32-bit DBT Sanitization: no-op C# entry points that dlopen stripped libtersafe / libBugly / libtpns / libMMCodecSdk
+            {
+                TypeDefinition tssTd = mod.GetType("TssAPI");
+                if (tssTd != null)
+                {
+                    string[] tssNames = { "Awake", "Start", "Update", "OnDestroy", "OnApplicationPause", "SetUserInfo", "GameStatusChange" };
+                    foreach (MethodDefinition m in tssTd.Methods)
+                    {
+                        if (Array.IndexOf(tssNames, m.Name) >= 0 && m.ReturnType.FullName == "System.Void")
+                        {
+                            NoOpVoidMethod(m);
+                        }
+                    }
+                }
+                TypeDefinition msdkAndroid = mod.GetType("MSDK_ANDROID");
+                if (msdkAndroid != null)
+                {
+                    foreach (MethodDefinition m in msdkAndroid.Methods)
+                    {
+                        if (m.Name == "InitMSDKBugly" && m.ReturnType.FullName == "System.Void")
+                        {
+                            NoOpVoidMethod(m);
+                        }
+                    }
+                }
+                TypeDefinition xgTd = mod.GetType("XGPush");
+                if (xgTd != null)
+                {
+                    string[] xgNames = { "Awake", "Start", "registerXGPush", "xgLocalNotification", "xgClearLocalNotifications" };
+                    foreach (MethodDefinition m in xgTd.Methods)
+                    {
+                        if (Array.IndexOf(xgNames, m.Name) >= 0 && m.ReturnType.FullName == "System.Void")
+                        {
+                            NoOpVoidMethod(m);
+                        }
+                    }
+                }
+                TypeDefinition pvpSetTd = RequireType(mod, "PVPSetingsCtrl");
+                foreach (MethodDefinition m in pvpSetTd.Methods)
+                {
+                    if (m.Name == "OnOpenVideoRecorderToggle" && m.ReturnType.FullName == "System.Void")
+                    {
+                        NoOpVoidMethod(m);
+                    }
+                }
+                TypeDefinition sysSetTd = RequireType(mod, "SystemSetingsCtrl");
+                foreach (MethodDefinition m in sysSetTd.Methods)
+                {
+                    if ((m.Name == "OnOpenVideoRecorderToggle" || m.Name == "OnOpenVideoList") && m.ReturnType.FullName == "System.Void")
+                    {
+                        NoOpVoidMethod(m);
+                    }
+                }
+                // Strip dead Tencent MidasPay Java bridge calls (assets/MidasPay.zip is stripped, so GetMpInfo/OpenPayView
+                // previously triggered APMidasPayHelper openPlugin obj:null -> Android Toast "系统繁忙，请退出重试" on startup)
+                TypeDefinition midasTd = mod.GetType("MidasMessage");
+                if (midasTd != null)
+                {
+                    foreach (MethodDefinition m in midasTd.Methods)
+                    {
+                        if ((m.Name == "GetMpInfo" || m.Name == "ToGetMpInfo" || m.Name == "openPayView") &&
+                            m.ReturnType.FullName == "System.Void")
+                        {
+                            NoOpVoidMethod(m);
+                        }
+                    }
+                }
+            }
+
+            // 4. Synchronized Lockstep Surrender (Plan 1)
+            {
+                TypeDefinition surAi = RequireType(mod, "SurrenderAI");
+                MethodDefinition surInit = RequireMethod(surAi, "Init", 0);
+                PrependBoolInterceptVoid(
+                    surInit,
+                    ImportHook(mod, hooksType, "InterceptSurrenderInit", 1),
+                    Instruction.Create(OpCodes.Ldarg_0)
+                );
+                verifiedMethods.Add(surInit);
+
+                MethodDefinition surTick = RequireMethod(surAi, "Tick", 0);
+                PrependBoolInterceptVoid(
+                    surTick,
+                    ImportHook(mod, hooksType, "InterceptSurrenderAiTick", 0)
+                );
+                verifiedMethods.Add(surTick);
+
+                MethodDefinition surBtn = RequireMethod(RequireType(mod, "PVPSetingsCtrl"), "OnSurrenderButtonClick", 0);
+                PrependBoolInterceptVoid(
+                    surBtn,
+                    ImportHook(mod, hooksType, "InterceptSurrenderButtonClick", 0)
+                );
+                verifiedMethods.Add(surBtn);
+
+                TypeDefinition surUi = RequireType(mod, "Moba.Surrender");
+                MethodDefinition surYes = RequireMethod(surUi, "OnConfirmYES", 1);
+                PrependBoolInterceptVoid(
+                    surYes,
+                    ImportHook(mod, hooksType, "InterceptSurrenderConfirmYes", 0)
+                );
+                verifiedMethods.Add(surYes);
+
+                MethodDefinition surNo = RequireMethod(surUi, "OnConfirmNO", 1);
+                PrependBoolInterceptVoid(
+                    surNo,
+                    ImportHook(mod, hooksType, "InterceptSurrenderConfirmNo", 0)
+                );
+                verifiedMethods.Add(surNo);
+            }
+
+            // 5. 1908 ARAM Original Rules (Lv3 initial level, Respawn/InReborn fountain reset, AIPVPArm symmetric shop lock)
+            {
+                MethodDefinition createHero = RequireMethod(RequireType(mod, "Moba.BattleCreator"), "CreateBattleHero", 5);
+                ExpandShortBranches(createHero.Body);
+                MethodReference resolveLv = ImportHook(mod, hooksType, "ResolveInitialHeroLevel", 1);
+                ILProcessor il = createHero.Body.GetILProcessor();
+                var ins = createHero.Body.Instructions;
+                int lvPatched = 0;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (ins[i].OpCode == OpCodes.Callvirt && mr != null && mr.Name == "CreateHero" &&
+                        mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.BattleTeam")
+                    {
+                        for (int k = i - 1; k >= Math.Max(0, i - 6); k--)
+                        {
+                            if (ins[k].OpCode == OpCodes.Ldc_I4_1)
+                            {
+                                Instruction ldc1 = ins[k];
+                                il.InsertAfter(ldc1, il.Create(OpCodes.Call, resolveLv));
+                                i++;
+                                lvPatched++;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (lvPatched != 2)
+                {
+                    throw new InvalidOperationException("Expected 2 CreateHero level=1 patches in BattleCreator::CreateBattleHero, got " + lvPatched);
+                }
+                verifiedMethods.Add(createHero);
+
+                TypeDefinition heroTd = RequireType(mod, "Moba.BattleHero");
+                MethodReference onRespawn = ImportHook(mod, hooksType, "OnHeroRespawnOrReborn", 1);
+                MethodDefinition respawnMd = RequireMethod(heroTd, "Respawn", 0);
+                InsertBeforeEveryRet(respawnMd, onRespawn, il2 => new Instruction[] { il2.Create(OpCodes.Ldarg_0) });
+                verifiedMethods.Add(respawnMd);
+                MethodDefinition inRebornMd = RequireMethod(heroTd, "InReborn", 0);
+                InsertBeforeEveryRet(inRebornMd, onRespawn, il2 => new Instruction[] { il2.Create(OpCodes.Ldarg_0) });
+                verifiedMethods.Add(inRebornMd);
+
+                MethodDefinition aiCanBuy = RequireMethod(RequireType(mod, "Moba.AIPVPArm"), "CanBuyArm", 1);
+                ExpandShortBranches(aiCanBuy.Body);
+                MethodReference ovAramBuy = ImportHook(mod, hooksType, "OverrideAramCanBuyArm", 2);
+                ILProcessor ilBuy = aiCanBuy.Body.GetILProcessor();
+                var buyRets = new List<Instruction>();
+                foreach (Instruction x in aiCanBuy.Body.Instructions)
+                {
+                    if (x.OpCode == OpCodes.Ret) buyRets.Add(x);
+                }
+                VariableDefinition tmpBool = new VariableDefinition(mod.TypeSystem.Boolean);
+                aiCanBuy.Body.Variables.Add(tmpBool);
+                aiCanBuy.Body.InitLocals = true;
+                foreach (Instruction r in buyRets)
+                {
+                    Instruction firstIns = ilBuy.Create(OpCodes.Stloc, tmpBool);
+                    ilBuy.InsertBefore(r, firstIns);
+                    ilBuy.InsertBefore(r, ilBuy.Create(OpCodes.Ldarg_0));
+                    ilBuy.InsertBefore(r, ilBuy.Create(OpCodes.Ldloc, tmpBool));
+                    ilBuy.InsertBefore(r, ilBuy.Create(OpCodes.Call, ovAramBuy));
+                    RetargetBranches(aiCanBuy.Body, r, firstIns);
+                }
+                verifiedMethods.Add(aiCanBuy);
+            }
+
+            // 6. Map Modes: Is5V5BigMap (1902/1913/1914), MapAdjustSetting (1914), PVPNatureGrowthDesc (1902->1901), #102 DefineEquipMgr
+            {
+                MethodDefinition is5v5BigMap = RequireMethod(RequireType(mod, "Moba.BattleUitls"), "Is5V5BigMap", 0);
+                InsertBeforeEveryRet(
+                    is5v5BigMap,
+                    ImportHook(mod, hooksType, "OverrideIs5V5BigMap", 1),
+                    null
+                );
+                verifiedMethods.Add(is5v5BigMap);
+
+                TypeDefinition mapAdj = RequireType(mod, "Moba.MeshMap.MapAdjustSetting");
+                MethodReference remapStageRef = ImportHook(mod, hooksType, "RemapMapAdjustStageId", 1);
+                foreach (string mName in new[] { "GetMinScaleSetting", "GetMaxScaleSetting", "GetAdjustRectSetting", "GetAdjustRotSetting", "GetBGMaskRect" })
+                {
+                    MethodDefinition md = RequireMethod(mapAdj, mName, 1);
+                    ExpandShortBranches(md.Body);
+                    ILProcessor ilM = md.Body.GetILProcessor();
+                    Instruction first = md.Body.Instructions[0];
+                    Instruction ldArg = ilM.Create(md.IsStatic ? OpCodes.Ldarg_0 : OpCodes.Ldarg_1);
+                    ilM.InsertBefore(first, ldArg);
+                    ilM.InsertBefore(first, ilM.Create(OpCodes.Call, remapStageRef));
+                    ilM.InsertBefore(first, ilM.Create(OpCodes.Starg, md.Parameters[0]));
+                    verifiedMethods.Add(md);
+                }
+
+                MethodReference resolveGrowthId = ImportHook(mod, hooksType, "ResolveNatureGrowthMainlandId", 1);
+                foreach (MethodDefinition targetMd in new[] {
+                    RequireMethod(RequireType(mod, "Moba.BattleHero"), "GetPVPRecoverTime", 0),
+                    RequireMethod(RequireType(mod, "Moba.BattleHero"), "GetPVCRecoverTime", 0),
+                    RequireMethod(RequireType(mod, "Moba.BattleTimer"), "OnInit", 0)
+                })
+                {
+                    ExpandShortBranches(targetMd.Body);
+                    ILProcessor ilG = targetMd.Body.GetILProcessor();
+                    var insG = targetMd.Body.Instructions;
+                    int growthPatched = 0;
+                    for (int i = 0; i < insG.Count; i++)
+                    {
+                        MethodReference mr = insG[i].Operand as MethodReference;
+                        if (insG[i].OpCode == OpCodes.Call && mr != null && mr.Name == "get_CurMainlandID" &&
+                            mr.DeclaringType != null && mr.DeclaringType.FullName == "ChapterDataCache")
+                        {
+                            Instruction getCall = insG[i];
+                            ilG.InsertAfter(getCall, ilG.Create(OpCodes.Call, resolveGrowthId));
+                            i++;
+                            growthPatched++;
+                        }
+                    }
+                    if (growthPatched < 1)
+                    {
+                        throw new InvalidOperationException("Expected >=1 get_CurMainlandID in " + targetMd.FullName + ", patched=" + growthPatched);
+                    }
+                    verifiedMethods.Add(targetMd);
+                }
+
+                MethodDefinition restoreBuilds = RequireMethod(RequireType(mod, "DefineEquipMgr"), "RestoreLocalBuilds", 0);
+                InsertBeforeEveryRet(
+                    restoreBuilds,
+                    ImportHook(mod, hooksType, "OnPostRestoreLocalBuilds", 1),
+                    il2 => new Instruction[] { il2.Create(OpCodes.Ldarg_0) }
+                );
+                verifiedMethods.Add(restoreBuilds);
+            }
+
+            // 7. 1908 ARAM Exp Curve (bug5) & Symmetric Bridge SeekPath/Minion Spawn Normalization (bug7)
+            {
+                TypeDefinition recSysTd = RequireType(mod, "Moba.BattleRecordSystem");
+                MethodReference ovExpRatio = ImportHook(mod, hooksType, "OverrideBattleExpIncreaseRatio", 2);
+                MethodReference ovExpAssign = ImportHook(mod, hooksType, "OverrideBattleExpAssignFactor", 2);
+                foreach (var pair in new[] {
+                    new { Name = "GetExpIncreaseRatio", Hook = ovExpRatio },
+                    new { Name = "GetExpAssignFactor", Hook = ovExpAssign }
+                })
+                {
+                    MethodDefinition md = RequireMethod(recSysTd, pair.Name, 1);
+                    ExpandShortBranches(md.Body);
+                    ILProcessor ilE = md.Body.GetILProcessor();
+                    var rets = new List<Instruction>();
+                    foreach (Instruction x in md.Body.Instructions) { if (x.OpCode == OpCodes.Ret) rets.Add(x); }
+                    VariableDefinition tmpI = new VariableDefinition(mod.TypeSystem.Int32);
+                    md.Body.Variables.Add(tmpI);
+                    md.Body.InitLocals = true;
+                    foreach (Instruction r in rets)
+                    {
+                        Instruction firstIns = ilE.Create(OpCodes.Stloc, tmpI);
+                        ilE.InsertBefore(r, firstIns);
+                        ilE.InsertBefore(r, ilE.Create(OpCodes.Ldarg_1));
+                        ilE.InsertBefore(r, ilE.Create(OpCodes.Ldloc, tmpI));
+                        ilE.InsertBefore(r, ilE.Create(OpCodes.Call, pair.Hook));
+                        RetargetBranches(md.Body, r, firstIns);
+                    }
+                    verifiedMethods.Add(md);
+                }
+
+                // GameDataMgr::LoadPVPGroupSpawnDesc(string, int) is STATIC -> arg0 is mapName!
+                MethodDefinition loadSp = RequireMethod(RequireType(mod, "GameDataMgr"), "LoadPVPGroupSpawnDesc", 2);
+                if (!loadSp.IsStatic)
+                {
+                    throw new InvalidOperationException("Expected GameDataMgr::LoadPVPGroupSpawnDesc to be static");
+                }
+                ExpandShortBranches(loadSp.Body);
+                MethodReference postSp = ImportHook(mod, hooksType, "PostProcessPvpGroupSpawnDesc", 2);
+                ILProcessor ilSp = loadSp.Body.GetILProcessor();
+                var spRets = new List<Instruction>();
+                foreach (Instruction x in loadSp.Body.Instructions) { if (x.OpCode == OpCodes.Ret) spRets.Add(x); }
+                VariableDefinition tmpDesc = new VariableDefinition(loadSp.ReturnType);
+                loadSp.Body.Variables.Add(tmpDesc);
+                loadSp.Body.InitLocals = true;
+                foreach (Instruction r in spRets)
+                {
+                    Instruction firstIns = ilSp.Create(OpCodes.Stloc, tmpDesc);
+                    ilSp.InsertBefore(r, firstIns);
+                    ilSp.InsertBefore(r, ilSp.Create(OpCodes.Ldloc, tmpDesc));
+                    ilSp.InsertBefore(r, ilSp.Create(OpCodes.Ldarg_0));
+                    ilSp.InsertBefore(r, ilSp.Create(OpCodes.Call, postSp));
+                    ilSp.InsertBefore(r, ilSp.Create(OpCodes.Ldloc, tmpDesc));
+                    RetargetBranches(loadSp.Body, r, firstIns);
+                }
+                verifiedMethods.Add(loadSp);
+            }
+
+            // 8. Stage-Loaded ARAM 1400 Gold + Lv3 Initial Spell Points + Map1 Dual-Lane AI + Offline Frame Tick + Online IsPlayer Symmetry + 1914 Clone Table Mapping
+            {
+                TypeDefinition creatorTd = RequireType(mod, "Moba.BattleCreator");
+                MethodDefinition stageLoadedMd = RequireMethod(creatorTd, "OnBattleStageLoaded", 0);
+                InsertBeforeEveryRet(
+                    stageLoadedMd,
+                    ImportHook(mod, hooksType, "OnAfterBattleStageTeamsCreated", 1),
+                    il2 => new Instruction[] { il2.Create(OpCodes.Ldarg_0) }
+                );
+                verifiedMethods.Add(stageLoadedMd);
+
+                MethodDefinition updateHeroPosMd = RequireMethod(creatorTd, "UpdateHeroPos", 1);
+                ExpandShortBranches(updateHeroPosMd.Body);
+                ILProcessor ilPos = updateHeroPosMd.Body.GetILProcessor();
+                Instruction posFirst = updateHeroPosMd.Body.Instructions[0];
+                ilPos.InsertBefore(posFirst, ilPos.Create(OpCodes.Ldarg_0));
+                ilPos.InsertBefore(posFirst, ilPos.Create(OpCodes.Call, ImportHook(mod, hooksType, "PrepareMap1SymmetricHeroPaths", 1)));
+                verifiedMethods.Add(updateHeroPosMd);
+
+                TypeDefinition actorTd = RequireType(mod, "Moba.BattleActor");
+                MethodDefinition initSkillPtMd = RequireMethod(actorTd, "InitSkillPt", 0);
+                ExpandShortBranches(initSkillPtMd.Body);
+                FieldDefinition actorInfoField = null;
+                foreach (FieldDefinition fd in actorTd.Fields)
+                {
+                    if (fd.Name == "actorInfo") { actorInfoField = fd; break; }
+                }
+                if (actorInfoField == null) throw new InvalidOperationException("BattleActor::actorInfo field not found");
+                MethodReference resolveSpellPts = ImportHook(mod, hooksType, "ResolveInitialSpellPoints", 1);
+                ILProcessor ilPt = initSkillPtMd.Body.GetILProcessor();
+                var ptIns = initSkillPtMd.Body.Instructions;
+                int ptPatched = 0;
+                for (int i = 0; i < ptIns.Count; i++)
+                {
+                    MethodReference mr = ptIns[i].Operand as MethodReference;
+                    if ((ptIns[i].OpCode == OpCodes.Callvirt || ptIns[i].OpCode == OpCodes.Call) && mr != null && mr.Name == "InitSpellPoint")
+                    {
+                        for (int k = i - 1; k >= Math.Max(0, i - 5); k--)
+                        {
+                            if (ptIns[k].OpCode == OpCodes.Ldc_I4_1)
+                            {
+                                Instruction targetLdc = ptIns[k];
+                                Instruction ld0 = ilPt.Create(OpCodes.Ldarg_0);
+                                Instruction ldfld = ilPt.Create(OpCodes.Ldfld, actorInfoField);
+                                Instruction callPts = ilPt.Create(OpCodes.Call, resolveSpellPts);
+                                ilPt.InsertBefore(targetLdc, ld0);
+                                ilPt.InsertBefore(targetLdc, ldfld);
+                                ilPt.InsertBefore(targetLdc, callPts);
+                                RetargetBranches(initSkillPtMd.Body, targetLdc, ld0);
+                                ilPt.Remove(targetLdc);
+                                ptPatched++;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (ptPatched != 1) throw new InvalidOperationException("Expected 1 InitSpellPoint(1u) patch in BattleActor::InitSkillPt, patched=" + ptPatched);
+                verifiedMethods.Add(initSkillPtMd);
+
+                MethodDefinition battleFrameTickMd = RequireMethod(RequireType(mod, "Moba.LocalBattleDriver"), "OnFixedUpdate", 0);
+                InsertBeforeEveryRet(
+                    battleFrameTickMd,
+                    ImportHook(mod, hooksType, "OnOfflineBattleFrameTick", 0),
+                    null
+                );
+                verifiedMethods.Add(battleFrameTickMd);
+
+                // Symmetric online BattleRecordSystem::isPlayer(ActorInfo) -> false online
+                TypeDefinition brsTd = RequireType(mod, "Moba.BattleRecordSystem");
+                MethodDefinition brsIsPlayer = RequireMethod(brsTd, "isPlayer", 1);
+                ExpandShortBranches(brsIsPlayer.Body);
+                ILProcessor ilBrs = brsIsPlayer.Body.GetILProcessor();
+                Instruction brsFirst = brsIsPlayer.Body.Instructions[0];
+                ilBrs.InsertBefore(brsFirst, ilBrs.Create(OpCodes.Call, ImportHook(mod, hooksType, "ShouldForceSymmetricNonPlayerOnline", 0)));
+                ilBrs.InsertBefore(brsFirst, ilBrs.Create(OpCodes.Brfalse, brsFirst));
+                ilBrs.InsertBefore(brsFirst, ilBrs.Create(OpCodes.Ldc_I4_0));
+                ilBrs.InsertBefore(brsFirst, ilBrs.Create(OpCodes.Ret));
+                verifiedMethods.Add(brsIsPlayer);
+
+                // Symmetric online BattlePvcMobaEquipSystem::InitArmShop(ActorInfo, bool) -> force player=false online so all 10 slots get AIPVPArm
+                MethodDefinition initArmShopMd = RequireMethod(RequireType(mod, "Moba.BattlePvcMobaEquipSystem"), "InitArmShop", 2);
+                ExpandShortBranches(initArmShopMd.Body);
+                ILProcessor ilArm = initArmShopMd.Body.GetILProcessor();
+                Instruction armFirst = initArmShopMd.Body.Instructions[0];
+                ilArm.InsertBefore(armFirst, ilArm.Create(OpCodes.Ldarg_2));
+                ilArm.InsertBefore(armFirst, ilArm.Create(OpCodes.Call, ImportHook(mod, hooksType, "ResolveOnlineInitArmShopPlayerFlag", 1)));
+                ilArm.InsertBefore(armFirst, ilArm.Create(OpCodes.Starg, initArmShopMd.Parameters[1]));
+                verifiedMethods.Add(initArmShopMd);
+
+                // 1914 Clone table mapping (1914 -> 1902) for PVPHeroLevelDesc, PvpEquallyDesc & FBAttributeModifyDesc
+                MethodReference remapCloneTbl = ImportHook(mod, hooksType, "ResolveCloneMainlandIdForTables", 1);
+                foreach (MethodDefinition tblMd in new[] {
+                    RequireMethod(RequireType(mod, "ActorDataBase"), "GetHeroLvlDesc", 1),
+                    RequireMethod(brsTd, "GetExpAssignFactor", 1),
+                    RequireMethod(brsTd, "GetGoldAssignFactor", 1),
+                    RequireMethod(brsTd, "GetATMLikeAttenuationFactor", 1)
+                })
+                {
+                    ExpandShortBranches(tblMd.Body);
+                    ILProcessor ilT = tblMd.Body.GetILProcessor();
+                    var insT = tblMd.Body.Instructions;
+                    for (int i = 0; i < insT.Count; i++)
+                    {
+                        MethodReference mr = insT[i].Operand as MethodReference;
+                        if (insT[i].OpCode == OpCodes.Call && mr != null && mr.Name == "get_CurMainlandID" &&
+                            mr.DeclaringType != null && mr.DeclaringType.FullName == "ChapterDataCache")
+                        {
+                            ilT.InsertAfter(insT[i], ilT.Create(OpCodes.Call, remapCloneTbl));
+                            i++;
+                        }
+                    }
+                    verifiedMethods.Add(tblMd);
+                }
+
+                // ActorInfo::FreshFBAttribute reads ldsfld ChapterDataCache::CurEnterMainlandID -> map 1914 -> 1902
+                MethodDefinition freshFbMd = RequireMethod(RequireType(mod, "MAMI_Logic.ActorInfo"), "FreshFBAttribute", 0);
+                ExpandShortBranches(freshFbMd.Body);
+                ILProcessor ilFb = freshFbMd.Body.GetILProcessor();
+                var fbIns = freshFbMd.Body.Instructions;
+                for (int i = 0; i < fbIns.Count; i++)
+                {
+                    FieldReference fr = fbIns[i].Operand as FieldReference;
+                    if (fbIns[i].OpCode == OpCodes.Ldsfld && fr != null && fr.Name == "CurEnterMainlandID" &&
+                        fr.DeclaringType != null && fr.DeclaringType.FullName == "ChapterDataCache")
+                    {
+                        ilFb.InsertAfter(fbIns[i], ilFb.Create(OpCodes.Call, remapCloneTbl));
+                        i++;
+                    }
+                }
+                verifiedMethods.Add(freshFbMd);
+
+                // BattleSkillPtSystem::InitSpellPoint(ActorInfo, uint, bool) -> honor spellPoint parameter instead of hardcoded 1u
+                MethodDefinition initSpellPtMd = RequireMethod(RequireType(mod, "Moba.BattleSkillPtSystem"), "InitSpellPoint", 3);
+                PrependBoolInterceptVoid(
+                    initSpellPtMd,
+                    ImportHook(mod, hooksType, "InitSpellPointWithCount", 4),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1),
+                    Instruction.Create(OpCodes.Ldarg_2),
+                    Instruction.Create(OpCodes.Ldarg_3)
+                );
+                verifiedMethods.Add(initSpellPtMd);
+
+                // Seal QMi / libMMCodecSdk root entrypoints & protect scene_lod0 from Object.Destroy
+                TypeDefinition toptimeTd = mod.GetType("Moba.ToptimeRecoder");
+                if (toptimeTd != null)
+                {
+                    foreach (MethodDefinition m in toptimeTd.Methods)
+                    {
+                        if ((m.Name == "initRecorderSDK" || m.Name == "ShowVideoListDialog") && m.ReturnType.FullName == "System.Void")
+                        {
+                            NoOpVoidMethod(m);
+                            verifiedMethods.Add(m);
+                        }
+                    }
+                }
+                TypeDefinition lodTd = mod.GetType("MAMI.LODManager");
+                if (lodTd != null)
+                {
+                    foreach (MethodDefinition m in lodTd.Methods)
+                    {
+                        if (m.Name == "NotifySceneEffect" && m.Parameters.Count == 0 && m.HasBody)
+                        {
+                            PrependBoolInterceptVoid(m, ImportHook(mod, hooksType, "InterceptNotifySceneEffect", 0));
+                            verifiedMethods.Add(m);
+                        }
+                    }
+                }
+            }
+
+            foreach (MethodDefinition vm in verifiedMethods)
+            {
+                VerifyPatchedMethodStackBalance(vm);
+            }
+            Console.WriteLine("[WemobaPatcher] Verified CIL stack & ldarg bounds on " + verifiedMethods.Count + " v12-patched methods (0 errors).");
+            Console.WriteLine("[WemobaPatcher] Applied v12 Unified Fixes (LineEffect P0, NavMesh Seal, 32-bit DBT C# Sanitization, Surrender Plan 1, ARAM 1908 + Exp/Pathing, BigMap/MiniMap/Growth/#102).");
+        }
+
+        private static void ApplyStageCPkg3Hooks(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            var verifiedPkg3 = new List<MethodDefinition>();
+
+            // 1. SmartAiV3: Replace BattleAIGankGroupSystem::OnFixedUpdate + #55 SpecificSkillGroup + Smart AutoBuy + Bot Summoners/BossMult
+            MethodDefinition gankFixed = RequireMethod(RequireType(mod, "Moba.BattleAIGankGroupSystem"), "OnFixedUpdate", 0);
+            PrependBoolInterceptVoid(gankFixed, ImportHook(mod, hooksType, "InterceptGankGroupFixedUpdate", 1), Instruction.Create(OpCodes.Ldarg_0));
+            verifiedPkg3.Add(gankFixed);
+
+            MethodDefinition specSkill = RequireMethod(RequireType(mod, "Moba.BevCondSpecificSkillGroup"), "ExternalCondition", 1);
+            PrependTriStateBoolOverride(mod, specSkill, ImportHook(mod, hooksType, "OverrideSpecificSkillGroup", 2), Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+            verifiedPkg3.Add(specSkill);
+
+            MethodDefinition autoBuy = RequireMethod(RequireType(mod, "Moba.AIPVPArm"), "ProcessAutoBuyArmAction", 2);
+            PrependVoidCall(autoBuy, ImportHook(mod, hooksType, "OnBotPreAutoBuy", 1), Instruction.Create(OpCodes.Ldarg_0));
+            verifiedPkg3.Add(autoBuy);
+
+            MethodDefinition heroInit = RequireMethod(RequireType(mod, "Moba.BattleHero"), "Init", 7);
+            InsertBeforeEveryRet(heroInit, ImportHook(mod, hooksType, "OnPostBattleHeroInit", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(heroInit);
+
+            // 2. Singleplayer Practice Sandbox (True Pause, Timescale, 12-Action NGUI Drawer)
+            TypeDefinition lbdTd = RequireType(mod, "Moba.LocalBattleDriver");
+            MethodDefinition lbdUpdate = RequireMethod(lbdTd, "OnUpdate", 0);
+            PrependBoolInterceptVoid(lbdUpdate, ImportHook(mod, hooksType, "ShouldSkipLocalDriverUpdate", 0));
+            verifiedPkg3.Add(lbdUpdate);
+
+            MethodDefinition lbdFixed = RequireMethod(lbdTd, "OnFixedUpdate", 0);
+            InsertBeforeEveryRet(lbdFixed, ImportHook(mod, hooksType, "OnLocalDriverTick", 0), null);
+            verifiedPkg3.Add(lbdFixed);
+
+            MethodDefinition lbdDeInit = RequireMethod(lbdTd, "OnDeInit", 0);
+            InsertBeforeEveryRet(lbdDeInit, ImportHook(mod, hooksType, "OnLocalDriverDeInit", 0), null);
+            verifiedPkg3.Add(lbdDeInit);
+
+            TypeDefinition gpTd = RequireType(mod, "GamePlay");
+            MethodDefinition gpAwake = RequireMethod(gpTd, "Awake", 0);
+            InsertBeforeEveryRet(gpAwake, ImportHook(mod, hooksType, "OnGamePlayAwakeSandbox", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(gpAwake);
+
+            MethodDefinition gpUpdate = RequireMethod(gpTd, "Update", 0);
+            InsertBeforeEveryRet(gpUpdate, ImportHook(mod, hooksType, "OnGamePlayUpdate", 0), null);
+            verifiedPkg3.Add(gpUpdate);
+
+            // 3. Singleplayer Campaign Revival & Lobby Cleanup
+            MethodDefinition mainShow = RequireMethod(RequireType(mod, "MainEntryCtrl"), "OnShow", 1);
+            InsertBeforeEveryRet(mainShow, ImportHook(mod, hooksType, "OnMainEntryShowPkg3", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(mainShow);
+
+            MethodDefinition qualShow = RequireMethod(RequireType(mod, "QualifyingSystemCtrl"), "OnShow", 1);
+            InsertBeforeEveryRet(qualShow, ImportHook(mod, hooksType, "OnQualifyingShowPkg3", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(qualShow);
+
+            TypeDefinition chalTd = mod.GetType("ChallengePanelCtrl");
+            if (chalTd != null)
+            {
+                foreach (MethodDefinition m in chalTd.Methods)
+                {
+                    if (m.Name == "OnShow" && m.Parameters.Count == 1 && m.HasBody)
+                    {
+                        InsertBeforeEveryRet(m, ImportHook(mod, hooksType, "OnChallengePanelShow", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                        verifiedPkg3.Add(m);
+                        break;
+                    }
+                }
+            }
+
+            TypeDefinition sysSetUiTd = mod.GetType("SystemSetingsCtrl");
+            if (sysSetUiTd != null)
+            {
+                foreach (MethodDefinition m in sysSetUiTd.Methods)
+                {
+                    if (m.Name == "OnShow" && m.Parameters.Count == 1 && m.HasBody)
+                    {
+                        InsertBeforeEveryRet(m, ImportHook(mod, hooksType, "OnSystemSettingsShow", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                        verifiedPkg3.Add(m);
+                        break;
+                    }
+                }
+            }
+
+            TypeDefinition secTd = RequireType(mod, "SectionInfoCtrl");
+            MethodDefinition saodang = RequireMethod(secTd, "OnSaodang", 1);
+            PrependBoolInterceptVoid(saodang, ImportHook(mod, hooksType, "InterceptSectionSaodang", 1), Instruction.Create(OpCodes.Ldarg_0));
+            verifiedPkg3.Add(saodang);
+
+            MethodDefinition saodangTen = RequireMethod(secTd, "OnSaodangTen", 1);
+            PrependBoolInterceptVoid(saodangTen, ImportHook(mod, hooksType, "InterceptSectionSaodangTen", 1), Instruction.Create(OpCodes.Ldarg_0));
+            verifiedPkg3.Add(saodangTen);
+
+            TypeDefinition pveMobaTd = RequireType(mod, "Moba.PVEMobaBattle");
+            MethodDefinition pveBegin = RequireMethod(pveMobaTd, "BeginBattle", 0);
+            InsertBeforeEveryRet(pveBegin, ImportHook(mod, hooksType, "OnPveMobaBeginBattle", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(pveBegin);
+
+            MethodDefinition pveFixed = RequireMethod(pveMobaTd, "OnFixedUpdate", 3);
+            InsertBeforeEveryRet(pveFixed, ImportHook(mod, hooksType, "OnPveMobaFixedUpdate", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(pveFixed);
+
+            MethodDefinition pveDeInit = RequireMethod(pveMobaTd, "OnDeInit", 0);
+            InsertBeforeEveryRet(pveDeInit, ImportHook(mod, hooksType, "OnPveMobaDeInit", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(pveDeInit);
+
+            // 4. Local Career Match History (STATIC 0-arg SendGetRecordData & 2-arg SendSaveRecordData!) & 25-Tier Rank Hydration
+            TypeDefinition recMgrTd = RequireType(mod, "PVPMatchRecordMgr");
+            MethodDefinition sendGetRec = RequireMethod(recMgrTd, "SendGetRecordData", 0);
+            PrependBoolInterceptVoid(sendGetRec, ImportHook(mod, hooksType, "InterceptSendGetRecordData", 0));
+            verifiedPkg3.Add(sendGetRec);
+
+            MethodDefinition sendSaveRec = RequireMethod(recMgrTd, "SendSaveRecordData", 2);
+            PrependBoolInterceptVoid(sendSaveRec, ImportHook(mod, hooksType, "InterceptSendSaveRecordData", 2), Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+            verifiedPkg3.Add(sendSaveRec);
+
+            MethodDefinition roleInfoUpd = RequireMethod(RequireType(mod, "PVPRoleInfoCtrl"), "UpdateInfo", 0);
+            PrependVoidCall(roleInfoUpd, ImportHook(mod, hooksType, "OnPostRoleInfoUpdate", 1), Instruction.Create(OpCodes.Ldarg_0));
+            verifiedPkg3.Add(roleInfoUpd);
+
+            TypeDefinition qualInfoTd = mod.GetType("QualifyingInfoCtrl");
+            if (qualInfoTd != null)
+            {
+                foreach (MethodDefinition m in qualInfoTd.Methods)
+                {
+                    if (m.Name == "SetRankInfo" && m.Parameters.Count == 0 && m.HasBody)
+                    {
+                        PrependVoidCall(m, ImportHook(mod, hooksType, "OnPostQualifyingSetRankInfo", 0));
+                        verifiedPkg3.Add(m);
+                        break;
+                    }
+                }
+            }
+
+            TypeDefinition rankedLocalTd = mod.GetType("GodxRankedLocal");
+            if (rankedLocalTd != null)
+            {
+                foreach (MethodDefinition m in rankedLocalTd.Methods)
+                {
+                    if (m.Name == "Load" && m.Parameters.Count == 1 && m.HasBody)
+                    {
+                        InsertBeforeEveryRet(m, ImportHook(mod, hooksType, "OnPostRankedLocalLoad", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                        verifiedPkg3.Add(m);
+                        break;
+                    }
+                }
+            }
+
+            TypeDefinition recDataTd = mod.GetType("PVPMatchRecordData");
+            if (recDataTd != null)
+            {
+                foreach (MethodDefinition m in recDataTd.Methods)
+                {
+                    if (m.Name == "IsFull" && m.Parameters.Count == 0 && m.HasBody)
+                    {
+                        InsertBeforeEveryRet(m, ImportHook(mod, hooksType, "OverrideSavedMatchListFull", 1), null);
+                        verifiedPkg3.Add(m);
+                        break;
+                    }
+                }
+            }
+
+            MethodDefinition openNewLearn = RequireMethod(RequireType(mod, "PVPSystemCtrl"), "OpenNewLearn", 1);
+            PrependBoolInterceptVoid(openNewLearn, ImportHook(mod, hooksType, "InterceptOpenNewLearn", 0));
+            verifiedPkg3.Add(openNewLearn);
+
+            MethodDefinition addSig = RequireMethod(RequireType(mod, "Moba.MobaMiniMap"), "AddSignalPoint", 3);
+            InsertBeforeEveryRet(addSig, ImportHook(mod, hooksType, "OnLocalMiniMapSignal", 3), il => new Instruction[] { il.Create(OpCodes.Ldarg_1), il.Create(OpCodes.Ldarg_2), il.Create(OpCodes.Ldarg_3) });
+            verifiedPkg3.Add(addSig);
+
+            // FastChatSender::SendBattleSignal(int, bool) is STATIC -> signalId is Ldarg_0!
+            MethodDefinition sendSig = RequireMethod(RequireType(mod, "Moba.FastChatSender"), "SendBattleSignal", 2);
+            InsertBeforeEveryRet(sendSig, ImportHook(mod, hooksType, "OnLocalFastChatSignal", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(sendSig);
+
+            MethodDefinition pvcFinish = RequireMethod(RequireType(mod, "Moba.BattlePvcMobaResultEvaluator"), "OnBattleFinished", 0);
+            PrependVoidCall(pvcFinish, ImportHook(mod, hooksType, "OnPrePvcBattleFinished", 0));
+            InsertBeforeEveryRet(pvcFinish, ImportHook(mod, hooksType, "OnPostPvcBattleFinished", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(pvcFinish);
+
+            TypeDefinition laTd = RequireType(mod, "LoadingArtwork");
+            MethodDefinition tickAdvSettle = RequireMethod(laTd, "TickAdventureSettlement", 1);
+            InsertBeforeEveryRet(tickAdvSettle, ImportHook(mod, hooksType, "OnPostTickAdventureSettlement", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            verifiedPkg3.Add(tickAdvSettle);
+
+            foreach (MethodDefinition m in laTd.Methods)
+            {
+                if (m.Name == "RestoreAdventureProgress" && m.Parameters.Count == 0 && m.HasBody)
+                {
+                    InsertBeforeEveryRet(m, ImportHook(mod, hooksType, "OnPostRestoreAdventureProgress", 0), null);
+                    verifiedPkg3.Add(m);
+                    break;
+                }
+            }
+
+            // 5. Batch 6-Bug Fixes: Jungle Leash SeekTarget, BevActionEscape Stall Recovery,
+            //    Clown (#98) Puppet Deterministic Leash, and Challenge Mode Jump Stage Revival
+            {
+                MethodDefinition seekCond = RequireMethod(RequireType(mod, "Moba.BevHeroCondSeekTarget"), "ExternalCondition", 1);
+                PrependTriStateBoolOverride(
+                    mod,
+                    seekCond,
+                    ImportHook(mod, hooksType, "OverrideHeroCondSeekTarget", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1));
+                verifiedPkg3.Add(seekCond);
+
+                MethodDefinition escExec = RequireMethod(RequireType(mod, "Moba.BevActionEscape"), "_DoExecute", 2);
+                PrependVoidCall(
+                    escExec,
+                    ImportHook(mod, hooksType, "OnBevActionEscapeExecute", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1));
+                verifiedPkg3.Add(escExec);
+
+                MethodDefinition symTick = RequireMethod(RequireType(mod, "Moba.BattleSyncSummon"), "FrameTick", 1);
+                InsertBeforeEveryRet(symTick, ImportHook(mod, hooksType, "OnSyncSummonFrameTick", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                verifiedPkg3.Add(symTick);
+
+                TypeDefinition csdTd = RequireType(mod, "MAMI_Logic.CheckSummonDistLocal");
+                MethodDefinition csdTick = RequireMethod(csdTd, "FrameTick", 1);
+                PrependVoidCall(csdTick, ImportHook(mod, hooksType, "EnforceCheckSummonDistFrameTick", 1), Instruction.Create(OpCodes.Ldarg_0));
+                verifiedPkg3.Add(csdTick);
+
+                MethodDefinition csdExit = RequireMethod(csdTd, "OnExit", 0);
+                PrependVoidCall(csdExit, ImportHook(mod, hooksType, "EnforceCheckSummonDistOnExit", 1), Instruction.Create(OpCodes.Ldarg_0));
+                verifiedPkg3.Add(csdExit);
+
+                TypeDefinition godxTd = RequireType(mod, "GodxModesLocal");
+                MethodDefinition godxRestore = RequireMethod(godxTd, "RestoreChallenge", 0);
+                InsertBeforeEveryRet(godxRestore, ImportHook(mod, hooksType, "OnPostGodxRestoreChallenge", 0), null);
+                verifiedPkg3.Add(godxRestore);
+
+                MethodDefinition godxStart = RequireMethod(godxTd, "StartChallenge", 1);
+                PrependTriStateBoolOverride(
+                    mod,
+                    godxStart,
+                    ImportHook(mod, hooksType, "OverrideGodxStartChallenge", 1),
+                    Instruction.Create(OpCodes.Ldarg_0));
+                verifiedPkg3.Add(godxStart);
+
+                MethodDefinition godxFinish = RequireMethod(godxTd, "FinishChallenge", 0);
+                PrependBoolInterceptVoid(godxFinish, ImportHook(mod, hooksType, "InterceptGodxFinishChallenge", 0));
+                verifiedPkg3.Add(godxFinish);
+
+                MethodDefinition godxReset = RequireMethod(godxTd, "Reset", 0);
+                InsertBeforeEveryRet(godxReset, ImportHook(mod, hooksType, "OnPostGodxReset", 0), null);
+                verifiedPkg3.Add(godxReset);
+
+                TypeDefinition cdcTd = RequireType(mod, "ChallengeDataCache");
+                MethodDefinition cdcDest = RequireMethod(cdcTd, "ChallengeJumpStartDestID", 0);
+                PrependNonNegIntOverride(mod, cdcDest, ImportHook(mod, hooksType, "OverrideChallengeJumpStartDestID", 0));
+                verifiedPkg3.Add(cdcDest);
+
+                MethodDefinition cdcScore = RequireMethod(cdcTd, "ChallengeJumpGetSocre", 0);
+                PrependNonNegIntOverride(mod, cdcScore, ImportHook(mod, hooksType, "OverrideChallengeJumpGetScore", 0));
+                verifiedPkg3.Add(cdcScore);
+
+                MethodDefinition cdcGroup = RequireMethod(cdcTd, "ChallengeJumpStartDestGroup", 0);
+                PrependNonNegIntOverride(mod, cdcGroup, ImportHook(mod, hooksType, "OverrideChallengeJumpStartDestGroup", 0));
+                verifiedPkg3.Add(cdcGroup);
+
+                MethodDefinition cdcSubGroup = RequireMethod(cdcTd, "ChallengeJumpStartDestSubGroup", 0);
+                PrependNonNegIntOverride(mod, cdcSubGroup, ImportHook(mod, hooksType, "OverrideChallengeJumpStartDestSubGroup", 0));
+                verifiedPkg3.Add(cdcSubGroup);
+
+                MethodDefinition pveUpdTool = RequireMethod(RequireType(mod, "PVEHeroSelecetCtrl"), "UpdateToolPanel", 0);
+                InsertBeforeEveryRet(pveUpdTool, ImportHook(mod, hooksType, "OnPostPveHeroSelectUpdateToolPanel", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                verifiedPkg3.Add(pveUpdTool);
+
+                MethodDefinition pveToolBuy = RequireMethod(RequireType(mod, "PVEToolItemCtrl"), "OnBuy", 1);
+                PrependBoolInterceptVoid(
+                    pveToolBuy,
+                    ImportHook(mod, hooksType, "InterceptPveToolItemOnBuy", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1));
+                verifiedPkg3.Add(pveToolBuy);
+
+                MethodDefinition backMatchRes = RequireMethod(RequireType(mod, "BattleServerLogicCtrl"), "BacktMatchRes", 2);
+                PrependBoolInterceptVoid(
+                    backMatchRes,
+                    ImportHook(mod, hooksType, "InterceptBacktMatchRes", 2),
+                    Instruction.Create(OpCodes.Ldarg_1),
+                    Instruction.Create(OpCodes.Ldarg_2));
+                verifiedPkg3.Add(backMatchRes);
+            }
+
+            foreach (MethodDefinition vm in verifiedPkg3)
+            {
+                VerifyPatchedMethodStackBalance(vm);
+            }
+            Console.WriteLine("[WemobaPatcher] Verified CIL stack & ldarg bounds on " + verifiedPkg3.Count + " Stage-C Pkg3 patched methods (0 errors).");
+            Console.WriteLine("[WemobaPatcher] Applied Stage C Pkg 3 hooks (SmartAiV3, Practice Sandbox, PVE Campaign Revival, Lobby Cleanup & Career).");
         }
     }
 }

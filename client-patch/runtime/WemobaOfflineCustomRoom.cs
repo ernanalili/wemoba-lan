@@ -112,6 +112,8 @@ namespace WemobaLan
         private static UILabel _deckDiffLabel = null;
         private static UILabel _deckSideLabel = null;
         private static UILabel _deckModeLabel = null;
+        private static UILabel _deckBossLabel = null;
+        private static UILabel _deckSandboxLabel = null;
         private static UILabel _deckHintLabel = null;
 
         private static readonly Dictionary<GameObject, bool> _savedRightSidebarStates = new Dictionary<GameObject, bool>();
@@ -158,6 +160,21 @@ namespace WemobaLan
             _slotClickMap.Clear();
             _slotHeadSigMap.Clear();
 
+            try
+            {
+                BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
+                BattleServerLogicCtrl.iMapID = 0;
+                if (CoreEntry.gameContext != null)
+                {
+                    CoreEntry.gameContext.blueHeroSeekPath = null;
+                    CoreEntry.gameContext.redHeroSeekPath = null;
+                    CoreEntry.gameContext.battleTeamType = BattleTeamType.TeamType_Blue;
+                }
+            }
+            catch
+            {
+            }
+
             if (restoreUi)
             {
                 RestoreRightSidebarAndHideDeck();
@@ -174,10 +191,13 @@ namespace WemobaLan
                 IsPickingHero = false;
                 try
                 {
+                    BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
+                    BattleServerLogicCtrl.iMapID = 0;
                     if (CoreEntry.gameContext != null)
                     {
                         CoreEntry.gameContext.blueHeroSeekPath = null;
                         CoreEntry.gameContext.redHeroSeekPath = null;
+                        CoreEntry.gameContext.battleTeamType = BattleTeamType.TeamType_Blue;
                     }
                 }
                 catch
@@ -240,18 +260,49 @@ namespace WemobaLan
                 SetBtnLabelOnly(ctrl.unlimt_createTeam, "创建房间");
                 SetBtnLabelOnly(ctrl.unlimt_reqTeam, "加入房间");
 
-                // 3v3 & 1v1: keep native 3-button positions (-180, 0, +180)
-                SetBtnLabelOnly(ctrl.pvEBtn_3, "人机对战");
-                SetBtnLabelOnly(ctrl.pvpBtn_3, "离线自定义");
-                SetBtnLabelOnly(ctrl.TeamBtn_3, "创建房间");
+                // 3v3 & 1v1: align 4 buttons at (-270, -90, +90, +270) and add 4th "加入房间" button
+                SetBtnPosAndLabel(ctrl.pvEBtn_3, -270f, "人机对战");
+                SetBtnPosAndLabel(ctrl.pvpBtn_3, -90f, "离线自定义");
+                SetBtnPosAndLabel(ctrl.TeamBtn_3, 90f, "创建房间");
+                EnsureJoinRoomLobbyButton(ctrl.TeamBtn_3, "WemobaJoinRoomBtn_3v3", 270f);
 
-                SetBtnLabelOnly(ctrl.pvEBtn_1, "人机对战");
-                SetBtnLabelOnly(ctrl.pvpBtn_1, "离线自定义");
-                SetBtnLabelOnly(ctrl.TeamBtn_1, "创建房间");
+                SetBtnPosAndLabel(ctrl.pvEBtn_1, -270f, "人机对战");
+                SetBtnPosAndLabel(ctrl.pvpBtn_1, -90f, "离线自定义");
+                SetBtnPosAndLabel(ctrl.TeamBtn_1, 90f, "创建房间");
+                EnsureJoinRoomLobbyButton(ctrl.TeamBtn_1, "WemobaJoinRoomBtn_1v1", 270f);
             }
             catch
             {
             }
+        }
+
+        private static void EnsureJoinRoomLobbyButton(GameObject templateBtn, string cloneName, float targetX)
+        {
+            if (templateBtn == null || templateBtn.transform == null || templateBtn.transform.parent == null) return;
+            Transform parent = templateBtn.transform.parent;
+            Transform existing = parent.Find(cloneName);
+            GameObject btnGo = (existing != null) ? existing.gameObject : null;
+            if (btnGo == null)
+            {
+                // Use NGUITools.AddChild so NGUI panel/layer/local transform inherit cleanly without +179px world-Y drift!
+                btnGo = NGUITools.AddChild(parent.gameObject, templateBtn);
+                if (btnGo == null) return;
+                btnGo.name = cloneName;
+                UIButton uiBtn = btnGo.GetComponent(typeof(UIButton)) as UIButton;
+                if (uiBtn != null && uiBtn.onClick != null) uiBtn.onClick.Clear();
+            }
+            btnGo.SetActive(true);
+            Vector3 tp = templateBtn.transform.localPosition;
+            btnGo.transform.localScale = templateBtn.transform.localScale;
+            btnGo.transform.localPosition = new Vector3(targetX, tp.y, tp.z);
+            SetBtnLabelOnly(btnGo, "加入房间");
+            UIEventListener.Get(btnGo).onClick = new UIEventListener.VoidDelegate(OnLobbyJoinRoomClicked);
+            btnGo.BroadcastMessage("ParentHasChanged", SendMessageOptions.DontRequireReceiver);
+        }
+
+        private static void OnLobbyJoinRoomClicked(GameObject go)
+        {
+            WemobaLanNativeRoomUI.OpenNativeJoinRoomDialog();
         }
 
         private static void SetBtnPosAndLabel(GameObject btn, float targetX, string label)
@@ -331,23 +382,39 @@ namespace WemobaLan
 
         private static int ResolveMatchTypeIntForMap(int mapId)
         {
-            if (mapId == 1) return 1;
-            if (mapId == 3) return 2;
-            if (mapId == 1908) return 9;
-            if (mapId == 1914) return 10;
-            if (mapId == 1913) return 11;
-            return 3;
+            if (mapId == 1908) return 7;
+            if (mapId == 1914) return 8;
+            if (mapId == 1913) return 9;
+            return 0;
+        }
+
+        private static int ResolveRealMapIdForBattle(int uiMapId)
+        {
+            return (uiMapId == 3) ? 1 : uiMapId;
         }
 
         private static void ConfigureBattleGlobalsForRoom()
         {
             WemobaLanSession.EnsureNonZeroPvp5v5CountForTalentUI();
             MainlandPlayType pt = (MainlandPlayType)((_teamSize == 1) ? 5 : ((_teamSize == 3) ? 7 : 11));
+            int realMapId = ResolveRealMapIdForBattle(_mapId);
+            int matchTypeInt = ResolveMatchTypeIntForMap(_mapId);
             MobaGameType.mainLandType = pt;
             MobaGameType.gameType = (GameType)0;
             BattleServerLogicCtrl.Default = true;
-            BattleServerLogicCtrl.iMapID = _mapId;
-            BattleServerLogicCtrl.matchType = (MATCH_TYPE)ResolveMatchTypeIntForMap(_mapId);
+            BattleServerLogicCtrl.iMapID = realMapId;
+            BattleServerLogicCtrl.matchType = (MATCH_TYPE)matchTypeInt;
+            ChapterDataCache.CurEnterMainlandID = _mapId;
+
+            // Populate safe teamInfoData so PVPTeamPanelCtrl.InitPanel() initializes mapIcon/curTeam without null guards failing
+            CSTeamInfoNotify info = new CSTeamInfoNotify();
+            info.ullTeamID = 999999UL;
+            info.iMapID = realMapId;
+            info.iType = 9;
+            info.bIsRoom = 1;
+            info.iMatchType = matchTypeInt;
+            info.astMember = new TeamMember[10];
+            BattleServerLogicCtrl.teamInfoData = info;
         }
 
         private static void OpenTeamPanelUI()
@@ -355,11 +422,20 @@ namespace WemobaLan
             WemobaLanNativeRoomUI.HideUnderlyingLobbyPanelsBeforeRoomPublic();
             if (UIEntryMgr.Instance != null)
             {
-                UIEntryMgr.Instance.Entry((UIEntryFun)0x28, null);
-                WemobaLanNativeRoomUI.EnsureNonNullCurrentEntryLogicPublic((UIEntryFun)0x28);
+                // UIEntryFun.PVPTEAM_ENTRY = 0x1d (29), NOT 0x28 (HEROADDEXP_ENTRY)!
+                UIEntryMgr.Instance.Entry((UIEntryFun)0x1d, null);
+                WemobaLanNativeRoomUI.EnsureNonNullCurrentEntryLogicPublic((UIEntryFun)0x1d);
             }
             WemobaLanNativeRoomUI.BroadcastRegBackImpPublic(_roomBackCallback);
             if (_activeTeamPanel != null)
+            {
+                RefreshTeamPanel(_activeTeamPanel);
+            }
+        }
+
+        public static void RefreshActiveTeamPanelIfOpen()
+        {
+            if (IsActive && _activeTeamPanel != null)
             {
                 RefreshTeamPanel(_activeTeamPanel);
             }
@@ -719,7 +795,13 @@ namespace WemobaLan
 
         private static void EnsureOfflineCustomDeck(PVPTeamPanelCtrl panel)
         {
-            if (panel == null || panel.rightObj == null) return;
+            if (panel == null) return;
+            // Real right-hand friend sidebar container is PVPType01/Left_logic/info/myfriend (friendScrollView.parent),
+            // whereas panel.rightObj is Right_logic at (0,0,0) over the 10-slot center area!
+            Transform sidebarParent = (panel.friendScrollView != null && panel.friendScrollView.transform != null && panel.friendScrollView.transform.parent != null)
+                ? panel.friendScrollView.transform.parent
+                : ((panel.rightObj != null) ? panel.rightObj.transform : null);
+            if (sidebarParent == null) return;
 
             // Snapshot & hide native right sidebar friend-list widgets once
             SaveAndHideRightWidget(panel.noFriendObj);
@@ -750,20 +832,22 @@ namespace WemobaLan
             _deckOwnerPanel = panel;
 
             _deckRoot = new GameObject("__WemobaOfflineCustomDeck__");
-            _deckRoot.layer = panel.rightObj.layer;
-            _deckRoot.transform.parent = panel.rightObj.transform;
+            _deckRoot.layer = sidebarParent.gameObject.layer;
+            _deckRoot.transform.parent = sidebarParent;
             _deckRoot.transform.localPosition = Vector3.zero;
             _deckRoot.transform.localRotation = Quaternion.identity;
             _deckRoot.transform.localScale = Vector3.one;
 
-            _deckHeaderLabel = CloneDeckLabel(panel, "HeaderLabel", new Vector3(0f, 198f, 0f), 20, 236);
-            _deckPresetLabel = CloneDeckButton(panel, "BtnPreset", new Vector3(0f, 134f, 0f), new UIEventListener.VoidDelegate(OnDeckCyclePreset));
-            _deckDiffLabel = CloneDeckButton(panel, "BtnDifficulty", new Vector3(0f, 72f, 0f), new UIEventListener.VoidDelegate(OnDeckCycleDifficulty));
-            _deckSideLabel = CloneDeckButton(panel, "BtnSwitchSide", new Vector3(0f, 10f, 0f), new UIEventListener.VoidDelegate(OnDeckSwitchSide));
-            CloneDeckButton(panel, "BtnClearAllies", new Vector3(0f, -52f, 0f), new UIEventListener.VoidDelegate(OnDeckClearAllies), "清空己方人机");
-            CloneDeckButton(panel, "BtnFillEnemies", new Vector3(0f, -114f, 0f), new UIEventListener.VoidDelegate(OnDeckFillEnemies), "补满敌方人机");
-            _deckModeLabel = CloneDeckButton(panel, "BtnCycleMode", new Vector3(0f, -176f, 0f), new UIEventListener.VoidDelegate(OnDeckCycleMode));
-            _deckHintLabel = CloneDeckLabel(panel, "HintLabel", new Vector3(0f, -252f, 0f), 16, 240);
+            _deckHeaderLabel = CloneDeckLabel(panel, "HeaderLabel", new Vector3(0f, 212f, 0f), 20, 236);
+            _deckPresetLabel = CloneDeckButton(panel, "BtnPreset", new Vector3(0f, 154f, 0f), new UIEventListener.VoidDelegate(OnDeckCyclePreset));
+            _deckDiffLabel = CloneDeckButton(panel, "BtnDifficulty", new Vector3(0f, 102f, 0f), new UIEventListener.VoidDelegate(OnDeckCycleDifficulty));
+            _deckSideLabel = CloneDeckButton(panel, "BtnSwitchSide", new Vector3(0f, 50f, 0f), new UIEventListener.VoidDelegate(OnDeckSwitchSide));
+            CloneDeckButton(panel, "BtnClearAllies", new Vector3(0f, -2f, 0f), new UIEventListener.VoidDelegate(OnDeckClearAllies), "清空己方人机");
+            CloneDeckButton(panel, "BtnFillEnemies", new Vector3(0f, -54f, 0f), new UIEventListener.VoidDelegate(OnDeckFillEnemies), "补满敌方人机");
+            _deckModeLabel = CloneDeckButton(panel, "BtnCycleMode", new Vector3(0f, -106f, 0f), new UIEventListener.VoidDelegate(OnDeckCycleMode));
+            _deckBossLabel = CloneDeckButton(panel, "BtnBossMult", new Vector3(0f, -158f, 0f), new UIEventListener.VoidDelegate(OnDeckCycleBossMult));
+            _deckSandboxLabel = CloneDeckButton(panel, "BtnSandboxToggle", new Vector3(0f, -210f, 0f), new UIEventListener.VoidDelegate(OnDeckToggleSandbox));
+            _deckHintLabel = CloneDeckLabel(panel, "HintLabel", new Vector3(0f, -264f, 0f), 16, 240);
         }
 
         private static void SaveAndHideRightWidget(GameObject go)
@@ -834,6 +918,8 @@ namespace WemobaLan
 
             Collider col = go.GetComponent(typeof(Collider)) as Collider;
             if (col != null) col.enabled = true;
+            UIButton uiBtn = go.GetComponent(typeof(UIButton)) as UIButton;
+            if (uiBtn != null && uiBtn.onClick != null) uiBtn.onClick.Clear();
             UIEventListener ev = UIEventListener.Get(go);
             if (ev != null) ev.onClick = onClick;
 
@@ -844,6 +930,7 @@ namespace WemobaLan
                 lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
                 if (fixedText != null) lbl.text = fixedText;
             }
+            go.BroadcastMessage("ParentHasChanged", SendMessageOptions.DontRequireReceiver);
             return lbl;
         }
 
@@ -868,6 +955,14 @@ namespace WemobaLan
             if (_deckModeLabel != null)
             {
                 _deckModeLabel.text = "地图: " + GetModeShortName(_mapId);
+            }
+            if (_deckBossLabel != null)
+            {
+                _deckBossLabel.text = "敌方强度: " + EnemyBossMultiplierPct + "%";
+            }
+            if (_deckSandboxLabel != null)
+            {
+                _deckSandboxLabel.text = WemobaPracticeSandbox.IsSandboxSession ? "[66ff88][沙盒:开][-]" : "[沙盒:关]";
             }
             if (_deckHintLabel != null)
             {
@@ -1120,7 +1215,7 @@ namespace WemobaLan
         private static void OnDeckCycleMode(GameObject go)
         {
             if (!IsActive) return;
-            int[] cycle = new int[] { 1902, 1901, 3, 1908, 1913, 1914 };
+            int[] cycle = new int[] { 1902, 1901, 3, 1, 1908, 1913, 1914 };
             int idx = 0;
             for (int i = 0; i < cycle.Length; i++)
             {
@@ -1135,6 +1230,20 @@ namespace WemobaLan
             NormalizeSlotsForTeamSize();
             ConfigureBattleGlobalsForRoom();
             _slotHeadSigMap.Clear();
+            if (_activeTeamPanel != null) RefreshTeamPanel(_activeTeamPanel);
+        }
+
+        private static void OnDeckCycleBossMult(GameObject go)
+        {
+            if (!IsActive) return;
+            CycleBossMultiplier();
+            if (_activeTeamPanel != null) RefreshTeamPanel(_activeTeamPanel);
+        }
+
+        private static void OnDeckToggleSandbox(GameObject go)
+        {
+            if (!IsActive) return;
+            WemobaPracticeSandbox.IsSandboxSession = !WemobaPracticeSandbox.IsSandboxSession;
             if (_activeTeamPanel != null) RefreshTeamPanel(_activeTeamPanel);
         }
 
@@ -1175,7 +1284,12 @@ namespace WemobaLan
                 WemobaLanNativeRoomUI.BroadcastRegBackImpPublic(null);
                 if (UIEntryMgr.Instance != null)
                 {
-                    UIEntryMgr.Instance.Hide();
+                    UIEntryMgr.Instance.Exit((UIEntryFun)0x29);
+                    UIEntryMgr.Instance.Exit((UIEntryFun)31);
+                    UIEntryMgr.Instance.Exit((UIEntryFun)0x1d);
+                    UIEntryMgr.Instance.CurrentEntryLogic = null;
+                    BattleServerLogicCtrl.teamInfoData = null;
+                    WemobaLanNativeRoomUI.EnsureUiBgBackdropHostAlivePublic();
                     UIEntryMgr.Instance.Entry(targetEntry, null);
                     WemobaLanNativeRoomUI.SyncPvpSystemPanelToOriginPublic(targetEntry, targetMode);
                 }
@@ -1266,6 +1380,7 @@ namespace WemobaLan
                     int enemyCount = CountEnemyBots();
                     ctrl.timeTxt.text = myCount + "v" + enemyCount;
                 }
+                WemobaLanNativeRoomUI.EnsureHeroSelectBackBtnAboveSkinList(ctrl);
             }
             catch
             {
@@ -1332,6 +1447,15 @@ namespace WemobaLan
 
                 GameContext gc = CoreEntry.gameContext;
                 gc.InitLocalTeam(blueLineup, redLineup);
+                if (PlayerTeam == 2)
+                {
+                    gc.SetOwnerPlayerID(playerHeroId);
+                    gc.battleTeamType = BattleTeamType.TeamType_Red;
+                }
+                else
+                {
+                    gc.battleTeamType = BattleTeamType.TeamType_Blue;
+                }
 
                 // Dynamic 3-lane seek paths when either side has < 5 heroes on 3-lane 5v5 maps
                 if (_teamSize == 5 && _mapId != 1908)
@@ -1351,8 +1475,10 @@ namespace WemobaLan
                     LoadingArtwork.FlushGemPreferences();
                 }
 
-                gc.InitMap(_mapId);
+                gc.InitMap(ResolveRealMapIdForBattle(_mapId));
                 AIBattleSetting.SetBevAI_LVL(GetSelectedBevAiLvl());
+                // P0 FIX: must reset Default=false before battle so BattlePvcMobaResultEvaluator never indexes empty defaultPlayers or mutates GameType.PVP
+                BattleServerLogicCtrl.Default = false;
                 GodxRankedLocal.ranked = false;
                 GodxRankedLocal.StartBattle();
 
@@ -1385,24 +1511,56 @@ namespace WemobaLan
                 return;
             }
 
-            // ARAM (1908): randomize player hero too if desired or keep selected hero; bots unique per side
+            // Honor pinned room slot hero avatars so what the host sees in-room spawns in battle
             myIds[0] = playerHeroId;
-            for (int i = 1; i < myIds.Length; i++)
+            int myStart = (PlayerTeam == 1) ? 0 : 5;
+            int enStart = (PlayerTeam == 1) ? 5 : 0;
+            int myWrite = 1;
+            for (int s = 0; s < _teamSize && myWrite < myIds.Length; s++)
             {
-                myIds[i] = PickRandomPlayableHero(0, myIds, i);
+                int slot = myStart + s;
+                if (_slotState[slot] == 2)
+                {
+                    int pinned = _slotBotAvatarHero[slot];
+                    bool dup = false;
+                    for (int k = 0; k < myWrite; k++) { if (myIds[k] == pinned) { dup = true; break; } }
+                    myIds[myWrite] = (pinned > 0 && !dup) ? pinned : PickRandomPlayableHero(0, myIds, myWrite);
+                    myWrite++;
+                }
             }
-            for (int j = 0; j < enIds.Length; j++)
+            for (; myWrite < myIds.Length; myWrite++)
             {
-                enIds[j] = PickRandomPlayableHero(0, enIds, j);
+                myIds[myWrite] = PickRandomPlayableHero(0, myIds, myWrite);
+            }
+
+            int enWrite = 0;
+            for (int s = 0; s < _teamSize && enWrite < enIds.Length; s++)
+            {
+                int slot = enStart + s;
+                if (_slotState[slot] == 2)
+                {
+                    int pinned = _slotBotAvatarHero[slot];
+                    bool dup = false;
+                    for (int k = 0; k < enWrite; k++) { if (enIds[k] == pinned) { dup = true; break; } }
+                    enIds[enWrite] = (pinned > 0 && !dup) ? pinned : PickRandomPlayableHero(0, enIds, enWrite);
+                    enWrite++;
+                }
+            }
+            for (; enWrite < enIds.Length; enWrite++)
+            {
+                enIds[enWrite] = PickRandomPlayableHero(0, enIds, enWrite);
             }
         }
 
         private static int PickRandomPlayableHero(int avoidHero, int[] usedArr, int usedCount)
         {
+            List<HeroChoiceInfo> catalog = WemobaLanDetRandom.GetValidHeroCatalog();
+            int poolCount = (catalog != null && catalog.Count > 0) ? catalog.Count : _avatarPool.Length;
             int seed = (Environment.TickCount ^ (usedCount * 131)) & 0x7FFFFFFF;
-            for (int attempt = 0; attempt < _avatarPool.Length; attempt++)
+            for (int attempt = 0; attempt < poolCount; attempt++)
             {
-                int cand = _avatarPool[(seed + attempt * 7) % _avatarPool.Length];
+                int idx = (seed + attempt * 7) % poolCount;
+                int cand = (catalog != null && catalog.Count > 0) ? catalog[idx].HeroId : _avatarPool[idx];
                 if (cand == avoidHero) continue;
                 bool dup = false;
                 if (usedArr != null)
@@ -1502,7 +1660,63 @@ namespace WemobaLan
                     }
                 }
             }
+            // P1 FIX: astCampStatistic[0] is Red (iCampID==2) and [1] is Blue (iCampID==1) in BattlePvcMobaResultEvaluator!
+            // Match strictly by iCampID so Red-side human player gets RoleInfoCache.playerID & real name.
+            if (PlayerTeam == 2 && stats.astCampStatistic != null)
+            {
+                for (int ci = 0; ci < stats.iCampNum && ci < stats.astCampStatistic.Length; ci++)
+                {
+                    PvpCampStatistic c = stats.astCampStatistic[ci];
+                    if (c == null || c.astPlayerStatistic == null || c.astPlayerStatistic.Length == 0) continue;
+                    if (c.iCampID == 1)
+                    {
+                        c.astPlayerStatistic[0].ullRoleID = 0UL;
+                    }
+                    else if (c.iCampID == 2)
+                    {
+                        c.astPlayerStatistic[0].ullRoleID = RoleInfoCache.playerID;
+                        if (c.aszRoleName != null && c.aszRoleName.Length > 0 && c.aszRoleName[0] != null &&
+                            RoleInfoCache.playerBase != null && RoleInfoCache.playerBase.szName != null)
+                        {
+                            byte[] srcName = RoleInfoCache.playerBase.szName;
+                            int copyLen = (srcName.Length < c.aszRoleName[0].Length) ? srcName.Length : c.aszRoleName[0].Length;
+                            Array.Clear(c.aszRoleName[0], 0, c.aszRoleName[0].Length);
+                            Array.Copy(srcName, c.aszRoleName[0], copyLen);
+                        }
+                    }
+                }
+            }
             return true;
+        }
+
+        // Choice 1A: Optional Boss Raid stat multiplier (100% fair by default; 150/200% only when user explicitly enables)
+        public static int EnemyBossMultiplierPct = 100;
+
+        public static void CycleBossMultiplier()
+        {
+            if (EnemyBossMultiplierPct < 150) EnemyBossMultiplierPct = 150;
+            else if (EnemyBossMultiplierPct < 200) EnemyBossMultiplierPct = 200;
+            else EnemyBossMultiplierPct = 100;
+        }
+
+        public static void ApplyBossRaidMultiplierIfEnabled(BattleHero hero)
+        {
+            if (!IsInBattle || WemobaLanSession.IsOnlineGame || EnemyBossMultiplierPct <= 100) return;
+            if (hero == null || hero.actorInfo == null || hero.actorInfo.attrib == null || hero.Team == null) return;
+            int enemyTeamType = (PlayerTeam == 1) ? 2 : 1;
+            if ((int)hero.Team.m_TeamType != enemyTeamType) return;
+            int mult = EnemyBossMultiplierPct;
+            int maxHp = hero.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_HP);
+            int atk = hero.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_ATK);
+            int mag = hero.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_MAGIC);
+            if (maxHp > 0)
+            {
+                int newMaxHp = (int)(((long)maxHp * (long)mult) / 100L);
+                hero.actorInfo.attrib.SetAttrValue(AttrType.EN_ATTR_MAX_HP, newMaxHp);
+                hero.actorInfo.attrib.SetAttrValue(AttrType.EN_ATTR_HP, newMaxHp);
+            }
+            if (atk > 0) hero.actorInfo.attrib.SetAttrValue(AttrType.EN_ATTR_ATK, (int)(((long)atk * (long)mult) / 100L));
+            if (mag > 0) hero.actorInfo.attrib.SetAttrValue(AttrType.EN_ATTR_MAGIC, (int)(((long)mag * (long)mult) / 100L));
         }
 
         // ---------------- Formatting Helpers ----------------
@@ -1522,7 +1736,9 @@ namespace WemobaLan
         {
             if (_difficultyLvl <= 0) return "普通AI";
             if (_difficultyLvl == 1) return "困难SmartAI";
-            return "噩梦满智商";
+            if (EnemyBossMultiplierPct >= 200) return "噩梦200%绝境";
+            if (EnemyBossMultiplierPct >= 150) return "噩梦150%魔王";
+            return "噩梦零作弊";
         }
 
         private static string GetCurrentPresetLabel()
