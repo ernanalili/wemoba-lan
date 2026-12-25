@@ -75,6 +75,43 @@ namespace WemobaLan
             }
         }
 
+        internal static void BroadcastRegBackImpPublic(EventDelegate.Callback cb)
+        {
+            BroadcastRegBackImp(cb);
+        }
+
+        internal static void EnsureNonNullCurrentEntryLogicPublic(UIEntryFun fallbackFun)
+        {
+            EnsureNonNullCurrentEntryLogic(fallbackFun);
+        }
+
+        internal static void HideUnderlyingLobbyPanelsBeforeRoomPublic()
+        {
+            HideUnderlyingLobbyPanelsBeforeRoom();
+        }
+
+        internal static void EnsureRoomBackdropAndCleanForegroundPublic(PVPTeamPanelCtrl panel)
+        {
+            EnsureRoomBackdropAndCleanForeground(panel);
+        }
+
+        internal static void ClearTeamPanelDragStatePublic(PVPTeamPanelCtrl panel)
+        {
+            ClearTeamPanelDragState(panel);
+        }
+
+        internal static void UnbindItemDragGhostPublic(GameObject dragGo)
+        {
+            UnbindItemDragGhost(dragGo);
+        }
+
+        internal static void SyncPvpSystemPanelToOriginPublic(UIEntryFun entryFun, int pvpModeInt)
+        {
+            _originEntryFun = entryFun;
+            _originPvpModeInt = pvpModeInt;
+            SyncPvpSystemPanelToOrigin();
+        }
+
         private static void BroadcastRegBackImp(EventDelegate.Callback cb)
         {
             try
@@ -369,6 +406,7 @@ namespace WemobaLan
 
         public static void StartCreateRoomFlow(string mode, int mapId)
         {
+            WemobaOfflineCustomRoom.ResetAllState(true);
             WaitingForCreateSecret = false;
             _postExitVerifyDeadline = 0f;
             _pendingReturnToRoomPanel = false;
@@ -378,6 +416,7 @@ namespace WemobaLan
 
         public static void OpenNativeJoinRoomDialog()
         {
+            WemobaOfflineCustomRoom.ResetAllState(true);
             WaitingForCreateSecret = false;
             _postExitVerifyDeadline = 0f;
             _pendingReturnToRoomPanel = false;
@@ -2206,7 +2245,7 @@ namespace WemobaLan
 
         // ---------------- 4. Native 3D Hero & Skin Select (PVPHeroSelectCtrl) ----------------
 
-        private static CSTeamRoleSkill CreateSafeTeamRoleSkill(int teamSize)
+        internal static CSTeamRoleSkill CreateSafeTeamRoleSkill(int teamSize)
         {
             CSTeamRoleSkill skill = new CSTeamRoleSkill();
             skill.bPlayerNum = (byte)teamSize;

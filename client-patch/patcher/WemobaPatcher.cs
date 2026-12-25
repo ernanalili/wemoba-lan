@@ -575,7 +575,45 @@ namespace WemobaPatcher
                 "Moba.Skill.RangeHitInterval",
                 "MAMI_Logic.ChangeAttrEffect",
                 "MAMI_Logic.BuffEffect",
-                "Moba.BattleEquipSystem"
+                "Moba.BattleEquipSystem",
+                // Stage B [Batch H2 + H3 Hero Fixes]
+                "Moba.Skill.SNAttack",
+                "Moba.Skill.SetDirTransform",
+                "Moba.Skill.GetPositionRoleToward",
+                "Moba.Skill.TeleportNode",
+                "Moba.Skill.Transparent",
+                "Moba.Skill.DoHurtEffect",
+                "Moba.Skill.NodeOutPoint",
+                "Moba.Skill.SkillNodeConnection",
+                "Moba.Skill.HurtNode",
+                "MAMI_Logic.DamageCalculator",
+                // Stage B [Offline Custom Room Plan B]
+                "MAMI_Logic.BattleUtils",
+                "Moba.BattlePlayerManager",
+                "Moba.BattlePlayer",
+                "PVPPlayerItem",
+                // Stage B [Smart Hard AI v2]
+                "Moba.ActorAIFoundtion",
+                "Moba.ActorAISkillSelect",
+                "Moba.ActorAIUtils",
+                "Moba.BevNodePrecondition",
+                "Moba.BevCommonCondMp",
+                "Moba.BevHeroCondTp",
+                "Moba.BevHeroCondEscape",
+                "Moba.BevHeroCondSkill",
+                "Moba.BevHeroCondNormalSkill",
+                "Moba.BevHeroCondGank",
+                "Moba.BattleSkillPtSystem",
+                "Moba.BattleActorBuffCtrlEffect",
+                "Moba.Tomato.TomatoContainer",
+                "Moba.Skill.MobaSkill",
+                "Moba.Skill.MobaSkillData",
+                "Moba.Skill.SkillTriggerParam",
+                "MAMI_Logic.HeroSpellInfo",
+                "MAMI_Logic.ActorBehavior",
+                "MAMI_Logic.LogicMovement",
+                "MAMI_Logic.LogicState",
+                "MAMI_Logic.LogicTransform"
             };
 
             foreach (string typeName in fullTypePromotions)
@@ -747,6 +785,9 @@ namespace WemobaPatcher
 
                 // v8 Ultimate Stable Client: 11 deterministic P0/P1 sync fixes (64-bit integer grass, skill graphic->logic migration, FightMode/outViewRange/IsHpOk, 1913/1914 closure)
                 ApplyFeatureV8UltimateDeterminismFixes(mod, hooksType);
+
+                // Stage B [Package 2 Completion]: Batch H2/H3 Hero Fixes, Offline Custom Room (Plan B) & Smart Hard AI v2
+                ApplyStageBPackage2Hooks(mod, hooksType);
 
                 if (!string.IsNullOrEmpty(abiTxtOut) || !string.IsNullOrEmpty(abiSymbolsOut) || devHotfix != null)
                 {
@@ -1314,6 +1355,9 @@ namespace WemobaPatcher
 
             TypeDefinition pvpSys = RequireType(mod, "PVPSystemCtrl");
             PrependVoidCall(RequireMethod(pvpSys, "OnShow", 1), ensureBootstrap);
+            MethodReference onPvpSysRefresh = ImportHook(mod, hooksType, "OnPvpSystemRefresh", 1);
+            InsertBeforeEveryRet(RequireMethod(pvpSys, "OnShow", 1), onPvpSysRefresh, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            InsertBeforeEveryRet(RequireMethod(pvpSys, "ShowModeList", 1), onPvpSysRefresh, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
 
             // H-00b: Guarantee ALL offline modes clear any active online room session
             MethodReference ensureOfflineClean = ImportHook(mod, hooksType, "EnsureOfflineModeClean", 0);
@@ -1325,7 +1369,6 @@ namespace WemobaPatcher
                 "BigPVE5Fuc",
                 "QualifyingMobaFuc",
                 "QualifyingJJCFuc",
-                "DLDPlayerFuc",
                 "DLDTeamFuc",
                 "UnlimtTeamFuc",
                 "CloneTeamFuc"
@@ -1340,7 +1383,7 @@ namespace WemobaPatcher
                 PrependVoidCall(RequireMethod(qualSys, "SingleMobaFuc", 1), ensureOfflineClean);
             }
 
-            // H-00c: Native「创建房间」&「加入房间」buttons takeover across all PVPSystemCtrl cards
+            // H-00c: Native「创建房间」&「加入房间」buttons takeover + Stage B「离线自定义」entry buttons
             MethodReference create1v1 = ImportHook(mod, hooksType, "OnClickCreateRoom1v1", 0);
             MethodReference create3v3 = ImportHook(mod, hooksType, "OnClickCreateRoom3v3", 0);
             MethodReference create5v5Small = ImportHook(mod, hooksType, "OnClickCreateRoom5v5Small", 0);
@@ -1353,11 +1396,7 @@ namespace WemobaPatcher
             PrependBoolInterceptVoid(RequireMethod(pvpSys, "Team1Fuc", 1), create1v1);
             PrependBoolInterceptVoid(RequireMethod(pvpSys, "Team3Fuc", 1), create3v3);
             PrependBoolInterceptVoid(RequireMethod(pvpSys, "CreateMobaTeam", 1), create5v5Small);
-            PrependBoolInterceptVoid(RequireMethod(pvpSys, "TeamMobaFuc", 1), create5v5Small);
-            foreach (string bigCreateMethod in new string[] { "BigCreateMobaTeam", "BigTeamMobaFuc" })
-            {
-                PrependBoolInterceptVoid(RequireMethod(pvpSys, bigCreateMethod, 1), create5v5Big);
-            }
+            PrependBoolInterceptVoid(RequireMethod(pvpSys, "BigCreateMobaTeam", 1), create5v5Big);
             PrependBoolInterceptVoid(RequireMethod(pvpSys, "DLDCreateTeam", 1), createDld);
             PrependBoolInterceptVoid(RequireMethod(pvpSys, "CloneCreateTeam", 1), createClone);
             PrependBoolInterceptVoid(RequireMethod(pvpSys, "UnlimtCreateTeam", 1), createUnlimt);
@@ -1365,6 +1404,15 @@ namespace WemobaPatcher
             {
                 PrependBoolInterceptVoid(RequireMethod(pvpSys, joinMethod, 1), joinRoom);
             }
+
+            // Stage B Offline Custom Room (Plan B): hijack dead System Match & duplicate team buttons
+            PrependBoolInterceptVoid(RequireMethod(pvpSys, "PVP1Fuc", 1), ImportHook(mod, hooksType, "OnClickOfflineCustom1v1", 0));
+            PrependBoolInterceptVoid(RequireMethod(pvpSys, "PVP3Fuc", 1), ImportHook(mod, hooksType, "OnClickOfflineCustom3v3", 0));
+            PrependBoolInterceptVoid(RequireMethod(pvpSys, "TeamMobaFuc", 1), ImportHook(mod, hooksType, "OnClickOfflineCustom5v5Small", 0));
+            PrependBoolInterceptVoid(RequireMethod(pvpSys, "BigTeamMobaFuc", 1), ImportHook(mod, hooksType, "OnClickOfflineCustom5v5Big", 0));
+            PrependBoolInterceptVoid(RequireMethod(pvpSys, "DLDPlayerFuc", 1), ImportHook(mod, hooksType, "OnClickOfflineCustomDld", 0));
+            PrependBoolInterceptVoid(RequireMethod(pvpSys, "ClonePlayerFuc", 1), ImportHook(mod, hooksType, "OnClickOfflineCustomClone", 0));
+            PrependBoolInterceptVoid(RequireMethod(pvpSys, "UnlimtPlayerFuc", 1), ImportHook(mod, hooksType, "OnClickOfflineCustomUnlimt", 0));
 
             // H-00f: Native in-room Team Chat (FChatMgr::SendChatReq -> 0x19 ROOM_CHAT_REQ when IsOnlineRoom && chn == EChatChn.Team)
             TypeDefinition chatMgrType = RequireType(mod, "FChatMgr");
@@ -4717,6 +4765,269 @@ namespace WemobaPatcher
             Console.WriteLine("[WemobaPatcher] Applied Stage B Batch H1 + H4 Hero Fixes (#90 P0 seal/abort, #28/#39 skin blacklist & buff fallback, #40/#98/#27/#48/#90/#91/#62/#41/#76 + death-recap headers).");
         }
 
+        private static void ApplyStageBPackage2Hooks(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            // ===== 1. Batch H2: Whitelisted Skill-Node Fixes =====
+
+            // H2-1: SNAttack::LogicEnterDamage -> consume one-shot EN_ATTR_NORMAL_VARIANT(59) buffed AA on spawn
+            InsertBeforeEveryRet(
+                RequireMethod(RequireType(mod, "Moba.Skill.SNAttack"), "LogicEnterDamage", 0),
+                ImportHook(mod, hooksType, "OnPostSNAttackLogicEnterDamage", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+
+            // H2-2: SetDirTransform::GetTargetPos -> restore #90 步生花 Lv1..4 iDist dash scaling
+            PrependVoidCall(
+                RequireMethod(RequireType(mod, "Moba.Skill.SetDirTransform"), "GetTargetPos", 0),
+                ImportHook(mod, hooksType, "OnPreSetDirTransformStart", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+
+            // H2-3: HeroTimeMove::OnStart (right after base SkillNode::OnStart) -> move #90 HurtNode to mStartFlyOut
+            {
+                MethodDefinition htmStart = RequireMethod(RequireType(mod, "Moba.Skill.HeroTimeMove"), "OnStart", 1);
+                ExpandShortBranches(htmStart.Body);
+                ILProcessor il = htmStart.Body.GetILProcessor();
+                var ins = htmStart.Body.Instructions;
+                MethodReference preHtmHook = ImportHook(mod, hooksType, "OnPreHeroTimeMoveStart", 1);
+                int patched = 0;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (ins[i].OpCode == OpCodes.Call && mr != null && mr.Name == "OnStart" &&
+                        mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.Skill.SkillNode")
+                    {
+                        Instruction ld0 = il.Create(OpCodes.Ldarg_0);
+                        Instruction callHook = il.Create(OpCodes.Call, preHtmHook);
+                        il.InsertAfter(ins[i], ld0);
+                        il.InsertAfter(ld0, callHook);
+                        patched++;
+                        break;
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 SkillNode::OnStart in HeroTimeMove::OnStart, patched " + patched);
+                }
+            }
+
+            // H2-4a: GetPositionRoleToward::OnStart -> implement rotToHit == true pure-D4 facing
+            {
+                MethodDefinition gprStart = RequireMethod(RequireType(mod, "Moba.Skill.GetPositionRoleToward"), "OnStart", 1);
+                ExpandShortBranches(gprStart.Body);
+                var ltVars = new List<VariableDefinition>();
+                for (int v = 0; v < gprStart.Body.Variables.Count; v++)
+                {
+                    if (gprStart.Body.Variables[v].VariableType.FullName == "MAMI_Logic.LogicTransform")
+                    {
+                        ltVars.Add(gprStart.Body.Variables[v]);
+                    }
+                }
+                if (ltVars.Count < 2)
+                {
+                    throw new InvalidOperationException("Expected at least 2 LogicTransform locals in GetPositionRoleToward::OnStart, found " + ltVars.Count);
+                }
+                MethodReference rotHook = ImportHook(mod, hooksType, "OnPostGetPositionRoleToward", 3);
+                ILProcessor il = gprStart.Body.GetILProcessor();
+                var ins = gprStart.Body.Instructions;
+                int patched = 0;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    FieldReference fr = ins[i].Operand as FieldReference;
+                    if (ins[i].OpCode == OpCodes.Stfld && fr != null && fr.Name == "faceToD4" &&
+                        fr.DeclaringType != null && fr.DeclaringType.FullName == "MAMI_Logic.LogicTransform")
+                    {
+                        Instruction n1 = il.Create(OpCodes.Ldarg_0);
+                        Instruction n2 = il.Create(OpCodes.Ldloc, ltVars[0]);
+                        Instruction n3 = il.Create(OpCodes.Ldloc, ltVars[1]);
+                        Instruction n4 = il.Create(OpCodes.Call, rotHook);
+                        il.InsertAfter(ins[i], n1);
+                        il.InsertAfter(n1, n2);
+                        il.InsertAfter(n2, n3);
+                        il.InsertAfter(n3, n4);
+                        patched++;
+                        break;
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 stfld LogicTransform::faceToD4 in GetPositionRoleToward::OnStart, patched " + patched);
+                }
+            }
+
+            // H2-4b: TeleportNode::DoTeleport -> honor rotToHit-tagged LogicTransform.faceToD4 before TurnToDir
+            {
+                MethodDefinition tpDo = RequireMethod(RequireType(mod, "Moba.Skill.TeleportNode"), "DoTeleport", 0);
+                ExpandShortBranches(tpDo.Body);
+                MethodReference resolveDirHook = ImportHook(mod, hooksType, "ResolveTeleportTurnDir", 2);
+                ILProcessor il = tpDo.Body.GetILProcessor();
+                var ins = tpDo.Body.Instructions;
+                int patched = 0;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (ins[i].OpCode == OpCodes.Callvirt && mr != null && mr.Name == "TurnToDir" &&
+                        mr.DeclaringType != null && mr.DeclaringType.FullName == "MAMI_Logic.LogicMovement")
+                    {
+                        Instruction ld0 = il.Create(OpCodes.Ldarg_0);
+                        Instruction callHook = il.Create(OpCodes.Call, resolveDirHook);
+                        il.InsertBefore(ins[i], ld0);
+                        il.InsertBefore(ins[i], callHook);
+                        patched++;
+                        break;
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 LogicMovement::TurnToDir in TeleportNode::DoTeleport, patched " + patched);
+                }
+            }
+
+            // H2-5: Transparent::OnStart (right after base SkillNode::OnStart) -> guard timeLen <= 0 div-by-zero & #33/#90 blink
+            {
+                MethodDefinition trStart = RequireMethod(RequireType(mod, "Moba.Skill.Transparent"), "OnStart", 1);
+                ExpandShortBranches(trStart.Body);
+                ILProcessor il = trStart.Body.GetILProcessor();
+                var ins = trStart.Body.Instructions;
+                MethodReference preTrHook = ImportHook(mod, hooksType, "OnPreTransparentStart", 1);
+                int patched = 0;
+                for (int i = 0; i < ins.Count; i++)
+                {
+                    MethodReference mr = ins[i].Operand as MethodReference;
+                    if (ins[i].OpCode == OpCodes.Call && mr != null && mr.Name == "OnStart" &&
+                        mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.Skill.SkillNode")
+                    {
+                        Instruction ld0 = il.Create(OpCodes.Ldarg_0);
+                        Instruction callHook = il.Create(OpCodes.Call, preTrHook);
+                        il.InsertAfter(ins[i], ld0);
+                        il.InsertAfter(ld0, callHook);
+                        patched++;
+                        break;
+                    }
+                }
+                if (patched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 SkillNode::OnStart in Transparent::OnStart, patched " + patched);
+                }
+            }
+
+            // ===== 2. Batch H3: Deterministic Pure-Int64 Formula Resistance & Pierce Fixes =====
+            {
+                MethodDefinition calcHitMd = RequireMethod(RequireType(mod, "Moba.Skill.DoHurtEffect"), "CalcHitValue", 0);
+                ExpandShortBranches(calcHitMd.Body);
+                VariableDefinition finalDmgVar = new VariableDefinition(mod.TypeSystem.Int64);
+                calcHitMd.Body.Variables.Add(finalDmgVar);
+                calcHitMd.Body.InitLocals = true;
+
+                MethodReference tryFormulaHook = ImportHook(mod, hooksType, "TryCalcDeterministicFormulaHurt", 2);
+                ILProcessor il = calcHitMd.Body.GetILProcessor();
+                Instruction origFirst = calcHitMd.Body.Instructions[0];
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldloca, finalDmgVar));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Call, tryFormulaHook));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Brfalse, origFirst));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, finalDmgVar));
+                il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
+            }
+
+            // ===== 3. Offline Custom Room (Plan B): CloseItem & BattleUitls::IsPlayer(BattleActor) =====
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "PVPPlayerItem"), "CloseItem", 1),
+                ImportHook(mod, hooksType, "InterceptPlayerItemClose", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+            {
+                TypeDefinition buType = RequireType(mod, "Moba.BattleUitls");
+                MethodDefinition isPlayerActorMd = null;
+                for (int i = 0; i < buType.Methods.Count; i++)
+                {
+                    MethodDefinition m = buType.Methods[i];
+                    if (m.Name == "IsPlayer" && m.Parameters.Count == 1 &&
+                        m.Parameters[0].ParameterType.FullName == "Moba.BattleActor")
+                    {
+                        isPlayerActorMd = m;
+                        break;
+                    }
+                }
+                if (isPlayerActorMd == null)
+                {
+                    throw new InvalidOperationException("Required Moba.BattleUitls::IsPlayer(Moba.BattleActor) not found");
+                }
+                PrependTriStateBoolOverride(
+                    mod,
+                    isPlayerActorMd,
+                    ImportHook(mod, hooksType, "OverrideBattleUitlsIsPlayer", 1),
+                    Instruction.Create(OpCodes.Ldarg_0)
+                );
+            }
+
+            // ===== 4. Smart Hard AI v2 (10 new hooks + 1 unified in ActorAIHeroFoundtion::OnFixedUpdate) =====
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.ActorAIHeroVisual"), "UpdateVision", 0),
+                ImportHook(mod, hooksType, "InterceptHeroUpdateVision", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+            PrependTriStateBoolOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.ActorAIUtils"), "CheckUnderTowerEscape", 1),
+                ImportHook(mod, hooksType, "OverrideCheckUnderTowerEscape", 1),
+                Instruction.Create(OpCodes.Ldarg_0)
+            );
+            PrependTriStateBoolOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.BevHeroCondEscape"), "ExternalCondition", 1),
+                ImportHook(mod, hooksType, "OverrideHeroCondEscape", 1),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependTriStateBoolOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.BevHeroCondTp"), "ExternalCondition", 1),
+                ImportHook(mod, hooksType, "OverrideHeroCondTp", 1),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependTriStateBoolOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.BevCommonCondMp"), "ExternalCondition", 1),
+                ImportHook(mod, hooksType, "OverrideCommonCondMp", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependTriStateBoolOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.BevHeroCondGank"), "ExternalCondition", 1),
+                ImportHook(mod, hooksType, "OverrideHeroCondGank", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependTriStateBoolOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.BevHeroCondSkill"), "ExternalCondition", 1),
+                ImportHook(mod, hooksType, "OverrideHeroCondSkill", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependTriStateBoolOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.BevHeroCondNormalSkill"), "ExternalCondition", 1),
+                ImportHook(mod, hooksType, "OverrideHeroCondNormalSkill", 1),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependBoolInterceptVoid(
+                RequireMethod(RequireType(mod, "Moba.AIMapPathSystem"), "ChangePvcSeekPathID", 1),
+                ImportHook(mod, hooksType, "InterceptChangePvcSeekPathID", 2),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+            PrependNonNegIntOverride(
+                mod,
+                RequireMethod(RequireType(mod, "Moba.BattleSkillPtSystem"), "GetLowLevelSkillID", 1),
+                ImportHook(mod, hooksType, "OverrideGetLowLevelSkillID", 1),
+                Instruction.Create(OpCodes.Ldarg_1)
+            );
+
+            Console.WriteLine("[WemobaPatcher] Applied Stage B Package 2 Hooks (Batch H2/H3 Hero Fixes, Offline Custom Room Plan B, Smart Hard AI v2).");
+        }
+
         // ---------------- v6 Parallel Fix #2: P0/P1 Divergence Bosses, Async Door/Obstruct/Arrows & Vision/Settlement Fixes ----------------
 
         private static void ApplyFeatureV6DeterminismAndAsyncFixes(ModuleDefinition mod, TypeDefinition hooksType)
@@ -5201,7 +5512,7 @@ namespace WemobaPatcher
                 }
             }
 
-            // C.11: Guard GodxBotRoster::Result from leaking offline bot names into online settlement
+            // C.11 + Stage B Offline Custom Red-Team: Guard GodxBotRoster::Result online & remap Red-team offline custom
             {
                 TypeDefinition gbrType = FindTypeSupportingNested(mod, "GodxBotRoster");
                 if (gbrType != null)
@@ -5209,7 +5520,22 @@ namespace WemobaPatcher
                     MethodDefinition resMd = FindMethod(gbrType, "Result", 1);
                     if (resMd != null)
                     {
-                        PrependBoolInterceptVoid(resMd, ImportHook(mod, hooksType, "ShouldSkipOfflineBotRosterResult", 0));
+                        PrependBoolInterceptVoid(
+                            resMd,
+                            ImportHook(mod, hooksType, "ShouldSkipOfflineBotRosterResult", 1),
+                            Instruction.Create(OpCodes.Ldarg_0)
+                        );
+                    }
+                    MethodDefinition actorSlotMd = FindMethod(gbrType, "ActorSlot", 1);
+                    if (actorSlotMd != null)
+                    {
+                        PrependSentinelIntOverride(
+                            mod,
+                            actorSlotMd,
+                            -2,
+                            ImportHook(mod, hooksType, "OverrideGodxBotActorSlot", 1),
+                            Instruction.Create(OpCodes.Ldarg_0)
+                        );
                     }
                 }
             }
