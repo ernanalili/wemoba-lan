@@ -636,6 +636,7 @@ namespace WemobaLan
             req["summoner_skill_id"] = SelectedSummonerSkillId;
             req["map_id"] = targetMap;
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
+            req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
             if (!string.IsNullOrEmpty(CreateRoomSecret))
             {
                 req["create_secret"] = CreateRoomSecret.Trim();
@@ -701,6 +702,7 @@ namespace WemobaLan
             req["skin_id"] = SelectedSkinId;
             req["summoner_skill_id"] = SelectedSummonerSkillId;
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
+            req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
             _awaitingRoomJoinResp = true;
             Socket.SendJson(MsgType.JOIN_ROOM_REQ, req);
             StatusMessage = "JOINING ROOM [" + code + "]...";
@@ -1343,6 +1345,7 @@ namespace WemobaLan
                         rec["player_id"] = PlayerId;
                         rec["last_synced_frame"] = (int)LastExecutedFrame;
                         rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
+                        rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
                         Socket.SendJson(MsgType.RECONNECT_REQ, rec);
                         StatusMessage = "RECONNECTING (F:" + LastExecutedFrame + ")...";
                     }
@@ -1679,6 +1682,7 @@ namespace WemobaLan
                             rec["player_id"] = PlayerId;
                             rec["last_synced_frame"] = 0;
                             rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
+                            rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
                             Socket.SendJson(MsgType.RECONNECT_REQ, rec);
                             StatusMessage = "REJOINING ACTIVE MATCH [" + _lastJoinAttemptRoomCode + "]...";
                             WemobaLanNativeRoomUI.ShowToast("对局进行中，正在尝试重连回原战局...", 2.2f);

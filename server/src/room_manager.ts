@@ -432,6 +432,7 @@ interface Room {
   state: RoomPhase;
   hostPlayerId: string;
   clientBuild: number;
+  dataHash: string;
   mapId: number;
   mainlandPlayType: number;
   joinSeqCounter: number;
@@ -1223,6 +1224,7 @@ export class RoomManager {
       state: 'LOBBY',
       hostPlayerId: playerId,
       clientBuild,
+      dataHash: typeof req.data_hash === 'string' ? req.data_hash.trim().slice(0, 64) : '',
       mapId: sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId),
       mainlandPlayType: sanitizePositiveInt(
         req.mainland_play_type,
@@ -1374,6 +1376,19 @@ export class RoomManager {
         'VERSION_MISMATCH',
         `与房主版本不一致（本机 v${clientBuild}，房主 v${room.clientBuild}），请统一安装包版本`,
         { targetRoom: roomCode, clientBuild, roomClientBuild: room.clientBuild },
+      );
+      return;
+    }
+
+    const clientDataHash = typeof req.data_hash === 'string' ? req.data_hash.trim().slice(0, 64) : '';
+    if (room.dataHash !== clientDataHash) {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'DATA_HASH_MISMATCH',
+        `数据补丁不一致（本机 ${clientDataHash || '原版'}，房主 ${room.dataHash || '原版'}），请同步 data-overlay 后再联机`,
+        { targetRoom: roomCode, clientDataHash, roomDataHash: room.dataHash },
       );
       return;
     }
@@ -2667,6 +2682,19 @@ export class RoomManager {
         'VERSION_MISMATCH',
         `与房间版本不一致（本机 v${clientBuild}，房间 v${room.clientBuild}），请统一安装包版本`,
         { requestedRoom: roomCode, clientBuild, roomClientBuild: room.clientBuild },
+      );
+      return;
+    }
+
+    const clientDataHash = typeof req.data_hash === 'string' ? req.data_hash.trim().slice(0, 64) : '';
+    if (room.dataHash !== clientDataHash) {
+      this.rejectWithLog(
+        session,
+        MsgType.RECONNECT_REQ,
+        payload.length,
+        'DATA_HASH_MISMATCH',
+        `数据补丁不一致（本机 ${clientDataHash || '原版'}，房间 ${room.dataHash || '原版'}），请同步 data-overlay 后再重连`,
+        { requestedRoom: roomCode, clientDataHash, roomDataHash: room.dataHash },
       );
       return;
     }

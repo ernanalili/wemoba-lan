@@ -789,6 +789,9 @@ namespace WemobaPatcher
                 // Stage B [Package 2 Completion]: Batch H2/H3 Hero Fixes, Offline Custom Room (Plan B) & Smart Hard AI v2
                 ApplyStageBPackage2Hooks(mod, hooksType);
 
+                // Toolchain Runtime Resource Override Gates (188 TDR tables + 2,108 SkillFlow XMLs + 47 BevTrees + 385 Spawners)
+                ApplyRuntimeDataOverlayHooks(mod, hooksType);
+
                 if (!string.IsNullOrEmpty(abiTxtOut) || !string.IsNullOrEmpty(abiSymbolsOut) || devHotfix != null)
                 {
                     List<string> abiSymbols;
@@ -7736,6 +7739,149 @@ namespace WemobaPatcher
                 fallbackRuntimeBytes.Length + " bytes, SHA-256=" + ComputeSha256Hex(fallbackRuntimeBytes) +
                 "), NoInlining on " + noInlineCount + " runtime-calling methods, armed <Module>::.cctor + " +
                 earlyRoots.Length + " zero-Runtime startup roots, baked version='" + (opts.HotfixVersion ?? "") + "'.");
+        }
+
+        private static void ApplyRuntimeDataOverlayHooks(ModuleDefinition mod, TypeDefinition hooksType)
+        {
+            MethodReference overrideTdrRef = ImportHook(mod, hooksType, "OverrideTdrTableBytes", 2);
+            MethodReference overrideSfRef = ImportHook(mod, hooksType, "OverrideSkillFlowXml", 2);
+            MethodReference overrideBevRef = ImportHook(mod, hooksType, "OverrideBevTreeXml", 2);
+            MethodReference overridePvpSpRef = ImportHook(mod, hooksType, "OverridePvpSpawnerBytes", 3);
+            MethodReference overridePveSpRef = ImportHook(mod, hooksType, "OverridePveSpawnerBytes", 2);
+
+            // 1. GameDataMgr::OnTableLoadFinished(ErrorCode, string Name, byte[] dataBytes) -> replace arg3 in-place
+            TypeDefinition gdmTd = RequireType(mod, "GameDataMgr");
+            MethodDefinition onTableMd = RequireMethod(gdmTd, "OnTableLoadFinished", 3);
+            ILProcessor gdmIl = onTableMd.Body.GetILProcessor();
+            Instruction first = onTableMd.Body.Instructions[0];
+            Instruction ldName = gdmIl.Create(OpCodes.Ldarg_2);
+            Instruction ldBytes = gdmIl.Create(OpCodes.Ldarg_3);
+            Instruction callOv = gdmIl.Create(OpCodes.Call, overrideTdrRef);
+            Instruction stBytes = gdmIl.Create(OpCodes.Starg, onTableMd.Parameters[2]);
+            gdmIl.InsertBefore(first, ldName);
+            gdmIl.InsertBefore(first, ldBytes);
+            gdmIl.InsertBefore(first, callOv);
+            gdmIl.InsertBefore(first, stBytes);
+
+            // 2. SkillFlowTemplate::ParseTemplatePath (static, arg0=path) & ParseByTextAsset (instance, arg1=path)
+            TypeDefinition sfTd = RequireType(mod, "Moba.Skill.SkillFlowTemplate");
+            int sfHookCount = 0;
+            sfHookCount += WrapTextAssetGetTextWithOverlay(sfTd, "ParseTemplatePath", 2, true, overrideSfRef);
+            sfHookCount += WrapTextAssetGetTextWithOverlay(sfTd, "ParseByTextAsset", 2, false, overrideSfRef);
+            if (sfHookCount < 2)
+            {
+                throw new InvalidOperationException("Expected >=2 TextAsset::get_text sites in SkillFlowTemplate, hooked " + sfHookCount);
+            }
+
+            // 3. Moba.BevTreeSerializer::LoadXml(int bevID, ref BevTreeEditorBevDcl) -> wrap Encoding::GetString(byte[])
+            TypeDefinition bevTd = RequireType(mod, "Moba.BevTreeSerializer");
+            MethodDefinition bevLoadMd = RequireMethod(bevTd, "LoadXml", 2);
+            int bevHookCount = 0;
+            ILProcessor bevIl = bevLoadMd.Body.GetILProcessor();
+            for (int i = 0; i < bevLoadMd.Body.Instructions.Count; i++)
+            {
+                Instruction ins = bevLoadMd.Body.Instructions[i];
+                if ((ins.OpCode == OpCodes.Callvirt || ins.OpCode == OpCodes.Call) && ins.Operand is MethodReference)
+                {
+                    MethodReference mr = (MethodReference)ins.Operand;
+                    if (mr.Name == "GetString" && mr.Parameters.Count == 1 && mr.DeclaringType != null && mr.DeclaringType.FullName == "System.Text.Encoding")
+                    {
+                        Instruction ldId = bevIl.Create(OpCodes.Ldarg_0);
+                        Instruction callBev = bevIl.Create(OpCodes.Call, overrideBevRef);
+                        bevIl.InsertAfter(ins, ldId);
+                        bevIl.InsertAfter(ldId, callBev);
+                        i += 2;
+                        bevHookCount++;
+                    }
+                }
+            }
+            if (bevHookCount < 1)
+            {
+                throw new InvalidOperationException("Expected >=1 Encoding::GetString site in BevTreeSerializer::LoadXml");
+            }
+
+            // 4. PVP & PVE Spawner binaries -> wrap TextAsset::get_bytes()
+            int spHookCount = 0;
+            spHookCount += WrapTextAssetGetBytes(RequireMethod(gdmTd, "LoadPVPGroupSpawnDesc", 2), overridePvpSpRef, true);
+            spHookCount += WrapTextAssetGetBytes(RequireMethod(gdmTd, "LoadGuideMobaGroupSpawnDesc", 2), overridePveSpRef, false, OpCodes.Ldarg_1);
+            spHookCount += WrapTextAssetGetBytes(RequireMethod(gdmTd, "LoadPVEMobaGroupSpawnDesc", 2), overridePveSpRef, false, OpCodes.Ldarg_1);
+            TypeDefinition pveCfgTd = RequireType(mod, "Moba.MobaPveConfigSerializer");
+            spHookCount += WrapTextAssetGetBytes(RequireMethod(pveCfgTd, "LoadBin", 2), overridePveSpRef, false, OpCodes.Ldarg_0);
+            if (spHookCount < 4)
+            {
+                throw new InvalidOperationException("Expected >=4 spawner TextAsset::get_bytes sites, hooked " + spHookCount);
+            }
+
+            Console.WriteLine(
+                "[WemobaPatcher] Applied Runtime Resource Override hooks (TDR=1, SkillFlow=" + sfHookCount +
+                ", BevTree=" + bevHookCount + ", Spawner=" + spHookCount + ").");
+        }
+
+        private static int WrapTextAssetGetBytes(MethodDefinition md, MethodReference hookRef, bool passMapAndId, OpCode idArgOp = default(OpCode))
+        {
+            ILProcessor il = md.Body.GetILProcessor();
+            int patched = 0;
+            for (int i = 0; i < md.Body.Instructions.Count; i++)
+            {
+                Instruction ins = md.Body.Instructions[i];
+                if ((ins.OpCode == OpCodes.Callvirt || ins.OpCode == OpCodes.Call) && ins.Operand is MethodReference)
+                {
+                    MethodReference mr = (MethodReference)ins.Operand;
+                    if (mr.Name == "get_bytes" && mr.DeclaringType != null && mr.DeclaringType.FullName == "UnityEngine.TextAsset")
+                    {
+                        if (passMapAndId)
+                        {
+                            Instruction ld0 = il.Create(OpCodes.Ldarg_0);
+                            Instruction ld1 = il.Create(OpCodes.Ldarg_1);
+                            Instruction callH = il.Create(OpCodes.Call, hookRef);
+                            il.InsertAfter(ins, ld0);
+                            il.InsertAfter(ld0, ld1);
+                            il.InsertAfter(ld1, callH);
+                            i += 3;
+                        }
+                        else
+                        {
+                            Instruction ldId = il.Create(idArgOp);
+                            Instruction callH = il.Create(OpCodes.Call, hookRef);
+                            il.InsertAfter(ins, ldId);
+                            il.InsertAfter(ldId, callH);
+                            i += 2;
+                        }
+                        patched++;
+                    }
+                }
+            }
+            return patched;
+        }
+
+        private static int WrapTextAssetGetTextWithOverlay(
+            TypeDefinition sfTd,
+            string methodName,
+            int paramCount,
+            bool isStatic,
+            MethodReference overrideSfRef)
+        {
+            MethodDefinition md = RequireMethod(sfTd, methodName, paramCount);
+            ILProcessor il = md.Body.GetILProcessor();
+            int patched = 0;
+            for (int i = 0; i < md.Body.Instructions.Count; i++)
+            {
+                Instruction ins = md.Body.Instructions[i];
+                if ((ins.OpCode == OpCodes.Callvirt || ins.OpCode == OpCodes.Call) && ins.Operand is MethodReference)
+                {
+                    MethodReference mr = (MethodReference)ins.Operand;
+                    if (mr.Name == "get_text" && mr.DeclaringType != null && mr.DeclaringType.FullName == "UnityEngine.TextAsset")
+                    {
+                        Instruction ldPath = il.Create(isStatic ? OpCodes.Ldarg_0 : OpCodes.Ldarg_1);
+                        Instruction callOv = il.Create(OpCodes.Call, overrideSfRef);
+                        il.InsertAfter(ins, ldPath);
+                        il.InsertAfter(ldPath, callOv);
+                        i += 2;
+                        patched++;
+                    }
+                }
+            }
+            return patched;
         }
     }
 }

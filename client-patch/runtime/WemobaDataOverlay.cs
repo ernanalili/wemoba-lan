@@ -1,0 +1,507 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using UnityEngine;
+
+namespace WemobaLan
+{
+    /// <summary>
+    /// Runtime Resource Override (Overlay Layer) for TDR binary tables and SkillFlow XMLs.
+    /// Zero third-party deps, zero System.Core, zero generic MethodSpec (Unity 4.7 Mono 2.0 safe).
+    ///
+    /// Directory layout under Application.persistentDataPath + "/wemoba_overlay":
+    ///   tdr/<TableName>.bytes              (native TResHead v7 binary compiled by tools/data_compiler.py)
+    ///   tdr/ini.bytes                      (optional UTF-8 language table override)
+    ///   skillflow/<logical_path>.xml       (plain UTF-8 XML matching SkillFlowTemplate path, e.g. skillflow/hero/...)
+    ///
+    /// When the overlay directory does not exist or contains no files, ActiveDataHash is "" and
+    /// all hooks short-circuit with zero filesystem overhead, keeping 100% vanilla behavior.
+    /// </summary>
+    public static class WemobaDataOverlay
+    {
+        private static readonly object InitLock = new object();
+        private static bool _initialized;
+        private static string _overlayRoot = "";
+        private static string _activeDataHash = "";
+        private static int _tdrCount;
+        private static int _skillFlowCount;
+        private static int _bevTreeCount;
+        private static int _spawnerCount;
+
+        private static readonly Dictionary<string, string> TdrFiles =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly Dictionary<string, string> SkillFlowFiles =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly Dictionary<string, string> SkillFlowCache =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly Dictionary<string, string> BevTreeFiles =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly Dictionary<string, string> SpawnerFiles =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public static string ActiveDataHash
+        {
+            get
+            {
+                EnsureInitialized();
+                return _activeDataHash;
+            }
+        }
+
+        public static int ActiveOverrideCount
+        {
+            get
+            {
+                EnsureInitialized();
+                return _tdrCount + _skillFlowCount + _bevTreeCount + _spawnerCount;
+            }
+        }
+
+        public static string OverlayRootPath
+        {
+            get
+            {
+                EnsureInitialized();
+                return _overlayRoot;
+            }
+        }
+
+        public static void EnsureInitialized()
+        {
+            if (_initialized)
+            {
+                return;
+            }
+            lock (InitLock)
+            {
+                if (_initialized)
+                {
+                    return;
+                }
+                try
+                {
+                    ScanOverlayLocked();
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning("[WemobaDataOverlay] Init failed, falling back to vanilla data: " + ex.Message);
+                    TdrFiles.Clear();
+                    SkillFlowFiles.Clear();
+                    SkillFlowCache.Clear();
+                    BevTreeFiles.Clear();
+                    SpawnerFiles.Clear();
+                    _activeDataHash = "";
+                    _tdrCount = 0;
+                    _skillFlowCount = 0;
+                    _bevTreeCount = 0;
+                    _spawnerCount = 0;
+                }
+                _initialized = true;
+            }
+        }
+
+        private static void ScanOverlayLocked()
+        {
+            TdrFiles.Clear();
+            SkillFlowFiles.Clear();
+            SkillFlowCache.Clear();
+            BevTreeFiles.Clear();
+            SpawnerFiles.Clear();
+            _activeDataHash = "";
+            _tdrCount = 0;
+            _skillFlowCount = 0;
+            _bevTreeCount = 0;
+            _spawnerCount = 0;
+
+            string baseDir = Application.persistentDataPath;
+            if (string.IsNullOrEmpty(baseDir))
+            {
+                return;
+            }
+            _overlayRoot = Path.Combine(baseDir, "wemoba_overlay");
+            if (!Directory.Exists(_overlayRoot))
+            {
+                return;
+            }
+
+            List<string> hashLines = new List<string>();
+
+            string tdrDir = Path.Combine(_overlayRoot, "tdr");
+            if (Directory.Exists(tdrDir))
+            {
+                string[] files = Directory.GetFiles(tdrDir, "*.bytes");
+                for (int i = 0; i < files.Length; i++)
+                {
+                    string f = files[i];
+                    string key = GetStemName(f);
+                    if (string.IsNullOrEmpty(key) || key.StartsWith("_"))
+                    {
+                        continue;
+                    }
+                    byte[] raw = File.ReadAllBytes(f);
+                    TdrFiles[key] = f;
+                    hashLines.Add("tdr|" + key + "|" + ComputeSha256Hex(raw));
+                }
+            }
+
+            string sfDir = Path.Combine(_overlayRoot, "skillflow");
+            if (Directory.Exists(sfDir))
+            {
+                CollectSkillFlowRecursive(sfDir, sfDir, hashLines);
+            }
+
+            string bevDir = Path.Combine(_overlayRoot, "bevtree");
+            if (Directory.Exists(bevDir))
+            {
+                string[] bfiles = Directory.GetFiles(bevDir, "*.xml");
+                for (int i = 0; i < bfiles.Length; i++)
+                {
+                    string f = bfiles[i];
+                    string key = GetStemName(f);
+                    if (string.IsNullOrEmpty(key) || key.StartsWith("_"))
+                    {
+                        continue;
+                    }
+                    byte[] raw = File.ReadAllBytes(f);
+                    BevTreeFiles[key] = f;
+                    hashLines.Add("bevtree|" + key + "|" + ComputeSha256Hex(raw));
+                }
+            }
+
+            string spDir = Path.Combine(_overlayRoot, "spawner");
+            if (Directory.Exists(spDir))
+            {
+                CollectSpawnerRecursive(spDir, spDir, hashLines);
+            }
+
+            _tdrCount = TdrFiles.Count;
+            _skillFlowCount = SkillFlowFiles.Count;
+            _bevTreeCount = BevTreeFiles.Count;
+            _spawnerCount = SpawnerFiles.Count;
+
+            if (hashLines.Count > 0)
+            {
+                SortStringsOrdinal(hashLines);
+                StringBuilder sb = new StringBuilder(hashLines.Count * 80);
+                for (int i = 0; i < hashLines.Count; i++)
+                {
+                    sb.Append(hashLines[i]);
+                    sb.Append('\n');
+                }
+                string fullHex = ComputeSha256Hex(Encoding.UTF8.GetBytes(sb.ToString()));
+                _activeDataHash = fullHex.Substring(0, 16);
+                Debug.Log("[WemobaDataOverlay] Active overlay loaded: tdr=" + _tdrCount +
+                    ", skillflow=" + _skillFlowCount + ", bevtree=" + _bevTreeCount +
+                    ", spawner=" + _spawnerCount + ", data_hash=" + _activeDataHash +
+                    ", root=" + _overlayRoot);
+            }
+        }
+
+        private static string GetStemName(string fullPath)
+        {
+            string fn = Path.GetFileName(fullPath);
+            if (string.IsNullOrEmpty(fn))
+            {
+                return "";
+            }
+            int dot = fn.LastIndexOf('.');
+            return dot > 0 ? fn.Substring(0, dot) : fn;
+        }
+
+        private static void SortStringsOrdinal(List<string> items)
+        {
+            for (int i = 1; i < items.Count; i++)
+            {
+                string key = items[i];
+                int j = i - 1;
+                while (j >= 0 && string.CompareOrdinal(items[j], key) > 0)
+                {
+                    items[j + 1] = items[j];
+                    j--;
+                }
+                items[j + 1] = key;
+            }
+        }
+
+        private static void CollectSkillFlowRecursive(string rootDir, string curDir, List<string> hashLines)
+        {
+            string[] files = Directory.GetFiles(curDir, "*.xml");
+            for (int i = 0; i < files.Length; i++)
+            {
+                string f = files[i];
+                string fname = Path.GetFileName(f);
+                if (string.IsNullOrEmpty(fname) || fname.StartsWith("_"))
+                {
+                    continue;
+                }
+                string rel = f.Substring(rootDir.Length).Replace('\\', '/').TrimStart('/');
+                if (rel.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                {
+                    rel = rel.Substring(0, rel.Length - 4);
+                }
+                string logicalKey = ("skillflow/" + rel).ToLowerInvariant();
+                byte[] raw = File.ReadAllBytes(f);
+                SkillFlowFiles[logicalKey] = f;
+                hashLines.Add("skillflow|" + logicalKey + "|" + ComputeSha256Hex(raw));
+            }
+            string[] subDirs = Directory.GetDirectories(curDir);
+            for (int i = 0; i < subDirs.Length; i++)
+            {
+                CollectSkillFlowRecursive(rootDir, subDirs[i], hashLines);
+            }
+        }
+
+        private static void CollectSpawnerRecursive(string rootDir, string curDir, List<string> hashLines)
+        {
+            string[] files = Directory.GetFiles(curDir, "*.bytes");
+            for (int i = 0; i < files.Length; i++)
+            {
+                string f = files[i];
+                string fname = Path.GetFileName(f);
+                if (string.IsNullOrEmpty(fname) || fname.StartsWith("_"))
+                {
+                    continue;
+                }
+                string rel = f.Substring(rootDir.Length).Replace('\\', '/').TrimStart('/');
+                if (rel.EndsWith(".bytes", StringComparison.OrdinalIgnoreCase))
+                {
+                    rel = rel.Substring(0, rel.Length - 6);
+                }
+                string logicalKey = rel.ToLowerInvariant();
+                byte[] raw = File.ReadAllBytes(f);
+                SpawnerFiles[logicalKey] = f;
+                hashLines.Add("spawner|" + logicalKey + "|" + ComputeSha256Hex(raw));
+            }
+            string[] subDirs = Directory.GetDirectories(curDir);
+            for (int i = 0; i < subDirs.Length; i++)
+            {
+                CollectSpawnerRecursive(rootDir, subDirs[i], hashLines);
+            }
+        }
+
+        public static string ResolveBevTreeXml(string origXml, int bevId)
+        {
+            EnsureInitialized();
+            if (_bevTreeCount == 0)
+            {
+                return origXml;
+            }
+            string key = bevId.ToString();
+            string filePath;
+            if (!BevTreeFiles.TryGetValue(key, out filePath))
+            {
+                return origXml;
+            }
+            try
+            {
+                string xml = File.ReadAllText(filePath, Encoding.UTF8);
+                if (!string.IsNullOrEmpty(xml))
+                {
+                    Debug.Log("[WemobaDataOverlay] Overrode BevTree XML '" + key + "' (" + xml.Length + " chars)");
+                    return xml;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaDataOverlay] Failed reading BevTree override '" + key + "': " + ex.Message);
+            }
+            return origXml;
+        }
+
+        public static byte[] ResolvePvpSpawnerBytes(byte[] origBytes, string mapName, int id)
+        {
+            EnsureInitialized();
+            if (_spawnerCount == 0 || string.IsNullOrEmpty(mapName))
+            {
+                return origBytes;
+            }
+            string normMap = HDSceneController.GetNormalSceneName(mapName);
+            string key = (id <= 0 ? ("moba/map/" + normMap + "/spawner") : ("moba/map/" + normMap + "/spawner" + id)).ToLowerInvariant();
+            return ResolveSpawnerByKey(origBytes, key);
+        }
+
+        public static byte[] ResolvePveSpawnerBytes(byte[] origBytes, int id)
+        {
+            EnsureInitialized();
+            if (_spawnerCount == 0 || id <= 0)
+            {
+                return origBytes;
+            }
+            return ResolveSpawnerByKey(origBytes, "moba/spawner/" + id);
+        }
+
+        private static byte[] ResolveSpawnerByKey(byte[] origBytes, string key)
+        {
+            string filePath;
+            if (!SpawnerFiles.TryGetValue(key, out filePath))
+            {
+                return origBytes;
+            }
+            try
+            {
+                byte[] overridden = File.ReadAllBytes(filePath);
+                if (overridden != null && overridden.Length > 0)
+                {
+                    Debug.Log("[WemobaDataOverlay] Overrode Spawner '" + key + "' (" + overridden.Length + " bytes)");
+                    return overridden;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaDataOverlay] Failed reading Spawner override '" + key + "': " + ex.Message);
+            }
+            return origBytes;
+        }
+
+        public static byte[] ResolveTdrBytes(string tableName, byte[] origBytes)
+        {
+            EnsureInitialized();
+            if (_tdrCount == 0 || string.IsNullOrEmpty(tableName))
+            {
+                return origBytes;
+            }
+            string filePath;
+            if (!TdrFiles.TryGetValue(tableName, out filePath))
+            {
+                return origBytes;
+            }
+            try
+            {
+                byte[] overridden = File.ReadAllBytes(filePath);
+                if (overridden != null && overridden.Length > 0)
+                {
+                    Debug.Log("[WemobaDataOverlay] Overrode TDR table '" + tableName + "' (" + overridden.Length + " bytes)");
+                    return overridden;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaDataOverlay] Failed reading TDR override '" + tableName + "': " + ex.Message);
+            }
+            return origBytes;
+        }
+
+        public static string ResolveSkillFlowXml(string origXml, string path)
+        {
+            EnsureInitialized();
+            if (_skillFlowCount == 0 || string.IsNullOrEmpty(path))
+            {
+                return origXml;
+            }
+            string norm = path.Trim().Replace('\\', '/').ToLowerInvariant();
+            if (norm.EndsWith(".xml", StringComparison.Ordinal))
+            {
+                norm = norm.Substring(0, norm.Length - 4);
+            }
+            string cached;
+            if (SkillFlowCache.TryGetValue(norm, out cached))
+            {
+                return cached;
+            }
+            string filePath;
+            if (!SkillFlowFiles.TryGetValue(norm, out filePath))
+            {
+                return origXml;
+            }
+            try
+            {
+                string xml = File.ReadAllText(filePath, Encoding.UTF8);
+                if (!string.IsNullOrEmpty(xml))
+                {
+                    SkillFlowCache[norm] = xml;
+                    Debug.Log("[WemobaDataOverlay] Overrode SkillFlow XML '" + norm + "' (" + xml.Length + " chars)");
+                    return xml;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaDataOverlay] Failed reading SkillFlow override '" + norm + "': " + ex.Message);
+            }
+            return origXml;
+        }
+
+        // Pure Mono 2.0 FIPS 180-4 SHA-256 (avoids Unity 4.7 stripped CryptoConfig.CreateFromName)
+        private static readonly uint[] ShaK = new uint[64]
+        {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+        };
+
+        private static uint RotR(uint x, int n)
+        {
+            return (x >> n) | (x << (32 - n));
+        }
+
+        private static string ComputeSha256Hex(byte[] data)
+        {
+            uint h0 = 0x6a09e667u, h1 = 0xbb67ae85u, h2 = 0x3c6ef372u, h3 = 0xa54ff53au;
+            uint h4 = 0x510e527fu, h5 = 0x9b05688cu, h6 = 0x1f83d9abu, h7 = 0x5be0cd19u;
+            int len = data != null ? data.Length : 0;
+            int paddedLen = ((len + 9 + 63) / 64) * 64;
+            byte[] buf = new byte[paddedLen];
+            if (len > 0)
+            {
+                Buffer.BlockCopy(data, 0, buf, 0, len);
+            }
+            buf[len] = 0x80;
+            ulong bitLen = (ulong)len * 8UL;
+            for (int i = 0; i < 8; i++)
+            {
+                buf[paddedLen - 1 - i] = (byte)((bitLen >> (i * 8)) & 0xFFUL);
+            }
+
+            uint[] w = new uint[64];
+            for (int off = 0; off < paddedLen; off += 64)
+            {
+                for (int i = 0; i < 16; i++)
+                {
+                    int j = off + i * 4;
+                    w[i] = ((uint)buf[j] << 24) | ((uint)buf[j + 1] << 16) | ((uint)buf[j + 2] << 8) | (uint)buf[j + 3];
+                }
+                for (int i = 16; i < 64; i++)
+                {
+                    uint s0 = RotR(w[i - 15], 7) ^ RotR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+                    uint s1 = RotR(w[i - 2], 17) ^ RotR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+                    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+                }
+                uint a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+                for (int i = 0; i < 64; i++)
+                {
+                    uint S1 = RotR(e, 6) ^ RotR(e, 11) ^ RotR(e, 25);
+                    uint ch = (e & f) ^ ((~e) & g);
+                    uint t1 = h + S1 + ch + ShaK[i] + w[i];
+                    uint S0 = RotR(a, 2) ^ RotR(a, 13) ^ RotR(a, 22);
+                    uint maj = (a & b) ^ (a & c) ^ (b & c);
+                    uint t2 = S0 + maj;
+                    h = g; g = f; f = e; e = d + t1;
+                    d = c; c = b; b = a; a = t1 + t2;
+                }
+                h0 += a; h1 += b; h2 += c; h3 += d;
+                h4 += e; h5 += f; h6 += g; h7 += h;
+            }
+            uint[] hs = new uint[] { h0, h1, h2, h3, h4, h5, h6, h7 };
+            char[] hex = new char[64];
+            const string digits = "0123456789abcdef";
+            for (int i = 0; i < 8; i++)
+            {
+                uint v = hs[i];
+                for (int j = 0; j < 8; j++)
+                {
+                    hex[i * 8 + j] = digits[(int)((v >> (28 - j * 4)) & 0xFu)];
+                }
+            }
+            return new string(hex);
+        }
+    }
+}

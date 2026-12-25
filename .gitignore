@@ -20,6 +20,8 @@ hd-map/etc2_hd/
 ref-decompiled-cs/
 ref-xref.sqlite
 ref-assets-dump/
+data-overlay/
+.wemoba-build-cas/
 
 # Node.js server
 server/node_modules/

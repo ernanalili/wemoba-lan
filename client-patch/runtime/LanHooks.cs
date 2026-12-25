@@ -10890,5 +10890,34 @@ namespace WemobaLan
         {
             return WemobaSmartAiV2.OverrideGetLowLevelSkillID(actorInfo);
         }
+
+        // Runtime Resource Override: TDR binary tables (GameDataMgr::OnTableLoadFinished)
+        public static byte[] OverrideTdrTableBytes(string tableName, byte[] origBytes)
+        {
+            return WemobaDataOverlay.ResolveTdrBytes(tableName, origBytes);
+        }
+
+        // Runtime Resource Override: SkillFlow XMLs (SkillFlowTemplate::ParseTemplatePath / ParseByTextAsset)
+        public static string OverrideSkillFlowXml(string origXml, string path)
+        {
+            return WemobaDataOverlay.ResolveSkillFlowXml(origXml, path);
+        }
+
+        // Runtime Resource Override: AI Behavior Tree XMLs (BevTreeSerializer::LoadXml)
+        public static string OverrideBevTreeXml(string origXml, int bevId)
+        {
+            return WemobaDataOverlay.ResolveBevTreeXml(origXml, bevId);
+        }
+
+        // Runtime Resource Override: PVP & PVE Spawner binaries (GameDataMgr / MobaPveConfigSerializer)
+        public static byte[] OverridePvpSpawnerBytes(byte[] origBytes, string mapName, int id)
+        {
+            return WemobaDataOverlay.ResolvePvpSpawnerBytes(origBytes, mapName, id);
+        }
+
+        public static byte[] OverridePveSpawnerBytes(byte[] origBytes, int id)
+        {
+            return WemobaDataOverlay.ResolvePveSpawnerBytes(origBytes, id);
+        }
     }
 }
