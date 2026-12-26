@@ -618,10 +618,12 @@ namespace WemobaLan
         {
             _offlineChallengeJumpPending = false;
             _challengeJumpStartFloor = 0;
+            RestoreChallengeMainlandLevelOverride();
         }
 
         public static bool InterceptGodxFinishChallenge()
         {
+            RestoreChallengeMainlandLevelOverride();
             if (!GodxModesLocal.challenge)
             {
                 return true;
@@ -1900,6 +1902,191 @@ namespace WemobaLan
             return true;
         }
 
+        // Official 1.21.1 ChallengeLevelListDesc rounds 1..13 monster levels (subIdx 0..2 combat, 3 = bonus lv1).
+        private static readonly int[][] CHALLENGE_ROUND_SUBLEVELS = new int[][]
+        {
+            new int[] { 1, 2, 2, 1 },       // Round 1  (1..4)
+            new int[] { 5, 10, 15, 1 },     // Round 2  (5..8)
+            new int[] { 20, 25, 30, 1 },    // Round 3  (9..12)
+            new int[] { 35, 41, 47, 1 },    // Round 4  (13..16)
+            new int[] { 52, 57, 62, 1 },    // Round 5  (17..20)
+            new int[] { 68, 74, 81, 1 },    // Round 6  (21..24)
+            new int[] { 84, 87, 90, 1 },    // Round 7  (25..28)
+            new int[] { 93, 96, 98, 1 },    // Round 8  (29..32)
+            new int[] { 100, 102, 104, 1 }, // Round 9  (33..36)
+            new int[] { 106, 108, 111, 1 }, // Round 10 (37..40)
+            new int[] { 115, 122, 130, 1 }, // Round 11 (41..44)
+            new int[] { 140, 150, 160, 1 }, // Round 12 (45..48)
+            new int[] { 170, 184, 199, 1 }  // Round 13 (49..52)
+        };
+
+        // Exact MonsterAttrDesc (iNumDifficult=0) iMaxHP curve for levels 70..200.
+        // Used for 64-bit overflow-free scaling above safe spawn level 70 (avoids HeroData int32 * 10000 wrap).
+        private const int CHALLENGE_SAFE_SPAWN_LEVEL = 70;
+        private static readonly int[] CHALLENGE_MONSTER_HP_70_TO_200 = new int[]
+        {
+            6252, 6465, 6685, 6912, 7147, 7390, 7641, 7901, 8170, 8447,
+            8735, 9032, 9339, 9656, 9985, 10324, 10675, 11038, 11413, 11801,
+            12203, 12618, 13047, 13490, 13949, 14423, 14914, 15421, 15945, 16487,
+            17048, 17627, 18227, 18846, 19487, 20150, 20835, 21543, 22276, 23033,
+            23816, 24626, 25463, 26329, 27224, 28150, 29107, 30097, 31120, 32178,
+            33272, 34404, 35573, 36783, 38034, 39327, 40664, 42046, 43476, 44954,
+            46483, 48063, 49697, 51387, 53134, 54941, 56809, 58740, 60737, 62803,
+            64938, 67146, 69429, 71789, 74230, 76754, 79364, 82062, 84852, 87737,
+            90720, 93805, 96994, 100292, 103702, 107228, 110874, 114643, 118541, 122572,
+            126739, 131048, 135504, 140111, 144875, 149801, 154894, 160160, 165606, 171236,
+            177058, 183078, 189303, 195739, 202394, 209276, 216391, 223749, 231356, 239222,
+            247356, 255766, 264462, 273454, 282751, 292365, 302305, 312583, 323211, 334200,
+            345563, 357312, 369461, 382023, 395012, 408442, 422329, 436688, 451536, 466888,
+            482762
+        };
+
+        private static int _patchedChallengeStageId = 0;
+        private static int _patchedChallengeOrigWLevel = 0;
+        private static int _activeChallengeTargetLevel = 0;
+        private static int _activeChallengeSafeSpawnLevel = 0;
+        private static int _activeChallengeExtraStep = 0;
+
+        private static void ResolveChallengeFloorDifficulty(int progress, out int targetLevel, out int extraStep)
+        {
+            targetLevel = 1;
+            extraStep = 0;
+            if (progress <= 0) return;
+
+            int roundIdx = (progress - 1) / 4;
+            int subIdx = (progress - 1) % 4;
+            if (subIdx == 3)
+            {
+                // Every 4th floor is a bonus stage (official level 1).
+                targetLevel = 1;
+                extraStep = 0;
+                return;
+            }
+            if (roundIdx < CHALLENGE_ROUND_SUBLEVELS.Length)
+            {
+                targetLevel = CHALLENGE_ROUND_SUBLEVELS[roundIdx][subIdx];
+                extraStep = 0;
+                return;
+            }
+            // Rounds 14..24 (floors 53..96): build smoothly upward from official Round 13 ceiling (lv199).
+            targetLevel = 199;
+            extraStep = (roundIdx - CHALLENGE_ROUND_SUBLEVELS.Length) * 3 + subIdx + 1;
+        }
+
+        private static void RestoreChallengeMainlandLevelOverride()
+        {
+            if (_patchedChallengeStageId > 0)
+            {
+                try
+                {
+                    MainlandDesc md = ChapterDataCache.GetMainlandDescByID(_patchedChallengeStageId);
+                    if (md != null)
+                    {
+                        md.wLevel = (ushort)_patchedChallengeOrigWLevel;
+                    }
+                }
+                catch
+                {
+                }
+                _patchedChallengeStageId = 0;
+                _patchedChallengeOrigWLevel = 0;
+            }
+            _activeChallengeTargetLevel = 0;
+            _activeChallengeSafeSpawnLevel = 0;
+            _activeChallengeExtraStep = 0;
+        }
+
+        private static void ApplyChallengeMainlandLevelOverride(int stageId, int nextProgress)
+        {
+            RestoreChallengeMainlandLevelOverride();
+            int targetLv;
+            int extraStep;
+            ResolveChallengeFloorDifficulty(nextProgress, out targetLv, out extraStep);
+            int safeSpawnLv = (targetLv > CHALLENGE_SAFE_SPAWN_LEVEL) ? CHALLENGE_SAFE_SPAWN_LEVEL : targetLv;
+
+            MainlandDesc md = ChapterDataCache.GetMainlandDescByID(stageId);
+            if (md != null)
+            {
+                _patchedChallengeStageId = stageId;
+                _patchedChallengeOrigWLevel = (int)md.wLevel;
+                md.wLevel = (ushort)safeSpawnLv;
+            }
+            _activeChallengeTargetLevel = targetLv;
+            _activeChallengeSafeSpawnLevel = safeSpawnLv;
+            _activeChallengeExtraStep = extraStep;
+        }
+
+        private static int ScaleAttrInt64(int curVal, long num, long den, long extraPct, int maxCap)
+        {
+            if (curVal <= 0 || den <= 0L) return curVal;
+            long scaled = ((long)curVal * num) / den;
+            if (extraPct > 100L)
+            {
+                scaled = (scaled * extraPct) / 100L;
+            }
+            if (scaled < 1L) scaled = 1L;
+            if (scaled > (long)maxCap) scaled = (long)maxCap;
+            return (int)scaled;
+        }
+
+        private static void ApplyChallengeActorDifficultyScaling(BattleActor actor, int stageId, int resId, int levelOffset)
+        {
+            if (!GodxModesLocal.ChallengeActive() || actor == null || actor.IsInvalid ||
+                actor.actorInfo == null || actor.actorInfo.attrib == null)
+            {
+                return;
+            }
+            if (_activeChallengeTargetLevel <= CHALLENGE_SAFE_SPAWN_LEVEL && _activeChallengeExtraStep <= 0)
+            {
+                return;
+            }
+            int campId = ActorDataBase.GetRoleCampId(resId);
+            if (campId == 1 || IsProtectFriendlyUnit(stageId, resId))
+            {
+                return;
+            }
+            CreatureDescCompress cdesc = ActorDataBase.GetCreatureDescDesc(resId);
+            if (cdesc != null && cdesc.iNPCTemplateID == -1)
+            {
+                return;
+            }
+
+            int rawLv = _activeChallengeSafeSpawnLevel + levelOffset;
+            if (rawLv < CHALLENGE_SAFE_SPAWN_LEVEL) rawLv = CHALLENGE_SAFE_SPAWN_LEVEL;
+            if (rawLv > 200) rawLv = 200;
+
+            int desiredLv = _activeChallengeTargetLevel + levelOffset;
+            if (desiredLv < CHALLENGE_SAFE_SPAWN_LEVEL) desiredLv = CHALLENGE_SAFE_SPAWN_LEVEL;
+            if (desiredLv > 200) desiredLv = 200;
+
+            long den = (long)CHALLENGE_MONSTER_HP_70_TO_200[rawLv - CHALLENGE_SAFE_SPAWN_LEVEL];
+            long num = (long)CHALLENGE_MONSTER_HP_70_TO_200[desiredLv - CHALLENGE_SAFE_SPAWN_LEVEL];
+            long extraHpPct = 100L + (long)_activeChallengeExtraStep * 8L;
+            long extraStatPct = 100L + (long)_activeChallengeExtraStep * 3L;
+
+            ActorAttribute attrib = actor.actorInfo.attrib;
+            int newMaxHp = ScaleAttrInt64(attrib.GetAttrValue(AttrType.EN_ATTR_MAX_HP), num, den, extraHpPct, 500000000);
+            int newAtk = ScaleAttrInt64(attrib.GetAttrValue(AttrType.EN_ATTR_ATK), num, den, extraStatPct, 20000000);
+            int newMag = ScaleAttrInt64(attrib.GetAttrValue(AttrType.EN_ATTR_MAGIC), num, den, extraStatPct, 20000000);
+            int newArm = ScaleAttrInt64(attrib.GetAttrValue(AttrType.EN_ATTR_ARMOR), num, den, extraStatPct, 20000000);
+            int newMr = ScaleAttrInt64(attrib.GetAttrValue(AttrType.EN_ATTR_MAGIC_DEF), num, den, extraStatPct, 20000000);
+
+            if (newMaxHp > 0)
+            {
+                attrib.SetAttrValue(AttrType.EN_ATTR_MAX_HP, newMaxHp);
+                attrib.SetAttrValue(AttrType.EN_ATTR_HP, newMaxHp);
+            }
+            if (newAtk > 0) attrib.SetAttrValue(AttrType.EN_ATTR_ATK, newAtk);
+            if (newMag > 0) attrib.SetAttrValue(AttrType.EN_ATTR_MAGIC, newMag);
+            if (newArm > 0) attrib.SetAttrValue(AttrType.EN_ATTR_ARMOR, newArm);
+            if (newMr > 0) attrib.SetAttrValue(AttrType.EN_ATTR_MAGIC_DEF, newMr);
+
+            if (actor.actorInfo.RoleData != null)
+            {
+                actor.actorInfo.RoleData.Level = (ushort)desiredLv;
+            }
+        }
+
         public static bool InterceptGodxNextChallenge(bool unused)
         {
             if (!GodxModesLocal.challenge)
@@ -1917,12 +2104,14 @@ namespace WemobaLan
             {
                 if (nextProgress > CHALLENGE_ROUND_GROUPS.Length * 4)
                 {
+                    RestoreChallengeMainlandLevelOverride();
                     GodxModesLocal.FinishChallenge();
                     return true;
                 }
                 return false;
             }
             LoadingArtwork.EndOfflineAdventure();
+            ApplyChallengeMainlandLevelOverride(stageId, nextProgress);
             ChapterDataCache.CurEnterMainlandID = stageId;
             if (LoadingArtwork.StartOfflineAdventure(GodxModesLocal.heroes))
             {
@@ -1946,6 +2135,10 @@ namespace WemobaLan
                 Messenger.Broadcast("UI_StartPveBattle");
                 GodxModesLocal.transition = GodxModesLocal.progress > 1;
                 CoreEntry.transActionMgr.ChangeScene(SceneType.MobaPveEntry, "MobaPveEntry", false);
+            }
+            else
+            {
+                RestoreChallengeMainlandLevelOverride();
             }
             return true;
         }
@@ -2225,6 +2418,10 @@ namespace WemobaLan
                             actorRow[j] = null;
                             if (actorIdRow != null && j < actorIdRow.Length) actorIdRow[j] = 0;
                         }
+                        else
+                        {
+                            ApplyChallengeActorDifficultyScaling(existing, stageId, resId, grp.chLevelOffset);
+                        }
                         continue;
                     }
 
@@ -2313,6 +2510,7 @@ namespace WemobaLan
                         }
                         else
                         {
+                            ApplyChallengeActorDifficultyScaling(spawned, stageId, resId, grp.chLevelOffset);
                             LoadingArtwork.adventureHasCombatants = true;
                             actorRow[j] = spawned;
                             if (actorIdRow != null && j < actorIdRow.Length) actorIdRow[j] = nextActorId;

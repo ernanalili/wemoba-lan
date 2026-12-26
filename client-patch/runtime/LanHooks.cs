@@ -9288,15 +9288,15 @@ namespace WemobaLan
 
         public static bool InterceptOnlinePullBuffUpdate(PullBuffEffect effect)
         {
-            return WemobaLanSession.IsOnlineGame;
+            return WemobaLanSession.IsOnlineGame || WemobaHeroFixes.IsWallPush(effect);
         }
 
         public static void OnOnlinePullBuffFrameTick(PullBuffEffect effect, int iFrame)
         {
-            if (!WemobaLanSession.IsOnlineGame || effect == null || effect.mMoveNode == null || iFrame <= 0)
-            {
-                return;
-            }
+            if (effect == null || effect.mMoveNode == null || iFrame <= 0) return;
+            if (WemobaHeroFixes.IsWallPush(effect)) { WemobaHeroFixes.TickWallPush(effect); return; }
+            if (!WemobaLanSession.IsOnlineGame) return;
+
             if (effect.ownerBuff != null && (effect.ownerBuff.bFinished || effect.ownerBuff.bIsStoped))
             {
                 return;

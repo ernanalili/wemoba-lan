@@ -52,7 +52,7 @@ namespace WemobaLan
         }
 
         // Newton iteration from a power-of-two upper bound. Clamp only the scalar result.
-        private static int IntSqrt64(long value)
+        internal static int IntSqrt64(long value)
         {
             if (value <= 0) return 0;
             if (value >= (long)int.MaxValue * int.MaxValue) return int.MaxValue;
@@ -90,6 +90,10 @@ namespace WemobaLan
             public int TowerAggroStartMs;
             public int HoldAaUntilMs;
             public int LastKiteMs;
+            public int RunSinceMs;
+            public LogicVector3 RunOrigin;
+            public int DetourUntilMs;
+            public int DetourIndex;
             public int EscapeTrackStartMs;
             public int EscapeLastPosX;
             public int EscapeLastPosZ;
@@ -1349,7 +1353,7 @@ namespace WemobaLan
             // Low-HP bot stalled outside fountain (>11.5m, e.g. at m_BirdFindPath[0] or under own tower after
             // OnCheckLineFinished/path-end) -> keep walking straight into fountain instead of standing still.
             long fDistSq = HorizontalSq(fdx, fdz);
-            if (fDistSq > 115000L * 115000L && GetHpPctD4(owner) <= 3600 &&
+            if (stallMs < 1400 && fDistSq > 115000L * 115000L && GetHpPctD4(owner) <= 3600 &&
                 (notRunning || stallMs >= 600) && (nowMs - _slots[slotIdx].EscapeReissueMs >= 400))
             {
                 if (owner.behavior != null && owner.behavior.logicMovement != null)
@@ -1357,7 +1361,7 @@ namespace WemobaLan
                     _kitePathBuf.Clear();
                     _kitePathBuf.Add(myPos);
                     _kitePathBuf.Add(ownSpawn);
-                    owner.behavior.logicMovement.MoveByPath(_kitePathBuf, null);
+                    owner.behavior.logicMovement.MoveByPath(_kitePathBuf, node.OnLeaveFinished);
                     _slots[slotIdx].EscapeReissueMs = nowMs;
                     return;
                 }
@@ -1416,6 +1420,13 @@ namespace WemobaLan
                 }
                 if (NormalizeXZ(ref dir))
                 {
+                    // Reissuing the same fountain waypoint can starve the tower escape path.
+                    if (stallMs >= 1400)
+                    {
+                        int side = (owner.ActorId & 1) == 0 ? 1 : -1;
+                        dir = new LogicVector3(dir.x / 2 + side * dir.z, 0, dir.z / 2 - side * dir.x);
+                        NormalizeXZ(ref dir);
+                    }
                     LogicVector3 dest = myPos + (dir * 95000 / 10000);
                     dest.y = myPos.y;
                     _kitePathBuf.Clear();
@@ -1427,11 +1438,66 @@ namespace WemobaLan
             }
         }
 
+        // RunToPositon.FrameTick is empty. A stopped agent can stay in RunLS
+        // across successive 200ms SeekTarget entries. Measure net XZ progress
+        // across those entries, including short alternating movement requests.
+        private static bool RecoverBlockedRun(BattleActor owner, int now, ref HeroTacticalSlot slot)
+        {
+            if (owner.behavior == null || owner.behavior.logicMovement == null ||
+                owner.behavior.logicMovement.state == null ||
+                owner.behavior.logicMovement.state.stateId != ActorStateId.Running ||
+                owner.m_BuffCtrlEffect == null || !owner.m_BuffCtrlEffect.IsCanMove() ||
+                owner.m_AISystem == null || owner.m_AISystem.m_BevRootNode == null ||
+                owner.IsCmdMoving() || IsHeroInEscapeNode(owner) ||
+                WemobaHeroFixes.IsActorInProtectedSkillCast(owner))
+            {
+                slot.RunSinceMs = slot.DetourUntilMs = 0;
+                return false;
+            }
+            if (now < slot.DetourUntilMs) return true;
+            LogicVector3 here = owner.actorInfo.Position;
+            if (slot.RunSinceMs == 0 || DistanceSq(here, slot.RunOrigin) >= RangeSq(6500))
+            {
+                slot.RunOrigin = here;
+                slot.RunSinceMs = now;
+                return false;
+            }
+            if (now - slot.RunSinceMs < 1200) return false;
+
+            // Stop the stale request. Try alternate flanks then back away.
+            // Use the normal path driver so collisions and wall constraints still apply.
+            BevNode active = owner.m_AISystem.m_BevRootNode.GetActiveNode();
+            BevActionSeekPath lane = active as BevActionSeekPath;
+            LogicVector3 dir = owner.actorInfo.Transform.faceToD4;
+            if (!NormalizeXZ(ref dir)) dir = new LogicVector3(0, 0, 10000);
+            int side = ((owner.ActorId & 1) == 0) ? 1 : -1;
+            int attempt = slot.DetourIndex;
+            slot.DetourIndex = (attempt + 1) % 3;
+            if (attempt == 1) side = -side;
+            LogicVector3 step = attempt == 2 ? new LogicVector3(-dir.x, 0, -dir.z)
+                : new LogicVector3(dir.z * side, 0, -dir.x * side);
+            owner.behavior.logicMovement.SetStand();
+            _kitePathBuf.Clear();
+            _kitePathBuf.Add(here);
+            _kitePathBuf.Add(here + step * 2);
+            if (lane != null)
+                owner.behavior.logicMovement.MoveByPath(_kitePathBuf, lane.OnLeaveFinished);
+            else
+                owner.behavior.logicMovement.MoveByPath(_kitePathBuf, null);
+            slot.RunSinceMs = 0;
+            slot.DetourUntilMs = now + 450;
+            slot.LastKiteMs = now;
+            return true;
+        }
+
         public static int OverrideHeroCondSeekTarget(BevHeroCondSeekTarget cond, BevNodeInputParam input)
         {
             if (cond == null || input == null || input.owner == null) return -1;
             BattleActor owner = input.owner;
             int tier = ResolveHeroAiTier(owner);
+            if (tier == TIER_VANILLA && !IsOfflineEasyBotHero(owner)) return -1;
+            EnsureBattleFresh(owner.OwnerBattle);
+            if (owner.OwnerBattle.AccuTime < _slots[GetSlotIndex(owner)].DetourUntilMs) return 0;
             if (tier == TIER_VANILLA) return -1;
 
             if (owner.AIActorAIVisual == null || !owner.AIActorAIVisual.IsTargetValid()) return -1;
@@ -1457,17 +1523,19 @@ namespace WemobaLan
             if (found == null || found.m_Owner == null) return false;
             BattleActor owner = found.m_Owner;
             int tier = ResolveHeroAiTier(owner);
-            if (tier == TIER_VANILLA) return false;
-
-            if (owner.actorInfo.IsDead() || owner.BuffCtrl == null ||
-                owner.BuffCtrl.IsInDebuff() || owner.BuffCtrl.IsInSoftCtrl())
-            {
-                return true;
-            }
+            if (tier == TIER_VANILLA && !IsOfflineEasyBotHero(owner)) return false;
 
             EnsureBattleFresh(owner.OwnerBattle);
             int nowMs = owner.OwnerBattle.AccuTime;
             int slotIdx = GetSlotIndex(owner);
+            if (owner.actorInfo.IsDead() || owner.BuffCtrl == null ||
+                owner.BuffCtrl.IsInDebuff() || owner.BuffCtrl.IsInSoftCtrl())
+            {
+                _slots[slotIdx].RunSinceMs = _slots[slotIdx].DetourUntilMs = 0;
+                return tier != TIER_VANILLA;
+            }
+            if (RecoverBlockedRun(owner, nowMs, ref _slots[slotIdx])) return true;
+            if (tier == TIER_VANILLA) return false;
 
             // Deterministic Fountain-AFK Self-Healing Guard (pure D4 integers, 0 floats, symmetric online & offline):
             // Prevents any healthy AI hero from getting stuck motionless inside its own fountain after respawn/recall/escape.

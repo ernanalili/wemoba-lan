@@ -525,7 +525,7 @@ namespace WemobaLan
             Color btnLevelUp = new Color(0.13f, 0.26f, 0.20f, 0.95f);
             Color btnAccent = new Color(0.18f, 0.24f, 0.36f, 0.95f);
 
-            // 1. Compact top-center pill toggle (never clones gp.setting gear icon, never collides with top-left/top-right HUD)
+            // 1. Keep the toggle to the right of the minimap and left of the centered target panel.
             if (_toggleRoot == null)
             {
                 _toggleRoot = new GameObject("__WemobaPracticeToggleRoot__");
@@ -544,13 +544,15 @@ namespace WemobaLan
                 UIAnchor anchor = _toggleRoot.AddComponent(typeof(UIAnchor)) as UIAnchor;
                 if (anchor != null)
                 {
-                    anchor.side = UIAnchor.Side.Top;
-                    anchor.pixelOffset = new Vector2(0f, -24f);
+                    // Panel coordinates scale with UIRoot and include the widescreen safe inset.
+                    anchor.container = gp.gameObject;
+                    anchor.side = UIAnchor.Side.TopLeft;
+                    anchor.pixelOffset = new Vector2(400f, -25f);
                     anchor.runOnlyOnce = false;
                 }
 
                 _toggleBtnLabel = CreateFlatButton(
-                    _toggleRoot, "BtnToggleSandbox", 0f, 0f, 96, 34,
+                    _toggleRoot, "BtnToggleSandbox", 0f, 0f, 52, 34,
                     new Color(0.10f, 0.16f, 0.24f, 0.92f), borderGold,
                     "沙盒", 18, 10, uiLayer, hudTtf, hudBitmap,
                     new UIEventListener.VoidDelegate(OnToggleDrawerClicked));
@@ -642,7 +644,7 @@ namespace WemobaLan
             }
             if (_toggleBtnLabel != null)
             {
-                _toggleBtnLabel.text = _drawerOpen ? "收起沙盒" : "沙盒";
+                _toggleBtnLabel.text = _drawerOpen ? "收起" : "沙盒";
             }
         }
 

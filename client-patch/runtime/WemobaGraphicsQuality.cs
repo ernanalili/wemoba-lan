@@ -30,7 +30,9 @@ namespace WemobaLan
         private static int _unityLevel = 1;
         private static bool _bootQualityApplied;
         private static bool _pendingVisuals;
-        private static float _applyAfter;
+        private static bool _notifyVisuals;
+        private static Component[] _touchPlants;
+        private static readonly List<TouchBlend> _pausedPlants = new List<TouchBlend>();
         private static GameObject _sceneRoot;
         private static int _visibleTier = -1;
 
@@ -160,7 +162,6 @@ namespace WemobaLan
             // Coalesce UI clicks. Never enter the scene-load path from a settings setter.
             if (IsInBattleScene())
             {
-                _applyAfter = Time.realtimeSinceStartup + 0.30f;
                 _pendingVisuals = true;
             }
             else
@@ -183,7 +184,8 @@ namespace WemobaLan
                 string tierName = GetPictureTierDisplayName(pic);
                 if (IsInBattleScene())
                 {
-                    WemobaLanNativeRoomUI.ShowToast("已切换至「" + tierName + "」画质（本局更新特效，地图、贴图与模型下局生效）");
+                    _notifyVisuals = true;
+                    _pendingVisuals = true;
                 }
                 else
                 {
@@ -576,7 +578,7 @@ namespace WemobaLan
                     Debug.Log("[WemobaGraphics] battle picture=" + pic + " qualityIndex=" + _unityLevel +
                               " localScene=" + (_offlineScene ?? "default"));
                     // The new scene does not exist yet. Index it from BattleCamera.LateUpdate.
-                    _applyAfter = 0f;
+                    _notifyVisuals = false;
                     _pendingVisuals = true;
                 }
                 ApplyRenderSettings(pic, inBattleScene);
@@ -598,8 +600,33 @@ namespace WemobaLan
                 if (_details[i] != null) _details[i].SetVisible(true);
                 _details[i] = null;
             }
+            SetPlantUpdates(true);
+            _touchPlants = null;
             _sceneRoot = null;
             _visibleTier = -1;
+        }
+
+        // TouchBlend.Update only animates material parameters. Disabled behaviours
+        // can still receive Unity trigger events. Never alter their colliders or
+        // TouchListener, or reset the material/state owned by the script.
+        private static void SetPlantUpdates(bool enabled)
+        {
+            if (enabled)
+            {
+                for (int i = 0; i < _pausedPlants.Count; ++i)
+                    if (_pausedPlants[i] != null) _pausedPlants[i].enabled = true;
+                _pausedPlants.Clear();
+            }
+            else if (_touchPlants != null && _pausedPlants.Count == 0)
+            {
+                for (int i = 0; i < _touchPlants.Length; ++i)
+                {
+                    TouchBlend plant = _touchPlants[i] as TouchBlend;
+                    if (plant == null || !plant.enabled) continue;
+                    plant.enabled = false;
+                    _pausedPlants.Add(plant);
+                }
+            }
         }
 
         // v19 maps: only individual decorative meshes under Mesh_GPR and
@@ -626,7 +653,10 @@ namespace WemobaLan
             ClearTrimmedBattleVisualCaches();
             for (int i = 0; i < _details.Length; ++i) _details[i] = new DetailGroup();
             IndexMeshes(root.transform.Find("Mesh_GPR"));
-            IndexMeshes(root.transform.Find("GrassVertexColor"));
+            Transform grass = root.transform.Find("GrassVertexColor");
+            IndexMeshes(grass);
+            if (grass != null && _offlineScene == null)
+                _touchPlants = grass.gameObject.GetComponentsInChildren(typeof(TouchBlend), true);
 
             // moba_HD and moba3_HD place their ambient particles at different depths.
             Transform fx = root.transform.Find("scene_lod0/Effect");
@@ -664,34 +694,53 @@ namespace WemobaLan
             {
                 Renderer r = items[i] as Renderer;
                 if (r == null) continue;
-                int index = DetailIndex(r.name);
+                string name = r.name;
+                int index = DetailIndex(name);
+                // These exact HD mesh nodes contain only Transform/MeshFilter/
+                // MeshRenderer in all three bundles. Leave the trees themselves.
+                if (_offlineScene == null && index < 0)
+                {
+                    if (name == "light_grass_06a_pre" || name == "lotus_leaf_001_a_pre") index = 1;
+                    else if (name == "Forest_tree_016_leaf2_pre" || name == "Forest_tree_016_leaf_pre") index = 0;
+                }
                 if (index >= 0) _details[index].Items.Add(r);
             }
         }
 
         internal static void TickBattleVisuals()
         {
-            if (!_pendingVisuals || _applyingQuality || Time.realtimeSinceStartup < _applyAfter) return;
+            if (!_pendingVisuals || _applyingQuality) return;
             _pendingVisuals = false;
             _applyingQuality = true;
             try
             {
                 int pic = GetPictureToggle();
                 ApplyRenderSettings(pic, false);
+                bool applied = WemobaBattleRenderGuard.ApplyCameraQuality(BattleCamera.Instance);
                 WemobaBattleRenderGuard.RequestCheck("quality");
-                if (!CoreEntry.m_isInHDScene && _offlineScene == null) return;
-                int tier = pic == 2 ? 0 : (pic == 0 ? 1 : (pic == 1 ? 2 : 3));
-                if (_sceneRoot == null)
+                if (CoreEntry.m_isInHDScene || _offlineScene != null)
                 {
-                    if (tier == 3) return;
-                    GameObject root = GameObject.Find("scene");
-                    if (root == null) return;
-                    IndexDetails(root);
+                    int tier = pic == 2 ? 0 : (pic == 0 ? 1 : (pic == 1 ? 2 : 3));
+                    if (_sceneRoot == null && tier != 3)
+                    {
+                        GameObject root = GameObject.Find("scene");
+                        if (root != null) IndexDetails(root);
+                        else applied = false;
+                    }
+                    if (_sceneRoot != null && _visibleTier != tier)
+                    {
+                        for (int i = 0; i < _details.Length; ++i)
+                            _details[i].SetVisible(tier > i);
+                        SetPlantUpdates(tier >= 2);
+                        _visibleTier = tier;
+                    }
                 }
-                if (_visibleTier == tier) return;
-                for (int i = 0; i < _details.Length; ++i)
-                    _details[i].SetVisible(tier > i);
-                _visibleTier = tier;
+                if (_notifyVisuals)
+                {
+                    _notifyVisuals = false;
+                    WemobaLanNativeRoomUI.ShowToast("「" + GetPictureTierDisplayName(pic) +
+                        (applied ? "」渲染设置已生效，已加载资源保持不变" : "」已保存，部分渲染设置下局生效"));
+                }
             }
             catch (Exception ex)
             {

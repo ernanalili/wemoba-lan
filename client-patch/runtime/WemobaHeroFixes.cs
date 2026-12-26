@@ -106,6 +106,146 @@ namespace WemobaLan
             }
         }
 
+        // Patch the resolved template, including skin templates whose RefPath is read
+        // directly by ParseTemplate. Only the spell05 cone uses this node layout.
+        private static void AlignGeminiCone(MobaSkill skill)
+        {
+            int id = skill.skillData.iSkillId;
+            if (id < 1480200 || id > 1480204) return;
+            string path = skill.owner.GetReplaceSkillPath(id, skill.skillData.display);
+            if (string.IsNullOrEmpty(path)) return;
+            SkillFlowTemplate flow = SkillFlowMgr.ParseTemplateByLowerName(path);
+            if (flow == null) return;
+            for (int i = 0; i < flow.mSkillNodes.Count; i++)
+            {
+                NormalAttack attack = flow.mSkillNodes[i] as NormalAttack;
+                if (attack == null || attack.iId != 7 || attack.mAnimateName != "spell05") continue;
+                // Sample the same point on the damage tick, before movement can resume.
+                attack.rotBehit = true;
+                attack.mWaitTimeEffect = attack.mWaitTimeDamage;
+                List<SkillNodeConnection> links = attack.mOnStartOut.outConnections;
+                for (int j = 0; j < links.Count; j++)
+                    if (links[j].nextNodeTemplate is ActorFace) return;
+                ActorFace face = new ActorFace();
+                face.iId = 13;
+                face.mActorName = "Attacker";
+                face.mLookName = "Target";
+                SkillNodeConnection turn = new SkillNodeConnection { nextNodeTemplate = face };
+                links.Add(turn);
+                attack.mQiaoYaoOut.outConnections.Add(turn);
+                return;
+            }
+        }
+
+        // DirOperation falls back to faceToD4 for a tap without curAim.
+        // Only replace that fallback on a newly queued point cast, never a drag or a lock.
+        private static void AimGeminiTap(AISystem ai, MobaSkill skill)
+        {
+            BattleActor owner = ai.m_Owner;
+            if (owner.curAim != null || owner.OwnerBattle == null || owner.OwnerBattle.WhiteTeam == null ||
+                ai.m_BevTreeInputData == null ||
+                !ai.m_AICmdSystem.HasCurFrameCmd(Bev_Command.BEVCMD_SEEKCASTSKILLPOS)) return;
+            CmdCastSkillParam cast = ai.GetBevCmdCastSkillParam();
+            CmdSeekCastSkillPosParam seek = ai.m_BevTreeInputData.seekCastSkillPosParam;
+            if (cast == null || seek == null || cast.mobaSkill != skill || cast.lockTarget != null ||
+                cast.findTarget != SkillFindTarget.FindPosition || cast.targetPos != seek.targetPos) return;
+            LogicVector3 origin = owner.actorInfo.Position;
+            if (cast.targetPos != origin + owner.actorInfo.Transform.faceToD4) return;
+            List<BattleActor> camp = owner.OwnerBattle.WhiteTeam.Members;
+            if (camp == null) return;
+            long best = (long)skill.skillData.iDist * skill.skillData.iDist;
+            BattleActor nearest = null;
+            for (int i = 0; i < camp.Count; i++)
+            {
+                BattleActor target = camp[i];
+                if (target == null || (target.ActorType != 2 && target.ActorType != 3) ||
+                    !WemobaAiVisionAndDodge.IsEnemyFairlyVisible(owner, target) ||
+                    !target.CanBeSelect(owner)) continue;
+                LogicVector3 delta = target.actorInfo.Position - origin;
+                delta.y = 0;
+                long sq = delta.magnitudeSq;
+                if (sq == 0 || sq > best || (sq == best && nearest != null && target.ActorId >= nearest.ActorId)) continue;
+                nearest = target;
+                best = sq;
+            }
+            if (nearest != null) seek.targetPos = cast.targetPos = nearest.actorInfo.Position;
+        }
+
+        // Only the phase-one PushMove buffs. Leave phase-two wall stun and
+        // the ultimate's independent TargetPosMove intact.
+        internal static bool IsWallPush(PullBuffEffect effect)
+        {
+            if (effect == null || effect.ownerBuff == null) return false;
+            int id = effect.ownerBuff.buffId;
+            return id == 189031 || id == 189033 || id == 195023 || id == 195024;
+        }
+
+        private static HeroTimeMove FindWallPush(ActorInfo caster, ActorInfo victim)
+        {
+            BattleDriver driver = BattleDriver.Instance;
+            if (caster == null || !caster.IsVaild() || caster.IsDead() ||
+                victim == null || !victim.IsVaild() || victim.IsDead() ||
+                driver == null || driver.skillFlowMgr == null) return null;
+            List<SkillFlow> flows = driver.skillFlowMgr.playingFlow;
+            for (int i = 0; i < flows.Count; i++)
+            {
+                SkillFlow flow = flows[i];
+                if (flow == null || flow.state != SkillFlowState.Running || flow.actor != caster ||
+                    flow.skillInfo == null || flow.skillInfo.bIsBuff || flow.skillInfo.mobaSkill == null ||
+                    flow.skillData == null || !IsWallPushSkillId(flow.skillData.iSkillId) ||
+                    flow.UniqueActor.IsActorUnique(victim.battleActor, false)) continue;
+                for (int n = 0; n < flow.runningNode.Count; n++)
+                {
+                    HeroTimeMove dash = flow.runningNode[n] as HeroTimeMove;
+                    if (dash != null && !dash.bIsEnd && dash.CurrState == NodeState.Running &&
+                        dash.mActor.IsVaild() && dash.mActor.battleActor == caster.battleActor) return dash;
+                }
+            }
+            return null;
+        }
+
+        internal static void TickWallPush(PullBuffEffect effect)
+        {
+            Buff buff = effect.ownerBuff;
+            if (buff.bFinished || buff.IsInterrupt || buff.bIsStoped) return;
+            HeroTimeMove dash = FindWallPush(buff.giver, effect.owner);
+            if (dash != null)
+            {
+                LogicVector3 pos = buff.giver.Position;
+                LogicVector3 delta = dash.posTo - pos;
+                int remaining = WemobaSmartAiV2.IntSqrt64(delta.magnitudeSq);
+                const int flyState = 3; // HeroTimeMove.HState.Fly in the v19 base APK
+                if (remaining == 0)
+                {
+                    // Resolve the last step even if the caster advanced into EndWait first.
+                    effect.owner.battleActor.SetActorPosition(dash.posTo);
+                }
+                else if ((int)dash.mState == flyState && dash.mMovingTime > 0)
+                {
+                    LogicVector3 expected = DecimalMath.LerpD4Ext(dash.posFrom, dash.posTo,
+                        (int)(dash.timePass * 10000 / dash.mMovingTime));
+                    // A teleport off the trajectory must never drag the victim along.
+                    if ((pos - expected).magnitudeSq <= 10000L)
+                    {
+                        int gap = effect.mMinDistance;
+                        if (remaining > gap)
+                        {
+                            pos.x += (int)((long)delta.x * gap / remaining);
+                            pos.y += (int)((long)delta.y * gap / remaining);
+                            pos.z += (int)((long)delta.z * gap / remaining);
+                            effect.owner.battleActor.SetActorPosition(pos);
+                            return;
+                        }
+                        effect.owner.battleActor.SetActorPosition(dash.posTo);
+                    }
+                }
+            }
+            // Let Buff drive OnExit exactly once (including MoveAgentEnable).
+            effect.OnPullMoveEnd();
+            effect.SetFinished();
+            buff.SetFinished();
+        }
+
         private static bool IsWallPushSkillId(int sid)
         {
             return (sid >= 1950200 && sid <= 1950204) || (sid >= 1890200 && sid <= 1890204);
@@ -234,6 +374,7 @@ namespace WemobaLan
                     if (rep != null && rep.CurrState == NodeState.Running && rep.output != null)
                     {
                         rep.output.Go(rep);
+                        rep.SetFinished(); // Short wall hits must not keep sweeping during EndWait.
                         triggeredSweep = true;
                         break;
                     }
@@ -253,7 +394,9 @@ namespace WemobaLan
                         {
                             if (repConns[j] != null && repConns[j].nextNodeTemplate != null)
                             {
-                                node.owner.ExecuteTemplateNode(repConns[j].nextNodeTemplate, node.GetDomain());
+                                SkillVarDomain domain = node.owner.RequestNewDomain(node.GetDomain());
+                                domain.SetVar(node.mEndPostionVar, SkillVar.New().Construct(node.posTo));
+                                node.owner.ExecuteTemplateNode(repConns[j].nextNodeTemplate, domain);
                             }
                         }
                         break;
@@ -463,6 +606,8 @@ namespace WemobaLan
             }
             if (skill != null && !skill.IsNormalSkill())
             {
+                if (!args.bManual && args.skillID >= 1480200 && args.skillID <= 1480204)
+                    AimGeminiTap(ai, skill);
                 ai.m_AICmdSystem.RemoveCurCmd(Bev_Command.BEVCMD_MOVEPOS);
             }
         }
@@ -1232,6 +1377,7 @@ namespace WemobaLan
             {
                 return;
             }
+            AlignGeminiCone(skill);
             skill.owner.battleActor.mCommCD.SetCD(skill.skillData.iCapIndex);
         }
 
