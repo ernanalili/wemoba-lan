@@ -191,6 +191,14 @@ namespace WemobaLan
 
             try
             {
+                FixMiniMapSignalAnchorForWideAndMargin();
+            }
+            catch
+            {
+            }
+
+            try
+            {
                 UnityEngine.Object[] rects = UnityEngine.Object.FindObjectsOfType(typeof(UIRect));
                 if (rects != null)
                 {
@@ -201,6 +209,47 @@ namespace WemobaLan
                         {
                             try { r.UpdateAnchors(); } catch { }
                         }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            WemobaSkillCancelFix.RequestRefreshAfterHudAnchorUpdate();
+        }
+
+        /// <summary>
+        /// Native MobaMiniMap.UIModeSettingChanged anchors Wuzhishan signalSel to LEFT edge (0f, 1043..1124),
+        /// hardcoded for 1136px 16:9. On wide screens / symmetric high skill margin, MiniMap shifts right while
+        /// QuickShop shifts left, causing the attack-signal button to collide directly over the 2nd quick-buy item.
+        /// Re-anchor it to the exact native right-edge-relative offsets (1f, -93..-12, top -90, bottom -188),
+        /// identical on 16:9 and cleanly under the Shop button on any aspect ratio / margin.
+        /// </summary>
+        public static void FixMiniMapSignalAnchorForWideAndMargin()
+        {
+            if (BattleUitls.CurrentBattle == null) return;
+            try
+            {
+                UnityEngine.Object[] maps = UnityEngine.Object.FindObjectsOfType(typeof(MobaMiniMap));
+                if (maps == null) return;
+                for (int i = 0; i < maps.Length; i++)
+                {
+                    MobaMiniMap mm = maps[i] as MobaMiniMap;
+                    if (mm == null || mm.signalSel == null) continue;
+                    UIWidget w = mm.signalSel.GetComponent(typeof(UIWidget)) as UIWidget;
+                    if (w == null || !w.isAnchored) continue;
+                    // Guard: only remap when anchored to a full-HUD panel/camera (not a narrow child widget)
+                    UIWidget anchorWidget = w.leftAnchor.rect as UIWidget;
+                    if (anchorWidget != null && anchorWidget.width > 0 && anchorWidget.width < 900) continue;
+                    // Only remap Wuzhishan right-side layout (native leftAnchor relative==0 && absolute>=900)
+                    if (Mathf.Abs(w.leftAnchor.relative) < 0.01f && w.leftAnchor.absolute >= 900)
+                    {
+                        w.leftAnchor.Set(1f, -93f);
+                        w.rightAnchor.Set(1f, -12f);
+                        w.bottomAnchor.Set(1f, -188f);
+                        w.topAnchor.Set(1f, -90f);
+                        w.ResetAnchors();
                     }
                 }
             }

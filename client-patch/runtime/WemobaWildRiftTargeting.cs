@@ -33,7 +33,7 @@ namespace WemobaLan
 
         internal static string Label
         {
-            get { return "切敌:" + (Style == 0 ? "原版" : Style == 1 ? "头像" : "拖拽"); }
+            get { return "手游锁敌:" + (Style == 0 ? "原版" : Style == 1 ? "头像" : "拖拽"); }
         }
 
         internal static bool Enabled
@@ -50,8 +50,14 @@ namespace WemobaLan
 
         internal static void Cycle(GameObject button)
         {
+            SetStyle((Style + 1) % 3, true);
+        }
+
+        internal static void SetStyle(int style, bool showToast)
+        {
+            if (style < 0 || style > 2) style = 0;
             LanHooks.ClearHoldNormalAttackState();
-            _style = (Style + 1) % 3;
+            _style = style;
             PlayerPrefs.SetInt(Key, _style);
             PlayerPrefs.Save();
             if (_list != null)
@@ -67,6 +73,15 @@ namespace WemobaLan
             Messenger.Broadcast("UI_UIShowEnemyTargetSettingChanged");
             WemobaSkillMargin.RefreshAllLabels();
             WemobaHomeBgSettingsUi.RefreshTargetStyle();
+            if (showToast)
+            {
+                string tip = (_style == 0)
+                    ? "LOL手游切敌：已切换为「原版切敌」"
+                    : ((_style == 1)
+                        ? "LOL手游切敌：已开启「手游头像锁敌」（点击敌方头像锁敌/再点解锁）"
+                        : "LOL手游切敌：已开启「手游头像+普攻拖拽锁敌」（支持360°拖拽普攻键锁敌）");
+                WemobaHomeBgSettingsUi.ShowSettingsToast(tip);
+            }
         }
 
         internal static bool Skip(EnemyListCtrl list, ActorInfo info)

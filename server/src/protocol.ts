@@ -36,6 +36,7 @@ export const MsgType = {
   ROOM_CHAT_REQ: 0x19,
   ROOM_STATE: 0x1a,
   ROOM_CHAT_BROADCAST: 0x1b,
+  BP_ACTION_REQ: 0x1c,
 
   // Match Lifecycle & Reconnect (0x20 - 0x2F, JSON payload)
   START_MATCH_REQ: 0x20,
@@ -59,8 +60,49 @@ export const MsgType = {
 export type MsgTypeCode = (typeof MsgType)[keyof typeof MsgType];
 
 export type MatchMode = '1v1' | '3v3' | '5v5';
-export type RoomPhase = 'LOBBY' | 'LOADING' | 'IN_BATTLE';
+export type RoomPhase = 'LOBBY' | 'BP_DRAFT' | 'LOADING' | 'IN_BATTLE';
 export type TeamId = 1 | 2;
+export type BpStage = 'BAN' | 'PICK' | 'ADJUST';
+
+export interface BpSwapOfferView {
+  from_slot: number;
+  to_slot: number;
+  expires_at_ms: number;
+}
+
+export interface BpStateView {
+  stage: BpStage;
+  step_index: number;
+  total_steps: number;
+  active_team: TeamId | 0;
+  active_slots: number[];
+  bans_per_team: number;
+  blue_bans: number[];
+  red_bans: number[];
+  hover_by_slot: Record<string, number>;
+  locked_slots: number[];
+  turn_deadline_ms: number;
+  server_time_ms: number;
+  swap_offers: BpSwapOfferView[];
+}
+
+export interface BpActionReq {
+  action:
+    | 'toggle_draft'
+    | 'start_bp'
+    | 'hover'
+    | 'lock'
+    | 'swap_request'
+    | 'swap_accept'
+    | 'swap_cancel';
+  enabled?: boolean;
+  bans_per_team?: number;
+  fill_ai?: boolean;
+  hero_id?: number;
+  skin_id?: number;
+  target_slot?: number;
+  from_slot?: number;
+}
 
 export interface ModeSpec {
   mode: MatchMode;
@@ -184,6 +226,8 @@ export interface RoomSnapshot {
   tick_ms: number;
   match_id: string | null;
   current_frame: number;
+  draft_mode?: boolean;
+  bp?: BpStateView | null;
   players: PlayerPublicView[];
 }
 
@@ -201,6 +245,8 @@ export interface CreateRoomReq {
   mainland_play_type?: number;
   client_build?: number;
   data_hash?: string;
+  draft_mode?: boolean;
+  capabilities?: string[];
 }
 
 export interface CreateRoomResp {
@@ -224,6 +270,7 @@ export interface JoinRoomReq {
   stone_ids?: number[];
   client_build?: number;
   data_hash?: string;
+  capabilities?: string[];
 }
 
 export interface JoinRoomResp {

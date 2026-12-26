@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using Moba;
 using UnityEngine;
 
@@ -28,12 +30,25 @@ namespace WemobaLan
         private static readonly Dictionary<int, bool> _hiddenByPosition = new Dictionary<int, bool>();
         private static readonly Dictionary<int, bool> _hiddenByNearClip = new Dictionary<int, bool>();
         private static readonly Dictionary<string, bool> _loggedPrefabs = new Dictionary<string, bool>();
+        private static readonly Dictionary<int, float> _origTrailTimes = new Dictionary<int, float>();
+
+        private static readonly FieldInfo _fiRootParent =
+            typeof(EffectPlayer).GetField("rootParent", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo _fiSysNeedActive =
+            typeof(EffectPlayer).GetField("sysNeedActive", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo _fiTrailNeedActive =
+            typeof(EffectPlayer).GetField("trailNeedActive", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo _fiTrailRender =
+            typeof(EffectPlayer).GetField("trailRender", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo _fiBeginFadeout =
+            typeof(EffectPlayer).GetField("beginFadeout", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
 
         public static void ResetMatchTransientState()
         {
             _hiddenByPosition.Clear();
             _hiddenByNearClip.Clear();
             _loggedPrefabs.Clear();
+            _origTrailTimes.Clear();
         }
 
         private static void DisableScaleKeywords(List<Material> mats)
@@ -147,6 +162,44 @@ namespace WemobaLan
                     }
                 }
 
+                // Restore any TrailRenderer.time zeroed on recycle, and drop stale sysNeedActive after ReplayEffect activation
+                if (_fiTrailRender != null)
+                {
+                    TrailRenderer[] trails = _fiTrailRender.GetValue(ep) as TrailRenderer[];
+                    if (trails != null)
+                    {
+                        for (int i = 0; i < trails.Length; i++)
+                        {
+                            TrailRenderer trail = trails[i];
+                            if (trail == null) continue;
+                            float origTime;
+                            if (_origTrailTimes.TryGetValue(trail.GetInstanceID(), out origTime) && origTime > 0f)
+                            {
+                                trail.time = origTime;
+                            }
+                        }
+                    }
+                }
+                if (_fiSysNeedActive != null)
+                {
+                    IList pending = _fiSysNeedActive.GetValue(ep) as IList;
+                    if (pending != null) pending.Clear();
+                }
+
+                // One-shot diagnostic if Longqishi dash VFX ever binds onto a non-Longqishi hero
+                if (parent != null && item.obj != null)
+                {
+                    string effName = item.obj.name;
+                    string pName = !string.IsNullOrEmpty(ep.parentName) ? ep.parentName : parent.name;
+                    if (!string.IsNullOrEmpty(effName) && !string.IsNullOrEmpty(pName) &&
+                        effName.IndexOf("Longqishi_skilla02", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        pName.IndexOf("longqishi", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        LogGuardOnce("CrossHeroBind:" + effName + "->" + pName, tr.position, 0f, ep.fScaleSize, 0,
+                            Environment.StackTrace);
+                    }
+                }
+
                 if (ep.bScale)
                 {
                     SyncScaleMaterialsNow(ep);
@@ -170,6 +223,31 @@ namespace WemobaLan
             if (ep == null) return;
             try
             {
+                // 1. Detach all bindList sub-points so LateUpdate never drags stale child VFX during URF high-frequency reuse
+                if (ep.bindList != null)
+                {
+                    for (int i = 0; i < ep.bindList.Length; i++)
+                    {
+                        ep.bindList[i].bindPointTransform = null;
+                        ep.bindList[i].targetChildTrans = null;
+                    }
+                }
+
+                // 2. Clear rootParent / offset / deferred activation queues omitted by vanilla EffectPlayer.OnRecyle()
+                ep.offset = Vector3.zero;
+                if (_fiRootParent != null) _fiRootParent.SetValue(ep, null);
+                if (_fiSysNeedActive != null)
+                {
+                    IList list = _fiSysNeedActive.GetValue(ep) as IList;
+                    if (list != null) list.Clear();
+                }
+                if (_fiTrailNeedActive != null)
+                {
+                    IList list = _fiTrailNeedActive.GetValue(ep) as IList;
+                    if (list != null) list.Clear();
+                }
+
+                // 3. Stop/clear particles and zero TrailRenderer (caching original time for next replay)
                 if (ep.particleSys != null)
                 {
                     for (int i = 0; i < ep.particleSys.Length; i++)
@@ -178,9 +256,36 @@ namespace WemobaLan
                         if (ps != null)
                         {
                             ps.enableEmission = false;
-                            ps.Pause(true);
                             ps.Clear(true);
                         }
+                    }
+                }
+                if (_fiTrailRender != null)
+                {
+                    TrailRenderer[] trails = _fiTrailRender.GetValue(ep) as TrailRenderer[];
+                    if (trails != null)
+                    {
+                        for (int i = 0; i < trails.Length; i++)
+                        {
+                            TrailRenderer trail = trails[i];
+                            if (trail == null) continue;
+                            int tid = trail.GetInstanceID();
+                            if (trail.time > 0f && !_origTrailTimes.ContainsKey(tid))
+                            {
+                                _origTrailTimes[tid] = trail.time;
+                            }
+                            trail.time = 0f;
+                        }
+                    }
+                }
+
+                // 4. Move isFadeOut effects off-screen immediately so 0.3s fadeout never lingers at dash collision spots
+                if (ep.isFadeOut)
+                {
+                    if (_fiBeginFadeout != null) _fiBeginFadeout.SetValue(ep, false);
+                    if (ep.selfTrans != null)
+                    {
+                        ep.selfTrans.localPosition = new Vector3(0f, -1000f, 0f);
                     }
                 }
 

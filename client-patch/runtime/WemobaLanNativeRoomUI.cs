@@ -1101,6 +1101,15 @@ namespace WemobaLan
                 _guestDismissedHeroSelect = false;
             }
 
+            if (WemobaLanBpDraft.IsActiveBpRoom(snap) && !WemobaLanSession.PickingHeroViaNativeUI && !WemobaLanSession.IsOnlineGame)
+            {
+                _pendingReturnToRoomPanel = false;
+                _guestDismissedHeroSelect = false;
+                WemobaLanSession.RoomHeroSelectSignal = 1;
+                EnterNative3DHeroSelect();
+                return;
+            }
+
             if (hostInHeroSelect && !_guestDismissedHeroSelect && !WemobaLanSession.PickingHeroViaNativeUI && !WemobaLanSession.IsOnlineGame && snap.State == "LOBBY")
             {
                 _pendingReturnToRoomPanel = false;
@@ -1684,7 +1693,7 @@ namespace WemobaLan
             string modeShort;
             if (mapId == 1913)
             {
-                modeShort = "无限火力";
+                modeShort = snap.DraftMode ? "无限火力·BP征召" : "无限火力";
             }
             else if (mapId == 1914)
             {
@@ -1884,7 +1893,7 @@ namespace WemobaLan
                         : ((teamSize == 3) ? "乱斗峡谷"
                         : ((mapId == 1908) ? "试炼深渊(大乱斗)"
                         : ((mapId == 1914) ? "超神峡谷(克隆模式)"
-                        : ((mapId == 1913) ? "超神峡谷(无限火力)"
+                        : ((mapId == 1913) ? (snap.DraftMode ? "超神峡谷(无限火力·BP)" : "超神峡谷(无限火力)")
                         : ((mapId == 1901) ? "超神峡谷(小)" : "超神峡谷(大·HD)")))));
                     string botLabel = isHost
                         ? (WemobaLanSession.FillAiBots ? " [补人机:开]" : " [补人机:关]")
@@ -1894,9 +1903,18 @@ namespace WemobaLan
 
                 if (panel.enterTxt != null)
                 {
-                    panel.enterTxt.text = isHost
-                        ? "开始选人"
-                        : (hostInHeroSelect ? "进入选人" : "等待房主开始");
+                    if (snap.DraftMode && mapId == 1913)
+                    {
+                        panel.enterTxt.text = isHost
+                            ? "开始BP征召"
+                            : (WemobaLanBpDraft.IsActiveBpRoom(snap) ? "返回BP征召" : "等待房主开BP");
+                    }
+                    else
+                    {
+                        panel.enterTxt.text = isHost
+                            ? "开始选人"
+                            : (hostInHeroSelect ? "进入选人" : "等待房主开始");
+                    }
                 }
 
                 if (panel.acvBtn != null)
@@ -1912,6 +1930,7 @@ namespace WemobaLan
                             : "一键换边";
                     }
                 }
+                WemobaLanBpDraft.RefreshRoomPanelBpToggle(panel, snap, mapId, isHost);
 
                 // Always lock onto the 10-slot custom room container (playerList[3]) across all modes
                 PVPTeamCtrl roomTeam = panel.curTeam;
@@ -2237,6 +2256,31 @@ namespace WemobaLan
             RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
             int roomMapId = ResolveRoomDisplayMapId(snap);
 
+            if (snap.DraftMode && roomMapId == 1913)
+            {
+                if (WemobaLanBpDraft.IsActiveBpRoom(snap))
+                {
+                    _guestDismissedHeroSelect = false;
+                    WemobaLanSession.RoomHeroSelectSignal = 1;
+                    EnterNative3DHeroSelect();
+                    return true;
+                }
+                if (!WemobaLanSession.IsHost())
+                {
+                    ShowToast("等待房主开启无限火力 BP 征召");
+                    return true;
+                }
+                if (!WemobaGraphicsQuality.EnsureOnlineHdMapReady(1913))
+                {
+                    return true;
+                }
+                WemobaLanBpDraft.ResetSessionState();
+                WemobaLanSession.HostWaitingAutoStart = false;
+                WemobaLanSession.RequestBpStart(WemobaLanSession.FillAiBots);
+                ShowToast("正在开启无限火力 BP 征召...");
+                return true;
+            }
+
             if (!WemobaLanSession.IsHost())
             {
                 // Allow a guest who previously backed out of 3D Hero Select to click straight back in while the host is still in Hero Select!
@@ -2444,6 +2488,11 @@ namespace WemobaLan
                 else if (!string.IsNullOrEmpty(go.name))
                 {
                     int.TryParse(go.name, out clickedHeroId);
+                }
+
+                if (WemobaLanBpDraft.HandleHeroIconClick(ctrl, go, clickedHeroId))
+                {
+                    return;
                 }
 
                 if (clickedHeroId > 0 && WemobaLanSession.IsHeroPickedByTeammate(WemobaLanSession.CurrentRoom, clickedHeroId))
@@ -3056,7 +3105,17 @@ namespace WemobaLan
                 EnsureOnlineHeroSelectChatControls(ctrl, teamSize, roomMapId);
                 RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
 
-                if (roomMapId == 1908 && (me == null || me.HeroId <= 0))
+                if (WemobaLanBpDraft.IsActiveBpRoom(snap))
+                {
+                    if (ctrl.heroModel != null && ctrl.heroModel.heroId != 0)
+                    {
+                        ctrl.heroModel.RemoveHero();
+                    }
+                    if (ctrl.heroInfoObj != null) ctrl.heroInfoObj.SetActive(false);
+                    _lastObserved3DHeroId = 0;
+                    _lastObserved3DSkinId = -1;
+                }
+                else if (roomMapId == 1908 && (me == null || me.HeroId <= 0))
                 {
                     // Prevent a cached UI_PVPHeroSelect from an earlier 5v5 match from leaking its old heroModel.heroId into 1908 ARAM!
                     if (ctrl.heroModel != null && ctrl.heroModel.heroId != 0)
@@ -3448,7 +3507,14 @@ namespace WemobaLan
                 UpdateHeroSelectSideHeads(ctrl.myTeam, snap, myTeamIsBlue ? 1 : 2, teamSize);
                 UpdateHeroSelectSideHeads(ctrl.enemyTeam, snap, myTeamIsBlue ? 2 : 1, teamSize);
                 SyncOnlineHeroSelectSummonerSkills(ctrl, snap, teamSize, roomMapId);
-                SyncHeroSelectTeammateForbidVisuals(ctrl, snap, roomMapId);
+                if (WemobaLanBpDraft.IsActiveBpRoom(snap))
+                {
+                    WemobaLanBpDraft.RefreshHeroSelectBp(ctrl, snap);
+                }
+                else
+                {
+                    SyncHeroSelectTeammateForbidVisuals(ctrl, snap, roomMapId);
+                }
             }
             catch
             {
@@ -3511,19 +3577,22 @@ namespace WemobaLan
                 bool isDisconnectedHuman = (pv != null && !pv.IsAi && !pv.Connected);
                 bool canHostKickDisconnected = (isHost && isDisconnectedHuman && pv.PlayerId != WemobaLanSession.PlayerId);
 
-                if (pv != null && pv.HeroId > 0 && WemobaLanDetRandom.IsValidPlayableHero(pv.HeroId))
+                bool isMySide = (serverTeam == ((WemobaLanSession.MyTeam == 1) ? 1 : 2));
+                bool isBpHoverOnly = false;
+                int displayHeroId = WemobaLanBpDraft.ResolveSideHeadDisplayHero(snap, pv, isMySide, out isBpHoverOnly);
+                if (pv != null && displayHeroId > 0)
                 {
-                    MBHeroData hd = HeroCache.GetHeroDataByID(pv.HeroId, false);
-                    if (hd == null) hd = MBHeroData.CreateHeroDataById(pv.HeroId);
+                    MBHeroData hd = HeroCache.GetHeroDataByID(displayHeroId, false);
+                    if (hd == null) hd = MBHeroData.CreateHeroDataById(displayHeroId);
                     if (hd != null)
                     {
-                        head.HeroID = pv.HeroId;
+                        head.HeroID = displayHeroId;
                         head.UpdateHead(hd, idx, false);
                         if (head.icon != null)
                         {
-                            head.icon.alpha = isDisconnectedHuman ? 0.45f : 1.0f;
+                            head.icon.alpha = isDisconnectedHuman ? 0.45f : (isBpHoverOnly ? 0.62f : 1.0f);
                         }
-                        head.ReadyHero(!isDisconnectedHuman && pv.Ready);
+                        head.ReadyHero(!isDisconnectedHuman && !isBpHoverOnly && pv.Ready);
                         if (head.cancelIcon != null)
                         {
                             if (canHostKickDisconnected)
@@ -3564,9 +3633,9 @@ namespace WemobaLan
                 if (head == null) continue;
                 int serverSlot = (serverTeam == 1) ? idx : (teamSize + idx);
                 RoomPlayerView pv = FindPlayerByServerSlot(snap, serverSlot);
-                int expectedHero = (pv != null && pv.HeroId > 0 && WemobaLanDetRandom.IsValidPlayableHero(pv.HeroId))
-                    ? pv.HeroId
-                    : 0;
+                bool isMySide = (serverTeam == ((WemobaLanSession.MyTeam == 1) ? 1 : 2));
+                bool isHoverOnly;
+                int expectedHero = WemobaLanBpDraft.ResolveSideHeadDisplayHero(snap, pv, isMySide, out isHoverOnly);
                 if (expectedHero == 0)
                 {
                     if (head.HeroID != 0 || (head.icon != null && head.icon.mainTexture != null))
@@ -3581,7 +3650,7 @@ namespace WemobaLan
                 bool isDisconnectedHuman = (pv != null && !pv.IsAi && !pv.Connected);
                 if (expectedHero > 0 && head.icon != null)
                 {
-                    float wantAlpha = isDisconnectedHuman ? 0.45f : 1.0f;
+                    float wantAlpha = isDisconnectedHuman ? 0.45f : (isHoverOnly ? 0.62f : 1.0f);
                     if (Mathf.Abs(head.icon.alpha - wantAlpha) > 0.05f)
                     {
                         return true;
@@ -3601,6 +3670,10 @@ namespace WemobaLan
             if (!WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
             {
                 return false;
+            }
+            if (WemobaLanBpDraft.HandleConfirmClick(ctrl))
+            {
+                return true;
             }
             int roomMapId = (WemobaLanSession.CurrentRoom != null) ? ResolveRoomDisplayMapId(WemobaLanSession.CurrentRoom) : 1902;
             bool isAramRandom = (roomMapId == 1908 && (ctrl == null || ctrl.heroModel == null || ctrl.heroModel.heroId == 0));
@@ -3780,6 +3853,7 @@ namespace WemobaLan
 
         public static void Tick()
         {
+            WemobaBattleChatGuard.Tick();
             float now = Time.realtimeSinceStartup;
 
             if (!WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame && _postExitVerifyDeadline > 0f)
@@ -3897,6 +3971,22 @@ namespace WemobaLan
                         EnsureOnlineHeroSelectChatControls(ActiveHeroSelectPanel, teamSize, roomMapId);
                         SyncHeroSelectTeammateForbidVisuals(ActiveHeroSelectPanel, snap, roomMapId);
                     }
+                }
+
+                if (WemobaLanBpDraft.IsActiveBpRoom(snap))
+                {
+                    WemobaLanBpDraft.TickCountdown(ActiveHeroSelectPanel);
+                    // In BP_DRAFT, never auto-send hero changes via SELECT_HERO_REQ; only sync skin (in ADJUST) & summoner skill.
+                    if (curHero > 0 && (skinChanged || sumChanged) && now >= _next3DPickBroadcastTime)
+                    {
+                        _lastObserved3DSkinId = curSkin;
+                        _next3DPickBroadcastTime = now + 0.25f;
+                        if (snap.Bp != null && snap.Bp.Stage == "ADJUST")
+                        {
+                            WemobaLanSession.RequestSelectHero(curHero, curSkin, true, 1);
+                        }
+                    }
+                    return;
                 }
 
                 bool wasReady = WemobaLanSession.IsLocalPlayerReadyInSnapshot();

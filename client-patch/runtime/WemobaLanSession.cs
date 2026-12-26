@@ -714,6 +714,7 @@ namespace WemobaLan
             req["map_id"] = targetMap;
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
+            req["capabilities"] = BuildBpCapabilitiesArray();
             if (!string.IsNullOrEmpty(CreateRoomSecret))
             {
                 req["create_secret"] = CreateRoomSecret.Trim();
@@ -802,9 +803,74 @@ namespace WemobaLan
             req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
+            req["capabilities"] = BuildBpCapabilitiesArray();
             _awaitingRoomJoinResp = true;
             Socket.SendJson(MsgType.JOIN_ROOM_REQ, req);
             StatusMessage = "JOINING ROOM [" + code + "]...";
+        }
+
+        private static JsonData BuildBpCapabilitiesArray()
+        {
+            JsonData arr = new JsonData();
+            arr.SetJsonType(JsonType.Array);
+            arr.Add("bp_v1");
+            return arr;
+        }
+
+        public static void RequestBpToggleDraft(bool enabled)
+        {
+            if (!Socket.IsConnected || !IsOnlineRoom) return;
+            JsonData req = new JsonData();
+            req["action"] = "toggle_draft";
+            req["enabled"] = enabled;
+            Socket.SendJson(MsgType.BP_ACTION_REQ, req);
+        }
+
+        public static void RequestBpStart(bool fillAi)
+        {
+            if (!Socket.IsConnected || !IsOnlineRoom) return;
+            JsonData req = new JsonData();
+            req["action"] = "start_bp";
+            req["fill_ai"] = fillAi;
+            req["bans_per_team"] = 2;
+            Socket.SendJson(MsgType.BP_ACTION_REQ, req);
+        }
+
+        public static void RequestBpHover(int heroId)
+        {
+            if (!Socket.IsConnected || !IsOnlineRoom) return;
+            JsonData req = new JsonData();
+            req["action"] = "hover";
+            req["hero_id"] = heroId;
+            Socket.SendJson(MsgType.BP_ACTION_REQ, req);
+        }
+
+        public static void RequestBpLock(int heroId, int skinId)
+        {
+            if (!Socket.IsConnected || !IsOnlineRoom) return;
+            JsonData req = new JsonData();
+            req["action"] = "lock";
+            req["hero_id"] = heroId;
+            if (skinId > 0) req["skin_id"] = skinId;
+            Socket.SendJson(MsgType.BP_ACTION_REQ, req);
+        }
+
+        public static void RequestBpSwapRequest(int targetSlot)
+        {
+            if (!Socket.IsConnected || !IsOnlineRoom) return;
+            JsonData req = new JsonData();
+            req["action"] = "swap_request";
+            req["target_slot"] = targetSlot;
+            Socket.SendJson(MsgType.BP_ACTION_REQ, req);
+        }
+
+        public static void RequestBpSwapAccept(int fromSlot)
+        {
+            if (!Socket.IsConnected || !IsOnlineRoom) return;
+            JsonData req = new JsonData();
+            req["action"] = "swap_accept";
+            req["from_slot"] = fromSlot;
+            Socket.SendJson(MsgType.BP_ACTION_REQ, req);
         }
 
         public static void ClearPendingEndMatch()

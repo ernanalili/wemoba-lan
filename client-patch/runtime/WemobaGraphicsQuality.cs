@@ -26,6 +26,9 @@ namespace WemobaLan
         private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
 
         private static bool _applyingQuality = false;
+        private static int _lastAppliedPic = -1;
+        private static bool _lastAppliedInBattle = false;
+        private static float _lastQualityApplyRealtime = -10f;
         private static GameObject _cachedBattleSceneLod0 = null;
 
         private static readonly List<GameObject> _trimmedGameObjects = new List<GameObject>();
@@ -435,94 +438,169 @@ namespace WemobaLan
             }
         }
 
+        private static int ResolveUnityQualityLevelIndex(int pic)
+        {
+            string[] names = QualitySettings.names;
+            if (names == null || names.Length == 0)
+            {
+                return -1;
+            }
+            string preferredA;
+            string preferredB;
+            int fallbackIdx;
+            if (pic == 2)
+            {
+                preferredA = "fastest";
+                preferredB = "fast";
+                fallbackIdx = 0;
+            }
+            else if (pic == 0)
+            {
+                preferredA = "simple";
+                preferredB = "fast";
+                fallbackIdx = (names.Length > 2) ? (names.Length / 3) : 0;
+            }
+            else if (pic == 1)
+            {
+                preferredA = "beautiful";
+                preferredB = "good";
+                fallbackIdx = (names.Length > 2) ? (names.Length - 2) : (names.Length - 1);
+            }
+            else
+            {
+                preferredA = "fantastic";
+                preferredB = "beautiful";
+                fallbackIdx = names.Length - 1;
+            }
+
+            int idxB = -1;
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (string.IsNullOrEmpty(names[i])) continue;
+                string lower = names[i].ToLower();
+                if (lower == preferredA) return i;
+                if (idxB < 0 && lower == preferredB) idxB = i;
+            }
+            if (idxB >= 0) return idxB;
+            if (fallbackIdx < 0) fallbackIdx = 0;
+            if (fallbackIdx >= names.Length) fallbackIdx = names.Length - 1;
+            return fallbackIdx;
+        }
+
+        private static void ApplySafeUnityQualityProperties(int pic, bool inBattleScene)
+        {
+            // Never pass applyExpensiveChanges: true (nor call twice via LODManager.NotifyGlobalQuality):
+            // applyExpensiveChanges: false applies Unity's non-destructive quality level properties
+            // without destroying/recreating Android GLES surface/FBO -> zero black screen on rapid switching.
+            try
+            {
+                int qIdx = ResolveUnityQualityLevelIndex(pic);
+                if (qIdx >= 0)
+                {
+                    QualitySettings.SetQualityLevel(qIdx, false);
+                }
+                if (pic == 2)
+                {
+                    Shader.globalMaximumLOD = 150;
+                }
+                else if (pic == 0)
+                {
+                    Shader.globalMaximumLOD = 210;
+                }
+                else if (pic == 1)
+                {
+                    Shader.globalMaximumLOD = 300;
+                }
+                else
+                {
+                    Shader.globalMaximumLOD = 600;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaGraphics] ApplySafeUnityQualityProperties failed: " + ex.Message);
+            }
+        }
+
+        private static void ApplySafeDistort(LODManager lod, bool enableDistort, bool inBattleScene)
+        {
+            if (!inBattleScene)
+            {
+                return;
+            }
+            try
+            {
+                LOD_STATE want = enableDistort ? LOD_STATE.ENABLE : LOD_STATE.DISABLE;
+                if (lod != null && lod.GetLod(LOD_TYPE.DISTORT) != want)
+                {
+                    // SetLod triggers NotifyDistort() exactly once when state actually changes.
+                    lod.SetLod(LOD_TYPE.DISTORT, want);
+                }
+                if (!enableDistort && BattleCamera.Instance != null)
+                {
+                    Camera cam = BattleCamera.Instance.camera;
+                    if (cam == null)
+                    {
+                        cam = BattleCamera.Instance.GetComponent(typeof(Camera)) as Camera;
+                    }
+                    if (cam != null && cam.targetTexture != null)
+                    {
+                        cam.targetTexture = null;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaGraphics] ApplySafeDistort failed: " + ex.Message);
+            }
+        }
+
         public static void ApplyGraphicsQuality(bool inBattleScene)
         {
             if (_applyingQuality)
             {
                 return;
             }
+            int pic = GetPictureToggle();
+            float now = Time.realtimeSinceStartup;
+            if (_lastAppliedPic == pic && _lastAppliedInBattle == inBattleScene &&
+                (now - _lastQualityApplyRealtime) >= 0f && (now - _lastQualityApplyRealtime) < 0.25f)
+            {
+                return;
+            }
             _applyingQuality = true;
             try
             {
-                int pic = GetPictureToggle();
+                ApplySafeUnityQualityProperties(pic, inBattleScene);
+
+                bool isLowOrMid = (pic == 2 || pic == 0);
+                ActorDisplayCtrl.IsLowRoleModel = isLowOrMid;
+                if (ResProxy.Res != null)
+                {
+                    ResProxy.Res.SetLOD(pic == 2 ? 2 : (pic == 0 ? 1 : 0));
+                }
+
                 LODManager lod = LODManager.Instance;
                 if (lod != null)
                 {
                     lod.mForceLOD = true;
-
-                    if (pic == 2 || pic == 0)
+                    LOD_STATE tierState = isLowOrMid ? LOD_STATE.DISABLE : LOD_STATE.ENABLE;
+                    // Never touch GLOBAL_QUALITY_HIGH (triggers QualitySettings.SetQualityLevel(..., true))
+                    // or SHADER_LOD_HIGH (handled directly above) or POSTEFFECT (RT leak in WeMobaPostProcessChain).
+                    lod.SetLod(LOD_TYPE.CAM_R_TEX, tierState);
+                    lod.SetLod(LOD_TYPE.MODEL_LOD, tierState);
+                    lod.SetLod(LOD_TYPE.SCENE_EFFECT, tierState);
+                    lod.SetLod(LOD_TYPE.EFFECT, tierState);
+                    lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, tierState);
+                    if (lod.GetLod(LOD_TYPE.POSTEFFECT) != LOD_STATE.DISABLE)
                     {
-                        // Low (2) & Middle (0): pure render degradation without touching RefreshRateCtrl (keeps user's 30/60fps choice)
-                        lod.SetLod(LOD_TYPE.CAM_R_TEX, LOD_STATE.DISABLE);
-                        lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.DISABLE);
-                        lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.DISABLE);
-                        lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.DISABLE);
-                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.DISABLE);
-                        lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.DISABLE);
-                        lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.DISABLE);
-                        lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.DISABLE);
-                        lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.POSTEFFECT, LOD_STATE.DISABLE);
-
-                        ActorDisplayCtrl.IsLowRoleModel = true;
-                        if (ResProxy.Res != null)
-                        {
-                            ResProxy.Res.SetLOD(pic == 2 ? 2 : 1);
-                        }
-                    }
-                    else if (pic == 1)
-                    {
-                        // High (1): high-res hero models & effects, keep scene_lod0 & distort, disable heavy full-screen post-effect
-                        lod.SetLod(LOD_TYPE.CAM_R_TEX, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.POSTEFFECT, LOD_STATE.DISABLE);
-
-                        ActorDisplayCtrl.IsLowRoleModel = false;
-                        if (ResProxy.Res != null)
-                        {
-                            ResProxy.Res.SetLOD(0);
-                        }
-                    }
-                    else
-                    {
-                        // HD (3): full quality (identical to v9 baseline)
-                        lod.SetLod(LOD_TYPE.CAM_R_TEX, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, LOD_STATE.ENABLE);
-                        lod.SetLod(LOD_TYPE.POSTEFFECT, LOD_STATE.ENABLE);
-
-                        ActorDisplayCtrl.IsLowRoleModel = false;
-                        if (ResProxy.Res != null)
-                        {
-                            ResProxy.Res.SetLOD(0);
-                        }
                     }
 
-                    // Explicitly re-apply because LODManager.SetLod skips notifications when state didn't change.
-                    lod.NotifyGlobalQuality();
-                    lod.NotifyShaderLod();
                     if (inBattleScene)
                     {
                         SafeNotifySceneEffect();
-                        lod.NotifyDistort();
-                        lod.NotifyPostEffect();
-                        if (pic == 3 && BattleCamera.Instance != null)
-                        {
-                            PostEffectHelper.Enable(BattleCamera.Instance);
-                        }
+                        ApplySafeDistort(lod, pic == 3, true);
                     }
                 }
 
@@ -537,6 +615,10 @@ namespace WemobaLan
                     _cachedBattleSceneLod0 = null;
                     ClearTrimmedBattleVisualCaches();
                 }
+
+                _lastAppliedPic = pic;
+                _lastAppliedInBattle = inBattleScene;
+                _lastQualityApplyRealtime = now;
             }
             catch (Exception ex)
             {

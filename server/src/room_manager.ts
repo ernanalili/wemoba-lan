@@ -22,6 +22,10 @@ import {
 import {
   type BattleLoadedReq,
   type BattleStartPayload,
+  type BpActionReq,
+  type BpStage,
+  type BpStateView,
+  type BpSwapOfferView,
   CMD_EXT_SET_SLOT_VOTE_ACTIVE,
   type ChatScope,
   type CreateRoomReq,
@@ -488,6 +492,31 @@ interface FrameHashSample {
   rngHex: string;
 }
 
+interface BpStepDef {
+  stage: 'BAN' | 'PICK';
+  team: TeamId;
+  slots: number[];
+  durationMs: number;
+}
+
+interface BpRuntimeState {
+  stage: BpStage;
+  stepIndex: number;
+  steps: BpStepDef[];
+  activeTeam: TeamId | 0;
+  activeSlots: number[];
+  stepDoneSlots: Set<number>;
+  bansPerTeam: number;
+  blueBans: number[];
+  redBans: number[];
+  hoverBySlot: Map<number, number>;
+  lockedSlots: Set<number>;
+  turnDeadlineMs: number;
+  swapOffers: BpSwapOfferView[];
+  randomSeed: number;
+  rng: () => number;
+}
+
 interface Room {
   readonly roomCode: string;
   readonly mode: MatchMode;
@@ -504,6 +533,9 @@ interface Room {
   mainlandPlayType: number;
   joinSeqCounter: number;
   slots: Map<number, RoomPlayer>;
+  draftMode: boolean;
+  bpState: BpRuntimeState | null;
+  bpFillAi: boolean;
 
   // Active match fields
   matchId: string | null;
@@ -535,6 +567,8 @@ interface Room {
   loadTimeoutTimer: NodeJS.Timeout | null;
   loadingDisconnectGraceTimer: NodeJS.Timeout | null;
   pendingEndMatchTimer: NodeJS.Timeout | null;
+  bpTurnTimer: NodeJS.Timeout | null;
+  bpAiTimer: NodeJS.Timeout | null;
   tickTimer: NodeJS.Timeout | null;
   nextTickDeadlinePerf: number;
   exactTickMs: number;
@@ -788,6 +822,9 @@ export class RoomManager {
         case MsgType.ROOM_CHAT_REQ:
           this.handleRoomChat(session, payload);
           return;
+        case MsgType.BP_ACTION_REQ:
+          this.handleBpAction(session, payload);
+          return;
         case MsgType.START_MATCH_REQ:
           this.handleStartMatch(session, payload);
           return;
@@ -936,6 +973,9 @@ export class RoomManager {
     player.pendingVoteActiveRestore = false;
     if (room.state === 'LOADING') {
       player.loaded = false;
+    }
+    if (room.state === 'BP_DRAFT') {
+      this.maybeShortenBpTimerForOfflineActiveSlot(room, player.slot);
     }
 
     const connectedHumans = this.countConnectedHumans(room);
@@ -1376,6 +1416,11 @@ export class RoomManager {
       mainlandPlayType: spec.defaultMainlandPlayType,
       joinSeqCounter: 1,
       slots: new Map<number, RoomPlayer>([[0, hostPlayer]]),
+      draftMode:
+        sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId) === 1913 &&
+        req.draft_mode === true,
+      bpState: null,
+      bpFillAi: true,
       matchId: null,
       lastEndedMatchId: null,
       lastMatchEndedAtMs: null,
@@ -1403,6 +1448,8 @@ export class RoomManager {
       loadTimeoutTimer: null,
       loadingDisconnectGraceTimer: null,
       pendingEndMatchTimer: null,
+      bpTurnTimer: null,
+      bpAiTimer: null,
       tickTimer: null,
       nextTickDeadlinePerf: 0,
       exactTickMs: 0,
@@ -1548,9 +1595,13 @@ export class RoomManager {
       return;
     }
 
-    // Audit #3 [P1-1]: Only allow existing player_id idempotent JOIN_ROOM_RESP re-entry while in LOBBY;
+    // Allow existing player_id idempotent JOIN_ROOM_RESP re-entry while in LOBBY or BP_DRAFT;
     // in LOADING / IN_BATTLE fall through to MATCH_ALREADY_STARTED so clients never strand in lobby UI receiving battle frames.
-    if (room.state === 'LOBBY' && typeof req.player_id === 'string' && req.player_id.trim().length > 0) {
+    if (
+      (room.state === 'LOBBY' || room.state === 'BP_DRAFT') &&
+      typeof req.player_id === 'string' &&
+      req.player_id.trim().length > 0
+    ) {
       const existing = this.findHumanById(room, req.player_id.trim());
       if (existing) {
         if (session.roomCode && session.roomCode !== roomCode) {
@@ -1588,6 +1639,18 @@ export class RoomManager {
         this.broadcastRoomState(room);
         return;
       }
+    }
+
+    if (room.draftMode && !this.hasClientCapability(req.capabilities, 'bp_v1')) {
+      this.rejectWithLog(
+        session,
+        MsgType.JOIN_ROOM_REQ,
+        payload.length,
+        'CLIENT_UPDATE_REQUIRED',
+        '该房间已开启无限火力 BP 征召模式，请重启游戏完成热更新后再加入',
+        { targetRoom: roomCode, draftMode: true },
+      );
+      return;
     }
 
     if (room.state !== 'LOBBY') {
@@ -2019,6 +2082,34 @@ export class RoomManager {
       return;
     }
     const { room, player } = ctx;
+    if (room.state === 'BP_DRAFT') {
+      const req = parseJsonPayload<SelectHeroReq>(payload);
+      const bp = room.bpState;
+      if (!bp) {
+        return;
+      }
+      if (bp.stage === 'ADJUST' && req.skin_id !== undefined && player.heroId > 0) {
+        player.skinId = sanitizeSkinId(req.skin_id, player.skinId);
+        if (player.skinId <= 0) {
+          player.skinId = defaultSkinIdForHero(player.heroId);
+        }
+      }
+      if (req.summoner_skill_id !== undefined) {
+        player.summonerSkillId = sanitizeNonNegInt(
+          req.summoner_skill_id,
+          player.summonerSkillId,
+        );
+      }
+      if (req.stone_ids !== undefined) {
+        player.stoneIds = normalizeStoneIds(req.stone_ids, player.stoneIds);
+      }
+      if (req.nickname !== undefined) {
+        player.nickname = sanitizeNickname(req.nickname, player.nickname);
+      }
+      room.lastActivityAtMs = Date.now();
+      this.broadcastRoomState(room);
+      return;
+    }
     if (room.state !== 'LOBBY') {
       this.rejectWithLog(
         session,
@@ -2296,6 +2387,32 @@ export class RoomManager {
       return;
     }
     const { room, player } = ctx;
+    if (room.state === 'BP_DRAFT') {
+      if (room.hostPlayerId !== player.playerId) {
+        this.rejectWithLog(
+          session,
+          MsgType.START_MATCH_REQ,
+          payload.length,
+          'NOT_HOST',
+          'Only the room host can start the match',
+          { hostPlayerId: room.hostPlayerId },
+        );
+        return;
+      }
+      if (!room.bpState || room.bpState.stage !== 'ADJUST') {
+        this.rejectWithLog(
+          session,
+          MsgType.START_MATCH_REQ,
+          payload.length,
+          'INVALID_ROOM_STATE',
+          'BP 征召尚未完成，请等待禁选结束后开战',
+          { roomState: room.state, bpStage: room.bpState?.stage ?? 'none' },
+        );
+        return;
+      }
+      this.launchMatchFromBp(room);
+      return;
+    }
     if (room.state !== 'LOBBY') {
       this.rejectWithLog(
         session,
@@ -3712,7 +3829,7 @@ export class RoomManager {
         p.ready = p.playerId === room.hostPlayerId;
         p.loaded = false;
         p.summonerSkill2 = 0;
-        if (room.mapId === 1908) {
+        if (room.mapId === 1908 || room.draftMode) {
           p.heroId = 0;
           p.skinId = 0;
         }
@@ -3722,6 +3839,7 @@ export class RoomManager {
         p.pendingVoteActiveRestore = false;
       }
     }
+    room.bpState = null;
 
     const remainingConnected = this.countConnectedHumans(room);
     const totalHumans = this.countHumans(room);
@@ -4021,6 +4139,9 @@ export class RoomManager {
     if (room.hostPlayerId === player.playerId) {
       this.electNewHost(room, 'host_left_match');
     }
+    if (room.state === 'BP_DRAFT') {
+      this.maybeShortenBpTimerForOfflineActiveSlot(room, player.slot);
+    }
     this.broadcastRoomState(room);
 
     if (
@@ -4303,6 +4424,35 @@ export class RoomManager {
     );
   }
 
+  private buildBpStateView(room: Room): BpStateView | null {
+    const bp = room.bpState;
+    if (!bp) {
+      return null;
+    }
+    const hoverObj: Record<string, number> = {};
+    for (const [slot, heroId] of bp.hoverBySlot.entries()) {
+      if (heroId > 0) {
+        hoverObj[String(slot)] = heroId;
+      }
+    }
+    const nowMs = Date.now();
+    return {
+      stage: bp.stage,
+      step_index: bp.stepIndex,
+      total_steps: bp.steps.length,
+      active_team: bp.activeTeam,
+      active_slots: Array.from(bp.activeSlots),
+      bans_per_team: bp.bansPerTeam,
+      blue_bans: Array.from(bp.blueBans),
+      red_bans: Array.from(bp.redBans),
+      hover_by_slot: hoverObj,
+      locked_slots: Array.from(bp.lockedSlots).sort((a, b) => a - b),
+      turn_deadline_ms: bp.turnDeadlineMs,
+      server_time_ms: nowMs,
+      swap_offers: bp.swapOffers.filter((o) => o.expires_at_ms > nowMs),
+    };
+  }
+
   private buildRoomSnapshot(room: Room): RoomSnapshot {
     return {
       room_code: room.roomCode,
@@ -4316,6 +4466,8 @@ export class RoomManager {
       tick_ms: this.config.tickMs,
       match_id: room.matchId,
       current_frame: room.currentFrame,
+      draft_mode: room.draftMode,
+      bp: this.buildBpStateView(room),
       players: this.buildOrderedPlayerViews(room),
     };
   }
@@ -4475,14 +4627,694 @@ export class RoomManager {
     }
   }
 
+  private clearBpTimers(room: Room): void {
+    if (room.bpTurnTimer !== null) {
+      clearTimeout(room.bpTurnTimer);
+      room.bpTurnTimer = null;
+    }
+    if (room.bpAiTimer !== null) {
+      clearTimeout(room.bpAiTimer);
+      room.bpAiTimer = null;
+    }
+  }
+
   private clearRoomTimers(room: Room): void {
     this.clearLoadTimer(room);
     this.clearPendingEndMatchTimer(room);
+    this.clearBpTimers(room);
     this.clearTickTimer(room);
     this.clearAbandonTimer(room);
     for (const p of room.slots.values()) {
       this.clearPlayerLobbyGraceTimer(p);
     }
+  }
+
+  private hasClientCapability(caps: unknown, cap: string): boolean {
+    if (!Array.isArray(caps)) return false;
+    return caps.some((c) => typeof c === 'string' && c === cap);
+  }
+
+  private handleBpAction(session: ClientSession, payload: Buffer): void {
+    const ctx = this.requireBoundPlayer(
+      session,
+      MsgType.BP_ACTION_REQ,
+      payload.length,
+    );
+    if (!ctx) return;
+    const { room, player } = ctx;
+    const req = parseJsonPayload<BpActionReq>(payload);
+    const action = typeof req.action === 'string' ? req.action : '';
+
+    if (action === 'toggle_draft') {
+      if (room.state !== 'LOBBY') {
+        this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'INVALID_ROOM_STATE', '仅在房间大厅可切换征召BP模式');
+        return;
+      }
+      if (room.hostPlayerId !== player.playerId) {
+        this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'NOT_HOST', '仅房主可切换征召BP模式');
+        return;
+      }
+      if (room.mapId !== 1913) {
+        this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'UNSUPPORTED_MODE', '当前仅无限火力模式支持开启BP征召');
+        return;
+      }
+      room.draftMode = Boolean(req.enabled);
+      room.lastActivityAtMs = Date.now();
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    if (action === 'start_bp') {
+      this.handleBpStart(session, room, player, req, payload.length);
+      return;
+    }
+
+    if (room.state !== 'BP_DRAFT' || !room.bpState) {
+      this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'INVALID_ROOM_STATE', '当前不在BP征召阶段');
+      return;
+    }
+
+    const bp = room.bpState;
+    room.lastActivityAtMs = Date.now();
+
+    if (action === 'hover') {
+      if (bp.stage !== 'BAN' && bp.stage !== 'PICK') return;
+      const heroId = sanitizeNonNegInt(req.hero_id, 0);
+      if (heroId > 0 && !REAL_BOT_HERO_BY_ID.has(heroId)) return;
+      if (heroId > 0) {
+        bp.hoverBySlot.set(player.slot, heroId);
+      } else {
+        bp.hoverBySlot.delete(player.slot);
+      }
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    if (action === 'lock') {
+      if (bp.stage !== 'BAN' && bp.stage !== 'PICK') return;
+      if (!bp.activeSlots.includes(player.slot) || bp.stepDoneSlots.has(player.slot)) {
+        this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'NOT_YOUR_TURN', '当前不是你的操作回合');
+        return;
+      }
+      const heroId = sanitizeNonNegInt(req.hero_id, 0);
+      if (bp.stage === 'BAN') {
+        if (heroId > 0) {
+          if (!REAL_BOT_HERO_BY_ID.has(heroId)) {
+            this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'INVALID_HERO_ID', '无效英雄ID');
+            return;
+          }
+          if (bp.blueBans.includes(heroId) || bp.redBans.includes(heroId)) {
+            this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'HERO_ALREADY_BANNED', '该英雄已被禁用');
+            return;
+          }
+        }
+        this.applyBpBanChoice(room, bp.activeTeam as TeamId, heroId, player.slot);
+        return;
+      }
+
+      if (heroId <= 0 || !REAL_BOT_HERO_BY_ID.has(heroId)) {
+        this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'INVALID_HERO_ID', '请选择有效英雄');
+        return;
+      }
+      if (bp.blueBans.includes(heroId) || bp.redBans.includes(heroId)) {
+        this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'HERO_BANNED', '该英雄已被禁用');
+        return;
+      }
+      if (this.isBpHeroPickedGlobally(room, bp, heroId)) {
+        this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'HERO_ALREADY_PICKED', '该英雄已被选择');
+        return;
+      }
+      const skinId = sanitizeSkinId(req.skin_id, 0);
+      this.applyBpPickChoice(room, player, heroId, skinId > 0 ? skinId : defaultSkinIdForHero(heroId));
+      return;
+    }
+
+    if (action === 'swap_request') {
+      if (bp.stage !== 'ADJUST') return;
+      const targetSlot = sanitizeNonNegInt(req.target_slot, -1);
+      const target = room.slots.get(targetSlot);
+      if (!target || target.slot === player.slot || target.team !== player.team || target.heroId <= 0 || player.heroId <= 0) {
+        return;
+      }
+      if (target.isAi) {
+        this.executeBpSwap(room, player, target);
+        return;
+      }
+      const nowMs = Date.now();
+      bp.swapOffers = bp.swapOffers.filter((o) => o.expires_at_ms > nowMs);
+      const reverseIdx = bp.swapOffers.findIndex(
+        (o) => o.from_slot === target.slot && o.to_slot === player.slot,
+      );
+      if (reverseIdx >= 0) {
+        this.executeBpSwap(room, player, target);
+        return;
+      }
+      bp.swapOffers = bp.swapOffers.filter(
+        (o) => !(o.from_slot === player.slot && o.to_slot === target.slot),
+      );
+      bp.swapOffers.push({
+        from_slot: player.slot,
+        to_slot: target.slot,
+        expires_at_ms: nowMs + 15000,
+      });
+      this.broadcastRoomState(room);
+      return;
+    }
+
+    if (action === 'swap_accept') {
+      if (bp.stage !== 'ADJUST') return;
+      const fromSlot = sanitizeNonNegInt(req.from_slot, -1);
+      const nowMs = Date.now();
+      bp.swapOffers = bp.swapOffers.filter((o) => o.expires_at_ms > nowMs);
+      const idx = bp.swapOffers.findIndex(
+        (o) => o.from_slot === fromSlot && o.to_slot === player.slot,
+      );
+      if (idx < 0) return;
+      const other = room.slots.get(fromSlot);
+      if (!other || other.team !== player.team) return;
+      this.executeBpSwap(room, player, other);
+      return;
+    }
+
+    if (action === 'swap_cancel') {
+      if (bp.stage !== 'ADJUST') return;
+      bp.swapOffers = bp.swapOffers.filter(
+        (o) => o.from_slot !== player.slot && o.to_slot !== player.slot,
+      );
+      this.broadcastRoomState(room);
+    }
+  }
+
+  private handleBpStart(
+    session: ClientSession,
+    room: Room,
+    player: RoomPlayer,
+    req: BpActionReq,
+    payloadLen: number,
+  ): void {
+    if (room.state !== 'LOBBY') {
+      this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payloadLen, 'INVALID_ROOM_STATE', '房间已开始');
+      return;
+    }
+    if (room.hostPlayerId !== player.playerId) {
+      this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payloadLen, 'NOT_HOST', '仅房主可开启BP征召');
+      return;
+    }
+    if (room.mapId !== 1913) {
+      this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payloadLen, 'UNSUPPORTED_MODE', '当前仅无限火力模式支持BP征召');
+      return;
+    }
+
+    const checkNowMs = Date.now();
+    for (const p of room.slots.values()) {
+      if (!p.isAi && !p.connected && p.disconnectGraceDeadlineMs !== null && checkNowMs < p.disconnectGraceDeadlineMs) {
+        const remainSec = Math.max(1, Math.ceil((p.disconnectGraceDeadlineMs - checkNowMs) / 1000));
+        this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payloadLen, 'PLAYER_RECONNECTING', `队友网络闪断重连中（剩余 ${remainSec} 秒），请稍候再开启BP`);
+        return;
+      }
+    }
+
+    for (const [slot, p] of Array.from(room.slots.entries())) {
+      this.clearPlayerLobbyGraceTimer(p);
+      if (!p.isAi && !p.connected) {
+        room.slots.delete(slot);
+      }
+    }
+
+    room.draftMode = true;
+    const fillAi = req.fill_ai !== false;
+    room.bpFillAi = fillAi;
+    const bansPerTeam = Math.max(1, Math.min(3, sanitizePositiveInt(req.bans_per_team, 2)));
+    const randomSeed = crypto.randomInt(1, 0x100000000);
+    const rng = mulberry32(randomSeed);
+
+    for (const p of room.slots.values()) {
+      p.heroId = 0;
+      p.skinId = 0;
+      p.ready = false;
+      p.loaded = false;
+      p.summonerSkill2 = 1;
+      p.leftExplicitly = false;
+      p.autoAiHosted = false;
+      p.pendingAutoAiRestore = false;
+      p.voteExcluded = false;
+      p.pendingVoteActiveRestore = false;
+    }
+
+    const createBlankAi = (slot: number, team: TeamId): RoomPlayer => ({
+      slot,
+      team,
+      playerId: `ai_slot_${slot}`,
+      nickname: `超神人机${slot + 1}号`,
+      isAi: true,
+      aiDifficulty: 2,
+      heroId: 0,
+      skinId: 0,
+      summonerSkillId: pickAiSummonerSkill(rng),
+      summonerSkill2: 1,
+      stoneIds: [0, 0, 0, 0, 0, 0],
+      ready: true,
+      loaded: true,
+      connected: true,
+      leftExplicitly: false,
+      joinedOrder: 1000 + slot,
+      disconnectedAtMs: null,
+      disconnectGraceDeadlineMs: null,
+      lobbyGraceTimer: null,
+      lastClientIp: '',
+      autoAiHosted: false,
+      pendingAutoAiRestore: false,
+      voteExcluded: false,
+      pendingVoteActiveRestore: false,
+      session: null,
+    });
+
+    if (fillAi) {
+      for (let slot = 0; slot < room.maxPlayers; slot++) {
+        if (!room.slots.has(slot)) {
+          room.slots.set(slot, createBlankAi(slot, slot < room.teamSize ? 1 : 2));
+        }
+      }
+    } else {
+      for (const team of [1, 2] as const) {
+        let hasAny = false;
+        for (const p of room.slots.values()) {
+          if (p.team === team) { hasAny = true; break; }
+        }
+        if (!hasAny) {
+          const guardSlot = team === 1 ? 0 : room.teamSize;
+          room.slots.set(guardSlot, createBlankAi(guardSlot, team));
+        }
+      }
+    }
+
+    const pickBannerSlot = (team: TeamId): number => {
+      const slots = Array.from(room.slots.values())
+        .filter((p) => p.team === team)
+        .sort((a, b) => a.slot - b.slot);
+      const firstHuman = slots.find((p) => !p.isAi && p.connected);
+      if (firstHuman) return firstHuman.slot;
+      const anyHuman = slots.find((p) => !p.isAi);
+      if (anyHuman) return anyHuman.slot;
+      return slots[0]?.slot ?? (team === 1 ? 0 : room.teamSize);
+    };
+
+    const steps: BpStepDef[] = [];
+    const blueBanner = pickBannerSlot(1);
+    const redBanner = pickBannerSlot(2);
+    for (let i = 0; i < bansPerTeam; i++) {
+      steps.push({ stage: 'BAN', team: 1, slots: [blueBanner], durationMs: 20000 });
+      steps.push({ stage: 'BAN', team: 2, slots: [redBanner], durationMs: 20000 });
+    }
+
+    const blueSlots = Array.from(room.slots.values())
+      .filter((p) => p.team === 1)
+      .map((p) => p.slot)
+      .sort((a, b) => a - b);
+    const redSlots = Array.from(room.slots.values())
+      .filter((p) => p.team === 2)
+      .map((p) => p.slot)
+      .sort((a, b) => a - b);
+
+    const snakePlan: Array<{ team: TeamId; count: number }> = [
+      { team: 1, count: 1 },
+      { team: 2, count: 2 },
+      { team: 1, count: 2 },
+      { team: 2, count: 2 },
+      { team: 1, count: 2 },
+      { team: 2, count: 1 },
+    ];
+    let bIdx = 0;
+    let rIdx = 0;
+    for (const seg of snakePlan) {
+      const src = seg.team === 1 ? blueSlots : redSlots;
+      const cur = seg.team === 1 ? bIdx : rIdx;
+      const slice = src.slice(cur, cur + seg.count);
+      if (seg.team === 1) bIdx += slice.length;
+      else rIdx += slice.length;
+      if (slice.length > 0) {
+        steps.push({ stage: 'PICK', team: seg.team, slots: slice, durationMs: 25000 });
+      }
+    }
+
+    room.state = 'BP_DRAFT';
+    room.lastActivityAtMs = Date.now();
+    room.bpState = {
+      stage: 'BAN',
+      stepIndex: -1,
+      steps,
+      activeTeam: 1,
+      activeSlots: [],
+      stepDoneSlots: new Set<number>(),
+      bansPerTeam,
+      blueBans: [],
+      redBans: [],
+      hoverBySlot: new Map<number, number>(),
+      lockedSlots: new Set<number>(),
+      turnDeadlineMs: 0,
+      swapOffers: [],
+      randomSeed,
+      rng,
+    };
+
+    logger.info('ROOM', 'bp_draft_started', {
+      roomCode: room.roomCode,
+      mapId: room.mapId,
+      bansPerTeam,
+      totalSteps: steps.length,
+      fillAi,
+    });
+    this.advanceBpStep(room);
+  }
+
+  private isBpHeroPickedGlobally(room: Room, bp: BpRuntimeState, heroId: number): boolean {
+    if (heroId <= 0) return false;
+    for (const slot of bp.lockedSlots) {
+      const p = room.slots.get(slot);
+      if (p && p.heroId === heroId) return true;
+    }
+    return false;
+  }
+
+  private pickDeterministicBpHero(room: Room, bp: BpRuntimeState): VerifiedBotHeroEntry {
+    const banned = new Set<number>([...bp.blueBans, ...bp.redBans]);
+    const picked = new Set<number>();
+    for (const slot of bp.lockedSlots) {
+      const p = room.slots.get(slot);
+      if (p && p.heroId > 0) picked.add(p.heroId);
+    }
+    let candidates: readonly VerifiedBotHeroEntry[] = REAL_BOT_HERO_ROSTER.filter(
+      (h) => !banned.has(h.heroId) && !picked.has(h.heroId),
+    );
+    if (candidates.length === 0) {
+      candidates = REAL_BOT_HERO_ROSTER.filter((h) => !picked.has(h.heroId));
+    }
+    if (candidates.length === 0) {
+      candidates = REAL_BOT_HERO_ROSTER;
+    }
+    const idx = Math.floor(bp.rng() * candidates.length);
+    return candidates[idx] ?? REAL_BOT_HERO_ROSTER[0]!;
+  }
+
+  private applyBpBanChoice(room: Room, team: TeamId, heroId: number, actorSlot: number): void {
+    const bp = room.bpState;
+    if (!bp || bp.stage !== 'BAN') return;
+    if (team === 1) bp.blueBans.push(heroId);
+    else bp.redBans.push(heroId);
+    bp.stepDoneSlots.add(actorSlot);
+    bp.hoverBySlot.delete(actorSlot);
+    this.advanceBpStep(room);
+  }
+
+  private applyBpPickChoice(room: Room, targetPlayer: RoomPlayer, heroId: number, skinId: number): void {
+    const bp = room.bpState;
+    if (!bp || bp.stage !== 'PICK') return;
+    targetPlayer.heroId = heroId;
+    targetPlayer.skinId = skinId > 0 ? skinId : defaultSkinIdForHero(heroId);
+    targetPlayer.ready = true;
+    bp.lockedSlots.add(targetPlayer.slot);
+    bp.stepDoneSlots.add(targetPlayer.slot);
+    bp.hoverBySlot.delete(targetPlayer.slot);
+    for (const [s, h] of Array.from(bp.hoverBySlot.entries())) {
+      if (h === heroId) bp.hoverBySlot.delete(s);
+    }
+    const allDone = bp.activeSlots.every((s) => bp.stepDoneSlots.has(s));
+    if (allDone) {
+      this.advanceBpStep(room);
+    } else {
+      this.broadcastRoomState(room);
+    }
+  }
+
+  private executeBpSwap(room: Room, a: RoomPlayer, b: RoomPlayer): void {
+    const bp = room.bpState;
+    if (!bp || bp.stage !== 'ADJUST') return;
+    const tmpHero = a.heroId;
+    a.heroId = b.heroId;
+    b.heroId = tmpHero;
+    a.skinId = defaultSkinIdForHero(a.heroId);
+    b.skinId = defaultSkinIdForHero(b.heroId);
+    bp.swapOffers = bp.swapOffers.filter(
+      (o) =>
+        o.from_slot !== a.slot &&
+        o.to_slot !== a.slot &&
+        o.from_slot !== b.slot &&
+        o.to_slot !== b.slot,
+    );
+    this.broadcastRoomState(room);
+  }
+
+  private maybeShortenBpTimerForOfflineActiveSlot(room: Room, slot: number): void {
+    const bp = room.bpState;
+    if (!bp || (bp.stage !== 'BAN' && bp.stage !== 'PICK')) return;
+    if (!bp.activeSlots.includes(slot) || bp.stepDoneSlots.has(slot)) return;
+    const allRemainingOffline = bp.activeSlots.every((s) => {
+      if (bp.stepDoneSlots.has(s)) return true;
+      const p = room.slots.get(s);
+      return !p || p.isAi || !p.connected;
+    });
+    if (!allRemainingOffline) return;
+    const nowMs = Date.now();
+    const cappedDeadline = nowMs + 5000;
+    if (bp.turnDeadlineMs > cappedDeadline) {
+      bp.turnDeadlineMs = cappedDeadline;
+      this.armBpTurnTimer(room, 5000);
+    }
+  }
+
+  private armBpTurnTimer(room: Room, delayMs: number): void {
+    if (room.bpTurnTimer !== null) {
+      clearTimeout(room.bpTurnTimer);
+      room.bpTurnTimer = null;
+    }
+    room.bpTurnTimer = setTimeout(() => {
+      room.bpTurnTimer = null;
+      if (this.shuttingDown || room.state !== 'BP_DRAFT' || !room.bpState) return;
+      this.handleBpTurnTimeout(room);
+    }, Math.max(200, delayMs + 400));
+    room.bpTurnTimer.unref();
+  }
+
+  private advanceBpStep(room: Room): void {
+    const bp = room.bpState;
+    if (!bp || room.state !== 'BP_DRAFT') return;
+    this.clearBpTimers(room);
+
+    bp.stepIndex += 1;
+    bp.stepDoneSlots.clear();
+
+    if (bp.stepIndex >= bp.steps.length) {
+      bp.stage = 'ADJUST';
+      bp.activeTeam = 0;
+      bp.activeSlots = [];
+      bp.hoverBySlot.clear();
+      bp.turnDeadlineMs = Date.now() + 20000;
+      this.broadcastRoomState(room);
+      this.armBpTurnTimer(room, 20000);
+      return;
+    }
+
+    const step = bp.steps[bp.stepIndex]!;
+    bp.stage = step.stage;
+    bp.activeTeam = step.team;
+    bp.activeSlots = Array.from(step.slots);
+    bp.turnDeadlineMs = Date.now() + step.durationMs;
+    this.broadcastRoomState(room);
+
+    const aiSlots = bp.activeSlots.filter((s) => {
+      const p = room.slots.get(s);
+      return !p || p.isAi;
+    });
+    if (aiSlots.length > 0) {
+      room.bpAiTimer = setTimeout(() => {
+        room.bpAiTimer = null;
+        if (this.shuttingDown || room.state !== 'BP_DRAFT' || !room.bpState) return;
+        const curBp = room.bpState;
+        if (curBp.stage === 'BAN') {
+          const picked = this.pickDeterministicBpHero(room, curBp);
+          this.applyBpBanChoice(room, curBp.activeTeam as TeamId, picked.heroId, aiSlots[0]!);
+          return;
+        }
+        if (curBp.stage === 'PICK') {
+          for (const s of aiSlots) {
+            if (curBp.stepDoneSlots.has(s)) continue;
+            const aiPlayer = room.slots.get(s);
+            if (!aiPlayer) continue;
+            const chosen = this.pickDeterministicBpHero(room, curBp);
+            const skinPool = chosen.nonDefaultSkins;
+            const skinId = skinPool[Math.floor(curBp.rng() * skinPool.length)] ?? chosen.defaultSkinId;
+            this.applyBpPickChoice(room, aiPlayer, chosen.heroId, skinId);
+            if (room.bpState !== curBp || curBp.stage !== 'PICK') return;
+          }
+        }
+      }, 600);
+      room.bpAiTimer.unref();
+    }
+
+    const hasOnlineActiveHuman = bp.activeSlots.some((s) => {
+      const p = room.slots.get(s);
+      return Boolean(p && !p.isAi && p.connected);
+    });
+    if (!hasOnlineActiveHuman && aiSlots.length < bp.activeSlots.length) {
+      bp.turnDeadlineMs = Date.now() + 5000;
+      this.armBpTurnTimer(room, 5000);
+    } else {
+      this.armBpTurnTimer(room, step.durationMs);
+    }
+  }
+
+  private handleBpTurnTimeout(room: Room): void {
+    const bp = room.bpState;
+    if (!bp || room.state !== 'BP_DRAFT') return;
+    if (bp.stage === 'ADJUST') {
+      this.launchMatchFromBp(room);
+      return;
+    }
+    if (bp.stage === 'BAN') {
+      const actorSlot = bp.activeSlots[0] ?? 0;
+      const hover = bp.hoverBySlot.get(actorSlot) ?? 0;
+      const validHover =
+        hover > 0 &&
+        REAL_BOT_HERO_BY_ID.has(hover) &&
+        !bp.blueBans.includes(hover) &&
+        !bp.redBans.includes(hover);
+      this.applyBpBanChoice(room, bp.activeTeam as TeamId, validHover ? hover : 0, actorSlot);
+      return;
+    }
+    if (bp.stage === 'PICK') {
+      for (const s of Array.from(bp.activeSlots)) {
+        if (bp.stepDoneSlots.has(s)) continue;
+        const p = room.slots.get(s);
+        if (!p) continue;
+        const hover = bp.hoverBySlot.get(s) ?? 0;
+        const validHover =
+          hover > 0 &&
+          REAL_BOT_HERO_BY_ID.has(hover) &&
+          !bp.blueBans.includes(hover) &&
+          !bp.redBans.includes(hover) &&
+          !this.isBpHeroPickedGlobally(room, bp, hover);
+        if (validHover) {
+          this.applyBpPickChoice(room, p, hover, defaultSkinIdForHero(hover));
+        } else {
+          const chosen = this.pickDeterministicBpHero(room, bp);
+          this.applyBpPickChoice(room, p, chosen.heroId, chosen.defaultSkinId);
+        }
+        if (room.state !== 'BP_DRAFT' || !room.bpState || room.bpState.stage !== 'PICK') {
+          return;
+        }
+      }
+    }
+  }
+
+  private launchMatchFromBp(room: Room): void {
+    const bp = room.bpState;
+    if (!bp || room.state !== 'BP_DRAFT') return;
+    this.clearBpTimers(room);
+
+    const nowMs = Date.now();
+    room.lastActivityAtMs = nowMs;
+    const randomSeed = bp.randomSeed || crypto.randomInt(1, 0x100000000);
+    const matchId = `m_${nowMs}_${room.roomCode}_${crypto.randomBytes(4).toString('hex')}`;
+
+    const roster: MatchRosterEntry[] = [];
+    let humanCount = 0;
+    let aiCount = 0;
+    for (let slot = 0; slot < room.maxPlayers; slot++) {
+      const p = room.slots.get(slot);
+      if (!p) continue;
+      if (p.heroId <= 0 || !REAL_BOT_HERO_BY_ID.has(p.heroId)) {
+        const fallback = this.pickDeterministicBpHero(room, bp);
+        p.heroId = fallback.heroId;
+        p.skinId = fallback.defaultSkinId;
+      }
+      if (p.skinId <= 0) {
+        p.skinId = defaultSkinIdForHero(p.heroId);
+      }
+      p.stoneIds = normalizeStoneIds(p.stoneIds);
+      p.loaded = p.isAi;
+      p.autoAiHosted = false;
+      p.pendingAutoAiRestore = false;
+      p.voteExcluded = false;
+      p.pendingVoteActiveRestore = false;
+      if (p.isAi) aiCount += 1;
+      else humanCount += 1;
+      roster.push({
+        slot: p.slot,
+        player_num_id: p.slot + 1,
+        team: p.team,
+        player_id: p.playerId,
+        nickname: p.nickname,
+        is_ai: p.isAi,
+        ai_difficulty: p.aiDifficulty,
+        hero_id: p.heroId,
+        skin_id: p.skinId,
+        summoner_skill_id: p.summonerSkillId,
+        summoner_skill_2: p.summonerSkill2,
+        stone_ids: Array.from(p.stoneIds),
+      });
+    }
+
+    room.bpState = null;
+    room.state = 'LOADING';
+    room.matchId = matchId;
+    room.randomSeed = randomSeed;
+    room.loadingStartedAtMs = nowMs;
+    room.currentFrame = 0;
+    room.nextInputSeq = 0;
+    room.pendingInputs = [];
+    room.pendingCmdCountBySlot.clear();
+    room.frameHistory = [];
+    room.frameHistoryBytes = 0;
+    room.earliestBufferedFrame = 1;
+    room.battleStartedAtMs = null;
+    room.frameHashBuckets.clear();
+    room.recordedHashHistory.clear();
+    room.mustPersistReplay = false;
+    room.firstDesyncFrame = null;
+    room.desyncReportCount = 0;
+    room.reportedDesyncKeys.clear();
+    room.desyncDiagRequested = false;
+    room.desyncDiagLoggedSlots.clear();
+    room.pendingEndMatchVotes.clear();
+    room.lastSyncedOkLogFrame = 0;
+
+    const matchInit: MatchInitPayload = {
+      room_code: room.roomCode,
+      match_id: matchId,
+      mode: room.mode,
+      map_id: room.mapId,
+      mainland_play_type: room.mainlandPlayType,
+      random_seed: randomSeed,
+      tick_ms: this.config.tickMs,
+      load_timeout_ms: this.config.loadTimeoutMs,
+      roster,
+    };
+    room.matchInit = matchInit;
+
+    logger.info('MATCH', 'match_starting_from_bp', {
+      roomCode: room.roomCode,
+      matchId,
+      mode: room.mode,
+      mapId: room.mapId,
+      playType: room.mainlandPlayType,
+      randomSeed,
+      humans: humanCount,
+      ais: aiCount,
+      totalRoster: roster.length,
+    });
+
+    this.broadcastJsonToRoom(room, MsgType.MATCH_INIT, matchInit);
+    this.clearLoadTimer(room);
+    room.loadTimeoutTimer = setTimeout(() => {
+      room.loadTimeoutTimer = null;
+      if (this.shuttingDown || room.state !== 'LOADING') return;
+      if (this.countNonLeftHumans(room) === 0) {
+        this.destroyRoom(room, 'all_humans_left_during_loading');
+        return;
+      }
+      this.beginBattle(room, true);
+    }, this.config.loadTimeoutMs);
+    room.loadTimeoutTimer.unref();
   }
 
   private findTeamHeroConflict(

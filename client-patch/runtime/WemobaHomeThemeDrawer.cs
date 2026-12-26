@@ -79,6 +79,7 @@ namespace WemobaLan
                 {
                     ConfigureThemeEntryButton(ctrl, obGo);
                 }
+                RelayoutVisibleBottomBarButtons(ctrl);
 
                 if (_boundMainCtrl == ctrl && _drawerRoot != null)
                 {
@@ -108,6 +109,60 @@ namespace WemobaLan
             catch (Exception ex)
             {
                 Debug.LogWarning("[WemobaHomeThemeDrawer] AttachToMainEntry failed: " + ex.Message);
+            }
+        }
+
+        internal static bool IsDrawerOpen
+        {
+            get { return _drawerOpen && _drawerRoot != null && _drawerRoot.activeInHierarchy; }
+        }
+
+        private static readonly string[] OrderedBottomBarNames = new string[]
+        {
+            "HeroBG_lojic",
+            "BattleSetting_lojic",
+            "TalentSkill_lojic",
+            "YouXiang_lojic",
+            "RenWu_lojic",
+            "BeiBao_lojic",
+            "League_lojic",
+            "HaoYou_lojic",
+            "OB_logic",
+            "SetBG_lojic"
+        };
+
+        private static void RelayoutVisibleBottomBarButtons(MainEntryCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.transform == null)
+            {
+                return;
+            }
+            Transform barRoot = ctrl.transform.Find("DiBianLanAnchor/DiBianLan_logic/DiBianLan/GameObject");
+            if (barRoot == null)
+            {
+                return;
+            }
+            Transform[] visible = new Transform[OrderedBottomBarNames.Length];
+            int count = 0;
+            for (int i = 0; i < OrderedBottomBarNames.Length; i++)
+            {
+                Transform tr = barRoot.Find(OrderedBottomBarNames[i]);
+                if (tr != null && tr.gameObject.activeSelf)
+                {
+                    visible[count++] = tr;
+                }
+            }
+            if (count < 2 || count > 8)
+            {
+                return;
+            }
+            const float leftX = -225f;
+            const float rightX = 475f;
+            float step = (rightX - leftX) / (float)(count - 1);
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 lp = visible[i].localPosition;
+                visible[i].localPosition = new Vector3(leftX + step * (float)i, lp.y, lp.z);
             }
         }
 
@@ -398,16 +453,16 @@ namespace WemobaLan
                 maskEv.onClick = new UIEventListener.VoidDelegate(OnCloseDrawerClicked);
             }
 
-            // 右侧半透明浮层卡（340x460，停靠 X=+375, Y=+300，100% 露出中央大英雄）
+            // 右侧半透明浮层卡（328x436，停靠 X=+340, Y=+346，底边 +128 净空底栏 30px，右侧远离对战大按钮）
             GameObject cardRoot = new GameObject("CardRoot");
             cardRoot.layer = uiLayer;
             cardRoot.transform.parent = _drawerRoot.transform;
-            cardRoot.transform.localPosition = new Vector3(375f, 300f, 0f);
+            cardRoot.transform.localPosition = new Vector3(340f, 346f, 0f);
             cardRoot.transform.localRotation = Quaternion.identity;
             cardRoot.transform.localScale = Vector3.one;
 
             UIWidget cardBg = CreatePanelSurface(
-                cardRoot, "CardBg", 0f, 0f, 340, 460,
+                cardRoot, "CardBg", 0f, 0f, 328, 436,
                 (_panelAtlas != null) ? PanelBgColor : PanelFallbackBgColor,
                 5, uiLayer);
             if (cardBg != null)
@@ -415,20 +470,20 @@ namespace WemobaLan
                 BoxCollider cardBlock = cardBg.gameObject.AddComponent(typeof(BoxCollider)) as BoxCollider;
                 if (cardBlock != null)
                 {
-                    cardBlock.size = new Vector3(340f, 460f, 2f);
+                    cardBlock.size = new Vector3(328f, 436f, 2f);
                     cardBlock.center = Vector3.zero;
                 }
             }
 
-            // 顶栏（Y = +204）：左侧标题 + 右侧「×」关闭按钮
+            // 顶栏（Y = +194）：左侧标题 + 右侧「×」关闭按钮
             CreateLabel(
-                cardRoot, "HeaderTitle", -24f, 204f, 240, 30, 20,
+                cardRoot, "HeaderTitle", -24f, 194f, 232, 28, 20,
                 "大厅主题装扮", TitleTextColor, NGUIText.Alignment.Left, 10, uiLayer);
 
             UIWidget closeBg;
             UILabel closeLbl;
             CreateDrawerButton(
-                cardRoot, "DrawerCloseBtn", 138f, 204f, 36, 32,
+                cardRoot, "DrawerCloseBtn", 132f, 194f, 34, 30,
                 CloseBtnColor, "×", 20, 10, uiLayer,
                 new UIEventListener.VoidDelegate(OnCloseDrawerClicked),
                 out closeBg, out closeLbl);
@@ -443,7 +498,7 @@ namespace WemobaLan
 
             // 区域 1：首页动态背景（2 列 × 6 行，共 11 格）
             CreateLabel(
-                cardRoot, "SecBgTitle", 0f, 172f, 304, 24, 16,
+                cardRoot, "SecBgTitle", 0f, 164f, 294, 22, 16,
                 "首页背景（实时预览）", SectionTextColor, NGUIText.Alignment.Left, 10, uiLayer);
 
             UIEventListener.VoidDelegate bgClickDelegate = new UIEventListener.VoidDelegate(OnBgModeButtonClicked);
@@ -464,8 +519,8 @@ namespace WemobaLan
                 int mode = (slot == 0) ? WemobaHomeBgSwitcher.ModeRotateAll : (slot - 1);
                 int col = slot % 2;
                 int row = slot / 2;
-                float x = (col == 0) ? -79f : 79f;
-                float y = 138f - (float)row * 37f;
+                float x = (col == 0) ? -76f : 76f;
+                float y = 132f - (float)row * 34f;
 
                 string btnName = BgBtnPrefix + mode.ToString();
                 string shortName = WemobaHomeBgSwitcher.GetBgShortNameByIndex(mode);
@@ -473,8 +528,8 @@ namespace WemobaLan
                 UIWidget btnBg;
                 UILabel btnLbl;
                 CreateDrawerButton(
-                    cardRoot, btnName, x, y, 148, 32,
-                    UnselectedBtnColor, shortName, 16, 12, uiLayer,
+                    cardRoot, btnName, x, y, 142, 30,
+                    UnselectedBtnColor, shortName, 15, 12, uiLayer,
                     bgClickDelegate, out btnBg, out btnLbl);
 
                 _bgBtnModes[_bgBtnCount] = mode;
@@ -483,20 +538,20 @@ namespace WemobaLan
                 _bgBtnCount++;
             }
 
-            // 区域 2：冬季飘雪与红福（Y = -94 单行横条）
+            // 区域 2：冬季飘雪与红福（Y = -82 单行横条）
             CreateLabel(
-                cardRoot, "SecWinterTitle", -62f, -94f, 180, 28, 18,
+                cardRoot, "SecWinterTitle", -62f, -82f, 176, 26, 17,
                 "冬季飘雪与红福", UnselectedTextColor, NGUIText.Alignment.Left, 10, uiLayer);
 
             CreateDrawerButton(
-                cardRoot, "DrawerWinterFxBtn", 95f, -94f, 116, 32,
-                UnselectedBtnColor, "已开启", 16, 12, uiLayer,
+                cardRoot, "DrawerWinterFxBtn", 92f, -82f, 112, 30,
+                UnselectedBtnColor, "已开启", 15, 12, uiLayer,
                 new UIEventListener.VoidDelegate(OnWinterFxButtonClicked),
                 out _winterFxBtnBg, out _winterFxBtnLabel);
 
             // 区域 3：大厅主题音乐（2 × 2 网格）
             CreateLabel(
-                cardRoot, "SecBgmTitle", 0f, -132f, 304, 24, 16,
+                cardRoot, "SecBgmTitle", 0f, -118f, 294, 22, 16,
                 "大厅主题音乐", SectionTextColor, NGUIText.Alignment.Left, 10, uiLayer);
 
             UIEventListener.VoidDelegate bgmClickDelegate = new UIEventListener.VoidDelegate(OnBgmButtonClicked);
@@ -515,8 +570,8 @@ namespace WemobaLan
             {
                 int col = b % 2;
                 int row = b / 2;
-                float x = (col == 0) ? -79f : 79f;
-                float y = -164f - (float)row * 40f;
+                float x = (col == 0) ? -76f : 76f;
+                float y = -148f - (float)row * 37f;
 
                 string btnName = BgmBtnPrefix + b.ToString();
                 string bgmName = WemobaHomeBgSettingsUi.GetBgmShortName(b);
@@ -524,8 +579,8 @@ namespace WemobaLan
                 UIWidget btnBg;
                 UILabel btnLbl;
                 CreateDrawerButton(
-                    cardRoot, btnName, x, y, 148, 34,
-                    UnselectedBtnColor, bgmName, 16, 12, uiLayer,
+                    cardRoot, btnName, x, y, 142, 32,
+                    UnselectedBtnColor, bgmName, 15, 12, uiLayer,
                     bgmClickDelegate, out btnBg, out btnLbl);
 
                 _bgmBtnBgs[_bgmBtnCount] = btnBg;

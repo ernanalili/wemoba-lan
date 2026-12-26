@@ -461,7 +461,7 @@ namespace WemobaLan
                 next.transform.localPosition = Vector3.zero;
                 next.transform.localRotation = Quaternion.identity;
                 next.transform.localScale = Vector3.one;
-                ApplyHomeBg21x9Scale(ctrl, next);
+                ApplyHomeBgAdaptiveScale(ctrl, next);
                 if (seq != _liveSwapSeq) return false;
 
                 // No frame boundary here. Keep the old instance intact until activation succeeds.
@@ -606,49 +606,81 @@ namespace WemobaLan
             return null;
         }
 
-        private static void ApplyHomeBg21x9Scale(MainEntryCtrl ctrl, GameObject background)
+        private static UITexture FindHomeBgBaseTexture(GameObject background)
+        {
+            if (background == null)
+            {
+                return null;
+            }
+            UITexture fallback = null;
+            Component[] widgets = background.GetComponentsInChildren(typeof(UITexture), true);
+            if (widgets != null)
+            {
+                for (int i = 0; i < widgets.Length; i++)
+                {
+                    UITexture tex = widgets[i] as UITexture;
+                    if (tex == null || tex.gameObject == null) continue;
+                    if (tex.gameObject.name == "TextureBG01")
+                    {
+                        return tex;
+                    }
+                    if (fallback == null && tex.depth <= -2 && tex.width >= 1000 && tex.width <= 2048)
+                    {
+                        fallback = tex;
+                    }
+                }
+            }
+            return fallback;
+        }
+
+        public static void ApplyHomeBgAdaptiveScale(MainEntryCtrl ctrl, GameObject background)
         {
             if (ctrl == null || background == null || Screen.height <= 0 || Screen.width <= 0)
             {
                 return;
             }
+
+            // Keep root (hero portrait TextureBG02+, hair/wings/weapons/VFX) at 1:1 so wide screens never crop heads.
+            Vector3 rootScale = background.transform.localScale;
+            if (Mathf.Abs(rootScale.x - 1.0f) > 0.005f || Mathf.Abs(rootScale.y - 1.0f) > 0.005f)
+            {
+                background.transform.localScale = Vector3.one;
+            }
+
+            UITexture bgTex = FindHomeBgBaseTexture(background);
+            if (bgTex == null || bgTex.transform == null)
+            {
+                return;
+            }
+
             float aspect = (float)Screen.width / (float)Screen.height;
             if (aspect > 1.79f)
             {
                 UIRoot root = FindParentUIRoot(ctrl.transform);
                 int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
-                float fullW = (float)activeH * aspect + 8f;
+                float fullW = (float)activeH * aspect + 16f;
+                float fullH = (float)activeH + 8f;
 
-                int maxBaseW = 0;
-                Component[] widgets = background.GetComponentsInChildren(typeof(UIWidget), true);
-                if (widgets != null)
+                float baseW = (bgTex.width > 0) ? (float)bgTex.width : 1136f;
+                float baseH = (bgTex.height > 0) ? (float)bgTex.height : 852f;
+                Vector3 bgPos = bgTex.transform.localPosition;
+                float scaleX = (fullW + 2f * Mathf.Abs(bgPos.x)) / baseW;
+                float scaleY = (fullH + 2f * Mathf.Abs(bgPos.y)) / baseH;
+                float bgCover = Mathf.Clamp(Mathf.Max(1.0f, Mathf.Max(scaleX, scaleY)), 1.0f, 2.0f);
+
+                Vector3 tls = bgTex.transform.localScale;
+                if (Mathf.Abs(tls.x - bgCover) > 0.005f || Mathf.Abs(tls.y - bgCover) > 0.005f)
                 {
-                    for (int i = 0; i < widgets.Length; i++)
-                    {
-                        UIWidget w = widgets[i] as UIWidget;
-                        if (w != null && w.width > maxBaseW && w.width <= 2048)
-                        {
-                            maxBaseW = w.width;
-                        }
-                    }
-                }
-                if (maxBaseW < 960)
-                {
-                    maxBaseW = 1136;
-                }
-                float cover = (fullW > (float)maxBaseW)
-                    ? Mathf.Clamp(fullW / (float)maxBaseW, 1.0f, 1.85f)
-                    : 1.0f;
-                Vector3 als = background.transform.localScale;
-                if (Mathf.Abs(als.x - cover) > 0.01f || Mathf.Abs(als.y - cover) > 0.01f)
-                {
-                    background.transform.localScale = new Vector3(cover, cover, 1.0f);
+                    bgTex.transform.localScale = new Vector3(bgCover, bgCover, 1.0f);
                 }
             }
-            else if (Mathf.Abs(background.transform.localScale.x - 1.0f) > 0.01f ||
-                     Mathf.Abs(background.transform.localScale.y - 1.0f) > 0.01f)
+            else
             {
-                background.transform.localScale = Vector3.one;
+                Vector3 tls = bgTex.transform.localScale;
+                if (Mathf.Abs(tls.x - 1.0f) > 0.005f || Mathf.Abs(tls.y - 1.0f) > 0.005f)
+                {
+                    bgTex.transform.localScale = Vector3.one;
+                }
             }
         }
 

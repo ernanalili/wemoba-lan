@@ -80,6 +80,23 @@ namespace WemobaLan
         private static UISprite _allyAfkSprite;
         private static UILabel _allyAfkLabel;
 
+        private const string WildRiftOpSectionName = "__WemobaWildRiftOpSection__";
+        private static readonly string[] WildRiftOpBtnTitles = new string[]
+        {
+            "原版切敌",
+            "手游头像锁敌",
+            "手游头像+普攻拖拽"
+        };
+        private static readonly string[] WildRiftOpDescs = new string[]
+        {
+            "当前：保持游戏原版切敌与自动选敌逻辑",
+            "当前：局内右侧显示敌方英雄头像，点击头像即刻精准锁敌（再点解锁）",
+            "当前：支持头像锁敌 + 按住普攻键向任意敌方单位360°拖拽瞄准"
+        };
+        private static UISprite[] _opTargetSprites;
+        private static UILabel[] _opTargetLabels;
+        private static UILabel _opTargetDescLabel;
+
         // ==================== Public Static API Contract ====================
 
         public static int GetBgmThemeCount()
@@ -239,6 +256,7 @@ namespace WemobaLan
             try
             {
                 CleanupBaseSettingsFooterAndOtherSet(ctrl);
+                AttachWildRiftTargetingToOperationTab(ctrl);
                 SetupPersonalSettingsTab(ctrl);
                 RefreshAllThemeViews();
             }
@@ -265,6 +283,140 @@ namespace WemobaLan
                 ctrl.m_BaseInfoButtonOrientation.transform.parent != null)
             {
                 ctrl.m_BaseInfoButtonOrientation.transform.parent.gameObject.SetActive(false);
+            }
+        }
+
+        // ==================== Tab 2: Wild Rift Target-Lock Section inside Operation Tab ====================
+
+        private static void AttachWildRiftTargetingToOperationTab(SystemSetingsCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.OperSetPanel == null || ctrl.openMyVideoBtn == null)
+            {
+                return;
+            }
+            Transform opBgTr = ctrl.OperSetPanel.transform.Find("BG");
+            if (opBgTr == null)
+            {
+                return;
+            }
+            if (opBgTr.Find(WildRiftOpSectionName) != null)
+            {
+                RefreshTargetStyle();
+                return;
+            }
+
+            const float shiftY = -140f;
+            for (int i = 0; i < opBgTr.childCount; i++)
+            {
+                Transform ch = opBgTr.GetChild(i);
+                if (ch == null) continue;
+                string nm = ch.name;
+                if (nm == "bg")
+                {
+                    for (int j = 0; j < ch.childCount; j++)
+                    {
+                        Transform sub = ch.GetChild(j);
+                        if (sub == null) continue;
+                        UISprite bgSp = sub.GetComponent(typeof(UISprite)) as UISprite;
+                        if (bgSp != null && bgSp.height >= 1000)
+                        {
+                            bgSp.height += 140;
+                            Vector3 bp = sub.localPosition;
+                            sub.localPosition = new Vector3(bp.x, bp.y - 70f, bp.z);
+                        }
+                        else if (sub.localPosition.y < -370f)
+                        {
+                            Vector3 bp = sub.localPosition;
+                            sub.localPosition = new Vector3(bp.x, bp.y + shiftY, bp.z);
+                        }
+                    }
+                }
+                else if (nm == "checkbox")
+                {
+                    for (int j = 0; j < ch.childCount; j++)
+                    {
+                        Transform sub = ch.GetChild(j);
+                        if (sub != null && sub.localPosition.y < -370f)
+                        {
+                            Vector3 bp = sub.localPosition;
+                            sub.localPosition = new Vector3(bp.x, bp.y + shiftY, bp.z);
+                        }
+                    }
+                }
+                else if (ch.localPosition.y < -370f)
+                {
+                    Vector3 bp = ch.localPosition;
+                    ch.localPosition = new Vector3(bp.x, bp.y + shiftY, bp.z);
+                }
+            }
+
+            int uiLayer = opBgTr.gameObject.layer;
+            Font ttfFont = null;
+            UIFont bmpFont = null;
+            UILabel anyOpLbl = opBgTr.GetComponentInChildren(typeof(UILabel)) as UILabel;
+            HarvestFont(anyOpLbl, ctrl.openMyVideoBtn, out ttfFont, out bmpFont);
+
+            GameObject sec = new GameObject(WildRiftOpSectionName);
+            sec.layer = uiLayer;
+            sec.transform.parent = opBgTr;
+            sec.transform.localPosition = Vector3.zero;
+            sec.transform.localRotation = Quaternion.identity;
+            sec.transform.localScale = Vector3.one;
+
+            CreateSectionLabel(
+                sec.transform, "Title", "LOL手游切敌模式",
+                -288f, -382f, 200, 30, 22, ColorSectionTitle,
+                UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
+
+            CreateSectionLabel(
+                sec.transform, "Hint", "支持敌方头像锁敌与普攻拖拽瞄准（点击即时生效）",
+                -82f, -382f, 600, 28, 17, ColorHintText,
+                UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
+
+            _opTargetSprites = new UISprite[3];
+            _opTargetLabels = new UILabel[3];
+            UIEventListener.VoidDelegate clickDel = new UIEventListener.VoidDelegate(OnOpWildRiftStyleClicked);
+            float[] xs = new float[] { -160f, 116f, 392f };
+            for (int i = 0; i < 3; i++)
+            {
+                UISprite sp;
+                UILabel lb;
+                CloneOptionButton(
+                    ctrl.openMyVideoBtn, sec.transform, "WildRiftStyle_" + i,
+                    WildRiftOpBtnTitles[i],
+                    xs[i], -438f, 256, 50, 20, clickDel, out sp, out lb);
+                _opTargetSprites[i] = sp;
+                _opTargetLabels[i] = lb;
+            }
+
+            _opTargetDescLabel = CreateSectionLabel(
+                sec.transform, "ModeDesc", WildRiftOpDescs[0],
+                -288f, -486f, 808, 28, 17, ColorHintText,
+                UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
+
+            UIScrollView sv = ctrl.OperSetPanel.GetComponent(typeof(UIScrollView)) as UIScrollView;
+            if (sv != null)
+            {
+                sv.UpdateScrollbars(true);
+            }
+            RefreshTargetStyle();
+        }
+
+        private static void OnOpWildRiftStyleClicked(GameObject go)
+        {
+            if (go == null || string.IsNullOrEmpty(go.name))
+            {
+                return;
+            }
+            const string prefix = "WildRiftStyle_";
+            if (!go.name.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return;
+            }
+            int style;
+            if (int.TryParse(go.name.Substring(prefix.Length), out style))
+            {
+                WemobaWildRiftTargeting.SetStyle(style, true);
             }
         }
 
@@ -414,16 +566,16 @@ namespace WemobaLan
             UIFont bmpFont = null;
             HarvestFont(fontSourceLabel, btnTemplate, out ttfFont, out bmpFont);
 
-            // Section 1 right-side hint next to OpenVideoToggle (Y ≈ +112)
+            // Section 1 right-side hint next to OpenVideoToggle (Y ≈ +112), aligned inside BG X ∈ [-288, +520]
             CreateSectionLabel(
                 root.transform, "WinterFxHint", "开关首页雪花与底栏红福装饰（实时生效）",
-                180f, 112f, 380, 28, 18, ColorHintText,
-                UIWidget.Pivot.Center, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
+                20f, 112f, 500, 28, 18, ColorHintText,
+                UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
 
-            // Section 2: Home Dynamic Background (11 buttons: Rotate + 10 official BGs, 2 rows x 6 cols)
+            // Section 2: Home Dynamic Background (11 buttons: Rotate + 10 official BGs, 2 rows x 6 cols, X ∈ [-288, +518])
             CreateSectionLabel(
                 root.transform, "SecTitle_HomeBg", "首页动态背景",
-                -380f, 64f, 300, 30, 22, ColorSectionTitle,
+                -288f, 64f, 300, 30, 22, ColorSectionTitle,
                 UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
 
             int bgCount = WemobaHomeBgSwitcher.BgCount;
@@ -438,7 +590,7 @@ namespace WemobaLan
                 int mode = (i == 0) ? WemobaHomeBgSwitcher.ModeRotateAll : (i - 1);
                 int row = i / 6;
                 int col = i % 6;
-                float bx = -329f + (float)col * 158f;
+                float bx = -225f + (float)col * 136f;
                 float by = (row == 0) ? 18f : -36f;
 
                 _bgBtnModes[i] = mode;
@@ -447,15 +599,15 @@ namespace WemobaLan
                 CloneOptionButton(
                     btnTemplate, root.transform, "BgMode_" + mode,
                     WemobaHomeBgSwitcher.GetBgShortNameByIndex(mode),
-                    bx, by, 146, 44, 19, bgClickDel, out sp, out lb);
+                    bx, by, 126, 44, 18, bgClickDel, out sp, out lb);
                 _bgBtnSprites[i] = sp;
                 _bgBtnLabels[i] = lb;
             }
 
-            // Section 3: Lobby Theme BGM (4 buttons, 1 row x 4 cols)
+            // Section 3: Lobby Theme BGM (4 buttons, 1 row x 4 cols, X ∈ [-288, +520])
             CreateSectionLabel(
                 root.transform, "SecTitle_LobbyBgm", "大厅主题音乐",
-                -380f, -92f, 300, 30, 22, ColorSectionTitle,
+                -288f, -92f, 300, 30, 22, ColorSectionTitle,
                 UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
 
             int bgmCount = BgmShortNames.Length;
@@ -465,44 +617,44 @@ namespace WemobaLan
             UIEventListener.VoidDelegate bgmClickDel = new UIEventListener.VoidDelegate(OnBgmThemeBtnClicked);
             for (int i = 0; i < bgmCount; i++)
             {
-                float bx = -285f + (float)i * 234f;
+                float bx = -193f + (float)i * 206f;
                 UISprite sp;
                 UILabel lb;
                 CloneOptionButton(
                     btnTemplate, root.transform, "BgmTheme_" + i,
                     BgmShortNames[i],
-                    bx, -138f, 210, 46, 20, bgmClickDel, out sp, out lb);
+                    bx, -138f, 190, 46, 19, bgmClickDel, out sp, out lb);
                 _bgmBtnSprites[i] = sp;
                 _bgmBtnLabels[i] = lb;
             }
 
-            // Section 4: Controls & Singleplayer Extensions (4 columns, aligned with BGM)
+            // Section 4: Controls & Singleplayer Extensions (4 columns, X ∈ [-288, +520], aligned with BGM)
             CreateSectionLabel(
                 root.transform, "SecTitle_Controls", "操控与单机设置",
-                -380f, -196f, 300, 30, 22, ColorSectionTitle,
+                -288f, -196f, 300, 30, 22, ColorSectionTitle,
                 UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
 
             CloneOptionButton(
                 btnTemplate, root.transform, "BtnSkillMargin", FormatSkillMarginText(),
-                -285f, -246f, 210, 48, 20,
+                -193f, -246f, 190, 48, 19,
                 new UIEventListener.VoidDelegate(OnSkillMarginClicked),
                 out _skillMarginSprite, out _skillMarginLabel);
 
             CloneOptionButton(
                 btnTemplate, root.transform, "BtnSkillSync", FormatSkillSyncText(),
-                -51f, -246f, 210, 48, 20,
+                13f, -246f, 190, 48, 19,
                 new UIEventListener.VoidDelegate(OnSkillSyncClicked),
                 out _skillSyncSprite, out _skillSyncLabel);
 
             CloneOptionButton(
                 btnTemplate, root.transform, "BtnTargetStyle", WemobaWildRiftTargeting.Label,
-                183f, -246f, 210, 48, 20,
+                219f, -246f, 190, 48, 19,
                 new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle),
                 out _targetSprite, out _targetLabel);
 
             CloneOptionButton(
                 btnTemplate, root.transform, "BtnAllyAfk", FormatAllyAfkText(),
-                417f, -246f, 210, 48, 20,
+                425f, -246f, 190, 48, 19,
                 new UIEventListener.VoidDelegate(OnAllyAfkClicked),
                 out _allyAfkSprite, out _allyAfkLabel);
         }
@@ -668,10 +820,22 @@ namespace WemobaLan
 
         internal static void RefreshTargetStyle()
         {
+            int style = WemobaWildRiftTargeting.Style;
             if (_targetLabel != null)
             {
                 _targetLabel.text = WemobaWildRiftTargeting.Label;
-                ApplyButtonStyle(_targetSprite, _targetLabel, WemobaWildRiftTargeting.Style != 0);
+                ApplyButtonStyle(_targetSprite, _targetLabel, style != 0);
+            }
+            if (_opTargetSprites != null && _opTargetLabels != null)
+            {
+                for (int i = 0; i < _opTargetSprites.Length && i < _opTargetLabels.Length; i++)
+                {
+                    ApplyButtonStyle(_opTargetSprites[i], _opTargetLabels[i], i == style);
+                }
+            }
+            if (_opTargetDescLabel != null && style >= 0 && style < WildRiftOpDescs.Length)
+            {
+                _opTargetDescLabel.text = WildRiftOpDescs[style];
             }
         }
 
@@ -771,6 +935,7 @@ namespace WemobaLan
             UISprite sp = go.GetComponent(typeof(UISprite)) as UISprite;
             if (sp != null)
             {
+                sp.pivot = UIWidget.Pivot.Center;
                 sp.width = w;
                 sp.height = h;
                 sp.depth = 5;
@@ -793,6 +958,7 @@ namespace WemobaLan
             UILabel lbl = go.GetComponentInChildren(typeof(UILabel)) as UILabel;
             if (lbl != null)
             {
+                lbl.pivot = UIWidget.Pivot.Center;
                 lbl.transform.localPosition = Vector3.zero;
                 lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
                 lbl.alignment = NGUIText.Alignment.Center;
@@ -928,11 +1094,19 @@ namespace WemobaLan
             return "我方挂机:" + c.ToString() + "人";
         }
 
+        internal static void ShowSettingsToast(string msg)
+        {
+            ShowToast(msg);
+        }
+
         private static void ShowToast(string msg)
         {
             try
             {
-                TipsMgr.ShowTransParentTips(msg, Color.white, new Vector3(0f, 160f, 0f), 1.8f, string.Empty);
+                Vector3 pos = WemobaHomeThemeDrawer.IsDrawerOpen
+                    ? new Vector3(-110f, 256f, 0f)
+                    : new Vector3(0f, 256f, 0f);
+                TipsMgr.ShowTransParentTips(msg, Color.white, pos, 1.8f, string.Empty);
             }
             catch
             {

@@ -25,6 +25,7 @@ namespace WemobaLan
         public const byte ROOM_CHAT_REQ = 0x19;
         public const byte ROOM_STATE = 0x1A;
         public const byte ROOM_CHAT_BROADCAST = 0x1B;
+        public const byte BP_ACTION_REQ = 0x1C;
 
         public const byte START_MATCH_REQ = 0x20;
         public const byte MATCH_INIT = 0x21;
@@ -95,6 +96,62 @@ namespace WemobaLan
         public long DisconnectDeadlineMs;
     }
 
+    public sealed class BpSwapOfferData
+    {
+        public int FromSlot;
+        public int ToSlot;
+        public long ExpiresAtMs;
+    }
+
+    public sealed class BpStateViewData
+    {
+        public string Stage = "BAN"; // BAN | PICK | ADJUST
+        public int StepIndex;
+        public int TotalSteps;
+        public int ActiveTeam; // 1=Blue, 2=Red, 0=Adjust
+        public List<int> ActiveSlots = new List<int>();
+        public int BansPerTeam = 2;
+        public List<int> BlueBans = new List<int>();
+        public List<int> RedBans = new List<int>();
+        public Dictionary<int, int> HoverBySlot = new Dictionary<int, int>();
+        public List<int> LockedSlots = new List<int>();
+        public long TurnDeadlineMs;
+        public long ServerTimeMs;
+        public List<BpSwapOfferData> SwapOffers = new List<BpSwapOfferData>();
+
+        public bool IsSlotActive(int slot)
+        {
+            for (int i = 0; i < ActiveSlots.Count; i++)
+            {
+                if (ActiveSlots[i] == slot) return true;
+            }
+            return false;
+        }
+
+        public bool IsSlotLocked(int slot)
+        {
+            for (int i = 0; i < LockedSlots.Count; i++)
+            {
+                if (LockedSlots[i] == slot) return true;
+            }
+            return false;
+        }
+
+        public bool IsHeroBanned(int heroId)
+        {
+            if (heroId <= 0) return false;
+            for (int i = 0; i < BlueBans.Count; i++) if (BlueBans[i] == heroId) return true;
+            for (int i = 0; i < RedBans.Count; i++) if (RedBans[i] == heroId) return true;
+            return false;
+        }
+
+        public int GetHoverForSlot(int slot)
+        {
+            int h;
+            return HoverBySlot.TryGetValue(slot, out h) ? h : 0;
+        }
+    }
+
     public sealed class RoomSnapshotData
     {
         public string RoomCode = "";
@@ -108,6 +165,8 @@ namespace WemobaLan
         public int TickMs = 66;
         public string MatchId = "";
         public uint CurrentFrame;
+        public bool DraftMode;
+        public BpStateViewData Bp;
         public List<RoomPlayerView> Players = new List<RoomPlayerView>();
     }
 
@@ -572,6 +631,11 @@ namespace WemobaLan
             snap.TickMs = GetInt(roomObj, "tick_ms", 66);
             snap.MatchId = GetString(roomObj, "match_id", "");
             snap.CurrentFrame = GetUInt(roomObj, "current_frame", 0);
+            snap.DraftMode = GetBool(roomObj, "draft_mode", false);
+            if (HasKey(roomObj, "bp"))
+            {
+                snap.Bp = ParseBpStateView(roomObj["bp"]);
+            }
 
             if (HasKey(roomObj, "players"))
             {
@@ -687,6 +751,78 @@ namespace WemobaLan
             chat.QuickId = GetInt(obj, "quick_id", 0);
             chat.HeroId = GetInt(obj, "hero_id", 0);
             return chat;
+        }
+
+        private static BpStateViewData ParseBpStateView(JsonData obj)
+        {
+            if (obj == null || !obj.IsObject) return null;
+            BpStateViewData bp = new BpStateViewData();
+            bp.Stage = GetString(obj, "stage", "BAN");
+            bp.StepIndex = GetInt(obj, "step_index", 0);
+            bp.TotalSteps = GetInt(obj, "total_steps", 0);
+            bp.ActiveTeam = GetInt(obj, "active_team", 0);
+            bp.BansPerTeam = GetInt(obj, "bans_per_team", 2);
+            bp.TurnDeadlineMs = GetLong(obj, "turn_deadline_ms", 0L);
+            bp.ServerTimeMs = GetLong(obj, "server_time_ms", 0L);
+
+            ParseIntList(obj, "active_slots", bp.ActiveSlots);
+            ParseIntList(obj, "blue_bans", bp.BlueBans);
+            ParseIntList(obj, "red_bans", bp.RedBans);
+            ParseIntList(obj, "locked_slots", bp.LockedSlots);
+
+            if (HasKey(obj, "hover_by_slot"))
+            {
+                JsonData hObj = obj["hover_by_slot"];
+                IDictionary hDict = (hObj != null && hObj.IsObject) ? (hObj as IDictionary) : null;
+                if (hDict != null)
+                {
+                    foreach (DictionaryEntry de in hDict)
+                    {
+                        int slotKey;
+                        if (de.Key != null && int.TryParse(de.Key.ToString(), out slotKey))
+                        {
+                            int hid = GetInt(hObj, de.Key.ToString(), 0);
+                            if (hid > 0) bp.HoverBySlot[slotKey] = hid;
+                        }
+                    }
+                }
+            }
+
+            if (HasKey(obj, "swap_offers"))
+            {
+                JsonData offers = obj["swap_offers"];
+                if (offers != null && offers.IsArray)
+                {
+                    for (int i = 0; i < offers.Count; i++)
+                    {
+                        JsonData o = offers[i];
+                        if (o == null || !o.IsObject) continue;
+                        BpSwapOfferData d = new BpSwapOfferData();
+                        d.FromSlot = GetInt(o, "from_slot", -1);
+                        d.ToSlot = GetInt(o, "to_slot", -1);
+                        d.ExpiresAtMs = GetLong(o, "expires_at_ms", 0L);
+                        if (d.FromSlot >= 0 && d.ToSlot >= 0) bp.SwapOffers.Add(d);
+                    }
+                }
+            }
+            return bp;
+        }
+
+        private static void ParseIntList(JsonData obj, string key, List<int> dst)
+        {
+            if (obj == null || dst == null || !HasKey(obj, key)) return;
+            JsonData arr = obj[key];
+            if (arr == null || !arr.IsArray) return;
+            for (int i = 0; i < arr.Count; i++)
+            {
+                try
+                {
+                    dst.Add(int.Parse(arr[i].ToString()));
+                }
+                catch
+                {
+                }
+            }
         }
 
         private static int[] GetIntArrayFixed6(JsonData obj, string key)

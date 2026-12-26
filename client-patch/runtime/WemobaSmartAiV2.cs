@@ -1069,6 +1069,51 @@ namespace WemobaLan
             return 0;
         }
 
+        private static bool IsOfflineEasyBotHero(BattleActor actor)
+        {
+            if (actor == null || actor.OwnerBattle == null || actor.actorInfo == null) return false;
+            if (WemobaLanSession.IsOnlineGame) return false;
+            if ((BattleUitls.IsPVEMode() && !actor.OwnerBattle.IsPveMobaMode()) || BattleUitls.IsArenaMode() ||
+                actor.OwnerBattle.IsGuideMode() || actor.OwnerBattle.IsPVEHDMode())
+            {
+                return false;
+            }
+            if (BattleUitls.IsPlayer(actor) && !actor.OwnerBattle.IsAutoBattle() && !actor.GetPVPMobaHostAI())
+            {
+                return false;
+            }
+            if (WemobaSingleplayerCampaign.IsOfflineAllyHandicapAfk(actor.ActorId))
+            {
+                return false;
+            }
+            return AIBattleSetting.GetBevAI_LVL() == BevAI_LVL.BevAI_MODE_LVL1;
+        }
+
+        private static bool IsTpSkillCastableStrict(BattleActor owner)
+        {
+            if (owner == null || owner.actorInfo == null || owner.actorInfo.behavior == null) return false;
+            if (owner.actorInfo.attrib != null &&
+                owner.actorInfo.attrib.GetState(ActorStateType.EPSI_CAN_NOT_SPELL_ATTACK))
+            {
+                return false;
+            }
+            string failOut = string.Empty;
+            if (owner.m_BuffCtrlEffect != null && !owner.m_BuffCtrlEffect.IsCanCastSkill(ref failOut))
+            {
+                return false;
+            }
+            MobaSkill tpSkill = owner.actorInfo.behavior.FindMobaSkillById(ActorAIUtils.GetTpSkillID());
+            if (tpSkill == null || tpSkill.skillData == null || tpSkill.iRestCoolDownFrames > 0)
+            {
+                return false;
+            }
+            if (owner.mCommCD != null && owner.mCommCD.IsInCDByCapIndex(tpSkill.skillData.iCapIndex))
+            {
+                return false;
+            }
+            return tpSkill.CanCast();
+        }
+
         public static int OverrideHeroCondTp(BevNodeInputParam input)
         {
             if (BattleUitls.IsRANDOMPVP() || BattleServerLogicCtrl.iMapID == 1908) return 0;
@@ -1076,7 +1121,8 @@ namespace WemobaLan
             BattleActor owner = input.owner;
             if (owner.OwnerBattle != null && owner.OwnerBattle.IsPveMobaMode()) return 0;
             int tier = ResolveHeroAiTier(owner);
-            if (tier == TIER_VANILLA) return -1;
+            bool easyBotSafeTp = (tier == TIER_VANILLA) && IsOfflineEasyBotHero(owner);
+            if (tier == TIER_VANILLA && !easyBotSafeTp) return -1;
 
             if (owner.mAutoCtrl == null || owner.m_AISystem == null ||
                 !TpPermission.CheckBevTomatoOrConfig(owner, Bev_AIAutoControlType.BEV_AUTO_TP)) return 0;
@@ -1145,27 +1191,30 @@ namespace WemobaLan
             const long firstCastSq = ((200001L * 200001L + 9999L) / 10000L) * 10000L;
             if (castSq < firstCastSq)
             {
-                if (fountainSq > RangeSq(115000) && input.escapeParam != null)
+                if (fountainSq > RangeSq(115000))
                 {
-                    input.escapeParam.bTrigger = true;
-                    input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
+                    // Walk directly into own fountain instead of BEVESCAPE_LINE trapping bot at m_BirdFindPath[0] (12~19m outside fountain)
+                    if (owner.behavior != null && owner.behavior.logicMovement != null &&
+                        owner.m_BuffCtrlEffect != null && owner.m_BuffCtrlEffect.IsCanMove())
+                    {
+                        _kitePathBuf.Clear();
+                        _kitePathBuf.Add(owner.actorInfo.Position);
+                        _kitePathBuf.Add(spawnPos);
+                        owner.behavior.logicMovement.MoveByPath(_kitePathBuf, null);
+                    }
+                    if (input.escapeParam != null)
+                    {
+                        input.escapeParam.bTrigger = true;
+                        input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
+                    }
                 }
                 return 0;
             }
 
             // Pre-check all BevActionTp::DoUseTpSkill guards (danger, IsInBattle 3s timer,
-            // visual-range enemy hero/minion, TP skill CD/mCommCD) so we NEVER enter BevActionTp
+            // visual-range enemy hero/minion, TP skill CD/mCommCD, silence/CanCast) so we NEVER enter BevActionTp
             // when DoUseTpSkill would skip casting and trigger CheckDeBuffFinished Frame-1 thrash.
-            bool tpSkillReady = false;
-            if (owner.actorInfo != null && owner.actorInfo.behavior != null)
-            {
-                MobaSkill tpSkill = owner.actorInfo.behavior.FindMobaSkillById(ActorAIUtils.GetTpSkillID());
-                if (tpSkill != null && tpSkill.skillData != null && tpSkill.iRestCoolDownFrames <= 0)
-                {
-                    bool inCommCd = (owner.mCommCD != null && owner.mCommCD.IsInCDByCapIndex(tpSkill.skillData.iCapIndex));
-                    tpSkillReady = !inCommCd;
-                }
-            }
+            bool tpSkillReady = IsTpSkillCastableStrict(owner);
             bool inBattle = (owner.m_AISystem != null && owner.m_AISystem.IsInBattle());
             bool visualEnemyNear = (ActorAIUtils.GetTpAllEnemyCntByVisualRange(owner) > 0);
 
@@ -1240,7 +1289,8 @@ namespace WemobaLan
         {
             if (node == null || input == null || input.owner == null) return;
             BattleActor owner = input.owner;
-            if (ResolveHeroAiTier(owner) == TIER_VANILLA) return;
+            int tier = ResolveHeroAiTier(owner);
+            if (tier == TIER_VANILLA && !IsOfflineEasyBotHero(owner)) return;
             if (node.m_RunningStatus != BevRunningStatus.k_BRS_Executing) return;
             if (owner.OwnerBattle == null || owner.actorInfo == null || owner.actorInfo.IsDead()) return;
 
@@ -1295,6 +1345,23 @@ namespace WemobaLan
                                owner.behavior.logicMovement.state == null ||
                                owner.behavior.logicMovement.state.stateId != ActorStateId.Running);
             int stallMs = nowMs - _slots[slotIdx].EscapeLastMoveMs;
+
+            // Low-HP bot stalled outside fountain (>11.5m, e.g. at m_BirdFindPath[0] or under own tower after
+            // OnCheckLineFinished/path-end) -> keep walking straight into fountain instead of standing still.
+            long fDistSq = HorizontalSq(fdx, fdz);
+            if (fDistSq > 115000L * 115000L && GetHpPctD4(owner) <= 3600 &&
+                (notRunning || stallMs >= 600) && (nowMs - _slots[slotIdx].EscapeReissueMs >= 400))
+            {
+                if (owner.behavior != null && owner.behavior.logicMovement != null)
+                {
+                    _kitePathBuf.Clear();
+                    _kitePathBuf.Add(myPos);
+                    _kitePathBuf.Add(ownSpawn);
+                    owner.behavior.logicMovement.MoveByPath(_kitePathBuf, null);
+                    _slots[slotIdx].EscapeReissueMs = nowMs;
+                    return;
+                }
+            }
 
             if (stallMs >= 2200)
             {

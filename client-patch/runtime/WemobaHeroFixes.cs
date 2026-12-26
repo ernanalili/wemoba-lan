@@ -106,11 +106,44 @@ namespace WemobaLan
             }
         }
 
+        private static bool IsWallPushSkillId(int sid)
+        {
+            return (sid >= 1950200 && sid <= 1950204) || (sid >= 1890200 && sid <= 1890204);
+        }
+
+        private static bool ProbeWallRayD4(Moba.MeshMap.MeshMapMgr meshMap, LogicVector3 origin, LogicVector3 dirD4, int distD4)
+        {
+            LogicVector3 end = new LogicVector3(
+                origin.x + (int)(((long)dirD4.x * (long)distD4) / 10000L),
+                origin.y,
+                origin.z + (int)(((long)dirD4.z * (long)distD4) / 10000L));
+            UnityEngine.Vector3 dst = end.ToFloat();
+            return meshMap.GetCanReachPositionEx(origin.ToFloat(), ref dst);
+        }
+
+        private static bool ProbeWallFanD4(Moba.MeshMap.MeshMapMgr meshMap, LogicVector3 origin, LogicVector3 dirD4, int forwardDistD4, int sideDistD4)
+        {
+            if (ProbeWallRayD4(meshMap, origin, dirD4, forwardDistD4))
+            {
+                return true;
+            }
+            // +/-25 deg pure integer rotation (cos25 = 9063, sin25 = 4226, scale 10000)
+            int rx1 = (int)(((long)dirD4.x * 9063L - (long)dirD4.z * 4226L) / 10000L);
+            int rz1 = (int)(((long)dirD4.x * 4226L + (long)dirD4.z * 9063L) / 10000L);
+            if (ProbeWallRayD4(meshMap, origin, new LogicVector3(rx1, 0, rz1), sideDistD4))
+            {
+                return true;
+            }
+            int rx2 = (int)(((long)dirD4.x * 9063L + (long)dirD4.z * 4226L) / 10000L);
+            int rz2 = (int)(((long)dirD4.x * -4226L + (long)dirD4.z * 9063L) / 10000L);
+            return ProbeWallRayD4(meshMap, origin, new LogicVector3(rx2, 0, rz2), sideDistD4);
+        }
+
         /// <summary>
-        /// Batch H2 [P1 #90 吞神童子 1技能 步生花]:
-        /// Move Node 8 (HurtNode granting stealth + empowered AA buff) from HeroTimeMove.output
-        /// (post-dash landing) to mStartFlyOut (dash launch), so hard-CC mid-dash no longer wastes CD
-        /// without stealth/buff.
+        /// Batch H2 [P1 #90 吞神童子 1技能 步生花] + Bug #07 [P0 #95 霜狼酋长 & #89 虎妞 2技能推墙保晕]:
+        /// 1. For #90 (1900100..1900104): move stealth/buff HurtNode to mStartFlyOut so mid-dash CC doesn't waste CD.
+        /// 2. For #95/#89 (1950200..1950204, 1890200..1890204): extend mWaitEndTime to >=1000 (~1.5 logic frames)
+        ///    so bInSkillMove protects Frame N+1 BatchHurtNode.DoRecv() from being cancelled by held joystick move.
         /// </summary>
         public static void OnPreHeroTimeMoveStart(HeroTimeMove node)
         {
@@ -119,6 +152,14 @@ namespace WemobaLan
                 return;
             }
             int sid = node.owner.skillData.iSkillId;
+            if (IsWallPushSkillId(sid))
+            {
+                if (node.mWaitEndTime < 1000)
+                {
+                    node.mWaitEndTime = 1000;
+                }
+                return;
+            }
             if (sid < 1900100 || sid > 1900104)
             {
                 return;
@@ -161,13 +202,13 @@ namespace WemobaLan
         /// (preserves backswing cancel), turnable skills, and Spell channeling states.
         /// </summary>
         /// <summary>
-        /// W7 [P0 #95 霜狼酋长 2技能 愤怒之刃 (1950200..1950204)]:
-        /// 1. +2.5m push-ahead wall probe (PushMoveNode places enemies 2.0m in front of Frostwolf + 0.5m radius),
-        ///    eliminating the 12.0m~14.5m blind zone where enemies visually slam into walls while bReachObstruct==false.
-        /// 2. Synchronously execute one final-position RangeHit -> ActorUnique -> HurtNode sweep at posTo
-        ///    BEFORE mObstructOutput fires GetActorUniqueList -> BatchHurtNode (Phase 2 stun),
-        ///    fixing both HeroTimeMove-before-Repeat tick-order race and Repeat.timeLen(2000) < mMovingTime(2400).
-        /// 100% deterministic offline & online (0 floats in obb/ring math, 0 generic MethodSpec).
+        /// W7 + Bug #07 [P0 #95 霜狼酋长 (1950200..1950204) &amp; #89 虎妞 (1890200..1890204) 2技能推墙]:
+        /// 1. Synchronously execute one final-position RangeHit sweep at posTo unconditionally BEFORE wall check
+        ///    (fixes Repeat.timeLen(2000) &lt; mMovingTime(2400) AND populates UniqueActor for target wall probe).
+        /// 2. Pure-integer 3-ray fan probe (0 deg 2.5m + +/-25 deg 2.2m) from posTo PLUS +1.5m forward wall probe
+        ///    from every caught enemy's live position in UniqueActor, eliminating diagonal/corner/ice-wall misses.
+        /// 3. Enforce mWaitEndTime &gt;= 1000 so Frame N+1 BatchHurtNode.DoRecv() stun is never dropped by held joystick.
+        /// 100% deterministic offline &amp; online (pure integer rotation, 0 generic MethodSpec).
         /// </summary>
         public static void OnPreHeroTimeMoveFlyLogicFinished(HeroTimeMove node)
         {
@@ -176,41 +217,12 @@ namespace WemobaLan
                 return;
             }
             int sid = node.owner.skillData.iSkillId;
-            if (sid < 1950200 || sid > 1950204)
+            if (!IsWallPushSkillId(sid))
             {
                 return;
             }
 
-            if (!node.bReachObstruct && node.isJudgeObstruct &&
-                BattleDriver.Instance != null && BattleDriver.Instance.CurrentBattle != null &&
-                BattleDriver.Instance.CurrentBattle.mMeshMap != null)
-            {
-                LogicVector3 dir = node.posTo - node.posFrom;
-                dir.y = 0;
-                if (dir.magnitudeD4 <= 100 && node.mActor.IsVaild() &&
-                    node.mActor.battleActor.actorInfo != null &&
-                    node.mActor.battleActor.actorInfo.Transform != null)
-                {
-                    dir = node.mActor.battleActor.actorInfo.Transform.faceToD4;
-                    dir.y = 0;
-                }
-                if (dir.magnitudeD4 > 100)
-                {
-                    dir.NormalizeD4();
-                    LogicVector3 probeEnd = node.posTo + dir * 25000 / 10000;
-                    UnityEngine.Vector3 probeDst = probeEnd.ToFloat();
-                    if (BattleDriver.Instance.CurrentBattle.mMeshMap.GetCanReachPositionEx(node.posTo.ToFloat(), ref probeDst))
-                    {
-                        node.bReachObstruct = true;
-                    }
-                }
-            }
-
-            if (!node.bReachObstruct)
-            {
-                return;
-            }
-
+            // 1. Always execute one final-position RangeHit sweep first so Repeat.timeLen < mMovingTime never drops targets
             bool triggeredSweep = false;
             List<SkillNode> running = node.owner.runningNode;
             if (running != null)
@@ -247,6 +259,65 @@ namespace WemobaLan
                         break;
                     }
                 }
+            }
+
+            // 2. Pure-integer 3-ray fan probe from posTo + per-pushed-target +1.5m forward wall probe
+            if (!node.bReachObstruct && node.isJudgeObstruct &&
+                BattleDriver.Instance != null && BattleDriver.Instance.CurrentBattle != null &&
+                BattleDriver.Instance.CurrentBattle.mMeshMap != null)
+            {
+                Moba.MeshMap.MeshMapMgr meshMap = BattleDriver.Instance.CurrentBattle.mMeshMap;
+                LogicVector3 dir = node.posTo - node.posFrom;
+                dir.y = 0;
+                if (dir.magnitudeD4 <= 100 && node.mActor.IsVaild() &&
+                    node.mActor.battleActor.actorInfo != null &&
+                    node.mActor.battleActor.actorInfo.Transform != null)
+                {
+                    dir = node.mActor.battleActor.actorInfo.Transform.faceToD4;
+                    dir.y = 0;
+                }
+                if (dir.magnitudeD4 > 100)
+                {
+                    dir.NormalizeD4();
+                    if (ProbeWallFanD4(meshMap, node.posTo, dir, 25000, 22000))
+                    {
+                        node.bReachObstruct = true;
+                    }
+                    else if (node.owner.UniqueActor != null && ActorContainerImp.GetInst() != null)
+                    {
+                        List<UniqueActorUtils.UANode> caught = node.owner.UniqueActor.GetNodeList();
+                        if (caught != null)
+                        {
+                            BattleActor caster = node.mActor.IsVaild() ? node.mActor.battleActor : null;
+                            for (int i = 0; i < caught.Count; i++)
+                            {
+                                BattleActor victim = ActorContainerImp.GetInst().FindActor(caught[i].ActorId);
+                                if (victim == null || victim.IsInvalid || victim.actorInfo == null ||
+                                    victim.actorInfo.IsDead() || victim.actorInfo.Transform == null)
+                                {
+                                    continue;
+                                }
+                                if (caster != null && caster.Team != null && victim.Team != null &&
+                                    caster.Team.m_TeamType == victim.Team.m_TeamType)
+                                {
+                                    continue;
+                                }
+                                LogicVector3 vPos = victim.actorInfo.Transform.position;
+                                if (ProbeWallFanD4(meshMap, vPos, dir, 15000, 12000))
+                                {
+                                    node.bReachObstruct = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Protect Frame N+1 BatchHurtNode.DoRecv() from joystick move cancellation
+            if (node.bReachObstruct && node.mWaitEndTime < 1000)
+            {
+                node.mWaitEndTime = 1000;
             }
         }
 
