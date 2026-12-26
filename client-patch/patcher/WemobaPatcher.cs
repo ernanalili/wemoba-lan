@@ -6228,14 +6228,6 @@ namespace WemobaPatcher
                 il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
             );
 
-            MethodReference onUpDownLockPressHook = ImportHook(mod, hooksType, "OnUpDownLockPressNormalTarget", 2);
-            PrependVoidCall(
-                RequireMethod(RequireType(mod, "UpDownLock"), "PresNormalSkillTaregt", 2),
-                onUpDownLockPressHook,
-                Instruction.Create(OpCodes.Ldarg_1),
-                Instruction.Create(OpCodes.Ldarg_2)
-            );
-
             TypeDefinition adjustDirType = RequireType(mod, "Moba.AdjustDirSpecialHandle");
             MethodReference onAdjustDirMoveHook = ImportHook(mod, hooksType, "InterceptOnlineAdjustSkillDirMove", 1);
             MethodReference onAdjustDirPressUpHook = ImportHook(mod, hooksType, "InterceptOnlineAdjustSkillDirPressUp", 1);
@@ -9103,9 +9095,309 @@ namespace WemobaPatcher
             Console.WriteLine("[WemobaPatcher] Applied v12 Unified Fixes (LineEffect P0, NavMesh Seal, 32-bit DBT C# Sanitization, Surrender Plan 1, ARAM 1908 + Exp/Pathing, BigMap/MiniMap/Growth/#102).");
         }
 
+        private static void ApplyBattleInputFixes(ModuleDefinition mod, TypeDefinition hooks, List<MethodDefinition> checkedMethods)
+        {
+            TypeDefinition manager = RequireType(mod, "Moba.BattleActorManager");
+            MethodDefinition next = RequireMethod(manager, "get_NextActorId", 0);
+            next.Body.Instructions.Clear();
+            next.Body.Variables.Clear();
+            ILProcessor il = next.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, ImportHook(mod, hooks, "AllocateActorId", 1));
+            il.Emit(OpCodes.Ret);
+            checkedMethods.Add(next);
+            MethodDefinition register = RequireMethod(manager, "RegisterActor", 1);
+            PrependVoidCall(register, ImportHook(mod, hooks, "CheckActorRegistration", 2),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+            checkedMethods.Add(register);
+
+            foreach (string name in new string[] { "DeleteActor", "BeDettachedBattle" })
+            {
+                MethodDefinition md = RequireMethod(RequireType(mod, "Moba.BattleTeam"), name, name == "DeleteActor" ? 1 : 0);
+                int count = 0;
+                foreach (Instruction ins in md.Body.Instructions)
+                {
+                    MethodReference mr = ins.Operand as MethodReference;
+                    if (mr == null || mr.Name != "UnregisterActor" || mr.DeclaringType.FullName != manager.FullName) continue;
+                    Instruction id = ins.Previous;
+                    MethodReference get = id.Operand as MethodReference;
+                    if (get == null || get.Name != "get_ActorId") throw new InvalidOperationException(name + " actor stack changed");
+                    // Retain the actor on the stack instead of reducing it to an integer.
+                    id.OpCode = OpCodes.Nop;
+                    id.Operand = null;
+                    ins.OpCode = OpCodes.Call;
+                    ins.Operand = ImportHook(mod, hooks, "UnregisterMatchingActor", 2);
+                    count++;
+                }
+                if (count != 1) throw new InvalidOperationException(name + " unregister count " + count);
+                checkedMethods.Add(md);
+            }
+
+            TypeDefinition change = RequireType(mod, "MAMI_Logic.ChangeAttrEffect");
+            MethodDefinition calc = RequireMethod(change, "CalculateVar", 1);
+            il = calc.Body.GetILProcessor();
+            Instruction first = calc.Body.Instructions[0];
+            foreach (string field in new string[] { "mAddValue", "mSubValue", "mMulValue", "mSetValue" })
+            {
+                il.InsertBefore(first, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(first, il.Create(OpCodes.Ldc_I4_0));
+                il.InsertBefore(first, il.Create(OpCodes.Stfld, RequireField(change, field)));
+            }
+            checkedMethods.Add(calc);
+            MethodDefinition hit = RequireMethod(RequireType(mod, "MAMI_Logic.BuffEffectOneShot"), "OnHurted", 2);
+            PrependBoolInterceptVoid(hit, ImportHook(mod, hooks, "RejectMismatchedAttackHit", 2),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_2));
+            checkedMethods.Add(hit);
+
+            MethodDefinition roll = RequireMethod(RequireType(mod, "MAMI_Logic.TriggerSkillPhaseEffectLocal"), "Do", 2);
+            MethodDefinition load = RequireMethod(RequireType(mod, "GameDataMgr"), "AfterSkillTableLoad", 3);
+            TypeDefinition pad = RequireType(mod, "UpDownLock");
+            MethodDefinition down = RequireMethod(pad, "OnFingerDown", 1);
+            MethodDefinition up = RequireMethod(pad, "OnFingerUp", 1);
+            foreach (MethodDefinition md in new MethodDefinition[] { roll, load, down, up })
+            {
+                ExpandShortBranches(md.Body);
+                il = md.Body.GetILProcessor();
+                int count = 0;
+                foreach (Instruction ins in new List<Instruction>(md.Body.Instructions))
+                {
+                    MethodReference mr = ins.Operand as MethodReference;
+                    if (mr == null) continue;
+                    if (md == roll && mr.Name == "NextRange")
+                    {
+                        il.InsertBefore(ins, il.Create(OpCodes.Ldarg_0));
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = ImportHook(mod, hooks, "RollLocalTrigger", 4);
+                    }
+                    else if (md == load && ins.OpCode == OpCodes.Newobj && mr.DeclaringType.FullName == "Moba.Skill.MobaSkillData" &&
+                             mr.Parameters.Count == 1 && mr.Parameters[0].ParameterType.Name == "SkillDesc")
+                    {
+                        il.InsertBefore(ins, il.Create(OpCodes.Dup));
+                        il.InsertBefore(ins, il.Create(OpCodes.Call, ImportHook(mod, hooks, "RepairSkillFormula", 1)));
+                    }
+                    else if (md == down && mr.Name == "ShowNormalRadias")
+                    {
+                        il.InsertBefore(ins, il.Create(OpCodes.Ldarg_0));
+                        il.InsertBefore(ins, il.Create(OpCodes.Ldarg_1));
+                        il.InsertBefore(ins, il.Create(OpCodes.Call, ImportHook(mod, hooks, "BeginNormalFinger", 2)));
+                    }
+                    else if (md == up && mr.Name == "UpdownLock")
+                    {
+                        il.InsertBefore(ins, il.Create(OpCodes.Ldarg_1));
+                        ins.OpCode = OpCodes.Call;
+                        ins.Operand = ImportHook(mod, hooks, "ReleaseNormalFinger", 3);
+                    }
+                    else continue;
+                    count++;
+                }
+                if (count != (md == up ? 4 : 1)) throw new InvalidOperationException(md.FullName + " patch count " + count);
+                checkedMethods.Add(md);
+            }
+            InsertBeforeEveryRet(up, ImportHook(mod, hooks, "EndNormalFinger", 1),
+                proc => new Instruction[] { proc.Create(OpCodes.Ldarg_1) });
+            PrependBoolInterceptVoid(up, ImportHook(mod, hooks, "FinishAttackDrag", 2),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+
+            TypeDefinition list = RequireType(mod, "EnemyListCtrl");
+            foreach (string name in new[] { "ShowEnemyHeadItem", "GetEnemyTargetVisible" })
+            {
+                MethodDefinition visibility = RequireMethod(list, name, 0);
+                PrependTriStateBoolOverride(mod, visibility, ImportHook(mod, hooks, "OverridePortraitVisibility", 0));
+                checkedMethods.Add(visibility);
+            }
+            foreach (string name in new[] { "InitEnemyList", "UIModeSettingChanged", "OnDestroy" })
+            {
+                MethodDefinition lifecycle = RequireMethod(list, name, 0);
+                InsertBeforeEveryRet(lifecycle, ImportHook(mod, hooks, name == "OnDestroy" ? "DetachPortraits" : "LayoutPortraits", 1),
+                    proc => new Instruction[] { proc.Create(OpCodes.Ldarg_0) });
+                checkedMethods.Add(lifecycle);
+            }
+            MethodDefinition init = RequireMethod(list, "InitMapObj", 1);
+            PrependBoolInterceptVoid(init, ImportHook(mod, hooks, "SkipDuplicatePortrait", 2),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+            checkedMethods.Add(init);
+            MethodDefinition pick = RequireMethod(RequireType(mod, "Moba.BattleInputHander"), "HandlePick", 2);
+            PrependBoolInterceptVoid(pick, ImportHook(mod, hooks, "TryHandleOnlinePickUnlock", 2),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+            checkedMethods.Add(pick);
+
+            MethodDefinition disable = RequireMethod(pad, "OnDisable", 0);
+            PrependVoidCall(disable, ImportHook(mod, hooks, "ClearHoldNormalAttackState", 0));
+            checkedMethods.Add(disable);
+            TypeDefinition app = RequireType(mod, "AppMgr");
+            MethodDefinition pause = RequireMethod(app, "OnApplicationPause", 1);
+            PrependVoidCall(pause, ImportHook(mod, hooks, "ClearHoldNormalAttackState", 0));
+            checkedMethods.Add(pause);
+            MethodDefinition focus = new MethodDefinition("OnApplicationFocus",
+                Mono.Cecil.MethodAttributes.Private | Mono.Cecil.MethodAttributes.HideBySig, mod.TypeSystem.Void);
+            focus.Parameters.Add(new ParameterDefinition(mod.TypeSystem.Boolean));
+            app.Methods.Add(focus);
+            il = focus.Body.GetILProcessor();
+            Instruction done = il.Create(OpCodes.Ret);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Brtrue, done);
+            il.Emit(OpCodes.Call, ImportHook(mod, hooks, "ClearHoldNormalAttackState", 0));
+            il.Append(done);
+            checkedMethods.Add(focus);
+
+            TypeDefinition ai = RequireType(mod, "Moba.AISystem");
+            MethodDefinition move = RequireMethod(ai, "CmdMoveForward", 1);
+            PrependBoolInterceptVoid(move, ImportHook(mod, hooks, "IgnoreWindupJitter", 2),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+            checkedMethods.Add(move);
+            MethodDefinition appliedMove = RequireMethod(ai, "SetBevMoveForwardParam", 1);
+            PrependVoidCall(appliedMove, ImportHook(mod, hooks, "OnAcceptedMove", 1), Instruction.Create(OpCodes.Ldarg_0));
+            checkedMethods.Add(appliedMove);
+            MethodDefinition accept = RequireMethod(ai, "SetBevCmdCastSkillParam", 1);
+            PrependVoidCall(accept, ImportHook(mod, hooks, "OnAcceptedCast", 2),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+            checkedMethods.Add(accept);
+        }
+
+        private static Instruction EconomyCall(MethodDefinition md, string name)
+        {
+            Instruction found = null;
+            foreach (Instruction ins in md.Body.Instructions)
+            {
+                MethodReference mr = ins.Operand as MethodReference;
+                if (mr == null || mr.Name != name) continue;
+                if (found != null) throw new InvalidOperationException("Ambiguous " + md.Name + "::" + name);
+                found = ins;
+            }
+            if (found == null) throw new InvalidOperationException("Missing " + md.Name + "::" + name);
+            return found;
+        }
+
+        // Replace a straight-entry region, keeping its first instruction as the branch target.
+        private static void ReplaceEconomyBlock(MethodDefinition md, Instruction start, Instruction end, params Instruction[] code)
+        {
+            ILProcessor il = md.Body.GetILProcessor();
+            if (md.Body.Instructions.IndexOf(start) >= md.Body.Instructions.IndexOf(end))
+                throw new InvalidOperationException("Invalid economy region: " + md.FullName);
+            while (start.Next != end) il.Remove(start.Next);
+            start.OpCode = code[0].OpCode;
+            start.Operand = code[0].Operand;
+            for (int i = 1; i < code.Length; i++) il.InsertBefore(end, code[i]);
+        }
+
+        private static void ApplyPvpEconomy(ModuleDefinition mod, TypeDefinition hooks, List<MethodDefinition> verified)
+        {
+            TypeDefinition record = RequireType(mod, "Moba.BattleRecordSystem");
+            TypeDefinition pvc = RequireType(mod, "Moba.BattlePvcMobaRecordSystem");
+            MethodDefinition share = RequireMethod(record, "CalcShareGold", 3);
+            ExpandShortBranches(share.Body);
+            Instruction ratio = EconomyCall(share, "GetMonsterGoldRatio").Previous.Previous;
+            Instruction boss = ratio.Previous;
+            Instruction monster = boss.Previous.Previous.Previous.Previous.Previous;
+            if (boss.OpCode != OpCodes.Bne_Un || monster.OpCode != OpCodes.Bne_Un ||
+                boss.Previous.OpCode != OpCodes.Ldc_I4_3 || monster.Previous.OpCode != OpCodes.Ldc_I4_2 ||
+                boss.Operand != monster.Operand) throw new InvalidOperationException("Unexpected monster share predicate");
+            monster.OpCode = OpCodes.Beq;
+            monster.Operand = ratio;
+            verified.Add(share);
+
+            MethodDefinition gain = RequireMethod(record, "GainMoneyByKillHero", 2);
+            ExpandShortBranches(gain.Body);
+            ILProcessor il = gain.Body.GetILProcessor();
+            Instruction baseGold = EconomyCall(gain, "GetHeroKillGainMoney");
+            Instruction afterBonus = baseGold.Previous.Previous.Previous.Previous;
+            Instruction bonus = afterBonus;
+            for (int n = 0; n < 6; ++n) bonus = bonus.Previous;
+            FieldReference popup = afterBonus.Previous.Operand as FieldReference;
+            if (popup == null || popup.Name != "popupGold" || bonus.OpCode != OpCodes.Ldarg_2 ||
+                bonus.Next.Next.Next.OpCode != OpCodes.Ldloc_2 || afterBonus.OpCode != OpCodes.Ldarg_0)
+                throw new InvalidOperationException("Unexpected first blood popup");
+            ReplaceEconomyBlock(gain, bonus, afterBonus, il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1),
+                il.Create(OpCodes.Ldarg_2), il.Create(OpCodes.Ldloc_2),
+                il.Create(OpCodes.Call, ImportHook(mod, hooks, "CreditKillBonus", 4)));
+            // Replace the amount before it is stored for BOTH the ledger and the local popup.
+            Instruction storeGold = baseGold.Next;
+            il.InsertBefore(storeGold, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(storeGold, il.Create(OpCodes.Ldarg_2));
+            il.InsertBefore(storeGold, il.Create(OpCodes.Call, ImportHook(mod, hooks, "AdjustKillBounty", 3)));
+            verified.Add(gain);
+
+            MethodDefinition death = RequireMethod(pvc, "OnActorDie", 3);
+            ExpandShortBranches(death.Body);
+            il = death.Body.GetILProcessor();
+            Instruction killer = EconomyCall(death, "AddKillingTimes").Previous.Previous;
+            Instruction config = killer.Previous;
+            while (config != null && config.OpCode != OpCodes.Stloc_S) config = config.Previous;
+            // Walk past the old local-only amount to the BaseConfig(37..39) store.
+            while (config != null && config.Previous != null && !(config.Previous.Operand is MethodReference &&
+                ((MethodReference)config.Previous.Operand).Name == "GetGameData")) config = config.Previous;
+            if (config == null || config.OpCode != OpCodes.Stloc_S || killer.OpCode != OpCodes.Ldloc_S ||
+                ((VariableDefinition)config.Operand).VariableType.Name != "BaseConfig" ||
+                ((VariableDefinition)killer.Operand).VariableType.Name != "ActorInfo")
+                throw new InvalidOperationException("Unexpected shutdown payout");
+            ReplaceEconomyBlock(death, config.Next, killer, il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Ldloc, (VariableDefinition)killer.Operand), il.Create(OpCodes.Ldarg_1),
+                il.Create(OpCodes.Ldloc, (VariableDefinition)config.Operand),
+                il.Create(OpCodes.Call, ImportHook(mod, hooks, "CreditShutdown", 4)));
+            Instruction assist = EconomyCall(death, "set_AssistMoney").Previous.Previous;
+            if (assist.OpCode != OpCodes.Ldloc_S) throw new InvalidOperationException("Missing assist amount");
+            int popups = 0;
+            foreach (Instruction ins in death.Body.Instructions)
+            {
+                MethodReference mr = ins.Operand as MethodReference;
+                if (mr == null || mr.Name != "PopupGlodText") continue;
+                Instruction amount = ins.Previous.Previous.Previous.Previous;
+                if (amount.OpCode != OpCodes.Ldc_I4_S || (sbyte)amount.Operand != 100) continue;
+                amount.OpCode = OpCodes.Ldloc;
+                amount.Operand = assist.Operand;
+                popups++;
+            }
+            if (popups != 2) throw new InvalidOperationException("Expected two assist popups");
+            verified.Add(death);
+
+            MethodReference scale = ImportHook(mod, hooks, "CatchUpCombatExp", 4);
+            MethodDefinition biology = RequireMethod(record, "CalcExp", 3);
+            InsertBeforeEveryRet(biology, scale, proc => new[] { proc.Create(OpCodes.Ldarg_0),
+                proc.Create(OpCodes.Ldarg_1), proc.Create(OpCodes.Ldarg_2) });
+            verified.Add(biology);
+
+            MethodDefinition range = RequireMethod(record, "InExpRange", 2);
+            ExpandShortBranches(range.Body);
+            il = range.Body.GetILProcessor();
+            Instruction loop = EconomyCall(range, "GetHeroLevelUpNeedExp").Previous.Previous.Previous;
+            Instruction add = loop.Previous.Previous;
+            if (add.OpCode != OpCodes.Add || add.Previous.OpCode != OpCodes.Ldloc_0)
+                throw new InvalidOperationException("Unexpected InExpRange award");
+            il.InsertBefore(add, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(add, il.Create(OpCodes.Ldarg_1));
+            il.InsertBefore(add, il.Create(OpCodes.Ldarg_2));
+            il.InsertBefore(add, il.Create(OpCodes.Call, scale));
+            Instruction notify = EconomyCall(range, "LevelUp");
+            while (notify != null && notify.OpCode != OpCodes.Ldstr) notify = notify.Next;
+            if (loop.OpCode != OpCodes.Ldarg_2 || notify == null || (string)notify.Operand != "HeroExpChanged")
+                throw new InvalidOperationException("Unexpected InExpRange loop");
+            // CheckLevelUp already delegates to InterceptCheckLevelUp (W8-B3).
+            ReplaceEconomyBlock(range, loop, notify, il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_2),
+                il.Create(OpCodes.Call, RequireMethod(record, "CheckLevelUp", 1)));
+            verified.Add(range);
+
+            FieldDefinition last = new FieldDefinition("__wemobaGrowthSecond", Mono.Cecil.FieldAttributes.Private, mod.TypeSystem.Int32);
+            pvc.Fields.Add(last);
+            MethodDefinition init = RequireMethod(pvc, "OnInit", 1);
+            il = init.Body.GetILProcessor();
+            Instruction first = init.Body.Instructions[0];
+            il.InsertBefore(first, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(first, il.Create(OpCodes.Ldc_I4_0));
+            il.InsertBefore(first, il.Create(OpCodes.Stfld, last));
+            verified.Add(init);
+            MethodDefinition tick = RequireMethod(pvc, "OnFixedUpdate", 0);
+            PrependVoidCall(tick, ImportHook(mod, hooks, "TickPvpCatchUp", 2), Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldflda, last));
+            verified.Add(tick);
+            MethodDefinition visual = RequireMethod(RequireType(mod, "Moba.BattleActorPicker"), "get_visualRange", 0);
+            PrependTriStateIntOverride(mod, visual, ImportHook(mod, hooks, "OverridePvpVisualRange", 0));
+            verified.Add(visual);
+        }
+
         private static void ApplyStageCPkg3Hooks(ModuleDefinition mod, TypeDefinition hooksType)
         {
             var verifiedPkg3 = new List<MethodDefinition>();
+            ApplyBattleInputFixes(mod, hooksType, verifiedPkg3);
 
             // 1. SmartAiV3: Replace BattleAIGankGroupSystem::OnFixedUpdate + #55 SpecificSkillGroup + Smart AutoBuy + Bot Summoners/BossMult
             MethodDefinition gankFixed = RequireMethod(RequireType(mod, "Moba.BattleAIGankGroupSystem"), "OnFixedUpdate", 0);
@@ -9788,6 +10080,7 @@ namespace WemobaPatcher
                         Instruction.Create(OpCodes.Ldarg_0),
                         Instruction.Create(OpCodes.Ldarg_1));
                     verifiedPkg3.Add(chkLvMd);
+                    ApplyPvpEconomy(mod, hooksType, verifiedPkg3);
                 }
 
                 // W2: Pure visual-layer EffectPlayer & ResPoolForNc sanitizer (zero logic/desync touch)

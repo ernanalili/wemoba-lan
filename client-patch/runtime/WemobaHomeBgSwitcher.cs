@@ -11,7 +11,7 @@ namespace WemobaLan
     /// 严格遵守 Unity 4.6.7p3 / Mono 2.0 工程铁律：
     /// - 零 MonoBehaviour 子类、零 OnGUI、零泛型 MethodSpec、零 Delegate.op_Equality。
     /// - 通过 ResProxy.Res.Load(string, ResProxy.OnFinshInterface) 非泛型接口实现首页无感实时热切换，
-    ///   并带单调递增序号防连点竞态、旧实例先失活脱离父节点再销毁、新实例自动 21:9 全屏适配与面板重绘。
+    ///   并带单调递增序号防连点竞态、隐藏预备新实例、成功后销毁旧实例、新实例自动 21:9 全屏适配与面板重绘。
     /// </summary>
     public static class WemobaHomeBgSwitcher
     {
@@ -76,36 +76,73 @@ namespace WemobaLan
         private static int _liveSwapSeq = 0;
         private static readonly Dictionary<string, GameObject> _prefabCache = new Dictionary<string, GameObject>();
 
+        private const int MaxCachedPrefabs = 3;
+        private static readonly List<string> _recentKeys = new List<string>(MaxCachedPrefabs);
+
+        private static void RememberPrefab(string key, GameObject prefab)
+        {
+            _recentKeys.Remove(key);
+            if (_recentKeys.Count >= MaxCachedPrefabs)
+            {
+                _prefabCache.Remove(_recentKeys[0]);
+                _recentKeys.RemoveAt(0);
+            }
+            _recentKeys.Add(key);
+            _prefabCache[key] = prefab;
+        }
+
+        public static void TrimCacheOnBattleEnter()
+        {
+            ++_liveSwapSeq; // A late lobby callback must not repopulate the cache in battle.
+            for (int i = _recentKeys.Count - 1; i >= 0; --i)
+            {
+                string key = _recentKeys[i];
+                if (key == _sessionBgKey) continue;
+                _prefabCache.Remove(key);
+                _recentKeys.RemoveAt(i);
+            }
+        }
+
         private sealed class BgSwapCallback : ResProxy.OnFinshInterface
         {
             private readonly string _bgKey;
             private readonly int _seq;
+            private readonly int _mode;
+            private readonly bool _showToast;
+            private bool _finished;
 
-            public BgSwapCallback(string bgKey, int seq)
+            public BgSwapCallback(string bgKey, int seq, int mode, bool showToast)
             {
                 _bgKey = bgKey;
                 _seq = seq;
+                _mode = mode;
+                _showToast = showToast;
             }
 
             public void OnLoadFinish(ResProxy.ErrorCode ECode, string Name, UnityEngine.Object Obj)
             {
-                if (_seq != _liveSwapSeq)
+                Complete(ECode == ResProxy.ErrorCode.NoError ? Obj as GameObject : null);
+            }
+
+            public void Complete(GameObject prefab)
+            {
+                if (_finished || _seq != _liveSwapSeq) return;
+                _finished = true;
+                bool live = false;
+                bool success = prefab != null && SwapMainEntryBgInstance(prefab, _seq, out live);
+                if (_seq != _liveSwapSeq) return;
+                if (success)
                 {
-                    return;
+                    // No saved preference, rotation cursor or preload pointer changes before commit.
+                    MainEntryCtrl.activityPrefab = prefab;
+                    MainEntryCtrl.activityPrefabPath = _bgKey;
+                    _sessionBgKey = _bgKey;
+                    _resolvedThisLaunch = true;
+                    RememberPrefab(_bgKey, prefab);
+                    if (_mode == ModeRotateAll) CommitRotation(_bgKey);
+                    SetSavedMode(_mode);
                 }
-                if (ECode != ResProxy.ErrorCode.NoError || Obj == null)
-                {
-                    Debug.LogWarning("[WemobaHomeBg] Live load failed for " + _bgKey + ", code=" + ECode.ToString());
-                    return;
-                }
-                GameObject newPrefab = Obj as GameObject;
-                if (newPrefab == null)
-                {
-                    Debug.LogWarning("[WemobaHomeBg] Loaded object is not GameObject for " + _bgKey);
-                    return;
-                }
-                _prefabCache[_bgKey] = newPrefab;
-                SwapMainEntryBgInstance(_bgKey, newPrefab);
+                WemobaHomeBgSettingsUi.OnHomeBgResult(_bgKey, _mode, _showToast, success, live);
             }
         }
 
@@ -275,22 +312,27 @@ namespace WemobaLan
             return ApplyWinterFxLive(enabled);
         }
 
-        public static string AdvanceAndPickRotateBgKey()
+        private static string PeekRotateBgKey()
         {
             int len = OfficialHeroBgs.Length;
             int idx = 0;
-            try
-            {
-                idx = PlayerPrefs.GetInt(PrefsIdxKey, 0);
-                idx = ((idx % len) + len) % len;
-                PlayerPrefs.SetInt(PrefsIdxKey, (idx + 1) % len);
-                PlayerPrefs.Save();
-            }
-            catch
-            {
-                idx = 0;
-            }
-            return OfficialHeroBgs[idx];
+            try { idx = PlayerPrefs.GetInt(PrefsIdxKey, 0); }
+            catch { }
+            return OfficialHeroBgs[((idx % len) + len) % len];
+        }
+
+        private static void CommitRotation(string key)
+        {
+            try { PlayerPrefs.SetInt(PrefsIdxKey, (GetIndexByBgKey(key) + 1) % OfficialHeroBgs.Length); }
+            catch { }
+        }
+
+        public static string AdvanceAndPickRotateBgKey()
+        {
+            string key = PeekRotateBgKey();
+            CommitRotation(key);
+            try { PlayerPrefs.Save(); } catch { }
+            return key;
         }
 
         public static string ResolveSavedBgKey(string fallbackKey)
@@ -340,57 +382,32 @@ namespace WemobaLan
             }
         }
 
-        /// <summary>
-        /// 实时热切换首页动态背景（支持在系统设置界面打开时无感后台替换）。
-        /// 返回 true 表示已同步替换或已通过 ResProxy 发起主线程异步热替换；
-        /// 返回 false 表示当前 ResProxy 不可用，已写入新路径等待下次进入主场景加载。
-        /// </summary>
-        public static bool ApplyHomeBgLive(string bgKey)
+        // Keep the last committed selection visible while a new request is pending.
+        public static void ApplyHomeBgLive(int mode, bool showToast)
         {
-            if (!IsValidOfficialBgKey(bgKey))
-            {
-                return false;
-            }
-
-            _resolvedThisLaunch = true;
-            _sessionBgKey = bgKey;
-            _liveSwapSeq++;
-            int mySeq = _liveSwapSeq;
-
+            if (mode != ModeRotateAll && (mode < 0 || mode >= BgCount)) mode = 0;
+            string key = mode == ModeRotateAll ? PeekRotateBgKey() : GetBgKeyByIndex(mode);
+            BgSwapCallback request = new BgSwapCallback(key, ++_liveSwapSeq, mode, showToast);
             try
             {
-                MainEntryCtrl.activityPrefabPath = bgKey;
-            }
-            catch
-            {
-            }
-
-            try
-            {
-                // 1. Check in-session prefab cache first for instant 0ms swap
-                GameObject cachedPrefab;
-                if (_prefabCache.TryGetValue(bgKey, out cachedPrefab) && cachedPrefab != null)
+                GameObject cached;
+                if (_prefabCache.TryGetValue(key, out cached) && cached != null)
                 {
-                    SwapMainEntryBgInstance(bgKey, cachedPrefab);
-                    return true;
+                    request.Complete(cached);
+                    return;
                 }
-
-                // 2. Async load via non-generic ResProxy.Res.Load(string, OnFinshInterface)
                 if (ResProxy.Res != null)
                 {
-                    BgSwapCallback cb = new BgSwapCallback(bgKey, mySeq);
-                    ResProxy.Res.Load(bgKey, cb);
-                    return true;
+                    if (showToast) WemobaHomeBgSettingsUi.ShowBackgroundLoading(key);
+                    ResProxy.Res.Load(key, request);
+                    return;
                 }
-
-                // 3. Fallback: clear cached prefab so next MainEntryLogic.PreLoad loads new bgKey
-                MainEntryCtrl.activityPrefab = null;
             }
             catch (Exception ex)
             {
                 Debug.LogWarning("[WemobaHomeBg] ApplyHomeBgLive failed: " + ex.Message);
             }
-            return false;
+            request.Complete(null);
         }
 
         /// <summary>
@@ -422,48 +439,59 @@ namespace WemobaLan
             return applied;
         }
 
-        private static void SwapMainEntryBgInstance(string bgKey, GameObject newPrefab)
+        private static bool SwapMainEntryBgInstance(GameObject prefab, int seq, out bool live)
         {
-            if (newPrefab == null)
-            {
-                return;
-            }
+            live = false;
+            MainEntryCtrl ctrl = FindMainEntryCtrl();
+            // No lobby instance yet: the loaded prefab will be consumed by MainEntryCtrl.OnShow.
+            if (ctrl == null) return true;
+            GameObject old = ctrl.activityObj;
+            bool wasActive = old != null && old.activeSelf;
+            GameObject staging = null;
+            GameObject next = null;
             try
             {
-                MainEntryCtrl.activityPrefab = newPrefab;
-                MainEntryCtrl.activityPrefabPath = bgKey;
+                staging = new GameObject("__WemobaBgStaging__");
+                staging.SetActive(false);
+                staging.layer = ctrl.gameObject.layer;
+                next = NGUITools.AddChild(staging, prefab);
+                if (next == null || next.transform.parent != staging.transform) return false;
+                next.SetActive(false);
+                next.transform.parent = ctrl.transform;
+                next.transform.localPosition = Vector3.zero;
+                next.transform.localRotation = Quaternion.identity;
+                next.transform.localScale = Vector3.one;
+                ApplyHomeBg21x9Scale(ctrl, next);
+                if (seq != _liveSwapSeq) return false;
 
-                MainEntryCtrl ctrl = FindMainEntryCtrl();
-                if (ctrl == null || ctrl.gameObject == null)
-                {
-                    return;
-                }
-
-                // Safely deactivate, detach, and destroy old background BEFORE instantiating new one
-                // so two layers NEVER overlap even for a single frame.
-                if (ctrl.activityObj != null)
-                {
-                    GameObject oldObj = ctrl.activityObj;
-                    ctrl.activityObj = null;
-                    oldObj.SetActive(false);
-                    if (oldObj.transform != null)
-                    {
-                        oldObj.transform.parent = null;
-                    }
-                    UnityEngine.Object.Destroy(oldObj);
-                }
-
-                GameObject newInst = NGUITools.AddChild(ctrl.gameObject, newPrefab);
-                ctrl.activityObj = newInst;
-
-                ApplyHomeBg21x9Scale(ctrl);
+                // No frame boundary here. Keep the old instance intact until activation succeeds.
+                next.SetActive(true);
+                if (next == null || !next.activeSelf || seq != _liveSwapSeq) return false;
                 ApplyWinterFxToMainEntry(ctrl, IsWinterFestivalFxEnabled());
-                ForceRedrawMainEntry(ctrl);
+                if (old != null) old.SetActive(false);
+                ctrl.activityObj = next;
+                live = ctrl.gameObject.activeInHierarchy;
             }
             catch (Exception ex)
             {
+                if (ctrl != null) ctrl.activityObj = old;
+                if (old != null && wasActive) old.SetActive(true);
                 Debug.LogWarning("[WemobaHomeBg] SwapMainEntryBgInstance failed: " + ex.Message);
+                return false;
             }
+            finally
+            {
+                if (next != null && (ctrl == null || ctrl.activityObj != next))
+                {
+                    next.SetActive(false);
+                    UnityEngine.Object.Destroy(next);
+                }
+                if (staging != null) UnityEngine.Object.Destroy(staging);
+            }
+
+            if (old != null) UnityEngine.Object.Destroy(old);
+            ForceRedrawMainEntry(ctrl);
+            return true;
         }
 
         private static MainEntryCtrl FindMainEntryCtrl()
@@ -578,9 +606,9 @@ namespace WemobaLan
             return null;
         }
 
-        private static void ApplyHomeBg21x9Scale(MainEntryCtrl ctrl)
+        private static void ApplyHomeBg21x9Scale(MainEntryCtrl ctrl, GameObject background)
         {
-            if (ctrl == null || ctrl.activityObj == null || Screen.height <= 0 || Screen.width <= 0)
+            if (ctrl == null || background == null || Screen.height <= 0 || Screen.width <= 0)
             {
                 return;
             }
@@ -592,7 +620,7 @@ namespace WemobaLan
                 float fullW = (float)activeH * aspect + 8f;
 
                 int maxBaseW = 0;
-                Component[] widgets = ctrl.activityObj.GetComponentsInChildren(typeof(UIWidget), true);
+                Component[] widgets = background.GetComponentsInChildren(typeof(UIWidget), true);
                 if (widgets != null)
                 {
                     for (int i = 0; i < widgets.Length; i++)
@@ -611,16 +639,16 @@ namespace WemobaLan
                 float cover = (fullW > (float)maxBaseW)
                     ? Mathf.Clamp(fullW / (float)maxBaseW, 1.0f, 1.85f)
                     : 1.0f;
-                Vector3 als = ctrl.activityObj.transform.localScale;
+                Vector3 als = background.transform.localScale;
                 if (Mathf.Abs(als.x - cover) > 0.01f || Mathf.Abs(als.y - cover) > 0.01f)
                 {
-                    ctrl.activityObj.transform.localScale = new Vector3(cover, cover, 1.0f);
+                    background.transform.localScale = new Vector3(cover, cover, 1.0f);
                 }
             }
-            else if (Mathf.Abs(ctrl.activityObj.transform.localScale.x - 1.0f) > 0.01f ||
-                     Mathf.Abs(ctrl.activityObj.transform.localScale.y - 1.0f) > 0.01f)
+            else if (Mathf.Abs(background.transform.localScale.x - 1.0f) > 0.01f ||
+                     Mathf.Abs(background.transform.localScale.y - 1.0f) > 0.01f)
             {
-                ctrl.activityObj.transform.localScale = Vector3.one;
+                background.transform.localScale = Vector3.one;
             }
         }
 

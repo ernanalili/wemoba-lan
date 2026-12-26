@@ -648,16 +648,21 @@ namespace WemobaLan
 
         public void SendRawFrame(byte[] wireFrame)
         {
+            TrySendRawFrame(wireFrame);
+        }
+
+        internal bool TrySendRawFrame(byte[] wireFrame)
+        {
             if (wireFrame == null || wireFrame.Length == 0)
             {
-                return;
+                return false;
             }
             Socket faultSock = null;
             lock (_sync)
             {
                 if (!_connected || !_running || _socket == null)
                 {
-                    return;
+                    return false;
                 }
                 if (_outbox.Count >= MAX_OUTBOX_FRAMES)
                 {
@@ -673,7 +678,9 @@ namespace WemobaLan
             if (faultSock != null)
             {
                 OnSocketFault(faultSock, "发送队列溢出，正在重连");
+                return false;
             }
+            return true;
         }
 
         public void SendJson(byte msgType, JsonData data)

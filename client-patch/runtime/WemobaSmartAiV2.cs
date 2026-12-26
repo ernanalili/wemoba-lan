@@ -23,6 +23,59 @@ namespace WemobaLan
         public const int TIER_ENEMY_OPPRESSIVE = 3;
         public const int TIER_NIGHTMARE_FAIR = 4;
 
+        private static readonly BevNodePrecondition TpPermission = new BevNodePrecondition();
+
+        // D4 positions use 10,000 units per metre. Ignore elevation like ActorAIUtils.
+        // Widen before subtraction. Two squared Int32.MaxValue components fit in Int64.
+        private static long HorizontalSq(long dx, long dz)
+        {
+            if (dx > int.MaxValue || dx < -int.MaxValue ||
+                dz > int.MaxValue || dz < -int.MaxValue) return long.MaxValue;
+            return dx * dx + dz * dz;
+        }
+
+        private static long DistanceSq(LogicVector3 from, LogicVector3 to)
+        {
+            return HorizontalSq((long)from.x - to.x, (long)from.z - to.z);
+        }
+
+        private static long DistanceSq(BattleActor from, BattleActor to)
+        {
+            return DistanceSq(from.actorInfo.Position, to.actorInfo.Position);
+        }
+
+        private static long RangeSq(long radius)
+        {
+            if (radius < 0) return -1;
+            if (radius > int.MaxValue) return long.MaxValue;
+            return radius * radius;
+        }
+
+        // Newton iteration from a power-of-two upper bound. Clamp only the scalar result.
+        private static int IntSqrt64(long value)
+        {
+            if (value <= 0) return 0;
+            if (value >= (long)int.MaxValue * int.MaxValue) return int.MaxValue;
+            long root = 1;
+            for (long bits = value; bits != 0; bits >>= 2) root <<= 1;
+            while (true)
+            {
+                long next = (root + value / root) >> 1;
+                if (next >= root) return (int)root;
+                root = next;
+            }
+        }
+
+        private static bool NormalizeXZ(ref LogicVector3 v)
+        {
+            v.y = 0;
+            int length = IntSqrt64(HorizontalSq(v.x, v.z));
+            if (length == 0) return false;
+            v.x = (int)((long)v.x * 10000 / length);
+            v.z = (int)((long)v.z * 10000 / length);
+            return true;
+        }
+
         private struct HeroTacticalSlot
         {
             public int ActorId;
@@ -395,7 +448,7 @@ namespace WemobaLan
 
             BattleActor exposedBase = null;
             BattleActor pushBuilding = null;
-            int bestBuildingDist = int.MaxValue;
+            long bestBuildingDistSq = long.MaxValue;
 
             BattleActor bestMinion = null;
             int bestMinionScore = int.MinValue;
@@ -405,8 +458,8 @@ namespace WemobaLan
             {
                 BattleActor cand = oppMembers[i];
                 if (cand == null || !visual.IsTargetValid(cand)) continue;
-                int dist = ActorAIUtils.GetTargetDistance(owner, cand);
-                if (dist > visualRange) continue;
+                long distSq = DistanceSq(owner, cand);
+                if (distSq > RangeSq(visualRange)) continue;
 
                 int cType = (int)cand.ActorType;
                 if (cType == 0)
@@ -414,9 +467,9 @@ namespace WemobaLan
                     int cHp = cand.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
                     int cHpPct = GetHpPctD4(cand);
                     int aaDmg = EstArmorMitigatedAA(owner, cand);
-                    int score = ScoreEnemyHero(owner, cand, dist, atkRange, cHp, cHpPct, aaDmg, execPct, focusCap);
+                    int score = ScoreEnemyHero(owner, cand, distSq, atkRange, cHp, cHpPct, aaDmg, execPct, focusCap);
 
-                    if (cHpPct <= immExecPct && dist <= atkRange + 32000 && !IsTargetGuardedByEnemyTowerUnsafe(owner, cand, myHpPct))
+                    if (cHpPct <= immExecPct && distSq <= RangeSq((long)atkRange + 32000) && !IsTargetGuardedByEnemyTowerUnsafe(owner, cand, myHpPct))
                     {
                         if (score > bestImmExecScore)
                         {
@@ -434,7 +487,7 @@ namespace WemobaLan
                 {
                     int mHp = cand.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
                     int aaDmg = EstArmorMitigatedAA(owner, cand);
-                    if (dist <= atkRange + 18000 && mHp > 0 && mHp <= aaDmg)
+                    if (distSq <= RangeSq((long)atkRange + 18000) && mHp > 0 && mHp <= aaDmg)
                     {
                         if (mHp < bestLastHitHp)
                         {
@@ -442,7 +495,7 @@ namespace WemobaLan
                             bestLastHitMinion = cand;
                         }
                     }
-                    int mScore = 5000 - (dist / 40) - (mHp / 4);
+                    int mScore = 5000 - (IntSqrt64(distSq) / 40) - (mHp / 4);
                     if (mScore > bestMinionScore)
                     {
                         bestMinionScore = mScore;
@@ -460,9 +513,9 @@ namespace WemobaLan
                     {
                         exposedBase = cand;
                     }
-                    else if (oppDeadHeroes >= 2 && myHpPct >= 5000 && dist < bestBuildingDist)
+                    else if (oppDeadHeroes >= 2 && myHpPct >= 5000 && distSq < bestBuildingDistSq)
                     {
-                        bestBuildingDist = dist;
+                        bestBuildingDistSq = distSq;
                         pushBuilding = cand;
                     }
                 }
@@ -473,9 +526,9 @@ namespace WemobaLan
                     {
                         continue;
                     }
-                    if (HasFriendlyMinionsUnderTower(owner, cand, 85000) && dist < bestBuildingDist)
+                    if (HasFriendlyMinionsUnderTower(owner, cand, 85000) && distSq < bestBuildingDistSq)
                     {
-                        bestBuildingDist = dist;
+                        bestBuildingDistSq = distSq;
                         pushBuilding = cand;
                     }
                 }
@@ -513,13 +566,13 @@ namespace WemobaLan
                 BattleActor prevTarget = visual.m_Target;
                 if (curValid && prevTarget != null && prevTarget != bestHero && prevTarget.ActorType == 0)
                 {
-                    int prevDist = ActorAIUtils.GetTargetDistance(owner, prevTarget);
-                    if (prevDist <= visualRange)
+                    long prevSq = DistanceSq(owner, prevTarget);
+                    if (prevSq <= RangeSq(visualRange))
                     {
                         int pHp = prevTarget.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
                         int pHpPct = GetHpPctD4(prevTarget);
                         int pAa = EstArmorMitigatedAA(owner, prevTarget);
-                        int prevScore = ScoreEnemyHero(owner, prevTarget, prevDist, atkRange, pHp, pHpPct, pAa, execPct, focusCap);
+                        int prevScore = ScoreEnemyHero(owner, prevTarget, prevSq, atkRange, pHp, pHpPct, pAa, execPct, focusCap);
                         int cdMs = GetTargetSwitchCooldownMs(tier, adv);
                         int hyst = GetTargetSwitchHysteresis(tier, adv);
                         if ((nowMs - _slots[slotIdx].LastTargetSwitchMs < cdMs) || (bestHeroScore < prevScore + hyst))
@@ -560,7 +613,7 @@ namespace WemobaLan
         }
 
         private static int ScoreEnemyHero(
-            BattleActor owner, BattleActor cand, int dist, int atkRange,
+            BattleActor owner, BattleActor cand, long distSq, int atkRange,
             int cHp, int cHpPct, int aaDmg, int execPct, int focusCap)
         {
             int score = 10000;
@@ -608,13 +661,13 @@ namespace WemobaLan
             }
 
             // 4. Attack reachability W_range
-            if (dist <= atkRange + 4000)
+            if (distSq <= RangeSq((long)atkRange + 4000))
             {
                 score += 1600;
             }
             else
             {
-                score -= (dist - atkRange) / 35;
+                score -= (IntSqrt64(distSq) - atkRange) / 35;
             }
 
             // 5. Anti-tower-dive bait penalty P_tower
@@ -637,7 +690,7 @@ namespace WemobaLan
                 if (a == null || a == owner || a.ActorType != 0 || a.actorInfo == null || a.actorInfo.IsDead()) continue;
                 if (a.AIActorAIVisual != null && a.AIActorAIVisual.GetTarget() == target)
                 {
-                    if (ActorAIUtils.GetTargetDistance(a, target) <= radiusD4)
+                    if (DistanceSq(a, target) <= RangeSq(radiusD4))
                     {
                         cnt++;
                     }
@@ -669,7 +722,7 @@ namespace WemobaLan
                 BattleActor m = allies[i];
                 if (m != null && m.ActorType == 1 && m.actorInfo != null && !m.actorInfo.IsDead())
                 {
-                    if (ActorAIUtils.GetTargetDistance(m, tower) <= rangeD4)
+                    if (DistanceSq(m, tower) <= RangeSq(rangeD4))
                     {
                         cnt++;
                     }
@@ -730,7 +783,7 @@ namespace WemobaLan
             LogicVector3 myPos = owner.actorInfo.Position;
             long dx = (long)myPos.x - (long)spawnPos.x;
             long dz = (long)myPos.z - (long)spawnPos.z;
-            if (dx * dx + dz * dz > (long)safeRad * (long)safeRad)
+            if (HorizontalSq(dx, dz) > (long)safeRad * (long)safeRad)
             {
                 return false;
             }
@@ -752,7 +805,7 @@ namespace WemobaLan
                 if (t == null || (t.ActorType != 5 && t.ActorType != 6)) continue;
                 if (t.actorInfo == null || t.actorInfo.IsDead()) continue;
                 int tRange = GetSpecificTowerRangeD4(t, target);
-                if (ActorAIUtils.GetTargetDistance(target, t) <= tRange + 8000)
+                if (DistanceSq(target, t) <= RangeSq((long)tRange + 8000))
                 {
                     if (!HasFriendlyMinionsUnderTower(owner, t, tRange + 5000))
                     {
@@ -776,7 +829,7 @@ namespace WemobaLan
             int oppDead = CountDeadHeroes(oppTeam);
             int myAlive = CountAliveHeroes(owner.Team);
             BattleActor best = null;
-            int bestDist = int.MaxValue;
+            long bestDistSq = long.MaxValue;
             List<BattleActor> neutrals = white.Members;
             for (int i = 0; i < neutrals.Count; i++)
             {
@@ -795,13 +848,13 @@ namespace WemobaLan
                     int nHpPct = GetHpPctD4(n);
                     if (nHpPct >= 9800 && (oppDead < 1 || myAlive < 2)) continue;
                 }
-                int dist = ActorAIUtils.GetTargetDistance(owner, n);
-                if (dist > visualRange || dist >= bestDist) continue;
+                long distSq = DistanceSq(owner, n);
+                if (distSq > RangeSq(visualRange) || distSq >= bestDistSq) continue;
                 // Avoid aggroing jungle monsters across thick pit walls when passing by in lane
-                if (dist > 50000 && LanHooks.HasWallObstructBetween(owner, n)) continue;
+                if (distSq > RangeSq(50000) && LanHooks.HasWallObstructBetween(owner, n)) continue;
                 if (visual.IsTargetValid(n))
                 {
-                    bestDist = dist;
+                    bestDistSq = distSq;
                     best = n;
                 }
             }
@@ -849,7 +902,7 @@ namespace WemobaLan
 
             BattleActor threateningTower = null;
             int towerRange = 115000;
-            int nearestTowerDist = int.MaxValue;
+            long nearestTowerDistSq = long.MaxValue;
             List<BattleActor> oppMembers = oppTeam.Members;
             for (int i = 0; i < oppMembers.Count; i++)
             {
@@ -857,8 +910,8 @@ namespace WemobaLan
                 if (t == null || (t.ActorType != 5 && t.ActorType != 6)) continue;
                 if (t.actorInfo == null || t.actorInfo.IsDead()) continue;
                 int tr = GetSpecificTowerRangeD4(t, actor);
-                int d = ActorAIUtils.GetTargetDistance(actor, t);
-                if (d <= tr + 8000)
+                long towerSq = DistanceSq(actor, t);
+                if (towerSq <= RangeSq((long)tr + 8000))
                 {
                     bool targetingMe = (t.AIActorAIVisual != null && t.AIActorAIVisual.GetTarget() == actor);
                     if (targetingMe)
@@ -867,9 +920,9 @@ namespace WemobaLan
                         towerRange = tr;
                         break;
                     }
-                    if (d < nearestTowerDist)
+                    if (towerSq < nearestTowerDistSq)
                     {
-                        nearestTowerDist = d;
+                        nearestTowerDistSq = towerSq;
                         threateningTower = t;
                         towerRange = tr;
                     }
@@ -917,7 +970,7 @@ namespace WemobaLan
                     BattleActor m = allies[i];
                     if (m != null && m.ActorType == 1 && m.actorInfo != null && !m.actorInfo.IsDead())
                     {
-                        if (ActorAIUtils.GetTargetDistance(m, threateningTower) <= towerRange + 5000)
+                        if (DistanceSq(m, threateningTower) <= RangeSq((long)towerRange + 5000))
                         {
                             totalMinions++;
                             if (GetHpPctD4(m) > 3500)
@@ -1025,6 +1078,8 @@ namespace WemobaLan
             int tier = ResolveHeroAiTier(owner);
             if (tier == TIER_VANILLA) return -1;
 
+            if (owner.mAutoCtrl == null || owner.m_AISystem == null ||
+                !TpPermission.CheckBevTomatoOrConfig(owner, Bev_AIAutoControlType.BEV_AUTO_TP)) return 0;
             if (owner.m_BuffCtrlEffect == null || !owner.m_BuffCtrlEffect.IsCanMove()) return 0;
 
             int adv = GetAsymmetricAdvantage(owner);
@@ -1060,8 +1115,8 @@ namespace WemobaLan
 
             // Already near fountain & healed enough -> stop camping fountain
             LogicVector3 spawnPos = ActorAIUtils.GetActorSpawnPos(owner);
-            int distToFountain = ActorAIUtils.GetTargetDistance(owner, spawnPos);
-            if (distToFountain <= 120000)
+            long fountainSq = DistanceSq(owner.actorInfo.Position, spawnPos);
+            if (fountainSq <= RangeSq(120000))
             {
                 if (myHpPct >= 9200 && (!hasManaBar || myMpPct >= 8000))
                 {
@@ -1072,7 +1127,7 @@ namespace WemobaLan
             int macroTpDir;
             LogicVector3 macroTpPos;
             // Never trigger base-defense Recall when already within 28m of own fountain/base (walk out and defend instead!)
-            bool baseRecallUrgent = (distToFountain > 280000) &&
+            bool baseRecallUrgent = (fountainSq > RangeSq(280000)) &&
                 WemobaAiMacroAndBuild.TryGetMacroDirective(owner, out macroTpDir, out macroTpPos) && (macroTpDir == 2);
             bool needRecall = baseRecallUrgent || (myHpPct <= tpHpGate) || (hasManaBar && myHpPct <= 4500 && myMpPct <= 1200);
             if (!needRecall)
@@ -1083,9 +1138,14 @@ namespace WemobaLan
             // Vanilla BevActionTp::DoUseTpSkill skips casting 9990201 when dist <= 20m (200000),
             // leaving stateId=Running -> CheckDeBuffFinished(BevActionTp.cs:154) aborts on Frame 1
             // in a 15Hz thrash loop. Walk home cleanly via BevActionEscape for 11.5m~20m instead.
-            if (distToFountain <= 200000)
+            // BevActionTp._DoEnter uses the individual hero spawn, not the building centre.
+            long castSq = DistanceSq(owner.actorInfo.Position, owner.actorInfo.m_SpawnPos);
+            // magnitudeD4 discards the low four decimal digits of the square, then
+            // truncates the length. The first castable integer length is 200001.
+            const long firstCastSq = ((200001L * 200001L + 9999L) / 10000L) * 10000L;
+            if (castSq < firstCastSq)
             {
-                if (distToFountain > 115000 && input.escapeParam != null)
+                if (fountainSq > RangeSq(115000) && input.escapeParam != null)
                 {
                     input.escapeParam.bTrigger = true;
                     input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
@@ -1140,12 +1200,12 @@ namespace WemobaLan
                 if (e == null || e.actorInfo == null || e.actorInfo.IsDead()) continue;
                 int et = (int)e.ActorType;
                 if (et == 0) continue; // handled fairly by CountPerceivedEnemiesNear above
-                int dist = ActorAIUtils.GetTargetDistance(owner, e);
-                if (et == 1 && dist <= 55000) return true;
+                long distSq = DistanceSq(owner, e);
+                if (et == 1 && distSq <= RangeSq(55000)) return true;
                 if (et == 5 || et == 6)
                 {
                     int tr = GetSpecificTowerRangeD4(e, owner);
-                    if (dist <= tr + 16000) return true;
+                    if (distSq <= RangeSq((long)tr + 16000)) return true;
                 }
             }
             return false;
@@ -1165,7 +1225,7 @@ namespace WemobaLan
                 BattleActor m = members[i];
                 if (m != null && m.ActorType == 0 && m.actorInfo != null && !m.actorInfo.IsDead())
                 {
-                    if (ActorAIUtils.GetTargetDistance(center, m) <= radiusD4)
+                    if (DistanceSq(center, m) <= RangeSq(radiusD4))
                     {
                         cnt++;
                     }
@@ -1195,7 +1255,7 @@ namespace WemobaLan
             LogicVector3 ownSpawn = ActorAIUtils.GetActorSpawnPos(owner);
             long fdx = (long)myPos.x - (long)ownSpawn.x;
             long fdz = (long)myPos.z - (long)ownSpawn.z;
-            if (fdx * fdx + fdz * fdz <= 115000L * 115000L)
+            if (HorizontalSq(fdx, fdz) <= 115000L * 115000L)
             {
                 BattleTeam oppForFountain = owner.OwnerBattle.GetOppositeTeam(owner.Team);
                 if (CountNearbyHeroes(owner, oppForFountain, 100000) == 0)
@@ -1217,7 +1277,7 @@ namespace WemobaLan
 
             long movedDx = (long)myPos.x - (long)_slots[slotIdx].EscapeLastPosX;
             long movedDz = (long)myPos.z - (long)_slots[slotIdx].EscapeLastPosZ;
-            if (movedDx * movedDx + movedDz * movedDz >= 16000000L) // >= 0.4m moved
+            if (HorizontalSq(movedDx, movedDz) >= 16000000L) // >= 0.4m moved
             {
                 _slots[slotIdx].EscapeLastPosX = myPos.x;
                 _slots[slotIdx].EscapeLastPosZ = myPos.z;
@@ -1252,43 +1312,34 @@ namespace WemobaLan
                 if (oppTeam != null && oppTeam.Members != null)
                 {
                     BattleActor nearestTower = null;
-                    int bestTowerDist = 150000;
+                    long bestTowerSq = RangeSq(150000);
                     List<BattleActor> enemies = oppTeam.Members;
                     for (int i = 0; i < enemies.Count; i++)
                     {
                         BattleActor t = enemies[i];
                         if (t == null || (t.ActorType != 5 && t.ActorType != 6) || t.actorInfo == null || t.actorInfo.IsDead()) continue;
-                        int td = ActorAIUtils.GetTargetDistance(owner, t);
-                        if (td < bestTowerDist)
+                        long towerSq = DistanceSq(owner, t);
+                        if (towerSq < bestTowerSq)
                         {
-                            bestTowerDist = td;
+                            bestTowerSq = towerSq;
                             nearestTower = t;
                         }
                     }
                     if (nearestTower != null)
                     {
                         awayTower = myPos - nearestTower.actorInfo.Position;
-                        awayTower.y = 0;
-                        if (awayTower.magnitudeD4 > 0)
-                        {
-                            awayTower.NormalizeD4();
-                        }
                     }
                 }
 
                 LogicVector3 toHome = ActorAIUtils.GetActorSpawnPos(owner) - myPos;
-                toHome.y = 0;
-                if (toHome.magnitudeD4 > 0)
-                {
-                    toHome.NormalizeD4();
-                }
-
+                bool hasTower = NormalizeXZ(ref awayTower);
+                bool hasHome = NormalizeXZ(ref toHome);
                 LogicVector3 dir;
-                if (awayTower.magnitudeD4 > 0 && toHome.magnitudeD4 > 0)
+                if (hasTower && hasHome)
                 {
                     dir = (awayTower * 6 + toHome * 4) / 10;
                 }
-                else if (awayTower.magnitudeD4 > 0)
+                else if (hasTower)
                 {
                     dir = awayTower;
                 }
@@ -1296,10 +1347,8 @@ namespace WemobaLan
                 {
                     dir = toHome;
                 }
-                dir.y = 0;
-                if (dir.magnitudeD4 > 0)
+                if (NormalizeXZ(ref dir))
                 {
-                    dir.NormalizeD4();
                     LogicVector3 dest = myPos + (dir * 95000 / 10000);
                     dest.y = myPos.y;
                     _kitePathBuf.Clear();
@@ -1402,8 +1451,7 @@ namespace WemobaLan
                 {
                     BattleActor m = members[i];
                     if (m == null || m.ActorType != 1 || !owner.AIActorAIVisual.IsTargetValid(m)) continue;
-                    int dist = ActorAIUtils.GetTargetDistance(owner, m);
-                    if (dist > lastHitRadius) continue;
+                    if (DistanceSq(owner, m) > RangeSq(lastHitRadius)) continue;
 
                     int mHp = m.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
                     int realAa = EstArmorMitigatedAA(owner, m);
@@ -1455,8 +1503,7 @@ namespace WemobaLan
                 {
                     int mpPct = GetMpPctD4(owner);
                     int mpMin = owner.GetAIBattleConfig().Get_AIGrindBloodMpMin();
-                    int dist = ActorAIUtils.GetTargetDistance(owner, pokeTarget);
-                    if (mpPct >= mpMin || dist <= found.GetGrindBloodMaxDistance())
+                    if (mpPct >= mpMin || DistanceSq(owner, pokeTarget) <= RangeSq(found.GetGrindBloodMaxDistance()))
                     {
                         owner.m_AISystem.SetGrindBloodParamParam(true, pokeTarget);
                     }
@@ -1473,7 +1520,7 @@ namespace WemobaLan
                     {
                         if (macroDir == WemobaAiMacroAndBuild.DIRECTIVE_CONTEST_DRAGON)
                         {
-                            if (ActorAIUtils.GetTargetDistance(owner, macroPos) > 40000)
+                            if (DistanceSq(owner.actorInfo.Position, macroPos) > RangeSq(40000))
                             {
                                 _kitePathBuf.Clear();
                                 _kitePathBuf.Add(owner.actorInfo.Position);
@@ -1484,8 +1531,8 @@ namespace WemobaLan
                         }
                         else if (macroDir == WemobaAiMacroAndBuild.DIRECTIVE_GATHER_PUSH)
                         {
-                            int dMacro = ActorAIUtils.GetTargetDistance(owner, macroPos);
-                            if (dMacro > 40000 && dMacro <= 160000 && OverrideCheckUnderTowerEscape(owner) != 1)
+                            long macroSq = DistanceSq(owner.actorInfo.Position, macroPos);
+                            if (macroSq > RangeSq(40000) && macroSq <= RangeSq(160000) && OverrideCheckUnderTowerEscape(owner) != 1)
                             {
                                 _kitePathBuf.Clear();
                                 _kitePathBuf.Add(owner.actorInfo.Position);
@@ -1563,7 +1610,7 @@ namespace WemobaLan
             LogicVector3 spawnPos = ActorAIUtils.GetActorSpawnPos(owner);
             long dx = (long)myPos.x - (long)spawnPos.x;
             long dz = (long)myPos.z - (long)spawnPos.z;
-            if (dx * dx + dz * dz > 125000L * 125000L) // > 12.5m from fountain: already out in map
+            if (HorizontalSq(dx, dz) > 125000L * 125000L) // > 12.5m from fountain: already out in map
             {
                 _slots[slotIdx].FountainStallStartMs = 0;
                 return false;
@@ -1597,7 +1644,7 @@ namespace WemobaLan
 
             long mdx = (long)myPos.x - (long)_slots[slotIdx].FountainLastPosX;
             long mdz = (long)myPos.z - (long)_slots[slotIdx].FountainLastPosZ;
-            if (mdx * mdx + mdz * mdz >= 10000L * 10000L) // Moved >= 1.0m: actively leaving
+            if (HorizontalSq(mdx, mdz) >= 10000L * 10000L) // Moved >= 1.0m: actively leaving
             {
                 _slots[slotIdx].FountainStallStartMs = nowMs;
                 _slots[slotIdx].FountainLastPosX = myPos.x;
@@ -1780,7 +1827,7 @@ namespace WemobaLan
                     // Check if tower is near this lane's path nodes (within 12m)
                     for (int n = 0; n < pts.Count; n++)
                     {
-                        if (ActorAIUtils.GetTargetDistance(t, pts[n]) <= 120000)
+                        if (DistanceSq(t.actorInfo.Position, pts[n]) <= RangeSq(120000))
                         {
                             towerCount++;
                             break;
@@ -2014,10 +2061,10 @@ namespace WemobaLan
             BattleTeam oppT = owner.OwnerBattle.GetOppositeTeam(owner.Team);
             int nearEnemies = CountNearbyHeroes(owner, oppT, 85000);
             int tHpPct = GetHpPctD4(target);
-            int tDist = ActorAIUtils.GetTargetDistance(owner, target);
+            long targetSq = DistanceSq(owner, target);
             int atkRange = owner.AIActorAIVisual.GetNormalAttackRange(target);
 
-            bool overkillUlt = (nearEnemies <= 1 && tHpPct < 1200 && tDist <= atkRange + 5000);
+            bool overkillUlt = (nearEnemies <= 1 && tHpPct < 1200 && targetSq <= RangeSq((long)atkRange + 5000));
             bool preferUltFirst = (!overkillUlt) && (nearEnemies >= 2 || (tHpPct >= 1800 && tHpPct <= 6200) || WemobaAiSkillAndSummoner.IsTargetChanneling(target));
 
             MobaSkill chosenSkill = PickBestSkillSmart(owner, target, preferUltFirst, overkillUlt);
@@ -2162,7 +2209,8 @@ namespace WemobaLan
             int start = preferUltFirst ? (count - 1) : 0;
             int end = preferUltFirst ? -1 : count;
             int step = preferUltFirst ? -1 : 1;
-            int dist = ActorAIUtils.GetTargetDistance(owner, target);
+            long targetSq = DistanceSq(owner, target);
+            int dist = IntSqrt64(targetSq);
             bool targetChanneling = (target.ActorType == 0) && WemobaAiSkillAndSummoner.IsTargetChanneling(target);
 
             MobaSkill fallbackSkill = null;
@@ -2186,7 +2234,7 @@ namespace WemobaLan
                 // For waveclear (forbidUlt && target not hero), skip long CD (>12s) utility skills
                 if (target.ActorType != 0 && sk.skillData.iCoolDown > 120000) continue;
 
-                if (sk.skillData.enemyInRange > 0 && dist > sk.skillData.enemyInRange) continue;
+                if (sk.skillData.enemyInRange > 0 && targetSq > RangeSq(sk.skillData.enemyInRange)) continue;
 
                 _skillCheckParam.Clean();
                 _skillCheckParam.specifiedTarget = target.actorInfo;
@@ -2250,7 +2298,7 @@ namespace WemobaLan
                 BattleActor a = members[i];
                 if (a == null || a.ActorType != 0 || a.actorInfo == null || a.actorInfo.IsDead()) continue;
                 int pct = GetHpPctD4(a);
-                if (pct < lowestPct && ActorAIUtils.GetTargetDistance(owner, a) <= rangeD4)
+                if (pct < lowestPct && DistanceSq(owner, a) <= RangeSq(rangeD4))
                 {
                     lowestPct = pct;
                     lowest = a;
@@ -2269,7 +2317,7 @@ namespace WemobaLan
                 BattleActor m = members[i];
                 if (m != null && m.ActorType == 1 && m.actorInfo != null && !m.actorInfo.IsDead())
                 {
-                    if (ActorAIUtils.GetTargetDistance(center, m) <= radiusD4) cnt++;
+                    if (DistanceSq(center, m) <= RangeSq(radiusD4)) cnt++;
                 }
             }
             return cnt;
@@ -2351,31 +2399,24 @@ namespace WemobaLan
 
             int dangerDist = (atkRange * 62) / 100;
             if (dangerDist > 33000) dangerDist = 33000;
-            int dist = ActorAIUtils.GetTargetDistance(owner, target);
-            if (dist > dangerDist) return;
+            if (DistanceSq(owner, target) > RangeSq(dangerDist)) return;
 
             // Synthesize 70% away-from-threat + 30% toward-own-fountain pure D4 step vector
             LogicVector3 myPos = owner.actorInfo.Position;
             LogicVector3 away = myPos - target.actorInfo.Position;
-            away.y = 0;
-            if (away.magnitudeD4 <= 0) return;
-            away.NormalizeD4();
+            if (!NormalizeXZ(ref away)) return;
 
             LogicVector3 toHome = ActorAIUtils.GetActorSpawnPos(owner) - myPos;
-            toHome.y = 0;
             LogicVector3 dir;
-            if (toHome.magnitudeD4 > 0)
+            if (NormalizeXZ(ref toHome))
             {
-                toHome.NormalizeD4();
                 dir = (away * 7 + toHome * 3) / 10;
             }
             else
             {
                 dir = away;
             }
-            dir.y = 0;
-            if (dir.magnitudeD4 <= 0) return;
-            dir.NormalizeD4();
+            if (!NormalizeXZ(ref dir)) return;
 
             int stepD4 = (tier == TIER_ALLY_BALANCED || (tier == TIER_ENEMY_OPPRESSIVE && adv >= 4)) ? 20000 : 22000;
             LogicVector3 dest = myPos + (dir * stepD4 / 10000);

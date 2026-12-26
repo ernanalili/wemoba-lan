@@ -46,7 +46,7 @@ namespace WemobaLan
     public static class LanBuildInfo
     {
         // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
-        public const int CLIENT_BUILD_VERSION = 18;
+        public const int CLIENT_BUILD_VERSION = 19;
     }
 
     public static class ExtCmdId

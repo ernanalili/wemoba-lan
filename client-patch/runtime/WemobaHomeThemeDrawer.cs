@@ -1,0 +1,904 @@
+using System;
+using UnityEngine;
+
+namespace WemobaLan
+{
+    /// <summary>
+    /// 仿《英雄联盟手游》主页轻入口「主题」+ 右侧半透明实时预览浮层。
+    /// - 入口复用 MainUI_01 底栏闲置的 OB_logic（pos=[401.1, 0, 0]，紧邻右侧「设置」），
+    ///   受 DiBianLanAnchor 锚定，16:9 与 21:9 零裁切、零遮挡；
+    /// - 右侧 340x460 浮层卡停靠在 X=[+205..+545]，100% 露出中央动态大英雄与冬季飘雪实时预览；
+    /// - 复用主页已加载原生九宫格图集 sanjimianban_bg 与 Baoshi_Icon，彻底杜绝纯色块；
+    /// - 严格遵守 Unity 4.6.7p3 / Mono 2.0 工程铁律（-nostdlib -sdk:2 -warnaserror、
+    ///   零 MonoBehaviour 子类、零 OnGUI、零泛型 MethodSpec、零 Delegate.op_Equality、零 System.Linq、零闭包）。
+    /// </summary>
+    public static class WemobaHomeThemeDrawer
+    {
+        private const string DrawerRootName = "__WemobaHomeThemeDrawer__";
+        private const string ThemeIconName = "__WemobaThemeIcon__";
+        private const string BgBtnPrefix = "DrawerBg_";
+        private const string BgmBtnPrefix = "DrawerBgm_";
+        private const int MaxBgButtons = 11;
+        private const int MaxBgmButtons = 4;
+
+        private static readonly Color PanelBgColor = new Color(0.85f, 0.92f, 1f, 0.92f);
+        private static readonly Color PanelFallbackBgColor = new Color(0.08f, 0.13f, 0.22f, 0.92f);
+        private static readonly Color SelectedBtnColor = new Color(1f, 0.85f, 0.35f, 1f);
+        private static readonly Color UnselectedBtnColor = new Color(0.24f, 0.34f, 0.48f, 0.92f);
+        private static readonly Color CloseBtnColor = new Color(0.45f, 0.16f, 0.18f, 0.92f);
+        private static readonly Color TitleTextColor = new Color(1f, 0.94f, 0.78f, 1f);
+        private static readonly Color SectionTextColor = new Color(0.76f, 0.88f, 1f, 1f);
+        private static readonly Color SelectedTextColor = new Color(1f, 0.99f, 0.90f, 1f);
+        private static readonly Color UnselectedTextColor = new Color(0.86f, 0.91f, 0.98f, 1f);
+        private static readonly Color EntryIconColor = new Color(0.75f, 0.93f, 1f, 1f);
+        private static readonly Color EntryLabelColor = new Color(0.95f, 0.90f, 0.72f, 1f);
+
+        private static MainEntryCtrl _boundMainCtrl;
+        private static GameObject _drawerRoot;
+        private static bool _drawerOpen;
+
+        private static UIAtlas _panelAtlas;
+        private static Font _cachedTtfFont;
+        private static UIFont _cachedUiFont;
+        private static Texture2D _whiteTex;
+
+        private static readonly int[] _bgBtnModes = new int[MaxBgButtons];
+        private static readonly UIWidget[] _bgBtnBgs = new UIWidget[MaxBgButtons];
+        private static readonly UILabel[] _bgBtnLabels = new UILabel[MaxBgButtons];
+        private static int _bgBtnCount;
+
+        private static UIWidget _winterFxBtnBg;
+        private static UILabel _winterFxBtnLabel;
+
+        private static readonly UIWidget[] _bgmBtnBgs = new UIWidget[MaxBgmButtons];
+        private static readonly UILabel[] _bgmBtnLabels = new UILabel[MaxBgmButtons];
+        private static int _bgmBtnCount;
+
+        /// <summary>
+        /// 幂等挂接到主页 MainEntryCtrl：改造底栏 OB_logic 为「主题」入口并构建右侧实时预览浮层。
+        /// 反复切回主页可安全调用；若 MainEntryCtrl 被重建则自动重新挂接。
+        /// </summary>
+        public static void AttachToMainEntry(MainEntryCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.gameObject == null)
+            {
+                return;
+            }
+
+            try
+            {
+                WemobaHomeBgSettingsUi.RegisterExternalRefreshCallback(
+                    new WemobaHomeBgSettingsUi.ThemeRefreshCallback(RefreshDrawerVisuals));
+
+                HarvestPanelAtlas(ctrl);
+                HarvestFont(ctrl.gameObject);
+                EnsureWhiteTex();
+
+                GameObject obGo = FindObEntryObject(ctrl);
+                if (obGo != null)
+                {
+                    ConfigureThemeEntryButton(ctrl, obGo);
+                }
+
+                if (_boundMainCtrl == ctrl && _drawerRoot != null)
+                {
+                    if (_drawerOpen)
+                    {
+                        RefreshDrawerVisuals();
+                    }
+                    return;
+                }
+
+                ResetDrawerCache();
+                _boundMainCtrl = ctrl;
+
+                Transform anchorTr = ctrl.transform.Find("DiBianLanAnchor");
+                Transform parentTr = (anchorTr != null) ? anchorTr : ctrl.transform;
+
+                Transform existing = parentTr.Find(DrawerRootName);
+                if (existing != null)
+                {
+                    existing.gameObject.SetActive(false);
+                    UnityEngine.Object.Destroy(existing.gameObject);
+                }
+
+                BuildDrawer(parentTr);
+                RefreshDrawerVisuals();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaHomeThemeDrawer] AttachToMainEntry failed: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 在切场景或打开系统设置等互斥界面时安全收起主题浮层。
+        /// </summary>
+        public static void CloseDrawerIfOpen()
+        {
+            _drawerOpen = false;
+            try
+            {
+                if (_drawerRoot != null && _drawerRoot.activeSelf)
+                {
+                    _drawerRoot.SetActive(false);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        /// <summary>
+        /// 刷新浮层内全部 11 个背景格、飘雪开关胶囊与 4 个 BGM 格的高亮态。
+        /// 供本浮层内部与系统设置「个性设置」页签双向实时同步调用。
+        /// </summary>
+        public static void RefreshDrawerVisuals()
+        {
+            if (_drawerRoot == null)
+            {
+                return;
+            }
+
+            try
+            {
+                int savedMode = WemobaHomeBgSwitcher.GetSavedMode();
+                for (int i = 0; i < _bgBtnCount; i++)
+                {
+                    bool selected = (_bgBtnModes[i] == savedMode);
+                    ApplySelectableStyle(_bgBtnBgs[i], _bgBtnLabels[i], selected);
+                }
+
+                bool fxOn = WemobaHomeBgSwitcher.IsWinterFestivalFxEnabled();
+                ApplySelectableStyle(_winterFxBtnBg, _winterFxBtnLabel, fxOn);
+                if (_winterFxBtnLabel != null)
+                {
+                    _winterFxBtnLabel.text = fxOn ? "已开启" : "已关闭";
+                }
+
+                int savedBgm = WemobaHomeBgSettingsUi.GetSavedBgmTheme();
+                for (int j = 0; j < _bgmBtnCount; j++)
+                {
+                    bool selected = (j == savedBgm);
+                    ApplySelectableStyle(_bgmBtnBgs[j], _bgmBtnLabels[j], selected);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaHomeThemeDrawer] RefreshDrawerVisuals failed: " + ex.Message);
+            }
+        }
+
+        private static void ApplySelectableStyle(UIWidget bg, UILabel lbl, bool selected)
+        {
+            if (bg != null)
+            {
+                bg.color = selected ? SelectedBtnColor : UnselectedBtnColor;
+            }
+            if (lbl != null)
+            {
+                lbl.color = selected ? SelectedTextColor : UnselectedTextColor;
+            }
+        }
+
+        private static GameObject FindObEntryObject(MainEntryCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.transform == null)
+            {
+                return null;
+            }
+
+            Transform exact = ctrl.transform.Find("DiBianLanAnchor/DiBianLan_logic/DiBianLan/GameObject/OB_logic");
+            if (exact != null)
+            {
+                return exact.gameObject;
+            }
+
+            Component[] entries = ctrl.gameObject.GetComponentsInChildren(typeof(EntryUI), true);
+            if (entries != null)
+            {
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    EntryUI entry = entries[i] as EntryUI;
+                    if (entry != null && entry.MainEntry == UIEntryFun.OBMainEntry)
+                    {
+                        return entry.gameObject;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static void ConfigureThemeEntryButton(MainEntryCtrl ctrl, GameObject obGo)
+        {
+            obGo.SetActive(true);
+
+            EntryUI entryUi = obGo.GetComponent(typeof(EntryUI)) as EntryUI;
+            if (entryUi != null)
+            {
+                entryUi.enabled = false;
+            }
+
+            ClearUiButtonClicks(obGo);
+
+            UIEventListener.VoidDelegate clickDelegate = new UIEventListener.VoidDelegate(OnThemeEntryClicked);
+            UIEventListener rootEv = UIEventListener.Get(obGo);
+            if (rootEv != null)
+            {
+                rootEv.onClick = clickDelegate;
+            }
+
+            Transform obChild = obGo.transform.Find("OB");
+            if (obChild == null)
+            {
+                return;
+            }
+
+            obChild.gameObject.SetActive(true);
+            ClearUiButtonClicks(obChild.gameObject);
+
+            if (obChild.GetComponent(typeof(Collider)) != null)
+            {
+                UIEventListener childEv = UIEventListener.Get(obChild.gameObject);
+                if (childEv != null)
+                {
+                    childEv.onClick = clickDelegate;
+                }
+            }
+
+            // 图标替换：优先借用 stoneBtn（或同图集）的 Baoshi_Icon
+            UIAtlas baoshiAtlas = FindBaoshiAtlas(ctrl);
+            Transform origSpriteTr = obChild.Find("Sprite");
+            if (baoshiAtlas != null)
+            {
+                if (origSpriteTr != null)
+                {
+                    origSpriteTr.gameObject.SetActive(false);
+                }
+
+                Transform customIconTr = obChild.Find(ThemeIconName);
+                GameObject iconGo;
+                UISprite iconSp;
+                if (customIconTr != null)
+                {
+                    iconGo = customIconTr.gameObject;
+                    iconSp = iconGo.GetComponent(typeof(UISprite)) as UISprite;
+                    if (iconSp == null)
+                    {
+                        iconSp = iconGo.AddComponent(typeof(UISprite)) as UISprite;
+                    }
+                }
+                else
+                {
+                    iconGo = new GameObject(ThemeIconName);
+                    iconGo.layer = obChild.gameObject.layer;
+                    iconGo.transform.parent = obChild;
+                    iconGo.transform.localRotation = Quaternion.identity;
+                    iconGo.transform.localScale = Vector3.one;
+                    iconSp = iconGo.AddComponent(typeof(UISprite)) as UISprite;
+                }
+
+                iconGo.SetActive(true);
+                iconGo.transform.localPosition = new Vector3(0f, 8f, 0f);
+                if (iconSp != null)
+                {
+                    iconSp.atlas = baoshiAtlas;
+                    iconSp.spriteName = "Baoshi_Icon";
+                    iconSp.type = UISprite.Type.Simple;
+                    iconSp.width = 34;
+                    iconSp.height = 36;
+                    iconSp.depth = 12;
+                    iconSp.color = EntryIconColor;
+                }
+            }
+            else if (origSpriteTr != null)
+            {
+                origSpriteTr.gameObject.SetActive(true);
+                UISprite origSp = origSpriteTr.GetComponent(typeof(UISprite)) as UISprite;
+                if (origSp != null)
+                {
+                    origSp.color = EntryIconColor;
+                }
+            }
+
+            // 隐藏旧小写 label，激活并美化大写 Label 为暖金色「主题」
+            Transform lowerLblTr = obChild.Find("label");
+            if (lowerLblTr != null)
+            {
+                lowerLblTr.gameObject.SetActive(false);
+            }
+
+            Transform upperLblTr = obChild.Find("Label");
+            UILabel titleLbl = null;
+            if (upperLblTr != null)
+            {
+                upperLblTr.gameObject.SetActive(true);
+                upperLblTr.localPosition = new Vector3(0f, -20f, 0f);
+                titleLbl = upperLblTr.GetComponent(typeof(UILabel)) as UILabel;
+            }
+            else
+            {
+                titleLbl = CreateLabel(
+                    obChild.gameObject, "Label", 0f, -20f, 56, 24, 18,
+                    "主题", EntryLabelColor, NGUIText.Alignment.Center, 20, obChild.gameObject.layer);
+            }
+
+            if (titleLbl != null)
+            {
+                titleLbl.text = "主题";
+                titleLbl.fontSize = 18;
+                titleLbl.width = 56;
+                titleLbl.height = 24;
+                titleLbl.color = EntryLabelColor;
+                titleLbl.depth = 20;
+                titleLbl.overflowMethod = UILabel.Overflow.ShrinkContent;
+            }
+        }
+
+        private static void ClearUiButtonClicks(GameObject go)
+        {
+            if (go == null)
+            {
+                return;
+            }
+            UIButton btn = go.GetComponent(typeof(UIButton)) as UIButton;
+            if (btn != null && btn.onClick != null)
+            {
+                btn.onClick.Clear();
+            }
+        }
+
+        private static void BuildDrawer(Transform parentTr)
+        {
+            int uiLayer = parentTr.gameObject.layer;
+
+            _drawerRoot = new GameObject(DrawerRootName);
+            _drawerRoot.layer = uiLayer;
+            _drawerRoot.transform.parent = parentTr;
+            _drawerRoot.transform.localPosition = Vector3.zero;
+            _drawerRoot.transform.localRotation = Quaternion.identity;
+            _drawerRoot.transform.localScale = Vector3.one;
+
+            UIPanel panel = _drawerRoot.AddComponent(typeof(UIPanel)) as UIPanel;
+            if (panel != null)
+            {
+                panel.depth = 4600;
+            }
+
+            // 全屏透明关闭层（点空白立即收起，不遮挡视觉）
+            GameObject maskGo = new GameObject("BgDismissMask");
+            maskGo.layer = uiLayer;
+            maskGo.transform.parent = _drawerRoot.transform;
+            maskGo.transform.localPosition = Vector3.zero;
+            maskGo.transform.localRotation = Quaternion.identity;
+            maskGo.transform.localScale = Vector3.one;
+
+            UITexture maskTex = maskGo.AddComponent(typeof(UITexture)) as UITexture;
+            if (maskTex != null)
+            {
+                maskTex.mainTexture = _whiteTex;
+                maskTex.shader = Shader.Find("Unlit/Transparent Colored");
+                maskTex.width = 3000;
+                maskTex.height = 1800;
+                maskTex.color = new Color(0f, 0f, 0f, 0.01f);
+                maskTex.depth = 1;
+            }
+
+            BoxCollider maskCol = maskGo.AddComponent(typeof(BoxCollider)) as BoxCollider;
+            if (maskCol != null)
+            {
+                maskCol.size = new Vector3(3000f, 1800f, 2f);
+                maskCol.center = Vector3.zero;
+            }
+
+            UIEventListener maskEv = UIEventListener.Get(maskGo);
+            if (maskEv != null)
+            {
+                maskEv.onClick = new UIEventListener.VoidDelegate(OnCloseDrawerClicked);
+            }
+
+            // 右侧半透明浮层卡（340x460，停靠 X=+375, Y=+300，100% 露出中央大英雄）
+            GameObject cardRoot = new GameObject("CardRoot");
+            cardRoot.layer = uiLayer;
+            cardRoot.transform.parent = _drawerRoot.transform;
+            cardRoot.transform.localPosition = new Vector3(375f, 300f, 0f);
+            cardRoot.transform.localRotation = Quaternion.identity;
+            cardRoot.transform.localScale = Vector3.one;
+
+            UIWidget cardBg = CreatePanelSurface(
+                cardRoot, "CardBg", 0f, 0f, 340, 460,
+                (_panelAtlas != null) ? PanelBgColor : PanelFallbackBgColor,
+                5, uiLayer);
+            if (cardBg != null)
+            {
+                BoxCollider cardBlock = cardBg.gameObject.AddComponent(typeof(BoxCollider)) as BoxCollider;
+                if (cardBlock != null)
+                {
+                    cardBlock.size = new Vector3(340f, 460f, 2f);
+                    cardBlock.center = Vector3.zero;
+                }
+            }
+
+            // 顶栏（Y = +204）：左侧标题 + 右侧「×」关闭按钮
+            CreateLabel(
+                cardRoot, "HeaderTitle", -24f, 204f, 240, 30, 20,
+                "大厅主题装扮", TitleTextColor, NGUIText.Alignment.Left, 10, uiLayer);
+
+            UIWidget closeBg;
+            UILabel closeLbl;
+            CreateDrawerButton(
+                cardRoot, "DrawerCloseBtn", 138f, 204f, 36, 32,
+                CloseBtnColor, "×", 20, 10, uiLayer,
+                new UIEventListener.VoidDelegate(OnCloseDrawerClicked),
+                out closeBg, out closeLbl);
+            if (closeBg != null)
+            {
+                closeBg.color = CloseBtnColor;
+            }
+            if (closeLbl != null)
+            {
+                closeLbl.color = TitleTextColor;
+            }
+
+            // 区域 1：首页动态背景（2 列 × 6 行，共 11 格）
+            CreateLabel(
+                cardRoot, "SecBgTitle", 0f, 172f, 304, 24, 16,
+                "首页背景（实时预览）", SectionTextColor, NGUIText.Alignment.Left, 10, uiLayer);
+
+            UIEventListener.VoidDelegate bgClickDelegate = new UIEventListener.VoidDelegate(OnBgModeButtonClicked);
+            int bgTotal = WemobaHomeBgSwitcher.BgCount;
+            if (bgTotal < 0)
+            {
+                bgTotal = 0;
+            }
+            int slotCount = bgTotal + 1;
+            if (slotCount > MaxBgButtons)
+            {
+                slotCount = MaxBgButtons;
+            }
+
+            _bgBtnCount = 0;
+            for (int slot = 0; slot < slotCount; slot++)
+            {
+                int mode = (slot == 0) ? WemobaHomeBgSwitcher.ModeRotateAll : (slot - 1);
+                int col = slot % 2;
+                int row = slot / 2;
+                float x = (col == 0) ? -79f : 79f;
+                float y = 138f - (float)row * 37f;
+
+                string btnName = BgBtnPrefix + mode.ToString();
+                string shortName = WemobaHomeBgSwitcher.GetBgShortNameByIndex(mode);
+
+                UIWidget btnBg;
+                UILabel btnLbl;
+                CreateDrawerButton(
+                    cardRoot, btnName, x, y, 148, 32,
+                    UnselectedBtnColor, shortName, 16, 12, uiLayer,
+                    bgClickDelegate, out btnBg, out btnLbl);
+
+                _bgBtnModes[_bgBtnCount] = mode;
+                _bgBtnBgs[_bgBtnCount] = btnBg;
+                _bgBtnLabels[_bgBtnCount] = btnLbl;
+                _bgBtnCount++;
+            }
+
+            // 区域 2：冬季飘雪与红福（Y = -94 单行横条）
+            CreateLabel(
+                cardRoot, "SecWinterTitle", -62f, -94f, 180, 28, 18,
+                "冬季飘雪与红福", UnselectedTextColor, NGUIText.Alignment.Left, 10, uiLayer);
+
+            CreateDrawerButton(
+                cardRoot, "DrawerWinterFxBtn", 95f, -94f, 116, 32,
+                UnselectedBtnColor, "已开启", 16, 12, uiLayer,
+                new UIEventListener.VoidDelegate(OnWinterFxButtonClicked),
+                out _winterFxBtnBg, out _winterFxBtnLabel);
+
+            // 区域 3：大厅主题音乐（2 × 2 网格）
+            CreateLabel(
+                cardRoot, "SecBgmTitle", 0f, -132f, 304, 24, 16,
+                "大厅主题音乐", SectionTextColor, NGUIText.Alignment.Left, 10, uiLayer);
+
+            UIEventListener.VoidDelegate bgmClickDelegate = new UIEventListener.VoidDelegate(OnBgmButtonClicked);
+            int bgmCount = WemobaHomeBgSettingsUi.GetBgmThemeCount();
+            if (bgmCount < 0)
+            {
+                bgmCount = 0;
+            }
+            if (bgmCount > MaxBgmButtons)
+            {
+                bgmCount = MaxBgmButtons;
+            }
+
+            _bgmBtnCount = 0;
+            for (int b = 0; b < bgmCount; b++)
+            {
+                int col = b % 2;
+                int row = b / 2;
+                float x = (col == 0) ? -79f : 79f;
+                float y = -164f - (float)row * 40f;
+
+                string btnName = BgmBtnPrefix + b.ToString();
+                string bgmName = WemobaHomeBgSettingsUi.GetBgmShortName(b);
+
+                UIWidget btnBg;
+                UILabel btnLbl;
+                CreateDrawerButton(
+                    cardRoot, btnName, x, y, 148, 34,
+                    UnselectedBtnColor, bgmName, 16, 12, uiLayer,
+                    bgmClickDelegate, out btnBg, out btnLbl);
+
+                _bgmBtnBgs[_bgmBtnCount] = btnBg;
+                _bgmBtnLabels[_bgmBtnCount] = btnLbl;
+                _bgmBtnCount++;
+            }
+
+            _drawerOpen = false;
+            _drawerRoot.SetActive(false);
+        }
+
+        private static UIWidget CreatePanelSurface(
+            GameObject parent, string name, float x, float y,
+            int width, int height, Color color, int depth, int layer)
+        {
+            GameObject go = new GameObject(name);
+            go.layer = layer;
+            go.transform.parent = parent.transform;
+            go.transform.localPosition = new Vector3(x, y, 0f);
+            go.transform.localRotation = Quaternion.identity;
+            go.transform.localScale = Vector3.one;
+
+            if (_panelAtlas != null)
+            {
+                UISprite sp = go.AddComponent(typeof(UISprite)) as UISprite;
+                if (sp != null)
+                {
+                    sp.atlas = _panelAtlas;
+                    sp.spriteName = "sanjimianban_bg";
+                    sp.type = UISprite.Type.Sliced;
+                    sp.width = width;
+                    sp.height = height;
+                    sp.color = color;
+                    sp.depth = depth;
+                    return sp;
+                }
+            }
+
+            UITexture tex = go.AddComponent(typeof(UITexture)) as UITexture;
+            if (tex != null)
+            {
+                tex.mainTexture = _whiteTex;
+                tex.shader = Shader.Find("Unlit/Transparent Colored");
+                tex.width = width;
+                tex.height = height;
+                tex.color = color;
+                tex.depth = depth;
+                return tex;
+            }
+
+            return null;
+        }
+
+        private static UILabel CreateLabel(
+            GameObject parent, string name, float x, float y,
+            int width, int height, int fontSize, string text,
+            Color color, NGUIText.Alignment alignment, int depth, int layer)
+        {
+            GameObject go = new GameObject(name);
+            go.layer = layer;
+            go.transform.parent = parent.transform;
+            go.transform.localPosition = new Vector3(x, y, 0f);
+            go.transform.localRotation = Quaternion.identity;
+            go.transform.localScale = Vector3.one;
+
+            UILabel lbl = go.AddComponent(typeof(UILabel)) as UILabel;
+            if (lbl != null)
+            {
+                if (_cachedTtfFont != null)
+                {
+                    lbl.trueTypeFont = _cachedTtfFont;
+                }
+                else if (_cachedUiFont != null)
+                {
+                    lbl.bitmapFont = _cachedUiFont;
+                }
+                lbl.fontSize = fontSize;
+                lbl.width = width;
+                lbl.height = height;
+                lbl.color = color;
+                lbl.text = text;
+                lbl.alignment = alignment;
+                lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
+                lbl.effectStyle = UILabel.Effect.Outline;
+                lbl.effectColor = new Color(0f, 0f, 0f, 0.85f);
+                lbl.effectDistance = new Vector2(1f, 1f);
+                lbl.depth = depth;
+            }
+            return lbl;
+        }
+
+        private static void CreateDrawerButton(
+            GameObject parent, string name, float x, float y,
+            int width, int height, Color bgColor, string text,
+            int fontSize, int baseDepth, int layer,
+            UIEventListener.VoidDelegate onClick,
+            out UIWidget bgWidget, out UILabel lblWidget)
+        {
+            GameObject btnGo = new GameObject(name);
+            btnGo.layer = layer;
+            btnGo.transform.parent = parent.transform;
+            btnGo.transform.localPosition = new Vector3(x, y, 0f);
+            btnGo.transform.localRotation = Quaternion.identity;
+            btnGo.transform.localScale = Vector3.one;
+
+            bgWidget = CreatePanelSurface(btnGo, "Bg", 0f, 0f, width, height, bgColor, baseDepth, layer);
+
+            BoxCollider bc = btnGo.AddComponent(typeof(BoxCollider)) as BoxCollider;
+            if (bc != null)
+            {
+                bc.size = new Vector3((float)width, (float)height, 2f);
+                bc.center = Vector3.zero;
+            }
+
+            UIEventListener ev = UIEventListener.Get(btnGo);
+            if (ev != null)
+            {
+                ev.onClick = onClick;
+            }
+
+            lblWidget = CreateLabel(
+                btnGo, "Label", 0f, 0f, width - 10, height - 4, fontSize,
+                text, UnselectedTextColor, NGUIText.Alignment.Center, baseDepth + 1, layer);
+        }
+
+        private static void OnThemeEntryClicked(GameObject go)
+        {
+            try
+            {
+                if (_drawerRoot == null)
+                {
+                    return;
+                }
+                _drawerOpen = !_drawerOpen;
+                _drawerRoot.SetActive(_drawerOpen);
+                if (_drawerOpen)
+                {
+                    RefreshDrawerVisuals();
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaHomeThemeDrawer] OnThemeEntryClicked failed: " + ex.Message);
+            }
+        }
+
+        private static void OnCloseDrawerClicked(GameObject go)
+        {
+            CloseDrawerIfOpen();
+        }
+
+        private static void OnBgModeButtonClicked(GameObject go)
+        {
+            if (go == null || string.IsNullOrEmpty(go.name))
+            {
+                return;
+            }
+            if (!go.name.StartsWith(BgBtnPrefix))
+            {
+                return;
+            }
+
+            string numStr = go.name.Substring(BgBtnPrefix.Length);
+            int mode;
+            if (!int.TryParse(numStr, out mode))
+            {
+                return;
+            }
+
+            try
+            {
+                WemobaHomeBgSettingsUi.SetHomeBgModeAndApply(mode, true);
+                RefreshDrawerVisuals();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaHomeThemeDrawer] OnBgModeButtonClicked failed: " + ex.Message);
+            }
+        }
+
+        private static void OnWinterFxButtonClicked(GameObject go)
+        {
+            try
+            {
+                bool nextEnabled = !WemobaHomeBgSwitcher.IsWinterFestivalFxEnabled();
+                WemobaHomeBgSettingsUi.SetWinterFxAndApply(nextEnabled, true);
+                RefreshDrawerVisuals();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaHomeThemeDrawer] OnWinterFxButtonClicked failed: " + ex.Message);
+            }
+        }
+
+        private static void OnBgmButtonClicked(GameObject go)
+        {
+            if (go == null || string.IsNullOrEmpty(go.name))
+            {
+                return;
+            }
+            if (!go.name.StartsWith(BgmBtnPrefix))
+            {
+                return;
+            }
+
+            string numStr = go.name.Substring(BgmBtnPrefix.Length);
+            int idx;
+            if (!int.TryParse(numStr, out idx))
+            {
+                return;
+            }
+
+            try
+            {
+                WemobaHomeBgSettingsUi.SetBgmTheme(idx, true);
+                RefreshDrawerVisuals();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaHomeThemeDrawer] OnBgmButtonClicked failed: " + ex.Message);
+            }
+        }
+
+        private static void HarvestPanelAtlas(MainEntryCtrl ctrl)
+        {
+            if (_panelAtlas != null && _panelAtlas.GetSprite("sanjimianban_bg") != null)
+            {
+                return;
+            }
+
+            UIAtlas found = TryFindAtlasWithSprite(ctrl.equBtn, "sanjimianban_bg");
+            if (found == null)
+            {
+                found = TryFindAtlasWithSprite(ctrl.kjBtn, "sanjimianban_bg");
+            }
+            if (found == null)
+            {
+                found = TryFindAtlasWithSprite(ctrl.stoneBtn, "sanjimianban_bg");
+            }
+            if (found == null && ctrl.gameObject != null)
+            {
+                found = TryFindAtlasWithSprite(ctrl.gameObject, "sanjimianban_bg");
+            }
+            if (found != null)
+            {
+                _panelAtlas = found;
+            }
+        }
+
+        private static UIAtlas FindBaoshiAtlas(MainEntryCtrl ctrl)
+        {
+            if (ctrl != null)
+            {
+                UIAtlas found = TryFindAtlasWithSprite(ctrl.stoneBtn, "Baoshi_Icon");
+                if (found != null)
+                {
+                    return found;
+                }
+            }
+            if (_panelAtlas != null && _panelAtlas.GetSprite("Baoshi_Icon") != null)
+            {
+                return _panelAtlas;
+            }
+            if (ctrl != null && ctrl.gameObject != null)
+            {
+                return TryFindAtlasWithSprite(ctrl.gameObject, "Baoshi_Icon");
+            }
+            return null;
+        }
+
+        private static UIAtlas TryFindAtlasWithSprite(GameObject root, string spriteName)
+        {
+            if (root == null || string.IsNullOrEmpty(spriteName))
+            {
+                return null;
+            }
+            try
+            {
+                Component[] sprites = root.GetComponentsInChildren(typeof(UISprite), true);
+                if (sprites != null)
+                {
+                    for (int i = 0; i < sprites.Length; i++)
+                    {
+                        UISprite sp = sprites[i] as UISprite;
+                        if (sp != null && sp.atlas != null && sp.atlas.GetSprite(spriteName) != null)
+                        {
+                            return sp.atlas;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        private static void HarvestFont(GameObject root)
+        {
+            if (_cachedTtfFont != null || _cachedUiFont != null || root == null)
+            {
+                return;
+            }
+            try
+            {
+                Component[] labels = root.GetComponentsInChildren(typeof(UILabel), true);
+                if (labels != null)
+                {
+                    for (int i = 0; i < labels.Length; i++)
+                    {
+                        UILabel l = labels[i] as UILabel;
+                        if (l == null)
+                        {
+                            continue;
+                        }
+                        if (l.trueTypeFont != null)
+                        {
+                            _cachedTtfFont = l.trueTypeFont;
+                            return;
+                        }
+                        if (l.bitmapFont != null)
+                        {
+                            if (l.bitmapFont.isDynamic && l.bitmapFont.dynamicFont != null)
+                            {
+                                _cachedTtfFont = l.bitmapFont.dynamicFont;
+                                return;
+                            }
+                            if (_cachedUiFont == null)
+                            {
+                                _cachedUiFont = l.bitmapFont;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void EnsureWhiteTex()
+        {
+            if (_whiteTex != null)
+            {
+                return;
+            }
+            _whiteTex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            Color[] px = new Color[] { Color.white, Color.white, Color.white, Color.white };
+            _whiteTex.SetPixels(px);
+            _whiteTex.Apply(false, false);
+            _whiteTex.hideFlags = HideFlags.HideAndDontSave;
+        }
+
+        private static void ResetDrawerCache()
+        {
+            _boundMainCtrl = null;
+            _drawerRoot = null;
+            _drawerOpen = false;
+            _bgBtnCount = 0;
+            for (int i = 0; i < MaxBgButtons; i++)
+            {
+                _bgBtnModes[i] = 0;
+                _bgBtnBgs[i] = null;
+                _bgBtnLabels[i] = null;
+            }
+            _winterFxBtnBg = null;
+            _winterFxBtnLabel = null;
+            _bgmBtnCount = 0;
+            for (int j = 0; j < MaxBgmButtons; j++)
+            {
+                _bgmBtnBgs[j] = null;
+                _bgmBtnLabels[j] = null;
+            }
+        }
+    }
+}

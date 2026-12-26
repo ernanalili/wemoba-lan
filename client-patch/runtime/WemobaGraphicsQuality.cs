@@ -215,21 +215,7 @@ namespace WemobaLan
                     }
                 }
 
-                int fr = (int)GetFrameRateSetting();
-                if (ctrl.m_FrameRateToggleList != null)
-                {
-                    for (int i = 0; i < ctrl.m_FrameRateToggleList.Count; i++)
-                    {
-                        UIToggle t = ctrl.m_FrameRateToggleList[i];
-                        if (t == null) continue;
-                        int parsed;
-                        if (int.TryParse(t.name, out parsed))
-                        {
-                            t.value = (parsed == fr);
-                        }
-                    }
-                }
-
+                WemobaHighRefreshRate.SyncSystemSettingsFrameToggles(ctrl);
                 WemobaHighRefreshRate.RefreshAllLabels();
             }
             catch
@@ -254,6 +240,15 @@ namespace WemobaLan
                     int raw = PlayerPrefs.GetInt(
                         PrefFrameRateKey,
                         (int)SystemSetingsConstant.FrameRateType.eFrame60);
+                    // Old builds stored native 40/50 here. High refresh has its own key.
+                    if (raw == (int)SystemSetingsConstant.FrameRateType.eFrame40 ||
+                        raw == (int)SystemSetingsConstant.FrameRateType.eFrame50)
+                    {
+                        raw = (int)SystemSetingsConstant.FrameRateType.eFrame60;
+                        PlayerPrefs.SetInt(PrefFrameRateKey, raw);
+                        PlayerPrefs.SetInt(SystemSetingsConstant.FrameRateToggle, raw);
+                        PlayerPrefs.Save();
+                    }
                     _cachedFrameRate = SanitizeFrameRate(raw);
                 }
                 catch
@@ -266,6 +261,17 @@ namespace WemobaLan
 
         public static void SetFrameRateSetting(SystemSetingsConstant.FrameRateType val)
         {
+            if (val == SystemSetingsConstant.FrameRateType.eFrame40)
+            {
+                WemobaHighRefreshRate.SetHighFpsCap(90);
+                return;
+            }
+            if (val == SystemSetingsConstant.FrameRateType.eFrame50)
+            {
+                WemobaHighRefreshRate.SetHighFpsCap(120);
+                return;
+            }
+
             int clean = SanitizeFrameRate((int)val);
             _frameRateLoaded = true;
             _cachedFrameRate = clean;
@@ -281,6 +287,7 @@ namespace WemobaLan
             }
 
             LanHooks.ApplyFrameRateAndVSync();
+            WemobaHighRefreshRate.ApplyAndroidDisplayRefreshRate(ResolveTargetFps(), true);
         }
 
         public static int ResolveTargetFps()

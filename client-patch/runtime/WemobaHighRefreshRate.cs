@@ -27,19 +27,60 @@ namespace WemobaLan
         private static int _highFpsCap = 0; // 0 = follow native FrameRate setting (default 60), 90, 120
 
         // Android JNI state (written/read safely; float/int reads are atomic)
-        private static float _detectedMaxRefreshHz = 0f;
+        private static volatile float _detectedMaxRefreshHz = 0f;
         private static int _lastAppliedFps = -1;
         private static float _lastApplyRealtime = -999f;
-        private static int _pendingTargetFps = 60;
 
         private static MethodInfo _closedGetStaticAndroidObj = null;
-        private static IntPtr _cachedActivityGlobalRef = IntPtr.Zero;
+
+        internal delegate void AndroidUiWork(IntPtr activity, int targetFps);
+
+        // Run may execute inline before Call returns. Only the winner owns the reference.
+        private sealed class AndroidUiTask
+        {
+            private IntPtr activityGlobalRef;
+            private readonly AndroidUiWork work;
+            private readonly int targetFps;
+
+            public AndroidUiTask(IntPtr activity, AndroidUiWork action, int fps)
+            {
+                work = action;
+                targetFps = fps;
+                activityGlobalRef = AndroidJNI.NewGlobalRef(activity);
+            }
+
+            public bool HasActivity { get { return activityGlobalRef != IntPtr.Zero; } }
+
+            private IntPtr TakeActivity()
+            {
+                lock (this)
+                {
+                    IntPtr result = activityGlobalRef;
+                    activityGlobalRef = IntPtr.Zero;
+                    return result;
+                }
+            }
+
+            public void Cancel()
+            {
+                IntPtr act = TakeActivity();
+                if (act != IntPtr.Zero) AndroidJNI.DeleteGlobalRef(act);
+            }
+
+            public void Run()
+            {
+                IntPtr act = TakeActivity();
+                if (act == IntPtr.Zero) return;
+                try { work(act, targetFps); }
+                finally { AndroidJNI.DeleteGlobalRef(act); }
+            }
+        }
 
         // UI widgets & cached NGUI assets
         private static Texture2D _whiteTex = null;
         private static Font _cachedTtfFont = null;
         private static UIFont _cachedUiFont = null;
-        private static UILabel _sysHighFpsLabel = null;
+        private static SystemSetingsCtrl _lastSystemSettingsCtrl = null;
         private static UILabel _pvpHighFpsLabel = null;
 
         private static int SanitizeHighFpsCap(int val)
@@ -218,10 +259,18 @@ namespace WemobaLan
                     return;
                 }
             }
-            _lastApplyRealtime = now;
-            _lastAppliedFps = targetFps;
-            _pendingTargetFps = targetFps;
+            // Leave a failed request retryable even if an older request had the same FPS.
+            _lastAppliedFps = -1;
+            if (PostAndroidUiWork(ApplyAndroidDisplayRefreshRateOnUiThread, targetFps))
+            {
+                _lastAppliedFps = targetFps;
+                _lastApplyRealtime = now;
+            }
+        }
 
+        internal static bool PostAndroidUiWork(AndroidUiWork work, int targetFps)
+        {
+            AndroidUiTask task = null;
             AndroidJavaClass unityPlayer = null;
             AndroidJavaObject activity = null;
             try
@@ -231,36 +280,35 @@ namespace WemobaLan
                     MethodInfo getStatic = typeof(AndroidJavaObject).GetMethod("GetStatic", new Type[] { typeof(string) });
                     if (getStatic == null || !getStatic.IsGenericMethodDefinition)
                     {
-                        return;
+                        return false;
                     }
                     _closedGetStaticAndroidObj = getStatic.MakeGenericMethod(new Type[] { typeof(AndroidJavaObject) });
                 }
 
                 unityPlayer = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
                 activity = _closedGetStaticAndroidObj.Invoke(unityPlayer, new object[] { "currentActivity" }) as AndroidJavaObject;
-                if (activity != null)
-                {
-                    IntPtr rawAct = activity.GetRawObject();
-                    if (rawAct != IntPtr.Zero)
-                    {
-                        if (_cachedActivityGlobalRef == IntPtr.Zero)
-                        {
-                            _cachedActivityGlobalRef = AndroidJNI.NewGlobalRef(rawAct);
-                        }
-                        else if (!AndroidJNI.IsSameObject(_cachedActivityGlobalRef, rawAct))
-                        {
-                            _cachedActivityGlobalRef = AndroidJNI.NewGlobalRef(rawAct);
-                        }
-                        activity.Call("runOnUiThread", new object[] { new AndroidJavaRunnable(ApplyAndroidDisplayRefreshRateOnUiThread) });
-                    }
-                }
+                if (activity == null) return false;
+                IntPtr rawAct = activity.GetRawObject();
+                if (rawAct == IntPtr.Zero) return false;
+                task = new AndroidUiTask(rawAct, work, targetFps);
+                if (!task.HasActivity || ClearPendingJniException()) return false;
+                activity.Call("runOnUiThread", new object[] { new AndroidJavaRunnable(task.Run) });
+                if (ClearPendingJniException()) return false;
+                task = null; // Runnable now owns the reference.
+                return true;
             }
             catch
             {
                 ClearPendingJniException();
+                return false;
             }
             finally
             {
+                if (task != null)
+                {
+                    ClearPendingJniException();
+                    task.Cancel();
+                }
                 if (activity != null)
                 {
                     try { activity.Dispose(); } catch { }
@@ -272,7 +320,7 @@ namespace WemobaLan
             }
         }
 
-        private static void ClearPendingJniException()
+        private static bool ClearPendingJniException()
         {
             try
             {
@@ -281,10 +329,13 @@ namespace WemobaLan
                 {
                     AndroidJNI.ExceptionClear();
                     AndroidJNI.DeleteLocalRef(ex);
+                    return true;
                 }
+                return false;
             }
             catch
             {
+                return true;
             }
         }
 
@@ -293,16 +344,8 @@ namespace WemobaLan
         /// NEVER call UnityEngine.Debug.Log* or touch Unity scene objects here.
         /// Every single local IntPtr is released via AndroidJNI.DeleteLocalRef in finally blocks.
         /// </summary>
-        private static void ApplyAndroidDisplayRefreshRateOnUiThread()
+        private static void ApplyAndroidDisplayRefreshRateOnUiThread(IntPtr act, int wantFps)
         {
-            IntPtr act = _cachedActivityGlobalRef;
-            if (act == IntPtr.Zero)
-            {
-                return;
-            }
-
-            int wantFps = _pendingTargetFps;
-
             IntPtr versionClass = IntPtr.Zero;
             IntPtr activityClass = IntPtr.Zero;
             IntPtr window = IntPtr.Zero;
@@ -418,14 +461,7 @@ namespace WemobaLan
                             displayClass = AndroidJNI.GetObjectClass(display);
                             if (displayClass != IntPtr.Zero)
                             {
-                                IntPtr midGetRefreshRate = AndroidJNI.GetMethodID(displayClass, "getRefreshRate", "()F");
-                                if (midGetRefreshRate != IntPtr.Zero)
-                                {
-                                    float curHz = AndroidJNI.CallFloatMethod(display, midGetRefreshRate, new jvalue[0]);
-                                    ClearPendingJniException();
-                                    if (curHz > maxHz) maxHz = curHz;
-                                }
-
+                                // getRefreshRate alone describes the active mode, never the maximum.
                                 if (sdkInt >= 23)
                                 {
                                     IntPtr midGetMode = AndroidJNI.GetMethodID(displayClass, "getMode", "()Landroid/view/Display$Mode;");
@@ -451,10 +487,8 @@ namespace WemobaLan
                                             {
                                                 curW = AndroidJNI.CallIntMethod(curMode, midGetW, new jvalue[0]);
                                                 curH = AndroidJNI.CallIntMethod(curMode, midGetH, new jvalue[0]);
-                                                float cmRate = AndroidJNI.CallFloatMethod(curMode, midGetRate, new jvalue[0]);
-                                                ClearPendingJniException();
-                                                if (cmRate > maxHz) maxHz = cmRate;
-                                            }
+                                                    ClearPendingJniException();
+                                                }
 
                                             modesArr = AndroidJNI.CallObjectMethod(display, midGetSupportedModes, new jvalue[0]);
                                             ClearPendingJniException();
@@ -480,7 +514,7 @@ namespace WemobaLan
                                                         int mid = AndroidJNI.CallIntMethod(mObj, midGetModeId, new jvalue[0]);
                                                         ClearPendingJniException();
 
-                                                        bool sameRes = (curW <= 0 || curH <= 0) || (mw == curW && mh == curH);
+                                                        bool sameRes = curW > 0 && curH > 0 && mw == curW && mh == curH;
                                                         if (!sameRes) continue;
 
                                                         if (mr > maxHz) maxHz = mr;
@@ -539,10 +573,7 @@ namespace WemobaLan
                             }
                         }
 
-                        if (maxHz > 0f)
-                        {
-                            _detectedMaxRefreshHz = maxHz;
-                        }
+                        _detectedMaxRefreshHz = maxHz;
 
                         bool lpChanged = false;
                         if (sdkInt >= 23)
@@ -778,34 +809,124 @@ namespace WemobaLan
         {
             if (ctrl == null) return;
             EnsureLoaded();
+            _lastSystemSettingsCtrl = ctrl;
             try
             {
-                // Repurpose unused "服务条款" button (m_TermsOfServiceButton, OtherSet/GameObject/03).
-                // Fallback to m_UserAgreement (OtherSet/GameObject/01) if null.
-                UIButton btn = ctrl.m_TermsOfServiceButton;
-                if (btn == null)
+                if (ctrl.m_FrameRateToggleList != null)
                 {
-                    btn = ctrl.m_UserAgreement;
-                }
-                if (btn != null && btn.gameObject != null)
-                {
-                    btn.gameObject.SetActive(true);
-                    if (btn.onClick != null) btn.onClick.Clear();
-                    UIEventListener ev = UIEventListener.Get(btn.gameObject);
-                    if (ev != null) ev.onClick = new UIEventListener.VoidDelegate(OnCycleHighFpsClicked);
-
-                    UILabel lbl = btn.GetComponentInChildren(typeof(UILabel)) as UILabel;
-                    _sysHighFpsLabel = lbl;
-                    if (lbl != null)
+                    for (int i = 0; i < ctrl.m_FrameRateToggleList.Count; i++)
                     {
-                        lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
+                        UIToggle t = ctrl.m_FrameRateToggleList[i];
+                        if (t == null || t.gameObject == null) continue;
+
+                        string nodeName = t.name;
+                        float posX;
+                        if (nodeName == "7") posX = -85f;
+                        else if (nodeName == "2") posX = 55f;
+                        else if (nodeName == "5") posX = 195f;
+                        else if (nodeName == "3") posX = 335f;
+                        else if (nodeName == "4") posX = 475f;
+                        else continue;
+
+                        t.gameObject.SetActive(true);
+                        t.transform.localPosition = new Vector3(posX, 31f, 0f);
+
+                        Component[] lblComps = t.gameObject.GetComponentsInChildren(typeof(UILabel), true);
+                        if (lblComps != null)
+                        {
+                            for (int j = 0; j < lblComps.Length; j++)
+                            {
+                                UILabel lbl = lblComps[j] as UILabel;
+                                if (lbl == null) continue;
+                                if (lbl.transform.localPosition.x > 0f)
+                                {
+                                    lbl.gameObject.SetActive(false);
+                                }
+                                else
+                                {
+                                    if (nodeName == "3")
+                                    {
+                                        lbl.text = "90";
+                                        lbl.width = 52;
+                                        lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
+                                    }
+                                    else if (nodeName == "4")
+                                    {
+                                        lbl.text = "120";
+                                        lbl.width = 56;
+                                        lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
+                                    }
+                                }
+                            }
+                        }
+
+                        BoxCollider col = t.gameObject.GetComponent(typeof(BoxCollider)) as BoxCollider;
+                        if (col != null)
+                        {
+                            col.size = new Vector3(115f, 56f, 2f);
+                            col.center = new Vector3(-22f, 0f, 0f);
+                        }
+
+                        if (nodeName == "3")
+                        {
+                            UIEventListener ev = UIEventListener.Get(t.gameObject);
+                            if (ev != null) ev.onClick = new UIEventListener.VoidDelegate(OnSelectFrame90Clicked);
+                        }
+                        else if (nodeName == "4")
+                        {
+                            UIEventListener ev = UIEventListener.Get(t.gameObject);
+                            if (ev != null) ev.onClick = new UIEventListener.VoidDelegate(OnSelectFrame120Clicked);
+                        }
                     }
                 }
-                RefreshAllLabels();
+                SyncSystemSettingsFrameToggles(ctrl);
             }
             catch (Exception ex)
             {
                 Debug.LogWarning("[WemobaHighRefreshRate] AttachToSystemSettings failed: " + ex.Message);
+            }
+        }
+
+        public static void SyncSystemSettingsFrameToggles(SystemSetingsCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.m_FrameRateToggleList == null) return;
+            EnsureLoaded();
+
+            string targetName;
+            if (_highFpsCap == 90)
+            {
+                targetName = "3";
+            }
+            else if (_highFpsCap == 120)
+            {
+                targetName = "4";
+            }
+            else
+            {
+                targetName = ((int)WemobaGraphicsQuality.GetFrameRateSetting()).ToString();
+                if (targetName != "7" && targetName != "2" && targetName != "5")
+                {
+                    targetName = "5";
+                }
+            }
+
+            for (int i = 0; i < ctrl.m_FrameRateToggleList.Count; i++)
+            {
+                UIToggle t = ctrl.m_FrameRateToggleList[i];
+                if (t == null) continue;
+                if (t.name != targetName)
+                {
+                    t.value = false;
+                }
+            }
+            for (int i = 0; i < ctrl.m_FrameRateToggleList.Count; i++)
+            {
+                UIToggle t = ctrl.m_FrameRateToggleList[i];
+                if (t == null) continue;
+                if (t.name == targetName)
+                {
+                    t.value = true;
+                }
             }
         }
 
@@ -867,28 +988,35 @@ namespace WemobaLan
             }
         }
 
-        private static void OnCycleHighFpsClicked(GameObject go)
+        private static void ShowFpsSwitchToast(int effFps)
         {
-            CycleHighFpsMode();
-            int effFps = WemobaGraphicsQuality.ResolveTargetFps();
             float maxHz = _detectedMaxRefreshHz;
             if (maxHz >= 30f)
             {
-                ShowToast("已切换至 " + effFps + " 帧（屏幕最高 " + Mathf.RoundToInt(maxHz) + "Hz）");
+                ShowToast("目标帧率已设为 " + effFps + " FPS（当前分辨率最高 " + Mathf.RoundToInt(maxHz) + "Hz）");
             }
             else
             {
-                ShowToast("已切换至 " + effFps + " 帧（已实时生效）");
+                ShowToast("目标帧率已设为 " + effFps + " FPS");
             }
         }
 
-        private static string FormatSysLabel()
+        private static void OnSelectFrame90Clicked(GameObject go)
         {
-            EnsureLoaded();
-            int effFps = (_highFpsCap == 90 || _highFpsCap == 120)
-                ? _highFpsCap
-                : WemobaGraphicsQuality.ResolveTargetFps();
-            return "高刷:" + effFps + "帧";
+            SetHighFpsCap(90);
+            ShowFpsSwitchToast(WemobaGraphicsQuality.ResolveTargetFps());
+        }
+
+        private static void OnSelectFrame120Clicked(GameObject go)
+        {
+            SetHighFpsCap(120);
+            ShowFpsSwitchToast(WemobaGraphicsQuality.ResolveTargetFps());
+        }
+
+        private static void OnCycleHighFpsClicked(GameObject go)
+        {
+            CycleHighFpsMode();
+            ShowFpsSwitchToast(WemobaGraphicsQuality.ResolveTargetFps());
         }
 
         private static string FormatPvpLabel()
@@ -902,13 +1030,15 @@ namespace WemobaLan
 
         public static void RefreshAllLabels()
         {
-            if (_sysHighFpsLabel != null)
-            {
-                _sysHighFpsLabel.text = FormatSysLabel();
-            }
             if (_pvpHighFpsLabel != null)
             {
                 _pvpHighFpsLabel.text = FormatPvpLabel();
+            }
+            if (_lastSystemSettingsCtrl != null &&
+                _lastSystemSettingsCtrl.gameObject != null &&
+                _lastSystemSettingsCtrl.gameObject.activeInHierarchy)
+            {
+                SyncSystemSettingsFrameToggles(_lastSystemSettingsCtrl);
             }
         }
 

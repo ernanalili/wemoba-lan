@@ -21,6 +21,22 @@ namespace WemobaLan
     /// </summary>
     public static class WemobaDataOverlay
     {
+        // SkillDesc still owns its raw TDR byte arrays here, before MobaSkillData.AddPhase.
+        public static void RepairSkillFormula(SkillDesc row)
+        {
+            if (row == null || row.iId != 1720104 || row.stDefaultPhase == null ||
+                row.stDefaultPhase.astEffect == null || row.stDefaultPhase.astEffect.Length == 0) return;
+            SkillEffectDesc effect = row.stDefaultPhase.astEffect[0];
+            if (effect == null || effect.szEffectFormula == null) return;
+            string formula = GameDataMgr.GetDBString(effect.szEffectFormula);
+            const string broken = "/(tar.EN_ATTR_MAGIC_DEF+100>600)";
+            if (string.IsNullOrEmpty(formula) || formula.IndexOf(broken, StringComparison.Ordinal) < 0) return;
+            byte[] bytes = Encoding.UTF8.GetBytes(formula.Replace(broken, "/(tar.EN_ATTR_MAGIC_DEF+100)>600)"));
+            byte[] fixedFormula = new byte[Math.Max(effect.szEffectFormula.Length, bytes.Length + 1)];
+            Buffer.BlockCopy(bytes, 0, fixedFormula, 0, bytes.Length);
+            effect.szEffectFormula = fixedFormula;
+        }
+
         private static readonly object InitLock = new object();
         private static bool _initialized;
         private static bool _backportedTdrInjected;

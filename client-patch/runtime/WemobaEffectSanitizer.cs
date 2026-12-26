@@ -25,12 +25,14 @@ namespace WemobaLan
         private const float NearClipHideZ = 4.5f;
         private const float NearClipRestoreZ = 5.2f;
 
-        private static readonly Dictionary<int, bool> _hiddenByGuard = new Dictionary<int, bool>();
+        private static readonly Dictionary<int, bool> _hiddenByPosition = new Dictionary<int, bool>();
+        private static readonly Dictionary<int, bool> _hiddenByNearClip = new Dictionary<int, bool>();
         private static readonly Dictionary<string, bool> _loggedPrefabs = new Dictionary<string, bool>();
 
         public static void ResetMatchTransientState()
         {
-            _hiddenByGuard.Clear();
+            _hiddenByPosition.Clear();
+            _hiddenByNearClip.Clear();
             _loggedPrefabs.Clear();
         }
 
@@ -79,14 +81,14 @@ namespace WemobaLan
 
         private static void RestoreGuardedRenderers(EffectPlayer ep)
         {
-            if (ep == null || ep.renders == null || _hiddenByGuard.Count == 0) return;
+            if (ep == null || ep.renders == null || (_hiddenByPosition.Count == 0 && _hiddenByNearClip.Count == 0)) return;
             Renderer[] renders = ep.renders;
             for (int i = 0; i < renders.Length; i++)
             {
                 Renderer r = renders[i];
                 if (r == null) continue;
                 int id = r.GetInstanceID();
-                if (_hiddenByGuard.Remove(id))
+                if (_hiddenByPosition.Remove(id) | _hiddenByNearClip.Remove(id))
                 {
                     r.enabled = true;
                 }
@@ -244,7 +246,6 @@ namespace WemobaLan
             if (BattleUitls.CurrentBattle == null) return;
 
             Camera cam = Camera.main;
-            if (cam == null) return;
 
             try
             {
@@ -267,9 +268,9 @@ namespace WemobaLan
                         Mathf.Clamp(float.IsNaN(ls.z) ? 1f : ls.z, -MaxSafeScale, MaxSafeScale));
                 }
 
-                Transform camTr = cam.transform;
-                Vector3 camPos = camTr.position;
-                Vector3 camFwd = camTr.forward;
+                Transform camTr = cam != null ? cam.transform : null;
+                Vector3 camPos = camTr != null ? camTr.position : Vector3.zero;
+                Vector3 camFwd = camTr != null ? camTr.forward : Vector3.zero;
                 Renderer[] renders = ep.renders;
 
                 for (int i = 0; i < renders.Length; i++)
@@ -286,18 +287,27 @@ namespace WemobaLan
                         if (r.enabled)
                         {
                             r.enabled = false;
-                            _hiddenByGuard[rid] = true;
+                            _hiddenByPosition[rid] = true;
                             LogGuardOnce(ep.gameObject.name, pos, -1f, ls.x, 0, "badPos");
                         }
                         continue;
                     }
 
+                    // Position guard applies to every renderer, independent of the particle guard.
+                    if (_hiddenByPosition.Remove(rid) && !_hiddenByNearClip.ContainsKey(rid))
+                    {
+                        r.enabled = true;
+                    }
+
                     ParticleSystemRenderer psr = r as ParticleSystemRenderer;
-                    if (psr == null) continue;
+                    Material mat = psr != null ? psr.sharedMaterial : null;
+                    if (psr == null || !IsSuspectFogOrTranslucentMaterial(mat))
+                    {
+                        if (_hiddenByNearClip.Remove(rid)) r.enabled = true;
+                        continue;
+                    }
 
-                    Material mat = psr.sharedMaterial;
-                    if (!IsSuspectFogOrTranslucentMaterial(mat)) continue;
-
+                    if (camTr == null) continue;
                     Vector3 center = psr.bounds.center;
                     if (!IsFiniteVector(center)) center = pos;
                     float zDist = Vector3.Dot(center - camPos, camFwd);
@@ -307,12 +317,12 @@ namespace WemobaLan
                         if (psr.enabled)
                         {
                             psr.enabled = false;
-                            _hiddenByGuard[rid] = true;
+                            _hiddenByNearClip[rid] = true;
                             string shName = (mat != null && mat.shader != null) ? mat.shader.name : "";
                             LogGuardOnce(ep.gameObject.name, center, zDist, ls.x, mat != null ? mat.renderQueue : 0, shName);
                         }
                     }
-                    else if (zDist >= NearClipRestoreZ && _hiddenByGuard.Remove(rid))
+                    else if (zDist >= NearClipRestoreZ && _hiddenByNearClip.Remove(rid))
                     {
                         psr.enabled = true;
                     }

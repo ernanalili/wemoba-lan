@@ -31,6 +31,7 @@ namespace WemobaLan
         private static UIFont _cachedUiFont;
 
         private static UILabel _pvpValueLabel;
+        private static UILabel _targetLabel;
         private static UILabel _pvpSyncLabel;
         private static UILabel _sysMarginLabel;
         private static UILabel _sysSyncLabel;
@@ -301,6 +302,9 @@ namespace WemobaLan
                 Color btnBg = new Color(0.12f, 0.18f, 0.28f, 0.94f);
                 Color pillBg = new Color(0.08f, 0.12f, 0.20f, 0.94f);
 
+                // Absolute center (-440,223), clear of the FPS bar centered at -260.
+                _targetLabel = CreateButton(root, "BtnTargetStyle", WemobaWildRiftTargeting.Label, -750f, 0f, 156, 34, btnBg, borderGold, 10, uiLayer,
+                    new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle));
                 CreateButton(root, "BtnMarginMinus", "-", -160f, 0f, 38, 34, btnBg, borderGold, 10, uiLayer,
                     new UIEventListener.VoidDelegate(OnStepMinusClicked));
                 _pvpValueLabel = CreateButton(root, "BtnMarginPreset", FormatMarginShort(), -52f, 0f, 168, 34, pillBg, borderGold, 10, uiLayer,
@@ -380,11 +384,12 @@ namespace WemobaLan
             return _syncLeft ? "对称:开" : "对称:关";
         }
 
-        private static void RefreshAllLabels()
+        internal static void RefreshAllLabels()
         {
             string mText = FormatMarginShort();
             string sText = FormatSyncShort();
             if (_pvpValueLabel != null) _pvpValueLabel.text = mText;
+            if (_targetLabel != null) _targetLabel.text = WemobaWildRiftTargeting.Label;
             if (_pvpSyncLabel != null) _pvpSyncLabel.text = sText;
             if (_sysMarginLabel != null) _sysMarginLabel.text = mText;
             if (_sysSyncLabel != null) _sysSyncLabel.text = _syncLeft ? "左右对称:开" : "左右对称:关";
