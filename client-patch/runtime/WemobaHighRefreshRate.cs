@@ -28,7 +28,9 @@ namespace WemobaLan
 
         // Android JNI state (written/read safely; float/int reads are atomic)
         private static volatile float _detectedMaxRefreshHz = 0f;
-        private static int _lastAppliedFps = -1;
+        // Written by the Android UI thread only after applying or verifying LayoutParams.
+        private static volatile int _confirmedFps = -1;
+        private static int _lastRequestedFps = -1;
         private static float _lastApplyRealtime = -999f;
 
         private static MethodInfo _closedGetStaticAndroidObj = null;
@@ -251,8 +253,9 @@ namespace WemobaLan
             if (targetFps > 120) targetFps = 120;
 
             float now = Time.realtimeSinceStartup;
-            if (targetFps == _lastAppliedFps)
+            if (targetFps == _lastRequestedFps)
             {
+                if (!force && _confirmedFps == targetFps && BattleUitls.CurrentBattle != null) return;
                 float minGap = force ? 0.05f : 3.0f;
                 if ((now - _lastApplyRealtime) < minGap)
                 {
@@ -260,10 +263,11 @@ namespace WemobaLan
                 }
             }
             // Leave a failed request retryable even if an older request had the same FPS.
-            _lastAppliedFps = -1;
+            _lastRequestedFps = -1;
+            _confirmedFps = -1;
             if (PostAndroidUiWork(ApplyAndroidDisplayRefreshRateOnUiThread, targetFps))
             {
-                _lastAppliedFps = targetFps;
+                _lastRequestedFps = targetFps;
                 _lastApplyRealtime = now;
             }
         }
@@ -576,34 +580,44 @@ namespace WemobaLan
                         _detectedMaxRefreshHz = maxHz;
 
                         bool lpChanged = false;
+                        bool ok = true;
                         if (sdkInt >= 23)
                         {
-                            IntPtr fidPrefMode = AndroidJNI.GetFieldID(lpClass, "preferredDisplayModeId", "I");
-                            ClearPendingJniException();
-                            if (fidPrefMode != IntPtr.Zero)
+                            IntPtr modeId = AndroidJNI.GetFieldID(lpClass, "preferredDisplayModeId", "I");
+                            if (ClearPendingJniException() || modeId == IntPtr.Zero) ok = false;
+                            else
                             {
-                                AndroidJNI.SetIntField(lp, fidPrefMode, bestModeId);
-                                ClearPendingJniException();
-                                lpChanged = true;
+                                int current = AndroidJNI.GetIntField(lp, modeId);
+                                if (ClearPendingJniException()) ok = false;
+                                else if (current != bestModeId)
+                                {
+                                    AndroidJNI.SetIntField(lp, modeId, bestModeId);
+                                    if (ClearPendingJniException()) ok = false;
+                                    else lpChanged = true;
+                                }
                             }
                         }
-
-                        IntPtr fidPrefRate = AndroidJNI.GetFieldID(lpClass, "preferredRefreshRate", "F");
-                        ClearPendingJniException();
-                        if (fidPrefRate != IntPtr.Zero)
+                        IntPtr rate = AndroidJNI.GetFieldID(lpClass, "preferredRefreshRate", "F");
+                        if (ClearPendingJniException() || rate == IntPtr.Zero) ok = false;
+                        else
                         {
-                            AndroidJNI.SetFloatField(lp, fidPrefRate, bestRate);
-                            ClearPendingJniException();
-                            lpChanged = true;
+                            float current = AndroidJNI.GetFloatField(lp, rate);
+                            if (ClearPendingJniException()) ok = false;
+                            else if (Math.Abs(current - bestRate) > 0.01f)
+                            {
+                                AndroidJNI.SetFloatField(lp, rate, bestRate);
+                                if (ClearPendingJniException()) ok = false;
+                                else lpChanged = true;
+                            }
                         }
-
                         if (lpChanged)
                         {
                             jvalue[] setAttrArgs = new jvalue[1];
                             setAttrArgs[0].l = lp;
                             AndroidJNI.CallVoidMethod(window, midSetAttributes, setAttrArgs);
-                            ClearPendingJniException();
+                            if (ClearPendingJniException()) ok = false;
                         }
+                        if (ok) _confirmedFps = wantFps;
                     }
                 }
 

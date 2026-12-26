@@ -2497,6 +2497,7 @@ namespace WemobaLan
                                 _pendingReplayAfterSceneReady = false;
                                 SetBattleReconnectSpinner(false, null);
                             }
+                            WemobaBattleRenderGuard.RequestCheck("reconnect");
                             StatusMessage = "RECONNECTED - REPLAY F:" + LastExecutedFrame + " -> F:" + srvFrame;
                         }
                         else if (st == "LOADING")

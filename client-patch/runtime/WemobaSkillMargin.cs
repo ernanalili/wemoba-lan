@@ -220,6 +220,8 @@ namespace WemobaLan
             WemobaWildRiftTargeting.RefreshSkillOverlapGuard();
         }
 
+        private static UnityEngine.Object[] _miniMaps;
+
         /// <summary>
         /// Native MobaMiniMap.UIModeSettingChanged anchors Wuzhishan signalSel to LEFT edge (0f, 1043..1124),
         /// hardcoded for 1136px 16:9. On wide screens / symmetric high skill margin, MiniMap shifts right while
@@ -227,12 +229,16 @@ namespace WemobaLan
         /// Re-anchor it to the exact native right-edge-relative offsets (1f, -93..-12, top -90, bottom -188),
         /// identical on 16:9 and cleanly under the Shop button on any aspect ratio / margin.
         /// </summary>
-        public static void FixMiniMapSignalAnchorForWideAndMargin()
+        public static void FixMiniMapSignalAnchorForWideAndMargin(bool envChanged = false)
         {
             if (BattleUitls.CurrentBattle == null) return;
             try
             {
-                UnityEngine.Object[] maps = UnityEngine.Object.FindObjectsOfType(typeof(MobaMiniMap));
+                UnityEngine.Object[] maps = _miniMaps;
+                if (maps != null)
+                    for (int i = 0; i < maps.Length && !envChanged; i++) envChanged = maps[i] == null;
+                if (envChanged || maps == null || maps.Length == 0)
+                    maps = _miniMaps = UnityEngine.Object.FindObjectsOfType(typeof(MobaMiniMap));
                 if (maps == null) return;
                 for (int i = 0; i < maps.Length; i++)
                 {
@@ -355,6 +361,9 @@ namespace WemobaLan
                 // Centered cleanly on left side of "设置" title (absolute X = 310 - 610 = -300, Y = +223; no FPS button in battle).
                 _targetLabel = CreateButton(root, "BtnTargetStyle", WemobaWildRiftTargeting.Label, -610f, 0f, 176, 34, btnBg, borderGold, 10, uiLayer,
                     new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle));
+                // Absolute X [-200,-92], between target style (ends -212) and title (starts -77).
+                CreateButton(root, "BtnRepairRender", "修复黑屏", -456f, 0f, 108, 34, btnBg, borderGold, 10, uiLayer,
+                    new UIEventListener.VoidDelegate(OnRepairRender));
                 CreateButton(root, "BtnMarginMinus", "-", -160f, 0f, 38, 34, btnBg, borderGold, 10, uiLayer,
                     new UIEventListener.VoidDelegate(OnStepMinusClicked));
                 _pvpValueLabel = CreateButton(root, "BtnMarginPreset", FormatMarginShort(), -52f, 0f, 168, 34, pillBg, borderGold, 10, uiLayer,
@@ -370,6 +379,14 @@ namespace WemobaLan
             {
                 Debug.LogWarning("[WemobaSkillMargin] AttachToPvpSettings failed: " + ex.Message);
             }
+        }
+
+        private static void OnRepairRender(GameObject go)
+        {
+            if (WemobaBattleRenderGuard.ForceDirectCameraOutput(BattleCamera.Instance))
+                ShowToast("已切换主相机直出，若仍异常请切画质或重进");
+            else
+                ShowToast("战斗相机暂不可用，请稍后重试");
         }
 
         private static void OnStepMinusClicked(GameObject go)

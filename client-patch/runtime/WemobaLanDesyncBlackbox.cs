@@ -172,6 +172,11 @@ namespace WemobaLan
             }
         }
 
+        // The six CRCs enter the wire hash on every 15th frame. Keep these samples
+        // even in release builds, and always update the event frame/phase above the gate.
+        internal const uint HashInterval = 15u;
+        internal static bool TraceAllSubPhases = false;
+
         internal static void SampleSubPhaseCrc(Battle battle, uint frameNo, int subPhaseIndex)
         {
             _currentFrameNo = frameNo;
@@ -184,6 +189,7 @@ namespace WemobaLan
                 return;
             }
 
+            if (!TraceAllSubPhases && frameNo % HashInterval != 0u) return;
             uint crc = ComputeHeroesSubPhaseCrc32(battle);
             int idx = (int)(frameNo & (uint)SUB_CRC_RING_MASK);
             if (_subCrcRing[idx].FrameNo != frameNo)

@@ -2019,6 +2019,7 @@ namespace WemobaLan
                             (actPost.m_BuffCtrlEffect == null || !actPost.m_BuffCtrlEffect.IsNoNormalAttInDebuff()))
                         {
                             actPost.m_AISystem.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL, true);
+                            actPost.m_AISystem.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, true);
                         }
                     }
                 }
@@ -2043,7 +2044,7 @@ namespace WemobaLan
             }
 
             // Stage A-3: Report lightweight 64-bit FrameStateHash once per second (every 15 logic frames)
-            if (fb.FrameNo > 0u && (fb.FrameNo % 15u == 0u) && !WemobaLanSession.MatchEndReported && WemobaLanSession.Socket.IsConnected)
+            if (fb.FrameNo > 0u && (fb.FrameNo % WemobaLanDesyncBlackbox.HashInterval == 0u) && !WemobaLanSession.MatchEndReported && WemobaLanSession.Socket.IsConnected)
             {
                 ComputeAndSendFrameStateHash(fb.FrameNo);
             }

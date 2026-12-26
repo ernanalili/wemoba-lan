@@ -288,12 +288,16 @@ namespace WemobaLan
                                 {
                                     // API 30+ (Android 11..17): LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS (3); API 28-29: SHORT_EDGES (1)
                                     int cutoutMode = (sdkInt >= 30) ? 3 : 1;
-                                    AndroidJNI.SetIntField(lp, cutoutFid, cutoutMode);
-                                    ClearPendingJniException();
-                                    jvalue attrArg = new jvalue();
-                                    attrArg.l = lp;
-                                    AndroidJNI.CallVoidMethod(window, setAttrsMid, new jvalue[] { attrArg });
-                                    ClearPendingJniException();
+                                    int previous = AndroidJNI.GetIntField(lp, cutoutFid);
+                                    if (!ClearPendingJniException() && previous != cutoutMode)
+                                    {
+                                        AndroidJNI.SetIntField(lp, cutoutFid, cutoutMode);
+                                        ClearPendingJniException();
+                                        jvalue attrArg = new jvalue();
+                                        attrArg.l = lp;
+                                        AndroidJNI.CallVoidMethod(window, setAttrsMid, new jvalue[] { attrArg });
+                                        ClearPendingJniException();
+                                    }
                                 }
                             }
                         }
@@ -1323,8 +1327,11 @@ namespace WemobaLan
                                 roomBInfo.chn = EChatChn.BattleAlly;
                                 roomBInfo.sender.id = senderUid;
                                 roomBInfo.sender.name = senderName;
-                                roomBInfo.text = chat.Text;
+                                // Prefix before BattleChatText measures the wrapped row.
+                                roomBInfo.text = WemobaBattleChatGuard.SelectChatText(senderName, chat.Text);
                                 bcc.addChatInfo(roomBInfo, false);
+                                PVPHeroSelectCtrl panel = WemobaLanNativeRoomUI.ActiveHeroSelectPanel;
+                                if (panel != null) WemobaBattleChatGuard.HideSelectChatHeads(panel.chatView);
                             }
                             if (chat.QuickId >= 101 && chat.QuickId <= 109 && FmodMgr.Instance != null)
                             {
@@ -1508,6 +1515,7 @@ namespace WemobaLan
 
         public static BattleDriver CreateBattleDriver()
         {
+            DisarmPostBattleExitWatchdog();
             WemobaHomeBgSwitcher.TrimCacheOnBattleEnter();
             WemobaHeroFixes.ResetMatchTransientState();
             WemobaEffectSanitizer.ResetMatchTransientState();
@@ -3052,8 +3060,19 @@ namespace WemobaLan
 
         public static void NormalizeOnlinePlayerOperation(PlayerOperation op)
         {
-            if (!WemobaLanSession.IsOnlineGame || op == null)
+            if (op == null) return;
+            if (!WemobaLanSession.IsOnlineGame)
             {
+                // OperationMgr re-applies the local auto-cast preference after CmdSkill's
+                // prefix has already resolved our target. Don't let MultiSearch replace it.
+                if (op.owner != null && op.skill != null && op.skill.IsNormalSkill() &&
+                    op.owner.OwnerBattle != null && IsHumanControlledOperationActor(op.owner) &&
+                    !IsOfflineNonPvpMode(op.owner.OwnerBattle) && !op.owner.OwnerBattle.IsAutoBattle() &&
+                    !BattleUitls.IsArenaMode() && CanBasicAttackSeek(op.owner, op.owner.curAim))
+                {
+                    op.canSeekTarget = true;
+                    op.isAutoCast = false;
+                }
                 return;
             }
             if (op.owner != null && op.owner.curAim != null &&
@@ -3074,7 +3093,7 @@ namespace WemobaLan
             {
                 if (op.skill.IsNormalSkill())
                 {
-                    keepLockedCurAim = CanBasicAttackNow(op.owner, op.owner.curAim);
+                    keepLockedCurAim = CanBasicAttackSeek(op.owner, op.owner.curAim);
                 }
                 else if (op.skill.skillData != null)
                 {
@@ -3108,10 +3127,8 @@ namespace WemobaLan
                     }
                 }
             }
-            bool humanBasic = op.owner != null && op.skill != null && op.skill.IsNormalSkill() &&
-                              IsHumanControlledOperationActor(op.owner);
-            op.canSeekTarget = !humanBasic;
-            op.isAutoCast = humanBasic ? false : !keepLockedCurAim;
+            op.canSeekTarget = true;
+            op.isAutoCast = !keepLockedCurAim;
             op.isLunPan = true;
             op.isDragSpellMode = false;
             if (op.owner != null && op.skill != null && op.skill.skillData != null)
@@ -4167,33 +4184,61 @@ namespace WemobaLan
             return skill;
         }
 
-        internal static bool CanBasicAttackNow(BattleActor owner, BattleActor target)
+        private const int BasicSeekCapD4 = 105000;
+
+        private static bool BasicTargetEligible(BattleActor owner, BattleActor target)
         {
             if (!WemobaLanLockstepDriver.CanPick(owner, target)) return false;
             int type = target.ActorType;
-            if (!IsHeroCandidateType(type) && !IsMinionOrMonsterType(type) && !IsTowerOrBaseType(type))
-            {
-                return false;
-            }
-            Moba.Skill.MobaSkill normal = GetBasicAttack(owner);
-            if (normal == null) return false;
-            int range = normal.GetAttackDistance(target);
-            if (range <= 0) return false;
-            int distance = GetCenterDistanceD4(owner, target);
-            return distance < range;
+            return IsHeroCandidateType(type) || IsMinionOrMonsterType(type) || IsTowerOrBaseType(type);
         }
 
-        private static void FindNearestBasicInTeam(BattleActor owner, BattleTeam team, ref BattleActor best, ref int bestDistance)
+        internal static bool CanBasicAttackNow(BattleActor owner, BattleActor target)
+        {
+            if (!BasicTargetEligible(owner, target)) return false;
+            Moba.Skill.MobaSkill normal = GetBasicAttack(owner);
+            return normal != null && GetCenterDistanceD4(owner, target) < normal.GetAttackDistance(target);
+        }
+
+        private static int BasicSeekRangeD4(Moba.Skill.MobaSkill normal, int atkDist)
+        {
+            if (atkDist <= 0) return 0;
+            // GetAttackDistance(target) already includes target.radius. Never add it twice.
+            int range = atkDist + (normal.GetAttackDistance() <= 20000 ? 65000 : 40000);
+            if (range > BasicSeekCapD4) range = BasicSeekCapD4;
+            return range < atkDist ? atkDist : range;
+        }
+
+        internal static bool CanBasicAttackSeek(BattleActor owner, BattleActor target)
+        {
+            if (!BasicTargetEligible(owner, target)) return false;
+            Moba.Skill.MobaSkill normal = GetBasicAttack(owner);
+            if (normal == null) return false;
+            int range = BasicSeekRangeD4(normal, normal.GetAttackDistance(target));
+            if (range <= 0) return false;
+            // A directed attack on a lane unit (including pooled cannon/upgraded
+            // soldiers) gets the full leash. Passive acquisition uses the shorter range.
+            if (target.ActorType == (int)BattleActorType.BattleActorTypeDogface && range < BasicSeekCapD4)
+                range = BasicSeekCapD4;
+            return GetCenterDistanceD4(owner, target) <= range;
+        }
+
+        private static void FindNearestBasicInTeam(BattleActor owner, BattleTeam team, Moba.Skill.MobaSkill normal,
+            ref BattleActor best, ref int bestDistance, ref bool bestInRange)
         {
             if (team == null || team.Members == null) return;
             for (int i = 0; i < team.Members.Count; ++i)
             {
                 BattleActor candidate = team.Members[i];
-                if (!CanBasicAttackNow(owner, candidate)) continue;
+                if (!BasicTargetEligible(owner, candidate)) continue;
                 int distance = GetCenterDistanceD4(owner, candidate);
-                if (best == null || distance < bestDistance ||
+                int atkDist = normal.GetAttackDistance(candidate);
+                bool inRange = distance < atkDist;
+                if (!inRange && (bestInRange || atkDist <= 0 || distance > BasicSeekRangeD4(normal, atkDist))) continue;
+                if (best == null || (inRange && !bestInRange) || distance < bestDistance ||
                     (distance == bestDistance && candidate.ActorId < best.ActorId))
                 {
+                    bestInRange = inRange;
                     best = candidate;
                     bestDistance = distance;
                 }
@@ -4209,15 +4254,18 @@ namespace WemobaLan
             Battle battle = owner.OwnerBattle;
             BattleActor best = null;
             int distance = int.MaxValue;
-            FindNearestBasicInTeam(owner, battle.GetOppositeTeam(owner.Team), ref best, ref distance);
-            FindNearestBasicInTeam(owner, battle.WhiteTeam, ref best, ref distance);
+            Moba.Skill.MobaSkill normal = GetBasicAttack(owner);
+            if (normal == null) return null;
+            bool inRange = false;
+            FindNearestBasicInTeam(owner, battle.GetOppositeTeam(owner.Team), normal, ref best, ref distance, ref inRange);
+            FindNearestBasicInTeam(owner, battle.WhiteTeam, normal, ref best, ref distance, ref inRange);
             return best;
         }
 
         private static BattleActor ResolveBasicAttackTarget(BattleActor owner)
         {
             if (!WemobaLanLockstepDriver.CanUnlock(owner)) return null;
-            if (CanBasicAttackNow(owner, owner.curAim)) return owner.curAim;
+            if (CanBasicAttackSeek(owner, owner.curAim)) return owner.curAim;
             return FindNearestBasicTarget(owner);
         }
 
@@ -4277,12 +4325,12 @@ namespace WemobaLan
             }
 
             float nowPick = Time.realtimeSinceStartup;
-            // Only convert immediate second tap into a normal attack if the target is actually within basic-attack range!
+            // Only convert immediate second tap into a normal attack if the target is within the bounded chase range.
             bool isSecondTapSameTarget = (_lastOnlinePickInputTargetId == actorId &&
                                           nowPick - _lastOnlinePickInputTime >= 0.015f &&
                                           nowPick - _lastOnlinePickInputTime <= 0.35f &&
                 (myActor.m_BuffCtrlEffect == null || !myActor.m_BuffCtrlEffect.IsNoNormalAttInDebuff()) &&
-                CanBasicAttackNow(myActor, target) &&
+                CanBasicAttackSeek(myActor, target) &&
                 (object.ReferenceEquals(myActor.curAim, target) ||
                  WemobaLanLockstepDriver.HasInFlightExplicitPick(actorId)));
             _lastOnlinePickInputTargetId = actorId;
@@ -4344,7 +4392,10 @@ namespace WemobaLan
                 BattleActor offNext = ResolveBasicAttackTarget(offActor);
                 if (offNext == null)
                 {
-                    ClearActorAim(offActor, false, true);
+                    if (WemobaLanLockstepDriver.IsRetainableAim(offActor, offActor.curAim))
+                        StopBasicAttackIntent(offActor);
+                    else
+                        ClearActorAim(offActor, false, true);
                     return true;
                 }
                 if (!object.ReferenceEquals(offActor.curAim, offNext))
@@ -4615,7 +4666,7 @@ namespace WemobaLan
                     pending = FindBattleActorByIdInBattle(battle, _lastRequestedOnlineLockTargetId);
                 }
 
-                if (CanBasicAttackNow(myActor, pending))
+                if (CanBasicAttackSeek(myActor, pending))
                 {
                     chosen = pending;
                     preserveRecentPendingLock = true;
@@ -4626,19 +4677,9 @@ namespace WemobaLan
                     preserveRecentPendingLock = false;
                 }
 
-                if (chosen == null)
-                {
-                    if (myActor.curAim != null ||
-                        myActor.LastSelAim != null ||
-                        _explicitUserLockedTargetId > 0 ||
-                        _localVisualPreviewTargetId > 0 ||
-                        (myActor.m_AISystem != null &&
-                         myActor.m_AISystem.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL)))
-                    {
-                        QueueLocalUnlock(drv, myActor, myPid);
-                    }
-                    return true;
-                }
+                // A failed attack search is not a Pick(0). Invalid aims are retired
+                // symmetrically by the driver, while distant observation locks survive.
+                if (chosen == null) return true;
 
                 if (_explicitUserLockedTargetId > 0 && _explicitUserLockedTargetId != chosen.ActorId)
                 {
@@ -4721,7 +4762,7 @@ namespace WemobaLan
                 SkillHandlerMgr.Instance != null &&
                 SkillHandlerMgr.Instance.isBtnSwitch &&
                 SkillHandlerMgr.Instance.btnSwitchStyle == 1;
-            if (!blockedAttack && (lt == 0 || threeBtnInstantAttack) && CanBasicAttackNow(myActor, chosen))
+            if (!blockedAttack && (lt == 0 || threeBtnInstantAttack) && CanBasicAttackSeek(myActor, chosen))
             {
                 int normalSkillId = (myActor.behavior != null) ? myActor.behavior.GetNormalSkillID() : 0;
                 if (normalSkillId > 0)
@@ -4833,6 +4874,9 @@ namespace WemobaLan
             WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(battle);
             ResetOnlineBattleHooksState();
             EnsureBattleEffectPoolCaps();
+            WemobaBattleRenderGuard.ResetMatch();
+            try { WemobaHomeThemeDrawer.CloseDrawerIfOpen(); }
+            catch (Exception ex) { CameraModuleError(9, "drawer", ex); }
             WemobaGraphicsQuality.SelectBattleScene(battle);
             WemobaGraphicsQuality.ApplyGraphicsQuality(true);
             EnsureWideBattleCameraViewRange();
@@ -5349,20 +5393,41 @@ namespace WemobaLan
             }
         }
 
+        private static readonly float[] _nextCameraError = new float[10];
+
+        private static void CameraModuleError(int index, string module, Exception ex)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextCameraError[index]) return;
+            _nextCameraError[index] = now + 10f;
+            Debug.LogWarning("[WemobaCamera] " + module + " " + ex.Message);
+        }
+
         public static void OnBattleCameraPreLateUpdate(BattleCamera cam)
         {
-            WemobaGraphicsQuality.TickBattleVisuals();
-            WemobaWildRiftTargeting.Tick();
-            TickHoldNormalAttack();
-            WemobaSkillCancelFix.TickInBattle();
-            WemobaBattleChatGuard.Tick();
-            WemobaTargetRingOverlay.Tick(ResolveLocalOverlayTarget());
-            if (cam == null)
-            {
-                return;
-            }
-            EnsureWideBattleCameraViewRange();
+            try { WemobaBattleRenderGuard.Tick(cam); }
+            catch (Exception ex) { CameraModuleError(0, "render", ex); }
+            try { WemobaGraphicsQuality.TickBattleVisuals(); }
+            catch (Exception ex) { CameraModuleError(1, "quality", ex); }
+            try { WemobaWildRiftTargeting.Tick(); }
+            catch (Exception ex) { CameraModuleError(2, "target", ex); }
+            try { TickHoldNormalAttack(); }
+            catch (Exception ex) { CameraModuleError(3, "attack", ex); }
+            try { WemobaSkillCancelFix.TickInBattle(); }
+            catch (Exception ex) { CameraModuleError(4, "cancel", ex); }
+            try { WemobaBattleChatGuard.Tick(); }
+            catch (Exception ex) { CameraModuleError(5, "chat", ex); }
+            try { WemobaTargetRingOverlay.Tick(ResolveLocalOverlayTarget()); }
+            catch (Exception ex) { CameraModuleError(6, "ring", ex); }
+            if (cam == null) return;
+            try { EnsureWideBattleCameraViewRange(); }
+            catch (Exception ex) { CameraModuleError(7, "view", ex); }
+            try { TickCameraFollow(cam); }
+            catch (Exception ex) { CameraModuleError(8, "follow", ex); }
+        }
 
+        private static void TickCameraFollow(BattleCamera cam)
+        {
             // Replay Pass-2 Camera Patrol: periodically cycle camera across alive heroes to stress render-culling determinism
             if (WemobaLanSession.IsReplayMode && WemobaLanSession.ActiveReplayCtrl != null &&
                 WemobaLanSession.ActiveReplayCtrl.CameraPatrolFrames > 0 &&
@@ -6162,6 +6227,9 @@ namespace WemobaLan
             return false;
         }
 
+        private static bool _offlineSurrender;
+        private static bool _menuLoadRecoverySent;
+        private static bool _menuFinishRecoverySent;
         private static bool _postBattleExitArmed = false;
         private static float _postBattleExitArmedAt = -100f;
         private static bool _postBattleChangeSceneFallbackSent = false;
@@ -6174,7 +6242,10 @@ namespace WemobaLan
 
         public static void ArmPostBattleExitWatchdog(bool changeSceneAlreadyTriggered)
         {
+            WemobaLanRoomOverlay.EnsureCreated();
             _postBattleExitArmed = true;
+            _menuLoadRecoverySent = false;
+            _menuFinishRecoverySent = false;
             _postBattleExitArmedAt = Time.realtimeSinceStartup;
             _postBattleChangeSceneFallbackSent = changeSceneAlreadyTriggered;
             _mainmenuLoadingStuckSince = -1f;
@@ -6182,6 +6253,7 @@ namespace WemobaLan
 
         public static void DisarmPostBattleExitWatchdog()
         {
+            _offlineSurrender = false;
             _postBattleExitArmed = false;
             _postBattleChangeSceneFallbackSent = false;
             _mainmenuLoadingStuckSince = -1f;
@@ -6199,6 +6271,19 @@ namespace WemobaLan
                     MobaGameType.gameType = GameType.SINGLE;
                 }
             }
+            if (_offlineSurrender && !WemobaLanSession.IsOnlineGame)
+            {
+                // Do not put up a persistent poster and then depend on ResultFrame.Update
+                // surviving UI teardown. BeginLoadScene owns the one return poster.
+                if (!_postBattleExitArmed)
+                {
+                    ArmPostBattleExitWatchdog(false);
+                    WemobaPracticeSandbox.OnSurrenderOrMatchEnding();
+                    HudInput.EnableGestureHandleUI(GestureHandle.GestureHandleType.GestureHandle_UpDownLock);
+                    HudInput.EnableAllGestureHandle();
+                }
+                return true;
+            }
             // Fast-track legacy 90-frame GameType.SINGLE wait (6..15s frozen Loading screen on low-FPS 5v5)
             // down to 2 render frames so "Loading" paints cleanly and immediately starts ChangeScene("mainmenu").
             if (MobaGameType.gameType == GameType.SINGLE)
@@ -6212,8 +6297,89 @@ namespace WemobaLan
             return false;
         }
 
+        private static void TickOfflineSurrenderExit(string sceneName, float now)
+        {
+            TransAction ta = CoreEntry.transActionMgr;
+            if (ta == null) return;
+            if (Application.isLoadingLevel)
+            {
+                _postBattleChangeSceneFallbackSent = true;
+                return;
+            }
+            if (sceneName != "mainmenu")
+            {
+                if (now < _postBattleExitArmedAt) return;
+                if (!_postBattleChangeSceneFallbackSent)
+                {
+                    _postBattleChangeSceneFallbackSent = true;
+                    _postBattleExitArmedAt = now;
+                    Time.timeScale = 1f;
+                    WemobaGraphicsQuality.SetLocalDriverPending(false);
+                    if (CoreEntry.gameContext != null && CoreEntry.gameContext.pvpLoginLogic != null)
+                        CoreEntry.gameContext.pvpLoginLogic.RoomStep = RoomStepType.ROOM_STEP_MATCHEND;
+                    ta.ChangeScene(SceneType.Mainmenu, "mainmenu", false, true,
+                        SceneUtilsType.MenuGotoPVP, null, (int)BattleServerLogicCtrl.pvpModeTypeForJumpEntry);
+                }
+                else if (!_menuLoadRecoverySent && now - _postBattleExitArmedAt >= 5f)
+                {
+                    // ChangeScene can throw during cleanup, before starting its coroutine.
+                    // Never run cleanup twice or race an outstanding async operation.
+                    _menuLoadRecoverySent = true;
+                    Debug.LogWarning("[WemobaLan] Offline surrender: resuming interrupted menu load");
+                    if (BattleDriver.Instance != null && BattleDriver.Instance.CurrentBattle != null)
+                    {
+                        try { BattleDriver.Instance.TerminateBattle(); }
+                        catch (Exception ex) { Debug.LogWarning(ex.ToString()); }
+                    }
+                    try { UIEntryMgr.Instance.ExitAll(); }
+                    catch (Exception ex) { Debug.LogWarning(ex.ToString()); }
+                    Application.LoadLevelAsync("mainmenu");
+                }
+                return;
+            }
+
+            UIManager ui = UIManager.Instance;
+            if (ui == null || ui._interface == null || UIEntryMgr.Instance == null) return;
+            UIInterface poster;
+            bool visible = ui._interface.TryGetValue("Loading", out poster) && poster != null &&
+                !poster.Destroyed && poster.go != null && poster.go.activeInHierarchy;
+            if (ta.currentSceneType == SceneType.Mainmenu && !visible &&
+                UIEntryMgr.Instance.CurrentEntryLogic != null && !UICamera.ProhibitUI)
+            {
+                DisarmPostBattleExitWatchdog();
+                return;
+            }
+            if (_mainmenuLoadingStuckSince < 0f) _mainmenuLoadingStuckSince = now;
+            if (now - _mainmenuLoadingStuckSince < 5f) return;
+            // PreLoadRes advances only on OnHide. Resume the original menu entry
+            // once if that callback was lost after the physical level loaded.
+            if (ta.currentSceneType != SceneType.Mainmenu && !_menuFinishRecoverySent)
+            {
+                _menuFinishRecoverySent = true;
+                _mainmenuLoadingStuckSince = now - 4f;
+                MethodInfo finish = typeof(TransAction).GetMethod("EndLoadMenuScene",
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (finish != null)
+                {
+                    finish.Invoke(ta, new object[] { SceneType.Mainmenu, "mainmenu" });
+                    return;
+                }
+            }
+            if (UICamera.ProhibitUI) UIShowMgr.Instance.Clear();
+            ui.EnableInterface("UIBG", null, null, false);
+            if (ta.currentSceneType != SceneType.Mainmenu || UIEntryMgr.Instance.CurrentEntryLogic == null)
+                UIEntryMgr.Instance.Entry(UIEntryFun.START_ENTRY, null);
+            ta.currentSceneType = SceneType.Mainmenu;
+            ta.currentSceneName = "mainmenu";
+            ui.DisableInterface("Loading", null, false);
+            if (visible && poster.go != null && poster.go.activeInHierarchy) ui.DestroyInterface("Loading");
+            UICamera.ProhibitUI = false;
+            DisarmPostBattleExitWatchdog();
+        }
+
         public static void TickPostBattleExitWatchdog()
         {
+            if (!_postBattleExitArmed) return;
             try
             {
                 string sceneName = Application.loadedLevelName ?? string.Empty;
@@ -6225,12 +6391,17 @@ namespace WemobaLan
 
                 float now = Time.realtimeSinceStartup;
 
+                if (_offlineSurrender && !WemobaLanSession.IsOnlineGame)
+                {
+                    TickOfflineSurrenderExit(sceneName, now);
+                    return;
+                }
                 // Stage 1: If ResultFrameCtrl::Update() failed to start ChangeScene("mainmenu") within 2.0s wall-clock
                 // after ClickContinue (e.g., ResultFrame disabled/destroyed or low-FPS stall), trigger it directly.
                 if (_postBattleExitArmed && sceneName != "mainmenu")
                 {
                     float elapsed = now - _postBattleExitArmedAt;
-                    if (!_postBattleChangeSceneFallbackSent && elapsed >= 2.0f)
+                    if (!_postBattleChangeSceneFallbackSent && elapsed >= 2.0f && !Application.isLoadingLevel)
                     {
                         _postBattleChangeSceneFallbackSent = true;
                         Debug.LogWarning("[WemobaLan] ResultFrame exit watchdog triggered ChangeScene(mainmenu) fallback after " + elapsed.ToString("F1") + "s");
@@ -6332,8 +6503,9 @@ namespace WemobaLan
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                Debug.LogWarning("[WemobaLan] Post-battle exit: " + ex);
             }
         }
 
@@ -7617,6 +7789,14 @@ namespace WemobaLan
             }
             try
             {
+                // Also cover a native leave path that bypassed ResultFrame.ClickContinue.
+                if (_offlineSurrender && !_postBattleExitArmed && !WemobaLanSession.IsOnlineGame &&
+                    ctrl.data != null && !ctrl.data.showProgress)
+                {
+                    // A native leave panel may still fire ChangeScene in its next Update.
+                    ArmPostBattleExitWatchdog(BattleDriver.Instance == null);
+                    _postBattleExitArmedAt += 2f;
+                }
                 // Disable the offline 7-day new-account promo ad timer & xinshou_loading02->03 swap chain
                 ctrl.m_xinShouBgTimer = 0f;
                 ctrl.m_xinShouBgTextureName = string.Empty;
@@ -9156,10 +9336,26 @@ namespace WemobaLan
         public static bool TryHandleOnlinePickUnlock(Battle battle, BattleInput input)
         {
             BattleInputArgs_Pick pick = input != null ? input.args as BattleInputArgs_Pick : null;
-            if (pick == null || pick.actorID != 0) return false;
+            if (pick == null) return false;
             Moba.BattlePlayer player = battle != null && battle.PlayerManager != null ?
                 battle.PlayerManager.GetPlayerById(input.playerID) : null;
             BattleActor hero = player != null ? player.GetControlledActor() : null;
+            if (pick.actorID != 0)
+            {
+                // Pick by itself must never inherit a chase from the previous enemy.
+                // A following explicit normal command will arm pursuit again.
+                if (hero != null && hero.ActorType == 0 && IsHumanControlledOperationActor(hero) &&
+                    battle.ActorManager != null && hero.m_AISystem != null &&
+                    hero.m_AISystem.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL) &&
+                    (WemobaLanSession.IsOnlineGame ? WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame :
+                     (!IsOfflineNonPvpMode(battle) && !battle.IsAutoBattle() && !BattleUitls.IsArenaMode())))
+                {
+                    BattleActor selected = battle.ActorManager.GetActorById(pick.actorID);
+                    if (!object.ReferenceEquals(selected, hero.curAim) && !CanBasicAttackNow(hero, selected))
+                        StopBasicAttackIntent(hero);
+                }
+                return false;
+            }
             if (!WemobaLanLockstepDriver.CanUnlock(hero)) return true;
             if (hero.m_AISystem != null)
             {
@@ -9265,6 +9461,16 @@ namespace WemobaLan
             return null;
         }
 
+        private static readonly Camera[] _uiCameras = new Camera[32];
+
+        internal static Camera UiCameraForLayer(int layer)
+        {
+            Camera cam = _uiCameras[layer];
+            if (cam == null || !cam.enabled || !cam.gameObject.activeInHierarchy || (cam.cullingMask & (1 << layer)) == 0)
+                _uiCameras[layer] = cam = NGUITools.FindCameraForLayer(layer);
+            return cam;
+        }
+
         public static void OnPreEnemyItemLateUpdate(Moba.EnemyItem item)
         {
             if (item == null || item.actorInfo == null)
@@ -9284,8 +9490,8 @@ namespace WemobaLan
                         shouldSelect = false;
                     }
                     // Keep root scale at 1.0 so portrait BoxCollider never shifts/expands on select; use highlight child only.
-                    item.transform.localScale = Vector3.one;
-                    if (item.highlight != null) item.highlight.enabled = shouldSelect;
+                    if (item.transform.localScale != Vector3.one) item.transform.localScale = Vector3.one;
+                    if (item.highlight != null && item.highlight.enabled != shouldSelect) item.highlight.enabled = shouldSelect;
                 }
                 if (item.bSelected != shouldSelect)
                 {
@@ -9303,7 +9509,7 @@ namespace WemobaLan
                         // update selection visuals without throwing NRE before RefreshStatus()!
                         item.targetSpineTrans = null;
                         item.bSelected = shouldSelect;
-                        if (item.highlight != null) item.highlight.enabled = shouldSelect;
+                        if (item.highlight != null && item.highlight.enabled != shouldSelect) item.highlight.enabled = shouldSelect;
                         if (item.Mode == 0)
                         {
                             if (item.dir != null) item.dir.enabled = shouldSelect;
@@ -9376,10 +9582,8 @@ namespace WemobaLan
                 }
             }
 
-            Camera mainCam = (BattleCamera.Instance != null && BattleCamera.Instance.camera != null)
-                ? BattleCamera.Instance.camera
-                : Camera.main;
-            Camera uiCam = NGUITools.FindCameraForLayer(item.gameObject.layer);
+            Camera mainCam = WemobaEffectSanitizer.FrameBattleCamera();
+            Camera uiCam = UiCameraForLayer(item.gameObject.layer);
             if (uiCam == null) uiCam = UICamera.currentCamera;
             if (uiCam == null) uiCam = UICamera.mainCamera;
 
@@ -9775,6 +9979,8 @@ namespace WemobaLan
 
             if (!WemobaLanSession.IsOnlineGame)
             {
+                if (!attack && !object.ReferenceEquals(owner.curAim, target) && !IsActorCastingNonNormalSkill(owner))
+                    StopBasicAttackIntent(owner);
                 BattleActorPicker.SetTarget(owner, target.actorInfo, true);
                 if (attack && object.ReferenceEquals(owner.curAim, target))
                 {
@@ -12523,14 +12729,17 @@ namespace WemobaLan
             BattleActor next = ResolveBasicAttackTarget(owner);
             if (next == null)
             {
-                ClearActorAim(owner, false, true);
+                if (WemobaLanLockstepDriver.IsRetainableAim(owner, owner.curAim))
+                    StopBasicAttackIntent(owner);
+                else
+                    ClearActorAim(owner, false, true);
                 return true;
             }
             if (!object.ReferenceEquals(owner.curAim, next))
             {
                 BattleActorPicker.SetTarget(owner, next.actorInfo, true);
             }
-            return !object.ReferenceEquals(owner.curAim, next) || !CanBasicAttackNow(owner, next);
+            return !object.ReferenceEquals(owner.curAim, next) || !CanBasicAttackSeek(owner, next);
         }
 
         // ==================== M4: Shop Compose Links Fix, Recipe Tree Text & In-Battle Pre-Order ====================
@@ -13053,6 +13262,17 @@ namespace WemobaLan
             {
                 WemobaPracticeSandbox.CleanupBeforeSettlement();
                 _savedOfflineGameType = MobaGameType.gameType;
+                PVCMobaBattle pvc = BattleUitls.CurrentBattle as PVCMobaBattle;
+                BattleResult result = pvc == null ? null : pvc.GetBattleResult();
+                _offlineSurrender = _savedOfflineGameType == GameType.SINGLE && result != null &&
+                    result.BattleWinType == BattleWinType.SURRENDER;
+                if (_offlineSurrender)
+                {
+                    // Even a full local 5v5 must never switch to PVP and await CSFinishPvpBattleRes.
+                    BattleServerLogicCtrl.Default = false;
+                    BattleServerLogicCtrl.finishPvpBattleRes = null;
+                    WemobaLanRoomOverlay.EnsureCreated();
+                }
                 if (BattleServerLogicCtrl.Default &&
                     (BattleServerLogicCtrl.defaultPlayers == null || BattleServerLogicCtrl.defaultPlayers.Count < 10))
                 {
@@ -13219,7 +13439,15 @@ namespace WemobaLan
                                  (hasCast && cast != null && cast.mobaSkill != null && cast.mobaSkill.IsNormalSkill());
                     if (basic && !nonNormal)
                     {
-                        return 0;
+                        if (owner.IsCmdMoving() || (commands != null &&
+                            (commands.HasCurFrameCmd(Bev_Command.BEVCMD_MOVEPOS) ||
+                             commands.HasDelayFrameCmd(Bev_Command.BEVCMD_MOVEPOS)))) return 0;
+                        if (!CanBasicAttackSeek(owner, owner.AIActorAIVisual.GetTarget()))
+                        {
+                            StopBasicAttackIntent(owner);
+                            return 0;
+                        }
+                        return -1;
                     }
                 }
             }

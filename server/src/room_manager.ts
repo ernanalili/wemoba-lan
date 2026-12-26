@@ -511,6 +511,7 @@ interface BpRuntimeState {
   redBans: number[];
   hoverBySlot: Map<number, number>;
   lockedSlots: Set<number>;
+  adjustReadySlots: Set<number>;
   turnDeadlineMs: number;
   swapOffers: BpSwapOfferView[];
   randomSeed: number;
@@ -998,6 +999,7 @@ export class RoomManager {
       this.electNewHost(room, 'host_disconnected_in_match');
     }
 
+    if (this.tryLaunchReadyBp(room)) return;
     this.broadcastRoomState(room);
 
     if (connectedHumans === 0) {
@@ -4142,6 +4144,7 @@ export class RoomManager {
     if (room.state === 'BP_DRAFT') {
       this.maybeShortenBpTimerForOfflineActiveSlot(room, player.slot);
     }
+    if (this.tryLaunchReadyBp(room)) return;
     this.broadcastRoomState(room);
 
     if (
@@ -4698,6 +4701,8 @@ export class RoomManager {
     room.lastActivityAtMs = Date.now();
 
     if (action === 'hover') {
+      if (bp.stage === 'BAN' && !bp.activeSlots.includes(player.slot)) return;
+      if (bp.lockedSlots.has(player.slot)) return;
       if (bp.stage !== 'BAN' && bp.stage !== 'PICK') return;
       const heroId = sanitizeNonNegInt(req.hero_id, 0);
       if (heroId > 0 && !REAL_BOT_HERO_BY_ID.has(heroId)) return;
@@ -4711,6 +4716,14 @@ export class RoomManager {
     }
 
     if (action === 'lock') {
+      if (bp.stage === 'ADJUST') {
+        // A late duplicate PICK lock carries a positive hero_id.
+        if (req.hero_id !== 0 || bp.adjustReadySlots.has(player.slot)) return;
+        bp.adjustReadySlots.add(player.slot);
+        player.ready = true;
+        if (!this.tryLaunchReadyBp(room)) this.broadcastRoomState(room);
+        return;
+      }
       if (bp.stage !== 'BAN' && bp.stage !== 'PICK') return;
       if (!bp.activeSlots.includes(player.slot) || bp.stepDoneSlots.has(player.slot)) {
         this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'NOT_YOUR_TURN', '当前不是你的操作回合');
@@ -4908,6 +4921,22 @@ export class RoomManager {
       }
     }
 
+    // Compact before creating any slot-indexed draft state. Sessions and host use playerId.
+    const participants = Array.from(room.slots.values()).sort(
+      (a, b) => Number(a.isAi) - Number(b.isAi) || a.slot - b.slot,
+    );
+    const nextSlot = { 1: 0, 2: room.teamSize };
+    room.slots.clear();
+    for (const p of participants) {
+      p.slot = nextSlot[p.team]++;
+      if (p.isAi) {
+        p.playerId = `ai_slot_${p.slot}`;
+        p.nickname = `超神人机${p.slot + 1}号`;
+        p.joinedOrder = 1000 + p.slot;
+      }
+      room.slots.set(p.slot, p);
+    }
+
     const pickBannerSlot = (team: TeamId): number => {
       const slots = Array.from(room.slots.values())
         .filter((p) => p.team === team)
@@ -4971,6 +5000,7 @@ export class RoomManager {
       redBans: [],
       hoverBySlot: new Map<number, number>(),
       lockedSlots: new Set<number>(),
+      adjustReadySlots: new Set<number>(),
       turnDeadlineMs: 0,
       swapOffers: [],
       randomSeed,
@@ -5105,6 +5135,10 @@ export class RoomManager {
 
     if (bp.stepIndex >= bp.steps.length) {
       bp.stage = 'ADJUST';
+      bp.adjustReadySlots.clear();
+      for (const p of room.slots.values()) {
+        if (!p.isAi) p.ready = false;
+      }
       bp.activeTeam = 0;
       bp.activeSlots = [];
       bp.hoverBySlot.clear();
@@ -5115,6 +5149,7 @@ export class RoomManager {
     }
 
     const step = bp.steps[bp.stepIndex]!;
+    if (bp.stage === 'BAN') bp.hoverBySlot.clear();
     bp.stage = step.stage;
     bp.activeTeam = step.team;
     bp.activeSlots = Array.from(step.slots);
@@ -5204,6 +5239,20 @@ export class RoomManager {
         }
       }
     }
+  }
+
+  private tryLaunchReadyBp(room: Room): boolean {
+    const bp = room.bpState;
+    if (room.state !== 'BP_DRAFT' || bp?.stage !== 'ADJUST') return false;
+    let hasHuman = false;
+    for (const p of room.slots.values()) {
+      if (p.isAi || !p.connected) continue;
+      hasHuman = true;
+      if (!bp.adjustReadySlots.has(p.slot)) return false;
+    }
+    if (!hasHuman) return false;
+    this.launchMatchFromBp(room); // clears both draft timers before building the roster
+    return true;
   }
 
   private launchMatchFromBp(room: Room): void {

@@ -42,6 +42,7 @@ namespace WemobaLan
 
         private void Update()
         {
+            LanHooks.TickPostBattleExitWatchdog();
             // During active online battles, WemobaLanLockstepDriver.OnUpdate() polls once per render frame
             // before stepping logic, avoiding redundant lock contention on WemobaLanSocket._sync.
             if (!WemobaLanSession.IsOnlineGame || Moba.BattleDriver.Instance == null)
@@ -52,7 +53,6 @@ namespace WemobaLan
             WemobaOfflineCustomRoom.Tick();
             LanHooks.TickPendingColdStartNotice();
             LanHooks.TickHoldNormalAttack();
-            LanHooks.TickPostBattleExitWatchdog();
             TickNativeInBattlePingHud();
         }
 
@@ -179,6 +179,7 @@ namespace WemobaLan
             WemobaLanSession.Socket.SetBackgroundPaused(paused);
             if (!paused)
             {
+                WemobaBattleRenderGuard.RequestCheck("resume");
                 LanHooks.ApplyFrameRateAndVSync();
                 LanHooks.ReassertAndroidFullscreenAndCutout(true);
                 HandleResumeFromBackground();
@@ -189,6 +190,7 @@ namespace WemobaLan
         {
             if (hasFocus)
             {
+                WemobaBattleRenderGuard.RequestCheck("focus");
                 LanHooks.ApplyFrameRateAndVSync();
                 WemobaLanSession.Socket.SetBackgroundPaused(false);
                 LanHooks.ReassertAndroidFullscreenAndCutout(true);

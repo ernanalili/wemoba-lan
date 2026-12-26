@@ -146,8 +146,9 @@ namespace WemobaLan
 
         public static void CleanupBeforeSettlement()
         {
-            _isPaused = false;
-            Time.timeScale = 1f;
+            _speedIdx = 0;
+            _speedMult = SpeedSteps[0];
+            OnSurrenderOrMatchEnding();
 
             try
             {

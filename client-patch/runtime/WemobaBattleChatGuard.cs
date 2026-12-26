@@ -162,6 +162,28 @@ namespace WemobaLan
             }
         }
 
+        internal static string SelectChatText(string sender, string message)
+        {
+            if (string.IsNullOrEmpty(sender) || string.IsNullOrEmpty(message) ||
+                message.StartsWith(sender + "：") || message.StartsWith(sender + ":") ||
+                message.StartsWith("[" + sender + "]") || message.StartsWith("【" + sender + "】"))
+                return message;
+            return sender + "：" + message;
+        }
+
+        internal static void HideSelectChatHeads(BattleChatView view)
+        {
+            if (view == null) return;
+            Component[] items = view.gameObject.GetComponentsInChildren(typeof(BattleChatItem), true);
+            // Native SetData re-enables the avatar whenever a pooled row is rebound.
+            for (int i = 0; i < items.Length; i++)
+            {
+                BattleChatItem item = items[i] as BattleChatItem;
+                if (item != null && item.room && item.headCtrl != null && item.headCtrl.gameObject.activeSelf)
+                    item.headCtrl.gameObject.SetActive(false);
+            }
+        }
+
         internal static void Tick()
         {
             int frame = Time.frameCount;

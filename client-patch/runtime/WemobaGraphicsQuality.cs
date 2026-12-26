@@ -26,7 +26,9 @@ namespace WemobaLan
         private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
 
         private static bool _applyingQuality = false;
-        private static int _unityLevel = -1;
+        // v19 mainData starts on Fantastic. Reapplying it rebuilds Android's surface.
+        private static int _unityLevel = 1;
+        private static bool _bootQualityApplied;
         private static bool _pendingVisuals;
         private static float _applyAfter;
         private static GameObject _sceneRoot;
@@ -195,6 +197,7 @@ namespace WemobaLan
 
         public static void SafeNotifySceneEffect()
         {
+            WemobaBattleRenderGuard.RequestCheck("scene");
             try
             {
                 // Patched NotifySceneEffect also runs at FinishBattleAll. Never destroy
@@ -471,25 +474,25 @@ namespace WemobaLan
             int pic = GetPictureToggle();
             if (pic == 2)
             {
-                // Low tier: reduced ceiling to save CPU/GPU while staying far above original 10/3 so projectiles are never dropped.
-                V.MaxEffectInScene = 64;
-                V.MaxEffectInScene2 = 96;
+                // Low tier: leave headroom above the stock pool for projectiles.
+                V.MaxEffectInScene = 32;
+                V.MaxEffectInScene2 = 48;
                 V.MaxSingleEffectInScene = 16;
                 V.MaxSingleEffectInScene2 = 24;
             }
             else if (pic == 0)
             {
                 // Middle tier
-                V.MaxEffectInScene = 80;
-                V.MaxEffectInScene2 = 120;
+                V.MaxEffectInScene = 48;
+                V.MaxEffectInScene2 = 72;
                 V.MaxSingleEffectInScene = 20;
                 V.MaxSingleEffectInScene2 = 32;
             }
             else
             {
                 // High (1) & HD (3)
-                V.MaxEffectInScene = 128;
-                V.MaxEffectInScene2 = 192;
+                V.MaxEffectInScene = pic == 3 ? 88 : 68;
+                V.MaxEffectInScene2 = pic == 3 ? 128 : 100;
                 V.MaxSingleEffectInScene = 32;
                 V.MaxSingleEffectInScene2 = 48;
             }
@@ -540,6 +543,7 @@ namespace WemobaLan
                     lod.SetLod(LOD_TYPE.CAM_R_TEX, state);
                     lod.SetLod(LOD_TYPE.DISTORT, pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE);
                 }
+                lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, state);
                 lod.SetLod(LOD_TYPE.MODEL_LOD, state);
                 lod.SetLod(LOD_TYPE.SCENE_EFFECT, state);
                 lod.SetLod(LOD_TYPE.EFFECT, state);
@@ -558,6 +562,12 @@ namespace WemobaLan
             try
             {
                 int pic = GetPictureToggle();
+                if (!_bootQualityApplied)
+                {
+                    _bootQualityApplied = true;
+                    if (!inBattleScene && (pic == 0 || pic == 2) && !IsInBattleScene())
+                        ApplyLoadingQuality(pic);
+                }
                 if (inBattleScene)
                 {
                     ClearTrimmedBattleVisualCaches();
@@ -667,6 +677,7 @@ namespace WemobaLan
             {
                 int pic = GetPictureToggle();
                 ApplyRenderSettings(pic, false);
+                WemobaBattleRenderGuard.RequestCheck("quality");
                 if (!CoreEntry.m_isInHDScene && _offlineScene == null) return;
                 int tier = pic == 2 ? 0 : (pic == 0 ? 1 : (pic == 1 ? 2 : 3));
                 if (_sceneRoot == null)

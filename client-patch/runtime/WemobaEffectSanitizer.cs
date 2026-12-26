@@ -43,8 +43,34 @@ namespace WemobaLan
         private static readonly FieldInfo _fiBeginFadeout =
             typeof(EffectPlayer).GetField("beginFadeout", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
 
+        private static readonly object s_boxedFalse = false;
+        private static readonly Dictionary<int, bool> _suspectMatCache = new Dictionary<int, bool>(256);
+        private static int _cameraFrame = -1;
+        private static Camera _battleCamera;
+        private static Vector3 _cameraPos, _cameraFwd;
+
+        internal static Camera FrameBattleCamera()
+        {
+            int frame = Time.frameCount;
+            if (_cameraFrame == frame) return _battleCamera;
+            _cameraFrame = frame;
+            BattleCamera battle = BattleCamera.Instance;
+            _battleCamera = battle != null ? battle.camera : null;
+            if (_battleCamera == null) _battleCamera = Camera.main;
+            if (_battleCamera != null)
+            {
+                Transform tr = _battleCamera.transform;
+                _cameraPos = tr.position;
+                _cameraFwd = tr.forward;
+            }
+            return _battleCamera;
+        }
+
         public static void ResetMatchTransientState()
         {
+            _cameraFrame = -1;
+            _battleCamera = null;
+            _suspectMatCache.Clear();
             _hiddenByPosition.Clear();
             _hiddenByNearClip.Clear();
             _loggedPrefabs.Clear();
@@ -186,20 +212,6 @@ namespace WemobaLan
                     if (pending != null) pending.Clear();
                 }
 
-                // One-shot diagnostic if Longqishi dash VFX ever binds onto a non-Longqishi hero
-                if (parent != null && item.obj != null)
-                {
-                    string effName = item.obj.name;
-                    string pName = !string.IsNullOrEmpty(ep.parentName) ? ep.parentName : parent.name;
-                    if (!string.IsNullOrEmpty(effName) && !string.IsNullOrEmpty(pName) &&
-                        effName.IndexOf("Longqishi_skilla02", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                        pName.IndexOf("longqishi", StringComparison.OrdinalIgnoreCase) < 0)
-                    {
-                        LogGuardOnce("CrossHeroBind:" + effName + "->" + pName, tr.position, 0f, ep.fScaleSize, 0,
-                            Environment.StackTrace);
-                    }
-                }
-
                 if (ep.bScale)
                 {
                     SyncScaleMaterialsNow(ep);
@@ -282,7 +294,7 @@ namespace WemobaLan
                 // 4. Move isFadeOut effects off-screen immediately so 0.3s fadeout never lingers at dash collision spots
                 if (ep.isFadeOut)
                 {
-                    if (_fiBeginFadeout != null) _fiBeginFadeout.SetValue(ep, false);
+                    if (_fiBeginFadeout != null) _fiBeginFadeout.SetValue(ep, s_boxedFalse);
                     if (ep.selfTrans != null)
                     {
                         ep.selfTrans.localPosition = new Vector3(0f, -1000f, 0f);
@@ -307,6 +319,18 @@ namespace WemobaLan
         private static bool IsSuspectFogOrTranslucentMaterial(Material mat)
         {
             if (mat == null) return false;
+            int id = mat.GetInstanceID();
+            bool suspect;
+            if (!_suspectMatCache.TryGetValue(id, out suspect))
+            {
+                suspect = ClassifyMaterial(mat);
+                _suspectMatCache[id] = suspect;
+            }
+            return suspect;
+        }
+
+        private static bool ClassifyMaterial(Material mat)
+        {
             if (mat.renderQueue <= 2401 && mat.renderQueue >= 2000)
             {
                 return true;
@@ -350,7 +374,7 @@ namespace WemobaLan
             if (ep == null || ep.selfTrans == null || ep.renders == null) return;
             if (BattleUitls.CurrentBattle == null) return;
 
-            Camera cam = Camera.main;
+            Camera cam = FrameBattleCamera();
 
             try
             {
@@ -373,9 +397,26 @@ namespace WemobaLan
                         Mathf.Clamp(float.IsNaN(ls.z) ? 1f : ls.z, -MaxSafeScale, MaxSafeScale));
                 }
 
-                Transform camTr = cam != null ? cam.transform : null;
-                Vector3 camPos = camTr != null ? camTr.position : Vector3.zero;
-                Vector3 camFwd = camTr != null ? camTr.forward : Vector3.zero;
+                if (!badPos && cam != null && Vector3.Dot(pos - _cameraPos, _cameraFwd) >= NearClipRestoreZ + 12f)
+                {
+                    // A long trail can still cross the near plane after its emitter moves away.
+                    bool guarded = false;
+                    if (_hiddenByPosition.Count != 0 || _hiddenByNearClip.Count != 0)
+                    {
+                        for (int i = 0; i < ep.renders.Length; i++)
+                        {
+                            Renderer candidate = ep.renders[i];
+                            if (candidate == null) continue;
+                            int id = candidate.GetInstanceID();
+                            if (_hiddenByPosition.ContainsKey(id) || _hiddenByNearClip.ContainsKey(id))
+                            {
+                                guarded = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!guarded) return;
+                }
                 Renderer[] renders = ep.renders;
 
                 for (int i = 0; i < renders.Length; i++)
@@ -412,10 +453,10 @@ namespace WemobaLan
                         continue;
                     }
 
-                    if (camTr == null) continue;
+                    if (cam == null) continue;
                     Vector3 center = psr.bounds.center;
                     if (!IsFiniteVector(center)) center = pos;
-                    float zDist = Vector3.Dot(center - camPos, camFwd);
+                    float zDist = Vector3.Dot(center - _cameraPos, _cameraFwd);
 
                     if (zDist < NearClipHideZ && zDist > -10f)
                     {
@@ -423,8 +464,8 @@ namespace WemobaLan
                         {
                             psr.enabled = false;
                             _hiddenByNearClip[rid] = true;
-                            string shName = (mat != null && mat.shader != null) ? mat.shader.name : "";
-                            LogGuardOnce(ep.gameObject.name, center, zDist, ls.x, mat != null ? mat.renderQueue : 0, shName);
+                            if (_loggedPrefabs.Count < 32)
+                                LogGuardOnce(ep.gameObject.name, center, zDist, ls.x, mat.renderQueue, "near-clip");
                         }
                     }
                     else if (zDist >= NearClipRestoreZ && _hiddenByNearClip.Remove(rid))

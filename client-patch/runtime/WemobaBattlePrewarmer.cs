@@ -329,6 +329,7 @@ namespace WemobaLan
         private static void RenderMaterialsOffscreen16x16(List<Material> materials)
         {
             RenderTexture rt = null;
+            Camera cam = null;
             GameObject camObj = null;
             GameObject quadObj = null;
             try
@@ -339,7 +340,7 @@ namespace WemobaLan
                 camObj = new GameObject("__WemobaShaderWarmCam");
                 camObj.transform.position = new Vector3(0f, -9999f, -2f);
                 camObj.transform.rotation = Quaternion.identity;
-                Camera cam = camObj.AddComponent(typeof(Camera)) as Camera;
+                cam = camObj.AddComponent(typeof(Camera)) as Camera;
                 cam.enabled = false;
                 cam.clearFlags = CameraClearFlags.Nothing;
                 cam.cullingMask = 1 << warmupLayer;
@@ -371,6 +372,8 @@ namespace WemobaLan
             }
             finally
             {
+                if (rt != null) RenderTexture.active = null;
+                if (cam != null) cam.targetTexture = null;
                 if (quadObj != null)
                 {
                     UnityEngine.Object.DestroyImmediate(quadObj);

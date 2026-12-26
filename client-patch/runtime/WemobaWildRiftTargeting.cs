@@ -156,7 +156,7 @@ namespace WemobaLan
                     }
                 }
                 t.localPosition = Vector3.zero;
-                t.localScale = Vector3.one;
+                if (t.localScale != Vector3.one) t.localScale = Vector3.one;
                 if (item.actorInfo == null) item.Mode = 0;
                 else item.ChangeMode(0);
                 item.Show();
@@ -317,8 +317,7 @@ namespace WemobaLan
             _cancelled = false;
 
             BattleActor owner = BattleUitls.GetOwnerControlledActor();
-            Camera cam = BattleCamera.Instance != null ? BattleCamera.Instance.camera : null;
-            if (cam == null) cam = Camera.main;
+            Camera cam = WemobaEffectSanitizer.FrameBattleCamera();
             if (cam == null || !WemobaLanLockstepDriver.CanUnlock(owner) || owner.OwnerBattle == null || owner.Team == null)
             {
                 _candidate = null;
@@ -424,7 +423,7 @@ namespace WemobaLan
         {
             if (_list == null || _list.EnemyHeros == null) return;
             GameObject root = _list.EnemyHeros;
-            Camera ui = NGUITools.FindCameraForLayer(root.layer);
+            Camera ui = LanHooks.UiCameraForLayer(root.layer);
             if (ui == null) ui = UICamera.mainCamera;
             if (ui == null) return;
             if (_panel == null)

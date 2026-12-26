@@ -19,8 +19,11 @@ namespace WemobaLan
 
         private static long _serverOffsetMs = 0L;
         private static bool _hasServerOffset = false;
+        private static BpStateViewData _clockSnapshot;
+        private static UIPanel _clippedGrid;
+        private static Vector4 _originalGridClip;
+        private static int _banStep = -1;
         private static int _localBpHoverHeroId = 0;
-        private static int _lastSyncedSelfAdjustHeroId = 0;
         private static float _nextCountdownTick = 0f;
         private static string _lastSwapOfferNoticeKey = "";
 
@@ -39,8 +42,9 @@ namespace WemobaLan
         internal static void ResetSessionState()
         {
             _localBpHoverHeroId = 0;
-            _lastSyncedSelfAdjustHeroId = 0;
             _lastSwapOfferNoticeKey = "";
+            _banStep = -1;
+            _clockSnapshot = null;
             _bpGrayedIconIds.Clear();
             _bpBannedIconIds.Clear();
             _swapBtnBySlot.Clear();
@@ -118,7 +122,8 @@ namespace WemobaLan
 
         internal static void SyncServerClock(BpStateViewData bp)
         {
-            if (bp == null || bp.ServerTimeMs <= 0L) return;
+            if (bp == null || bp.ServerTimeMs <= 0L || object.ReferenceEquals(_clockSnapshot, bp)) return;
+            _clockSnapshot = bp;
             _serverOffsetMs = bp.ServerTimeMs - LanProtocol.NowUnixMs();
             _hasServerOffset = true;
         }
@@ -149,12 +154,12 @@ namespace WemobaLan
         internal static int ResolveSideHeadDisplayHero(RoomSnapshotData snap, RoomPlayerView pv, bool isMySide, out bool isHoverOnly)
         {
             isHoverOnly = false;
-            if (pv == null) return 0;
+            if (pv == null || (IsActiveBpRoom(snap) && snap.Bp.Stage == "BAN")) return 0;
             if (pv.HeroId > 0 && WemobaLanDetRandom.IsValidPlayableHero(pv.HeroId))
             {
                 return pv.HeroId;
             }
-            if (isMySide && IsActiveBpRoom(snap))
+            if (isMySide && IsActiveBpRoom(snap) && snap.Bp.Stage == "PICK")
             {
                 int hover = snap.Bp.GetHoverForSlot(pv.Slot);
                 if (hover > 0 && WemobaLanDetRandom.IsValidPlayableHero(hover))
@@ -181,27 +186,83 @@ namespace WemobaLan
             bool isHost = WemobaLanSession.IsHost();
             bool isMyTurn = bp.IsSlotActive(mySlot) && !bp.IsSlotLocked(mySlot);
 
-            // 1. Update countdown & stage titles
+            int banStep = bp.Stage == "BAN" ? bp.StepIndex : -1;
+            if (_banStep != banStep)
+            {
+                _localBpHoverHeroId = 0;
+                _banStep = banStep;
+            }
+            if (bp.Stage == "BAN")
+            {
+                HideBanDetails(ctrl);
+                if (!ctrl.heroListisShow && ctrl.heroList != null && ctrl.heroList.Count > 0)
+                    ctrl.changeHeroListFuc(null);
+                if (isMyTurn && _localBpHoverHeroId == 0)
+                    _localBpHoverHeroId = bp.GetHoverForSlot(mySlot);
+            }
+            else if (bp.IsSlotLocked(mySlot) || bp.IsHeroBanned(_localBpHoverHeroId) ||
+                     IsHeroGloballyPicked(snap, bp, _localBpHoverHeroId))
+            {
+                _localBpHoverHeroId = 0;
+            }
+
+            FitExpandedGrid(ctrl, ctrl.heroListisShow);
             UpdateCountdownLabel(ctrl, bp);
             UpdateStageBannerAndButton(ctrl, snap, bp, mySlot, isHost, isMyTurn);
-
-            // 2. Render Ban Info bar (myBanCtrl + enBanCtrl + extra cloned slots for 2v2/3v3 bans)
             RenderBanBar(ctrl, bp);
-
-            // 3. Sync hero icon grid: native SetBan for banned heroes, gray out globally picked heroes
             SyncBpHeroGrid(ctrl, snap, bp);
 
-            // 4. In ADJUST phase, ensure local 3D model reflects final/swapped hero & render swap buttons
-            if (bp.Stage == "ADJUST")
+            // Timeout picks and reconnects also need the native skin/model setup.
+            if (bp.Stage != "BAN" && bp.IsSlotLocked(mySlot)) SyncLockedModel(ctrl, snap, mySlot);
+        }
+
+        // Native SelectHeroFuc can overwrite the heads. Wait for the authoritative redraw.
+        internal static void RefreshSwapButtons(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap)
+        {
+            if (snap.Bp.Stage == "ADJUST") RenderSwapButtons(ctrl, snap, snap.Bp, WemobaLanSession.MySlot);
+            else HideSwapButtons();
+        }
+
+        // The native expanded list reaches y=190 and otherwise covers the ban bar at y=136.
+        private static void FitExpandedGrid(PVPHeroSelectCtrl ctrl, bool expanded)
+        {
+            UIScrollView scroll = ctrl.heroItemContain;
+            if (scroll == null || scroll.panel == null) return;
+            UIPanel panel = scroll.panel;
+            if (expanded && _clippedGrid != panel)
             {
-                SyncLocalModelInAdjust(ctrl, snap, mySlot);
-                RenderSwapButtons(ctrl, snap, bp, mySlot);
+                _clippedGrid = panel;
+                _originalGridClip = panel.baseClipRegion;
+                Vector4 clip = _originalGridClip;
+                float trim = Mathf.Max(0f, clip.y + clip.w * 0.5f - 84f);
+                clip.y -= trim * 0.5f;
+                clip.w -= trim;
+                panel.baseClipRegion = clip;
+                scroll.ResetPosition();
             }
-            else
+            else if (!expanded && _clippedGrid == panel)
             {
-                HideSwapButtons();
-                _lastSyncedSelfAdjustHeroId = 0;
+                panel.baseClipRegion = _originalGridClip;
+                _clippedGrid = null;
+                scroll.ResetPosition();
             }
+        }
+
+        internal static void HideBanDetails(PVPHeroSelectCtrl ctrl)
+        {
+            if (ctrl.skinList != null && ctrl.skinList.gameObject.activeSelf) ctrl.skinList.gameObject.SetActive(false);
+            if (ctrl.heroInfoObj != null && ctrl.heroInfoObj.activeSelf) ctrl.heroInfoObj.SetActive(false);
+            if (ctrl.heroPBtn != null && ctrl.heroPBtn.activeSelf) ctrl.heroPBtn.SetActive(false);
+            if (ctrl.pvpPro != null && ctrl.pvpPro.gameObject.activeSelf) ctrl.pvpPro.gameObject.SetActive(false);
+            if (ctrl.pvePro != null && ctrl.pvePro.gameObject.activeSelf) ctrl.pvePro.gameObject.SetActive(false);
+            if (ctrl.heroModel != null && ctrl.heroModel.heroId != 0) ctrl.heroModel.RemoveHero();
+            PVPHeroTalentSkillChooseCtrl choose = ctrl.TalentSkillChooseCtrl;
+            if (choose != null)
+            {
+                if (choose.TalentSkillObj != null && choose.TalentSkillObj.activeSelf) choose.TalentSkillObj.SetActive(false);
+                if (choose.NoTalentSkillObj != null && choose.NoTalentSkillObj.activeSelf) choose.NoTalentSkillObj.SetActive(false);
+            }
+            if (ctrl.HerosTalentSkillCtrl != null) ctrl.HerosTalentSkillCtrl.HideTalentSkill();
         }
 
         internal static void TickCountdown(PVPHeroSelectCtrl ctrl)
@@ -211,6 +272,7 @@ namespace WemobaLan
             float now = Time.realtimeSinceStartup;
             if (now < _nextCountdownTick) return;
             _nextCountdownTick = now + 0.25f;
+            FitExpandedGrid(ctrl, ctrl.heroListisShow);
             UpdateCountdownLabel(ctrl, snap.Bp);
         }
 
@@ -225,153 +287,175 @@ namespace WemobaLan
             PVPHeroSelectCtrl ctrl, RoomSnapshotData snap, BpStateViewData bp,
             int mySlot, bool isHost, bool isMyTurn)
         {
-            string stageTitle;
-            string stageSub;
-            string btnText;
-
+            string title;
+            string button;
+            bool enabled = isMyTurn;
+            string side = bp.ActiveTeam == WemobaLanSession.MyTeam ? "我方" : "敌方";
             if (bp.Stage == "BAN")
             {
-                string teamText = (bp.ActiveTeam == 1) ? "蓝方" : "红方";
-                if (isMyTurn)
-                {
-                    stageTitle = "【BP禁用回合】轮到你禁用英雄";
-                    stageSub = (_localBpHoverHeroId > 0)
-                        ? ("已选中禁用：" + GetHeroShortName(_localBpHoverHeroId) + "，点右下角确认禁用")
-                        : "请点击列表选择要禁用的英雄（不选直接点确认=空Ban）";
-                    btnText = (_localBpHoverHeroId > 0) ? "确认禁用" : "空Ban跳过";
-                }
-                else
-                {
-                    stageTitle = "【BP禁用阶段】" + teamText + "禁用中...";
-                    stageSub = "等待" + teamText + "1楼禁用英雄（双方各禁 " + bp.BansPerTeam + " 名）";
-                    btnText = "等待禁用";
-                }
+                title = isMyTurn ? "轮到你禁用英雄" : "等待" + side + "禁用英雄…";
+                if (isMyTurn && _localBpHoverHeroId > 0) title = "确认禁用：" + GetHeroShortName(_localBpHoverHeroId);
+                button = !isMyTurn ? "等待禁用" : (_localBpHoverHeroId > 0 ? "确认禁用" : "空禁跳过");
             }
             else if (bp.Stage == "PICK")
             {
-                string teamText = (bp.ActiveTeam == 1) ? "蓝方" : "红方";
-                if (isMyTurn)
-                {
-                    stageTitle = "【BP选人回合】轮到你锁定英雄！";
-                    stageSub = "全球唯一不可重复，请选定英雄并点击右下角锁定";
-                    btnText = "锁定英雄";
-                }
-                else if (bp.IsSlotLocked(mySlot))
-                {
-                    stageTitle = "【BP选人阶段】" + teamText + "选人中...";
-                    stageSub = "你已锁定出战英雄，可趁间隙调整皮肤与召唤师技能";
-                    btnText = "已锁定";
-                }
-                else
-                {
-                    stageTitle = "【BP选人阶段】" + teamText + "选人中...";
-                    stageSub = "可先点英雄向队友展示【预选】，轮到你的回合再锁定";
-                    btnText = "预选等待中";
-                }
+                bool locked = bp.IsSlotLocked(mySlot);
+                title = isMyTurn ? "轮到你选人！" : "等待" + side + "选人" + (locked ? "" : "（可预选）");
+                button = isMyTurn ? "锁定英雄" : (locked ? "已锁定" : "等待选人");
             }
             else
             {
-                stageTitle = "【最终调整阶段】换英雄 / 换皮肤 / 选技能";
-                stageSub = "点左侧队友头像旁的「换」可交换英雄，倒计时结束自动开战";
-                btnText = isHost ? "立即开战" : "等待开战";
+                int ready = 0, total = 0;
+                bool mine = false;
+                for (int i = 0; i < snap.Players.Count; i++)
+                {
+                    RoomPlayerView player = snap.Players[i];
+                    if (player == null || player.IsAi || !player.Connected) continue;
+                    total++;
+                    if (player.Ready) ready++;
+                    if (player.Slot == mySlot) mine = player.Ready;
+                }
+                title = "最终调整：可换英雄、皮肤和技能";
+                button = (!mine ? "确认就绪" : (isHost ? "立即开战" : "已就绪")) + "(" + ready + "/" + total + ")";
+                enabled = !mine || isHost;
             }
+            SetStartButtonText(ctrl.startBtn, button, enabled);
+            Transform bar = ctrl.BanInfo != null ? ctrl.BanInfo.transform.Find("01") : null;
+            if (bar == null) return;
+            bar.gameObject.SetActive(true);
+            SetCenteredText(bar.GetComponentInChildren(typeof(UILabel)) as UILabel, title, 420, 0f, 10f);
+        }
 
-            if (ctrl.nameTxt != null) ctrl.nameTxt.text = stageTitle;
-            if (ctrl.nameTxt2 != null) ctrl.nameTxt2.text = stageSub;
-            if (ctrl.startBtn != null)
+        private static void SetCenteredText(UILabel label, string text, int width, float x, float y)
+        {
+            if (label == null) return;
+            label.pivot = UIWidget.Pivot.Center;
+            label.alignment = NGUIText.Alignment.Center;
+            label.overflowMethod = UILabel.Overflow.ShrinkContent;
+            label.maxLineCount = 1;
+            label.width = width;
+            label.height = 28;
+            label.transform.localPosition = new Vector3(x, y, 0f);
+            label.text = text;
+        }
+
+        internal static void SetStartButtonText(GameObject btn, string text, bool enabled)
+        {
+            if (btn == null) return;
+            UIButton button = btn.GetComponent(typeof(UIButton)) as UIButton;
+            if (button != null) button.isEnabled = enabled;
+            Collider col = btn.GetComponent(typeof(Collider)) as Collider;
+            if (col != null) col.enabled = enabled;
+            // Some prefabs have a baked zhandou_1 caption underneath the dynamic label.
+            Transform art = btn.transform.Find("label");
+            if (art != null && art.GetComponent(typeof(UISprite)) != null && art.GetComponent(typeof(UILabel)) == null)
+                art.gameObject.SetActive(false);
+            Component[] labels = btn.GetComponentsInChildren(typeof(UILabel), true);
+            for (int i = 0; i < labels.Length; i++)
             {
-                UILabel lbl = ctrl.startBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
-                if (lbl != null) lbl.text = btnText;
+                UILabel label = labels[i] as UILabel;
+                if (label == null) continue;
+                label.overflowMethod = UILabel.Overflow.ShrinkContent;
+                label.maxLineCount = 1;
+                label.width = 168;
+                label.height = 32;
+                label.text = text;
             }
         }
 
         private static void RenderBanBar(PVPHeroSelectCtrl ctrl, BpStateViewData bp)
         {
-            if (ctrl == null || ctrl.BanInfo == null || bp == null) return;
+            if (ctrl.BanInfo == null) return;
             if (!ctrl.BanInfo.activeSelf) ctrl.BanInfo.SetActive(true);
-
-            bool myTeamIsBlue = (WemobaLanSession.MyTeam == 1);
-            List<int> myBans = myTeamIsBlue ? bp.BlueBans : bp.RedBans;
-            List<int> enBans = myTeamIsBlue ? bp.RedBans : bp.BlueBans;
-            int slotsPerSide = (bp.BansPerTeam > 0) ? bp.BansPerTeam : 2;
-
-            UpdateBanSideSlots(ctrl.myBanCtrl, myBans, slotsPerSide, "My", -54f);
-            UpdateBanSideSlots(ctrl.enBanCtrl, enBans, slotsPerSide, "En", +54f);
+            bool blue = WemobaLanSession.MyTeam == 1;
+            int count = bp.BansPerTeam > 0 ? bp.BansPerTeam : 2;
+            int preview = 0;
+            if (bp.Stage == "BAN" && bp.ActiveSlots.Count > 0)
+            {
+                int actor = bp.ActiveSlots[0];
+                preview = actor == WemobaLanSession.MySlot ? _localBpHoverHeroId : bp.GetHoverForSlot(actor);
+            }
+            bool ours = bp.ActiveTeam == WemobaLanSession.MyTeam;
+            UpdateBanSideSlots(ctrl.myBanCtrl, blue ? bp.BlueBans : bp.RedBans, count, true, ours ? preview : 0);
+            UpdateBanSideSlots(ctrl.enBanCtrl, blue ? bp.RedBans : bp.BlueBans, count, false, ours ? 0 : preview);
         }
 
-        private static void UpdateBanSideSlots(HeroHeadCtrl primary, List<int> banIds, int count, string sideTag, float offsetStepX)
+        private static void UpdateBanSideSlots(HeroHeadCtrl primary, List<int> ids, int count, bool ours, int preview)
         {
-            if (primary == null || primary.gameObject == null || primary.transform == null || primary.transform.parent == null)
-            {
-                return;
-            }
+            if (primary == null || primary.transform.parent == null) return;
             Transform parent = primary.transform.parent;
-            Vector3 basePos = primary.transform.localPosition;
-
-            for (int i = 0; i < count; i++)
+            string prefix = ExtraBanPrefix + (ours ? "My_" : "En_");
+            // Border is 116 * 0.75 wide. Use absolute positions to avoid drift on refresh.
+            const float stride = 88f;
+            float span = (count - 1) * stride;
+            float left = ours ? -254f - span : 254f;
+            Transform title = primary.transform.Find("Label");
+            if (title != null)
+                SetCenteredText(title.GetComponent(typeof(UILabel)) as UILabel, ours ? "我方禁用" : "敌方禁用", 120, span / 2f, 56f);
+            for (int i = 0; i < 3; i++)
             {
-                HeroHeadCtrl slotCtrl = primary;
+                Transform slot = i == 0 ? primary.transform : parent.Find(prefix + i);
+                if (i >= count)
+                {
+                    if (slot != null) slot.gameObject.SetActive(false);
+                    continue;
+                }
+                if (slot == null)
+                {
+                    GameObject clone = NGUITools.AddChild(parent.gameObject, primary.gameObject);
+                    if (clone == null) continue;
+                    clone.name = prefix + i;
+                    slot = clone.transform;
+                    slot.localScale = primary.transform.localScale;
+                }
                 if (i > 0)
                 {
-                    string cloneName = ExtraBanPrefix + sideTag + "_" + i;
-                    Transform ex = parent.Find(cloneName);
-                    GameObject go = (ex != null) ? ex.gameObject : null;
-                    if (go == null)
-                    {
-                        go = NGUITools.AddChild(parent.gameObject, primary.gameObject);
-                        if (go == null) continue;
-                        go.name = cloneName;
-                        go.transform.localRotation = primary.transform.localRotation;
-                        go.transform.localScale = primary.transform.localScale;
-                    }
-                    go.transform.localPosition = new Vector3(basePos.x + offsetStepX * (float)i, basePos.y, basePos.z);
-                    if (!go.activeSelf) go.SetActive(true);
-                    slotCtrl = go.GetComponent(typeof(HeroHeadCtrl)) as HeroHeadCtrl;
+                    Transform dup = slot.Find("Label");
+                    if (dup != null) dup.gameObject.SetActive(false);
                 }
-                else
-                {
-                    if (!primary.gameObject.activeSelf) primary.gameObject.SetActive(true);
-                }
-
-                if (slotCtrl == null) continue;
-                int hid = (banIds != null && i < banIds.Count) ? banIds[i] : 0;
-                ApplyBanPortrait(slotCtrl, hid);
-            }
-
-            // Hide any surplus cloned slots if bansPerTeam decreased
-            for (int i = count; i < 4; i++)
-            {
-                Transform ex = parent.Find(ExtraBanPrefix + sideTag + "_" + i);
-                if (ex != null && ex.gameObject.activeSelf) ex.gameObject.SetActive(false);
+                slot.localPosition = new Vector3(left + i * stride, 0f, 0f);
+                slot.gameObject.SetActive(true);
+                bool done = i < ids.Count;
+                int hero = done ? ids[i] : (i == ids.Count ? preview : 0);
+                ApplyBanPortrait(slot.GetComponent(typeof(HeroHeadCtrl)) as HeroHeadCtrl, hero, done);
             }
         }
 
-        private static void ApplyBanPortrait(HeroHeadCtrl head, int heroId)
+        private static void ApplyBanPortrait(HeroHeadCtrl head, int heroId, bool done)
         {
-            if (head == null) return;
-            try
+            if (head == null || head.icon == null) return;
+            // In UI_Select, Sprite is wenhao- and empty is the ban- overlay.
+            Transform question = head.transform.Find("hero/Sprite");
+            Transform empty = head.transform.Find("hero/empty");
+            if (question != null) question.gameObject.SetActive(!done && heroId == 0);
+            if (empty != null) empty.gameObject.SetActive(done && heroId == 0);
+            if (heroId > 0)
             {
-                if (heroId > 0)
-                {
-                    MBHeroData hd = HeroCache.GetHeroDataByID(heroId, false);
-                    if (hd == null) hd = MBHeroData.CreateHeroDataById(heroId);
-                    if (hd != null)
-                    {
-                        head.UpdateHead(hd, false);
-                        return;
-                    }
-                }
-                UITexture tex = head.GetComponentInChildren(typeof(UITexture)) as UITexture;
-                if (tex != null) tex.mainTexture = null;
+                MBHeroData hd = HeroCache.GetHeroDataByID(heroId, false);
+                if (hd == null) hd = MBHeroData.CreateHeroDataById(heroId);
+                if (hd != null) head.UpdateHead(hd, false);
+                head.icon.color = new Color(1f, 1f, 1f, done ? 1f : 0.55f);
             }
-            catch
+            else
             {
+                head.HeroID = 0;
+                head.icon.material = null;
+                head.icon.mainTexture = done ? Texture2D.whiteTexture : null;
+                head.icon.color = done ? new Color(0.28f, 0.28f, 0.28f, 1f) : Color.clear;
             }
+        }
+
+        // Native SetBan(false) still writes LockFlag.Ban, poisoning pooled icons.
+        private static void SetBanVisual(PVPHeroIconCtrl icon, bool banned)
+        {
+            icon.SetHeadEnable(banned);
+            if (icon.banObj != null) icon.banObj.SetActive(banned);
         }
 
         private static void SyncBpHeroGrid(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap, BpStateViewData bp)
         {
             if (ctrl == null || ctrl.heroList == null) return;
+            WemobaLanNativeRoomUI.EnsureOnlineHeroIconsClickBound(ctrl);
             for (int i = 0; i < ctrl.heroList.Count; i++)
             {
                 PVPHeroIconCtrl ic = ctrl.heroList[i];
@@ -383,9 +467,11 @@ namespace WemobaLan
 
                 try
                 {
+                    if (bp.Stage == "BAN" || ctrl.heroModel == null || ctrl.heroModel.heroId == 0)
+                        ic.Selected(bp.Stage == "BAN" && _localBpHoverHeroId == ic.heroID);
                     if (banned)
                     {
-                        ic.SetBan(true);
+                        SetBanVisual(ic, true);
                         _bpBannedIconIds[key] = true;
                         _bpGrayedIconIds.Remove(key);
                     }
@@ -393,7 +479,7 @@ namespace WemobaLan
                     {
                         if (_bpBannedIconIds.Remove(key))
                         {
-                            ic.SetBan(false);
+                            SetBanVisual(ic, false);
                         }
                         if (picked)
                         {
@@ -422,7 +508,7 @@ namespace WemobaLan
             }
         }
 
-        private static void SyncLocalModelInAdjust(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap, int mySlot)
+        private static void SyncLockedModel(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap, int mySlot)
         {
             if (ctrl == null || ctrl.heroModel == null || snap == null || snap.Players == null) return;
             RoomPlayerView me = null;
@@ -435,8 +521,7 @@ namespace WemobaLan
                 }
             }
             if (me == null || me.HeroId <= 0) return;
-            if (me.HeroId == _lastSyncedSelfAdjustHeroId && ctrl.heroModel.heroId == me.HeroId) return;
-            _lastSyncedSelfAdjustHeroId = me.HeroId;
+            if (ctrl.heroModel.heroId == me.HeroId && ctrl.heroInfoObj != null && ctrl.heroInfoObj.activeSelf) return;
 
             if (ctrl.heroList != null)
             {
@@ -466,7 +551,7 @@ namespace WemobaLan
                 Transform ex = head.transform.Find(SwapBtnName);
 
                 int serverSlot = (myTeam == 1) ? idx : (teamSize + idx);
-                bool show = (idx < teamSize && serverSlot != mySlot && head.HeroID > 0);
+                bool show = (idx < teamSize && serverSlot != mySlot && head.gameObject.activeSelf && head.HeroID > 0);
                 if (!show)
                 {
                     if (ex != null && ex.gameObject.activeSelf) ex.gameObject.SetActive(false);
@@ -500,10 +585,10 @@ namespace WemobaLan
                     if (off.FromSlot == mySlot && off.ToSlot == serverSlot) outgoingOffer = true;
                 }
 
+                SetStartButtonText(btnGo, incomingOffer ? "同意换" : (outgoingOffer ? "已发换" : "换"), true);
                 UILabel lbl = btnGo.GetComponentInChildren(typeof(UILabel)) as UILabel;
                 if (lbl != null)
                 {
-                    lbl.text = incomingOffer ? "同意换" : (outgoingOffer ? "已发换" : "换");
                     lbl.color = incomingOffer ? new Color(0.45f, 1.0f, 0.45f, 1.0f) : Color.white;
                 }
 
@@ -528,6 +613,26 @@ namespace WemobaLan
             _swapBtnBySlot.Clear();
         }
 
+        internal static void ClosePanel(PVPHeroSelectCtrl ctrl)
+        {
+            if (ctrl == null) return;
+            if (_clockSnapshot != null && ctrl.heroListisShow)
+            {
+                ctrl.heroListisShow = false;
+                if (ctrl.heroItemPanel != null)
+                {
+                    TweenPosition tween = ctrl.heroItemPanel.GetComponent(typeof(TweenPosition)) as TweenPosition;
+                    if (tween != null) tween.enabled = false;
+                    ctrl.heroItemPanel.transform.localPosition = Vector3.zero;
+                }
+                if (ctrl.heroListBtn != null) ctrl.heroListBtn.transform.localScale = Vector3.one;
+            }
+            FitExpandedGrid(ctrl, false);
+            HideBpExtras(ctrl);
+            ResetSessionState();
+            SetStartButtonText(ctrl.startBtn, "确 定", true);
+        }
+
         private static void HideBpExtras(PVPHeroSelectCtrl ctrl)
         {
             HideSwapButtons();
@@ -544,7 +649,11 @@ namespace WemobaLan
                     int k = ic.GetInstanceID();
                     if (_bpBannedIconIds.Remove(k))
                     {
-                        try { ic.SetBan(false); } catch { }
+                        try
+                        {
+                            SetBanVisual(ic, false);
+                        }
+                        catch { }
                     }
                     if (_bpGrayedIconIds.Remove(k))
                     {
@@ -619,8 +728,14 @@ namespace WemobaLan
                 return true;
             }
 
+            if (bp.Stage == "BAN" && !bp.IsSlotActive(WemobaLanSession.MySlot))
+            {
+                WemobaLanNativeRoomUI.ShowToast("当前不是你的禁用回合");
+                return true;
+            }
+            if (bp.IsSlotLocked(WemobaLanSession.MySlot)) return true;
             _localBpHoverHeroId = clickedHeroId;
-            if (ctrl != null)
+            if (bp.Stage == "PICK" && ctrl != null)
             {
                 try { ctrl.SelectHeroFuc(go); } catch { }
             }
@@ -639,9 +754,16 @@ namespace WemobaLan
 
             if (bp.Stage == "ADJUST")
             {
-                if (WemobaLanSession.IsHost())
+                if (!WemobaGraphicsQuality.EnsureOnlineHdMapReady(1913)) return true;
+                if (!WemobaLanSession.IsLocalPlayerReadyInSnapshot())
                 {
-                    if (!WemobaGraphicsQuality.EnsureOnlineHdMapReady(1913)) return true;
+                    // Flush skill/skin changes before the last lock can start loading.
+                    if (ctrl != null && ctrl.heroModel != null && ctrl.heroModel.heroId > 0)
+                        WemobaLanSession.RequestSelectHero(ctrl.heroModel.heroId, (int)ctrl.heroModel.heroSkin, false, 1);
+                    WemobaLanSession.RequestBpLock(0, 0);
+                }
+                else if (WemobaLanSession.IsHost())
+                {
                     WemobaLanSession.RequestStartMatch();
                 }
                 else
@@ -658,7 +780,7 @@ namespace WemobaLan
             }
 
             int chosenHero = _localBpHoverHeroId;
-            if (chosenHero <= 0 && ctrl != null && ctrl.heroModel != null && ctrl.heroModel.heroId > 0)
+            if (bp.Stage == "PICK" && chosenHero <= 0 && ctrl != null && ctrl.heroModel != null && ctrl.heroModel.heroId > 0)
             {
                 chosenHero = ctrl.heroModel.heroId;
             }

@@ -208,27 +208,37 @@ namespace WemobaLan
                 return;
             }
 
-            _nextPeriodicCheckTime = now + 0.50f;
+            if (sw != _lastScreenW || sh != _lastScreenH)
+                WemobaBattleRenderGuard.RequestCheck("resize");
+            _nextPeriodicCheckTime = now + 2f;
 
             // 保持五指山进攻信号按钮紧贴右侧商店下方，永不遮挡快捷购买第 2 格
-            WemobaSkillMargin.FixMiniMapSignalAnchorForWideAndMargin();
+            WemobaSkillMargin.FixMiniMapSignalAnchorForWideAndMargin(envChanged);
 
-            if (RefreshSkillRecognizers())
-            {
-                if (_cancelBtnRoot != null && envChanged)
-                {
-                    UpdateCancelButtonLayout(sw, sh, uiMode);
-                }
-                _lastScreenW = sw;
-                _lastScreenH = sh;
-                _lastMarginKey = marginKey;
-                _lastConjurePattern = conjurePattern;
-                _lastUiMode = uiMode;
-                _forceRefreshPending = false;
-            }
+            // Commit the environment even if the HUD is still loading. Retry on the
+            // periodic tick instead of scanning the entire scene every render frame.
+            if (envChanged || NeedsRecognizerRefresh()) RefreshSkillRecognizers();
+            EnsureFingerListenersOrdered();
+            if (_cancelBtnRoot != null && envChanged) UpdateCancelButtonLayout(sw, sh, uiMode);
+            _lastScreenW = sw;
+            _lastScreenH = sh;
+            _lastMarginKey = marginKey;
+            _lastConjurePattern = conjurePattern;
+            _lastUiMode = uiMode;
+            _forceRefreshPending = false;
         }
 
-        private static bool RefreshSkillRecognizers()
+        private static bool NeedsRecognizerRefresh()
+        {
+            if (_cachedAids.Length == 0 || _cachedDragRecs.Length == 0) return true;
+            for (int i = 0; i < _cachedAids.Length; i++)
+                if (_cachedAids[i] == null) return true;
+            for (int i = 0; i < _cachedDragRecs.Length; i++)
+                if (_cachedDragRecs[i] == null) return true;
+            return false;
+        }
+
+        private static void RefreshSkillRecognizers()
         {
             UnityEngine.Object[] rawAids = null;
             UnityEngine.Object[] rawDrags = null;
@@ -239,14 +249,14 @@ namespace WemobaLan
             }
             catch
             {
-                return false;
+                return;
             }
 
             int aidCount = (rawAids != null) ? rawAids.Length : 0;
             int dragCount = (rawDrags != null) ? rawDrags.Length : 0;
             if (aidCount == 0 && dragCount == 0)
             {
-                return false;
+                return;
             }
 
             if (_cachedAids.Length != aidCount)
@@ -267,10 +277,6 @@ namespace WemobaLan
                 _cachedDragRecs[i] = rawDrags[i] as SkillRecognize;
             }
 
-            // Awake/OnEnable can register again without changing the recognizer count.
-            DeduplicateFingerRecognizerEvents();
-            EnsureFingerListenersOrdered();
-            return true;
         }
 
         // Undo only our overlay BEFORE native movement. Native code then recomputes
@@ -981,54 +987,47 @@ namespace WemobaLan
                    object.Equals(left.Method, right.Method);
         }
 
+        private static readonly Delegate[] _checkedChains = new Delegate[4];
+
         private static void EnsureFingerListenersOrdered()
         {
             EnsureReflection();
             _listenersAttached = true;
-
-            if (_fiFingerUpEvent != null)
-            {
-                try
-                {
-                    Delegate existing = _fiFingerUpEvent.GetValue(null) as Delegate;
-                    if (object.ReferenceEquals(existing, null))
-                    {
-                        _fiFingerUpEvent.SetValue(null, _onUpDelegate);
-                    }
-                    else
-                    {
-                        Delegate[] list = existing.GetInvocationList();
-                        bool alreadyHead = list.Length > 0 && SameHandler(list[0], _onUpDelegate);
-                        if (!alreadyHead)
-                        {
-                            Delegate cleaned = RemoveExactDelegate(existing, _onUpDelegate);
-                            Delegate combined = !object.ReferenceEquals(cleaned, null)
-                                ? Delegate.Combine(_onUpDelegate, cleaned)
-                                : _onUpDelegate;
-                            _fiFingerUpEvent.SetValue(null, combined);
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            WrapListeners(_fiFingerMoveEvent, _beforeMove, _onMoveDelegate);
-            WrapListeners(_fiFingerStationEvent, _beforeStation, _afterStation);
+            CheckChain(0, _fiFingerDownEvent, null, null);
+            CheckChain(1, _fiFingerUpEvent, _onUpDelegate, null);
+            CheckChain(2, _fiFingerMoveEvent, _beforeMove, _onMoveDelegate);
+            CheckChain(3, _fiFingerStationEvent, _beforeStation, _afterStation);
         }
 
-        private static void WrapListeners(FieldInfo field, Delegate first, Delegate last)
+        // Combine ordering and deduplication in one pass. Cache the final immutable
+        // delegate, since Awake/OnEnable may change it without changing HUD layout.
+        private static void CheckChain(int index, FieldInfo field, Delegate first, Delegate last)
         {
             if (field == null) return;
             try
             {
                 Delegate chain = field.GetValue(null) as Delegate;
+                if (!object.ReferenceEquals(chain, null) && object.ReferenceEquals(chain, _checkedChains[index])) return;
+                Delegate result = first;
                 if (!object.ReferenceEquals(chain, null))
                 {
                     Delegate[] list = chain.GetInvocationList();
-                    if (SameHandler(list[0], first) && SameHandler(list[list.Length - 1], last)) return;
+                    for (int i = 0; i < list.Length; i++)
+                    {
+                        Delegate cur = list[i];
+                        if (SameHandler(cur, first) || SameHandler(cur, last)) continue;
+                        bool duplicate = false;
+                        if (cur.Target is AidSkillRecocgnize)
+                        {
+                            for (int j = 0; j < i; j++)
+                                if (SameHandler(cur, list[j])) { duplicate = true; break; }
+                        }
+                        if (!duplicate) result = Delegate.Combine(result, cur);
+                    }
                 }
-                chain = RemoveExactDelegate(RemoveExactDelegate(chain, first), last);
-                field.SetValue(null, Delegate.Combine(Delegate.Combine(first, chain), last));
+                result = Delegate.Combine(result, last);
+                if (!object.ReferenceEquals(chain, result)) field.SetValue(null, result);
+                _checkedChains[index] = result;
             }
             catch { }
         }
@@ -1037,6 +1036,7 @@ namespace WemobaLan
         {
             if (!_listenersAttached) return;
             _listenersAttached = false;
+            Array.Clear(_checkedChains, 0, _checkedChains.Length);
             try { FingerRecognizer.On_FingerMoveHandler -= _beforeMove; } catch { }
             try { FingerRecognizer.On_FingerStationHandler -= _beforeStation; } catch { }
             try { FingerRecognizer.On_FingerStationHandler -= _afterStation; } catch { }
@@ -1044,67 +1044,5 @@ namespace WemobaLan
             try { FingerRecognizer.On_FingerUpHandler -= _onUpDelegate; } catch { }
         }
 
-        private static Delegate RemoveExactDelegate(Delegate chain, Delegate target)
-        {
-            if (object.ReferenceEquals(chain, null)) return null;
-            Delegate[] list = chain.GetInvocationList();
-            Delegate result = null;
-            for (int i = 0; i < list.Length; i++)
-            {
-                Delegate item = list[i];
-                if (SameHandler(item, target)) continue;
-                result = object.ReferenceEquals(result, null) ? item : Delegate.Combine(result, item);
-            }
-            return result;
-        }
-
-        private static void DeduplicateFingerRecognizerEvents()
-        {
-            DeduplicateStaticEventField(_fiFingerDownEvent);
-            DeduplicateStaticEventField(_fiFingerUpEvent);
-            DeduplicateStaticEventField(_fiFingerMoveEvent);
-            DeduplicateStaticEventField(_fiFingerStationEvent);
-        }
-
-        private static void DeduplicateStaticEventField(FieldInfo fi)
-        {
-            if (fi == null) return;
-            try
-            {
-                Delegate chain = fi.GetValue(null) as Delegate;
-                if (object.ReferenceEquals(chain, null)) return;
-                Delegate[] list = chain.GetInvocationList();
-                if (list.Length <= 1) return;
-
-                bool changed = false;
-                Delegate result = null;
-                for (int i = 0; i < list.Length; i++)
-                {
-                    Delegate cur = list[i];
-                    bool dup = false;
-                    if (cur.Target is AidSkillRecocgnize)
-                    {
-                        for (int j = 0; j < i; j++)
-                        {
-                            if (SameHandler(list[j], cur))
-                            {
-                                dup = true;
-                                changed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!dup)
-                    {
-                        result = object.ReferenceEquals(result, null) ? cur : Delegate.Combine(result, cur);
-                    }
-                }
-                if (changed)
-                {
-                    fi.SetValue(null, result);
-                }
-            }
-            catch { }
-        }
     }
 }

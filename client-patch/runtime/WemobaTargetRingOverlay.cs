@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Moba;
 using UnityEngine;
 
@@ -39,8 +40,11 @@ namespace WemobaLan
         private static readonly Color ColJungle = new Color(0.78f, 0.29f, 1.00f, 0.96f);
         private static readonly Color ColMinion = new Color(0.30f, 0.91f, 1.00f, 0.90f);
 
+        private static readonly Dictionary<int, int> _bodyRadii = new Dictionary<int, int>();
+
         internal static void Reset()
         {
+            _bodyRadii.Clear();
             _activeCategory = TargetCategory.None;
             if (_quadGo != null)
             {
@@ -141,7 +145,10 @@ namespace WemobaLan
             float bodyR = 0.85f;
             try
             {
-                int rawR = ActorDataBase.GetBodyRadius(target.actorInfo.iRole);
+                int role = target.actorInfo.iRole;
+                int rawR;
+                if (!_bodyRadii.TryGetValue(role, out rawR))
+                    _bodyRadii[role] = rawR = ActorDataBase.GetBodyRadius(role);
                 if (rawR > 0)
                 {
                     bodyR = (float)rawR / 10000f;
