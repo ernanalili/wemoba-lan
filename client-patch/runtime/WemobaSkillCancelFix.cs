@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Reflection;
 using MAMI;
 using Moba;
@@ -7,38 +6,16 @@ using UnityEngine;
 
 namespace WemobaLan
 {
-    /// <summary>
-    /// v19-hf2 零 Patcher 纯热更：局内拖动技能「取消施法」双通道修复（动态拖动取消按钮 + 外圈精确半径收紧）
-    /// 与宽屏小地图进攻信号锚点自检。
-    ///
-    /// 核心能力：
-    ///   1. 动态「取消施法」按钮（复用原生 PVPBattle/jinzhi 图标 + 程序化抗锯齿圆环底图）：
-    ///      - 平时完全隐藏；拖动任意技能（AidSkillRecocgnize 辅助/非辅助、SkillRecognize 拖盘、召唤师技能闪现等）>= 12px 时自动弹出
-    ///      - 按 16:9 / 21:9、WemobaSkillMargin (0%~8%) 与五指山/灯笼布局动态定位，避开商店/快捷购买/进攻信号/快捷发言/敌方头像/技能轮盘
-    ///      - 无 BoxCollider，采用屏幕坐标欧氏距离 + 18px 容错半径命中检测，永不拦截常规点击
-    ///      - 进入热区即刻反馈：红底 + 1.15x 放大 + 文案切为「松手取消」+ 轮盘变红 + 技能红叉 + 隐藏地面指示器
-    ///      - On_FingerUpHandler 委托链头部前置拦截，先于原生 OnFingerUp 完整清理并置 GestureIndex = -1，100% 必取消、绝不进 CD
-    ///   2. 双通道保留外圈拖出取消，通过真实屏幕像素半径校准 outCoe（约 1.22x 视觉圈半径），并保留预制体原始 aidLightRingLocalPos 偏移
-    ///   3. 修复 eDragDisc 快速划出（未 visible）不取消、拖出再拖回不恢复红叉、顶部 16%/边缘 5.5% 安全取消区
-    ///   4. 补全原生 AidSkillRecocgnize.FourceRelease() 的 4 处缺口（安全 FOV、轮盘复位蓝、广播取消、关闭浮窗）
-    ///   5. 提供 OwnsSkillFinger / OverlapsSkillButton 防止手游普攻拖拽与敌方头像碰撞盒抢占技能手势
-    ///
-    /// 严守 Unity 4.6.7p3 / Mono 2.0 规范：
-    ///   零 MonoBehaviour 子类、零 OnGUI、零跨模块泛型 MethodSpec、零 Delegate.op_Equality、零逻辑层状态污染。
-    /// </summary>
+    // Native recognizers own aim, drag distance and outer cancellation.
+    // This overlay only intercepts a release inside the visible cancel circle.
     public static class WemobaSkillCancelFix
     {
-        private const float RefAspect16x9 = 16f / 9f;
-        private const float BaseSwipeTolerance = 20f;
-        private const float BaseDirValidRange = 35f;
-        private const float VisualRingCancelFactor = 1.22f;
-
         // ---- 动态取消按钮视觉与命中参数 ----
-        private const int CancelBtnSizeNgui = 88;
+        private const int CancelBtnSizeNgui = 84;
         private const int CancelBtnPanelDepth = 620;
-        private const float CancelHitTolerancePx = 18f;
+        private const float CancelHitTolerancePx = 21f;
         private const float DragRevealThresholdPx = 12f;
-        private const float CancelHoverScale = 1.15f;
+        private const float CancelHoverScale = 1.045f;
 
         private static readonly Color ColorRingBlue = new Color(0f, 0.7255f, 1f, 1f);
         private static readonly Color ColorRingRed = new Color(1f, 0.0784f, 0f, 1f);
@@ -52,9 +29,6 @@ namespace WemobaLan
         private static readonly Color ColorLabelHover = new Color(1f, 0.95f, 0.65f, 1f);
 
         private static bool _reflectionChecked;
-        private static FieldInfo _fiAidLightRingLocalPos;
-        private static FieldInfo _fiDynamicIncreasedOutCore;
-        private static FieldInfo _fiCanCancelStartTime;
         private static FieldInfo _fiAidPlaySkill;
         private static FieldInfo _fiAidCacheChild;
         private static FieldInfo _fiAidIsFingerMoved;
@@ -72,13 +46,11 @@ namespace WemobaLan
         private static int _lastMarginKey = -1;
         private static int _lastConjurePattern = -1;
         private static int _lastUiMode = -1;
-        private static int _lastPatchedAidCount = -1;
         private static float _nextPeriodicCheckTime;
         private static bool _forceRefreshPending = true;
 
         private static AidSkillRecocgnize[] _cachedAids = new AidSkillRecocgnize[0];
         private static SkillRecognize[] _cachedDragRecs = new SkillRecognize[0];
-        private static readonly Dictionary<int, Vector2> _origAidRingLocalPos = new Dictionary<int, Vector2>();
 
         // ---- 动态取消按钮 UI 句柄（纯静态托管，无 MonoBehaviour） ----
         private static GameObject _cancelBtnRoot;
@@ -99,22 +71,31 @@ namespace WemobaLan
         private static bool _cancelBtnVisible;
         private static bool _cancelBtnHover;
 
+        private static FieldInfo _forbidField;
+        private static PlaySkill _hoverSkill;
+        private static UISprite _hoverRing;
+        private static Material _hoverLine;
+        private static Color _savedRingColor, _savedLineColor;
+        private static bool _savedForbid;
+
+        private static readonly FingerRecognizer.FingerMoveHandler _beforeMove = RestoreBeforeNative;
+        private static readonly FingerRecognizer.FingerStationHandler _beforeStation = RestoreBeforeNative;
+        private static readonly FingerRecognizer.FingerStationHandler _afterStation = OnStation;
         private static readonly FingerRecognizer.FingerMoveHandler _onMoveDelegate = OnGlobalFingerMove;
         private static readonly FingerRecognizer.FingerUpHandler _onUpDelegate = OnGlobalFingerUp;
 
         public static void ResetMatchState()
         {
+            RestoreHover();
             DetachFingerListeners();
             DestroyCancelButtonUi();
             _cachedAids = new AidSkillRecocgnize[0];
             _cachedDragRecs = new SkillRecognize[0];
-            _origAidRingLocalPos.Clear();
             _lastScreenW = 0;
             _lastScreenH = 0;
             _lastMarginKey = -1;
             _lastConjurePattern = -1;
             _lastUiMode = -1;
-            _lastPatchedAidCount = -1;
             _nextPeriodicCheckTime = 0f;
             _forceRefreshPending = true;
             _activeCancelFinger = -1;
@@ -201,7 +182,7 @@ namespace WemobaLan
             }
 
             // 兜底：若拖动途中因死亡/切后台/弹窗打断未收到 FingerUp，自动隐藏取消按钮
-            if (_cancelBtnVisible && !HasAnyActiveSkillFinger())
+            if (_cancelBtnVisible && !OwnsSkillFinger(_activeCancelFinger))
             {
                 HideCancelButton();
             }
@@ -232,7 +213,7 @@ namespace WemobaLan
             // 保持五指山进攻信号按钮紧贴右侧商店下方，永不遮挡快捷购买第 2 格
             WemobaSkillMargin.FixMiniMapSignalAnchorForWideAndMargin();
 
-            if (RefreshSkillRecognizers(sw, sh, conjurePattern, envChanged))
+            if (RefreshSkillRecognizers())
             {
                 if (_cancelBtnRoot != null && envChanged)
                 {
@@ -247,7 +228,7 @@ namespace WemobaLan
             }
         }
 
-        private static bool RefreshSkillRecognizers(int sw, int sh, int conjurePattern, bool recalcLightRingPos)
+        private static bool RefreshSkillRecognizers()
         {
             UnityEngine.Object[] rawAids = null;
             UnityEngine.Object[] rawDrags = null;
@@ -268,9 +249,6 @@ namespace WemobaLan
                 return false;
             }
 
-            bool countChanged = (aidCount != _lastPatchedAidCount);
-            _lastPatchedAidCount = aidCount;
-
             if (_cachedAids.Length != aidCount)
             {
                 _cachedAids = new AidSkillRecocgnize[aidCount];
@@ -289,151 +267,42 @@ namespace WemobaLan
                 _cachedDragRecs[i] = rawDrags[i] as SkillRecognize;
             }
 
-            float aspect = (float)sw / (float)sh;
-            float ratioScale = (aspect > RefAspect16x9) ? (RefAspect16x9 / aspect) : 1f;
-            float targetSwipeTol = Mathf.Max(10f, BaseSwipeTolerance * ratioScale);
-            int targetDirValid = Mathf.Max(18, Mathf.RoundToInt(BaseDirValidRange * ratioScale));
-            bool isDragDiscMode = (conjurePattern == (int)SystemSetingsConstant.ConjurePatternsType.eDragDisc);
-
-            for (int i = 0; i < aidCount; i++)
-            {
-                AidSkillRecocgnize aid = _cachedAids[i];
-                if (aid == null) continue;
-
-                // 关闭 0.4s 防取消锁并清零单向膨胀陷阱
-                if (aid.CancelTime != 0) aid.CancelTime = 0;
-                if (_fiDynamicIncreasedOutCore != null)
-                {
-                    try { _fiDynamicIncreasedOutCore.SetValue(aid, 0f); } catch { }
-                }
-                if (_fiCanCancelStartTime != null && !aid.visible)
-                {
-                    try { _fiCanCancelStartTime.SetValue(aid, 0f); } catch { }
-                }
-
-                // 按真实 HUD 像素半径校准外圈取消系数（~1.22x 视觉圈半径，兼容任意 16:9/21:9/平板比例）
-                aid.outCoe = ResolveOutCoefficient(aid, ratioScale);
-                aid.swipeTolerance = targetSwipeTol;
-                aid.dirValidRange = targetDirValid;
-
-                if (conjurePattern >= 0 && aid.GestureIndex < 0)
-                {
-                    bool wantAidEnable = !isDragDiscMode;
-                    if (aid.enable != wantAidEnable)
-                    {
-                        aid.enable = wantAidEnable;
-                        if (!wantAidEnable) aid.visible = false;
-                    }
-                }
-
-                if ((recalcLightRingPos || countChanged) && aid.GestureIndex < 0 && !aid.visible)
-                {
-                    RecalculateAidLightRingLocalPos(aid, sw, sh);
-                }
-            }
-
-            for (int i = 0; i < dragCount; i++)
-            {
-                SkillRecognize rec = _cachedDragRecs[i];
-                if (rec == null) continue;
-
-                rec.swipeTolerance = Mathf.Max(3f, 5f * ratioScale);
-                if (conjurePattern >= 0 && rec.GestureIndex < 0)
-                {
-                    if (rec.enable != isDragDiscMode)
-                    {
-                        rec.enable = isDragDiscMode;
-                        if (!isDragDiscMode) rec.visible = false;
-                    }
-                }
-            }
-
-            if (countChanged || recalcLightRingPos)
-            {
-                DeduplicateFingerRecognizerEvents();
-                EnsureFingerListenersOrdered();
-            }
-
+            // Awake/OnEnable can register again without changing the recognizer count.
+            DeduplicateFingerRecognizerEvents();
+            EnsureFingerListenersOrdered();
             return true;
         }
 
-        private static float ResolveOutCoefficient(AidSkillRecocgnize aid, float ratioScale)
+        // Undo only our overlay BEFORE native movement. Native code then recomputes
+        // its own red cross, line, ring and indicator for the new finger position.
+        private static void RestoreBeforeNative(FingerEvent e)
         {
-            float fallback = Mathf.Clamp(1.18f * ratioScale, 1.01f, 1.35f);
-            if (aid == null || aid.aidLightRing == null || aid.ZoneRadius <= 0f)
-            {
-                return fallback;
-            }
-            Camera cam = ResolveUiCamera();
-            Transform ring = aid.aidLightRing.transform;
-            Transform parent = (ring != null) ? ring.parent : null;
-            if (cam == null || parent == null)
-            {
-                return fallback;
-            }
-            try
-            {
-                Vector3 start = cam.WorldToScreenPoint(ring.position);
-                Vector3 worldEnd = parent.TransformPoint(ring.localPosition + Vector3.right * aid.ZoneRadius);
-                Vector3 end = cam.WorldToScreenPoint(worldEnd);
-                float pixelRadius = Mathf.Abs(end.x - start.x);
-                float virtualRadius = aid.ZoneRadius * Mathf.Max(0.01f, VirtualScreen.xRatio);
-                if (pixelRadius < 1f || virtualRadius < 1f) return fallback;
-                float coeff = (pixelRadius * VisualRingCancelFactor) / virtualRadius;
-                return Mathf.Clamp(coeff, 1.01f, 1.35f);
-            }
-            catch
-            {
-                return fallback;
-            }
+            if (e != null && e.Finger != null && e.Finger.Index == _activeCancelFinger)
+                RestoreHover();
         }
 
-        private static void RecalculateAidLightRingLocalPos(AidSkillRecocgnize aid, int sw, int sh)
+        private static void RestoreHover()
         {
-            if (aid == null || aid.aidLightRing == null || _fiAidLightRingLocalPos == null) return;
-            Camera uiCam = ResolveUiCamera();
-            if (uiCam == null) return;
-            try
-            {
-                Transform ringTf = aid.aidLightRing.transform;
-                float zr = aid.ZoneRadius;
-
-                int instId = aid.GetInstanceID();
-                Vector2 baseLocal;
-                if (!_origAidRingLocalPos.TryGetValue(instId, out baseLocal))
-                {
-                    baseLocal = Vector2.zero;
-                    _origAidRingLocalPos[instId] = baseLocal;
-                }
-
-                ringTf.localPosition = new Vector3(baseLocal.x + zr, baseLocal.y - zr, 0f);
-                Vector3 cornerWorld = ringTf.position;
-
-                Vector3 maxWorld = UIUtils.GetWorldPos(uiCam, new Vector3((float)(sw - 1), (float)(sh - 1), 1f));
-                Vector3 minWorld = UIUtils.GetWorldPos(uiCam, Vector3.zero);
-
-                if (cornerWorld.x > maxWorld.x) cornerWorld.x = maxWorld.x;
-                if (cornerWorld.y < minWorld.y) cornerWorld.y = minWorld.y;
-
-                ringTf.position = cornerWorld;
-                Vector3 clampedCornerLocal = ringTf.localPosition;
-                Vector2 finalLocal = new Vector2(clampedCornerLocal.x - zr, clampedCornerLocal.y + zr);
-
-                ringTf.localPosition = new Vector3(finalLocal.x, finalLocal.y, 0f);
-                _fiAidLightRingLocalPos.SetValue(aid, finalLocal);
-            }
-            catch
-            {
-            }
+            // A destroyed FX material must not interrupt the native event chain.
+            try { if (_hoverRing != null) _hoverRing.color = _savedRingColor; } catch { }
+            try { if (_hoverLine != null) _hoverLine.color = _savedLineColor; } catch { }
+            try { if (_hoverSkill != null) _hoverSkill.SetAIDForbid(_savedForbid); } catch { }
+            _hoverRing = null;
+            _hoverLine = null;
+            _hoverSkill = null;
         }
 
-        // ==================== 全局触摸监听（Move 尾部视觉覆写 / Up 头部必取消拦截） ====================
+        private static void OnStation(FingerEvent e)
+        {
+            if (_cancelBtnHover) OnGlobalFingerMove(e);
+        }
 
         private static void OnGlobalFingerMove(FingerEvent e)
         {
             if (e == null || e.Finger == null || BattleUitls.CurrentBattle == null) return;
 
             int fingerIdx = e.Finger.Index;
+            if (_cancelBtnVisible && fingerIdx != _activeCancelFinger) return;
             float dragDistPx = (e.Position - e.Finger.StartPosition).magnitude;
 
             AidSkillRecocgnize activeAid = FindActiveAidForFinger(fingerIdx);
@@ -449,107 +318,68 @@ namespace WemobaLan
                 ShowCancelButton(fingerIdx);
             }
 
-            bool inCancelBtn = _cancelBtnVisible && IsInCancelButtonHitZone(e.Position);
-            if (_cancelBtnVisible)
+            if (!_cancelBtnVisible) return;
+            bool inside = IsInCancelButtonHitZone(e.Position);
+            SetCancelButtonHoverState(inside);
+            if (!inside) return;
+
+            PlaySkill ps = activeAid != null ? GetAidPlaySkill(activeAid) :
+                (activeDrag.skillItem == null ? null : activeDrag.skillItem.GetComponent(typeof(PlaySkill)) as PlaySkill);
+            if (ps != null && _forbidField != null)
             {
-                SetCancelButtonHoverState(inCancelBtn);
+                try
+                {
+                    _savedForbid = (bool)_forbidField.GetValue(ps);
+                    _hoverSkill = ps;
+                    ps.SetAIDForbid(true);
+                }
+                catch { }
             }
-
-            // 1. AidSkillRecocgnize 通道
-            if (activeAid != null)
+            if (activeAid != null && activeAid.aidLightRing != null)
             {
-                PlaySkill ps = GetAidPlaySkill(activeAid);
-                if (inCancelBtn)
+                _hoverRing = activeAid.aidLightRing.GetComponent(typeof(UISprite)) as UISprite;
+                if (_hoverRing != null)
                 {
-                    SetAidLightRingColor(activeAid, ColorRingRed);
-                    SetLinkLineColor(activeAid.LinkLine, Color.red);
-                    if (ps != null) ps.SetAIDForbid(true);
-                    try { BattleIndicator.HideAllIndicator(); } catch { }
-                    return;
-                }
-
-                // 非辅助技能 (!IsSuppotAid) 外圈拖出时也同步红叉提示
-                if (!activeAid.visible && activeAid.aidLightRing != null)
-                {
-                    SkillGestureHandle gh = activeAid.GetHandle() as SkillGestureHandle;
-                    if (gh != null && !gh.IsSuppotAid)
-                    {
-                        bool outerCancel = activeAid.CalcJoystickTouch(e.Position);
-                        if (ps != null) ps.SetAIDForbid(outerCancel);
-                    }
-                }
-                return;
-            }
-
-            // 2. SkillRecognize (eDragDisc 拖盘模式) 通道：拖出变红，拖回恢复
-            if (activeDrag != null)
-            {
-                bool inSafe = inCancelBtn || IsInDragDiscSafeCancelZone(e.Position);
-                bool cancelNow = inSafe || activeDrag.CheckIsOutSide(e.Position);
-                if (cancelNow) SetLinkLineColor(activeDrag.LinkLine, Color.red);
-                if (activeDrag.skillItem != null)
-                {
-                    PlaySkill ps = activeDrag.skillItem.GetComponent(typeof(PlaySkill)) as PlaySkill;
-                    if (ps != null) ps.SetAIDForbid(cancelNow);
-                }
-                if (inCancelBtn)
-                {
-                    try { BattleIndicator.HideAllIndicator(); } catch { }
+                    _savedRingColor = _hoverRing.color;
+                    _hoverRing.color = ColorRingRed;
                 }
             }
+            GameObject line = activeAid != null ? activeAid.LinkLine : activeDrag.LinkLine;
+            if (line != null && line.activeSelf)
+            {
+                Transform flare = line.transform.Find("pub/flare 24");
+                MeshRenderer mr = flare == null ? null : flare.GetComponent(typeof(MeshRenderer)) as MeshRenderer;
+                _hoverLine = mr == null ? null : mr.material;
+                if (_hoverLine != null)
+                {
+                    _savedLineColor = _hoverLine.color;
+                    _hoverLine.color = Color.red;
+                }
+            }
+            try { BattleIndicator.HideAllIndicator(); } catch { }
         }
 
         private static void OnGlobalFingerUp(FingerEvent e)
         {
-            if (e == null || e.Finger == null || BattleUitls.CurrentBattle == null) return;
+            if (e == null || e.Finger == null || !_cancelBtnVisible ||
+                e.Finger.Index != _activeCancelFinger) return;
 
             int fingerIdx = e.Finger.Index;
-            bool inCancelBtn = _cancelBtnVisible && IsInCancelButtonHitZone(e.Position);
+            bool inside = IsInCancelButtonHitZone(e.Position);
+            HideCancelButton();
+            if (!inside || BattleUitls.CurrentBattle == null) return;
 
-            if (_activeCancelFinger == fingerIdx)
-            {
-                HideCancelButton();
-            }
-
-            // 1. 前置拦截 AidSkillRecocgnize（先于原生 OnFingerUp）
             for (int i = 0; i < _cachedAids.Length; i++)
             {
                 AidSkillRecocgnize aid = _cachedAids[i];
-                if (aid == null || !aid.enable || aid.GestureIndex != fingerIdx) continue;
-
-                bool outerCancel = false;
-                if (!inCancelBtn && aid.aidLightRing != null)
-                {
-                    try { outerCancel = aid.CalcJoystickTouch(e.Position); } catch { }
-                }
-
-                if (inCancelBtn || outerCancel)
-                {
-                    ForceCancelAidSkill(aid);
-                }
-                else if (!aid.visible)
-                {
-                    PlaySkill ps = GetAidPlaySkill(aid);
-                    if (ps != null) ps.SetAIDForbid(false);
-                }
+                if (aid != null && aid.enable && aid.GestureIndex == fingerIdx) ForceCancelAidSkill(aid);
             }
-
-            // 2. 前置拦截 SkillRecognize (eDragDisc 模式)：快速划出未 visible 也拦截，防止误放
-            bool movedEnough = HasMovedEnoughForCancel(e);
-            bool inDragSafe = inCancelBtn || (movedEnough && IsInDragDiscSafeCancelZone(e.Position));
             for (int i = 0; i < _cachedDragRecs.Length; i++)
             {
                 SkillRecognize rec = _cachedDragRecs[i];
-                if (rec == null || !rec.enable || rec.GestureIndex != fingerIdx) continue;
-
-                if (inDragSafe)
-                {
-                    ForceCancelDragSkill(rec);
-                }
+                if (rec != null && rec.enable && rec.GestureIndex == fingerIdx) ForceCancelDragSkill(rec);
             }
         }
-
-        // ==================== 100% 完整清理：补全原生 FourceRelease() 缺口 ====================
 
         private static void ForceCancelAidSkill(AidSkillRecocgnize aid)
         {
@@ -586,8 +416,6 @@ namespace WemobaLan
                     }
                     if (_fiAidIsFingerMoved != null) _fiAidIsFingerMoved.SetValue(aid, false);
                     if (_fiAidCacheJoystickTouch != null) _fiAidCacheJoystickTouch.SetValue(aid, Vector2.zero);
-                    if (_fiCanCancelStartTime != null) _fiCanCancelStartTime.SetValue(aid, 0f);
-                    if (_fiDynamicIncreasedOutCore != null) _fiDynamicIncreasedOutCore.SetValue(aid, 0f);
                 }
                 catch { }
             }
@@ -706,7 +534,7 @@ namespace WemobaLan
             GameObject iconGo = new GameObject("Icon");
             iconGo.layer = uiLayer;
             iconGo.transform.parent = body.transform;
-            iconGo.transform.localPosition = new Vector3(0f, 9f, 0f);
+            iconGo.transform.localPosition = new Vector3(0f, 10f, 0f);
             iconGo.transform.localRotation = Quaternion.identity;
             iconGo.transform.localScale = Vector3.one;
 
@@ -717,8 +545,8 @@ namespace WemobaLan
                 {
                     iconSp.atlas = pvpAtlas;
                     iconSp.spriteName = "jinzhi";
-                    iconSp.width = 40;
-                    iconSp.height = 40;
+                    iconSp.width = 34;
+                    iconSp.height = 34;
                     iconSp.color = ColorIconIdle;
                     iconSp.depth = 3;
                 }
@@ -740,7 +568,7 @@ namespace WemobaLan
             GameObject lblGo = new GameObject("Label");
             lblGo.layer = uiLayer;
             lblGo.transform.parent = body.transform;
-            lblGo.transform.localPosition = new Vector3(0f, -24f, 0f);
+            lblGo.transform.localPosition = new Vector3(0f, -17f, 0f);
             lblGo.transform.localRotation = Quaternion.identity;
             lblGo.transform.localScale = Vector3.one;
             UILabel lbl = lblGo.AddComponent(typeof(UILabel)) as UILabel;
@@ -748,9 +576,9 @@ namespace WemobaLan
             {
                 if (_cachedTtfFont != null) lbl.trueTypeFont = _cachedTtfFont;
                 else if (_cachedBitmapFont != null) lbl.bitmapFont = _cachedBitmapFont;
-                lbl.fontSize = 15;
-                lbl.width = 82;
-                lbl.height = 22;
+                lbl.fontSize = 14;
+                lbl.width = 66;
+                lbl.height = 18;
                 lbl.color = ColorLabelIdle;
                 lbl.effectStyle = UILabel.Effect.Outline;
                 lbl.effectColor = new Color(0f, 0f, 0f, 0.85f);
@@ -778,17 +606,20 @@ namespace WemobaLan
         {
             if (_cancelBtnRoot == null || sw <= 0 || sh <= 0) return;
 
-            float aspect = (float)sw / (float)sh;
-            float halfW = 320f * aspect;
-            float rightInsetNgui = WemobaSkillMargin.GetBattleRightInsetRatio() * (halfW * 2f);
-
-            bool isDenglong = (uiMode == (int)SystemSetingsConstant.GamePlayUILayout.Denglong);
-            float xOffsetFromRight = isDenglong ? 275f : 215f;
-            float posY = isDenglong ? 165f : 178f;
-            float posX = halfW - rightInsetNgui - xOffsetFromRight;
-            if (posX < 90f) posX = 90f;
-
-            _cancelBtnRoot.transform.localPosition = new Vector3(posX, posY, 0f);
+            // Wuzhishan shop R-50, quick-buy R-130. Stay on the physical
+            // signal column even when the skill margin shifts the HUD inward.
+            // Denglong reserves the outer column for portraits, shop at R-131.
+            bool lantern = uiMode == (int)SystemSetingsConstant.GamePlayUILayout.Denglong;
+            Camera cam = ResolveUiCamera();
+            Transform root = _cancelBtnRoot.transform;
+            if (cam == null) return;
+            Vector3 center = cam.WorldToScreenPoint(root.position);
+            Vector3 edge = cam.WorldToScreenPoint(root.TransformPoint(Vector3.right * 100f));
+            float scale = Mathf.Abs(edge.x - center.x) / 100f;
+            if (scale <= 0f) scale = sh / 640f;
+            float right = lantern ? 128f * scale + sw * WemobaSkillMargin.GetBattleRightInsetRatio() : 48f * scale;
+            float top = (lantern ? 202f : 144f) * scale;
+            root.position = cam.ScreenToWorldPoint(new Vector3(sw - right, sh - top, center.z));
         }
 
         private static void ShowCancelButton(int fingerIdx)
@@ -806,14 +637,11 @@ namespace WemobaLan
 
         private static void HideCancelButton()
         {
+            RestoreHover();
+            SetCancelButtonHoverState(false);
             _activeCancelFinger = -1;
             _cancelBtnVisible = false;
-            _cancelBtnHover = false;
-            if (_cancelBtnRoot != null)
-            {
-                if (_cancelBtnBody != null) _cancelBtnBody.localScale = Vector3.one;
-                _cancelBtnRoot.SetActive(false);
-            }
+            if (_cancelBtnRoot != null) _cancelBtnRoot.SetActive(false);
         }
 
         private static void SetCancelButtonHoverState(bool hover)
@@ -845,7 +673,9 @@ namespace WemobaLan
             try
             {
                 Vector3 centerScreen = uiCam.WorldToScreenPoint(_cancelBtnRoot.transform.position);
-                float visualRadiusPx = ((float)CancelBtnSizeNgui * 0.5f) * ((float)Screen.height / 640f);
+                Vector3 edge = uiCam.WorldToScreenPoint(_cancelBtnRoot.transform.TransformPoint(
+                    Vector3.right * (CancelBtnSizeNgui * 0.5f)));
+                float visualRadiusPx = Mathf.Abs(edge.x - centerScreen.x);
                 float hitRadiusPx = visualRadiusPx + CancelHitTolerancePx;
                 float dx = screenPos.x - centerScreen.x;
                 float dy = screenPos.y - centerScreen.y;
@@ -1040,21 +870,6 @@ namespace WemobaLan
             return null;
         }
 
-        private static bool HasAnyActiveSkillFinger()
-        {
-            for (int i = 0; i < _cachedAids.Length; i++)
-            {
-                AidSkillRecocgnize aid = _cachedAids[i];
-                if (aid != null && aid.enable && aid.GestureIndex >= 0) return true;
-            }
-            for (int i = 0; i < _cachedDragRecs.Length; i++)
-            {
-                SkillRecognize rec = _cachedDragRecs[i];
-                if (rec != null && rec.enable && rec.GestureIndex >= 0) return true;
-            }
-            return false;
-        }
-
         private static void SetAidLightRingColor(AidSkillRecocgnize aid, Color color)
         {
             if (aid == null || aid.aidLightRing == null) return;
@@ -1064,41 +879,6 @@ namespace WemobaLan
                 if (sp != null) sp.color = color;
             }
             catch { }
-        }
-
-        private static void SetLinkLineColor(GameObject linkLine, Color color)
-        {
-            if (linkLine == null || !linkLine.activeSelf) return;
-            try
-            {
-                Transform flare = linkLine.transform.Find("pub/flare 24");
-                if (flare != null)
-                {
-                    MeshRenderer mr = flare.GetComponent(typeof(MeshRenderer)) as MeshRenderer;
-                    if (mr != null && mr.material != null) mr.material.color = color;
-                }
-            }
-            catch { }
-        }
-
-        private static bool HasMovedEnoughForCancel(FingerEvent e)
-        {
-            if (e == null || e.Finger == null) return false;
-            Vector2 delta = e.Position - e.Finger.StartPosition;
-            float threshold = Mathf.Max(12f, (float)Screen.height * 0.018f);
-            return delta.sqrMagnitude >= (threshold * threshold);
-        }
-
-        private static bool IsInDragDiscSafeCancelZone(Vector2 pos)
-        {
-            float sw = (float)Screen.width;
-            float sh = (float)Screen.height;
-            if (sw <= 0f || sh <= 0f) return false;
-
-            float edge = Mathf.Clamp(sh * 0.055f, 28f, 96f);
-            if (pos.y >= sh * 0.84f) return true;
-            if (pos.x <= edge || pos.x >= sw - edge || pos.y <= edge) return true;
-            return false;
         }
 
         private static void BroadcastDragUseSkillCancelSafe(int skillId)
@@ -1177,15 +957,13 @@ namespace WemobaLan
             if (_reflectionChecked) return;
             _reflectionChecked = true;
 
-            BindingFlags instNonPub = BindingFlags.Instance | BindingFlags.NonPublic;
+            BindingFlags instanceFields = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            _forbidField = typeof(PlaySkill).GetField("m_bAIDForbid", instanceFields);
             Type aidType = typeof(AidSkillRecocgnize);
-            _fiAidLightRingLocalPos = aidType.GetField("aidLightRingLocalPos", instNonPub);
-            _fiDynamicIncreasedOutCore = aidType.GetField("_dynamicIncreasedOutCoreDistance", instNonPub);
-            _fiCanCancelStartTime = aidType.GetField("_canCancelStartTime", instNonPub);
-            _fiAidPlaySkill = aidType.GetField("playSkill", instNonPub);
-            _fiAidCacheChild = aidType.GetField("cacheChild", instNonPub);
-            _fiAidIsFingerMoved = aidType.GetField("isFingerMoved", instNonPub);
-            _fiAidCacheJoystickTouch = aidType.GetField("cacheJoystickTouch", instNonPub);
+            _fiAidPlaySkill = aidType.GetField("playSkill", instanceFields);
+            _fiAidCacheChild = aidType.GetField("cacheChild", instanceFields);
+            _fiAidIsFingerMoved = aidType.GetField("isFingerMoved", instanceFields);
+            _fiAidCacheJoystickTouch = aidType.GetField("cacheJoystickTouch", instanceFields);
 
             BindingFlags statNonPub = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
             Type frType = typeof(FingerRecognizer);
@@ -1234,38 +1012,34 @@ namespace WemobaLan
                 catch { }
             }
 
-            if (_fiFingerMoveEvent != null)
+            WrapListeners(_fiFingerMoveEvent, _beforeMove, _onMoveDelegate);
+            WrapListeners(_fiFingerStationEvent, _beforeStation, _afterStation);
+        }
+
+        private static void WrapListeners(FieldInfo field, Delegate first, Delegate last)
+        {
+            if (field == null) return;
+            try
             {
-                try
+                Delegate chain = field.GetValue(null) as Delegate;
+                if (!object.ReferenceEquals(chain, null))
                 {
-                    Delegate existing = _fiFingerMoveEvent.GetValue(null) as Delegate;
-                    if (object.ReferenceEquals(existing, null))
-                    {
-                        _fiFingerMoveEvent.SetValue(null, _onMoveDelegate);
-                    }
-                    else
-                    {
-                        Delegate[] list = existing.GetInvocationList();
-                        int last = list.Length - 1;
-                        bool alreadyTail = last >= 0 && SameHandler(list[last], _onMoveDelegate);
-                        if (!alreadyTail)
-                        {
-                            Delegate cleaned = RemoveExactDelegate(existing, _onMoveDelegate);
-                            Delegate combined = !object.ReferenceEquals(cleaned, null)
-                                ? Delegate.Combine(cleaned, _onMoveDelegate)
-                                : _onMoveDelegate;
-                            _fiFingerMoveEvent.SetValue(null, combined);
-                        }
-                    }
+                    Delegate[] list = chain.GetInvocationList();
+                    if (SameHandler(list[0], first) && SameHandler(list[list.Length - 1], last)) return;
                 }
-                catch { }
+                chain = RemoveExactDelegate(RemoveExactDelegate(chain, first), last);
+                field.SetValue(null, Delegate.Combine(Delegate.Combine(first, chain), last));
             }
+            catch { }
         }
 
         private static void DetachFingerListeners()
         {
             if (!_listenersAttached) return;
             _listenersAttached = false;
+            try { FingerRecognizer.On_FingerMoveHandler -= _beforeMove; } catch { }
+            try { FingerRecognizer.On_FingerStationHandler -= _beforeStation; } catch { }
+            try { FingerRecognizer.On_FingerStationHandler -= _afterStation; } catch { }
             try { FingerRecognizer.On_FingerMoveHandler -= _onMoveDelegate; } catch { }
             try { FingerRecognizer.On_FingerUpHandler -= _onUpDelegate; } catch { }
         }

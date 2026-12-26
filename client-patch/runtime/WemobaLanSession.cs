@@ -2939,8 +2939,14 @@ namespace WemobaLan
                     init.Roster = new List<MatchRosterSlot>();
                 }
 
+                // Rejoins and replays can bypass the room UI's HD package check.
+                int canonicalMapId = WemobaLanDetRandom.ResolveCanonicalMapId(init.Mode, init.MapId);
+                if (!WemobaGraphicsQuality.EnsureOnlineHdMapReady(canonicalMapId))
+                {
+                    StatusMessage = "HD map unavailable: " + canonicalMapId;
+                    return;
+                }
                 ClearOfflineGodxStateForOnline();
-                WemobaGraphicsQuality.EnsureEmbeddedHdResources();
                 EnsureHeroCacheServerIdsInitialized();
                 ClearPendingEndMatch();
                 ResetReplayTracking();
@@ -2964,7 +2970,6 @@ namespace WemobaLan
 
                 int teamSize = (init.Mode == "1v1") ? 1 : ((init.Mode == "3v3") ? 3 : 5);
                 int totalSlots = teamSize * 2;
-                int canonicalMapId = WemobaLanDetRandom.ResolveCanonicalMapId(init.Mode, init.MapId);
                 init.MapId = canonicalMapId;
 
                 int rawBlueCount = 0;

@@ -6,12 +6,8 @@ using UnityEngine;
 
 namespace WemobaLan
 {
-    /// <summary>
-    /// v10 Zero-Desync Graphics Quality & Independent Frame Rate Controller.
-    /// Locks all battle clients onto the identical authoritative HD scene geometry
-    /// (preventing NavMesh / MapBaseY / GrassTriggerObj desync across mixed quality tiers)
-    /// while applying 4-tier pure rendering degradation and orthogonal 30-60 FPS control.
-    /// </summary>
+    // Shared HD navigation for LAN and replays. Only a confirmed local PVC
+    // driver may opt into the matching built-in scene before ChangeScene.
     public static class WemobaGraphicsQuality
     {
         private const string PrefPictureToggleKey = "Wemoba_PictureToggle_v1";
@@ -22,20 +18,41 @@ namespace WemobaLan
         private static bool _pictureToggleLoaded = false;
         private static int _cachedPictureToggle = 3;
 
+        private static bool _pendingHDSelection;
+        private static bool _localDriverPending;
+        private static string _offlineScene;
+
         private static bool _frameRateLoaded = false;
         private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
 
         private static bool _applyingQuality = false;
-        private static int _lastAppliedPic = -1;
-        private static bool _lastAppliedInBattle = false;
-        private static float _lastQualityApplyRealtime = -10f;
-        private static GameObject _cachedBattleSceneLod0 = null;
+        private static int _unityLevel = -1;
+        private static bool _pendingVisuals;
+        private static float _applyAfter;
+        private static GameObject _sceneRoot;
+        private static int _visibleTier = -1;
 
-        private static readonly List<GameObject> _trimmedGameObjects = new List<GameObject>();
-        private static readonly List<Behaviour> _trimmedBehaviours = new List<Behaviour>();
-        private static readonly List<Collider> _trimmedColliders = new List<Collider>();
-        private static readonly List<ParticleSystem> _trimmedParticles = new List<ParticleSystem>();
-        private static readonly List<Renderer> _trimmedRenderers = new List<Renderer>();
+        // Each group is hidden at or below its index. Only restore renderers disabled by us.
+        private sealed class DetailGroup
+        {
+            internal readonly List<Renderer> Items = new List<Renderer>();
+            private readonly List<Renderer> hidden = new List<Renderer>();
+
+            internal void SetVisible(bool visible)
+            {
+                List<Renderer> source = visible ? hidden : Items;
+                for (int i = 0; i < source.Count; ++i)
+                {
+                    Renderer r = source[i];
+                    if (r == null || r.enabled == visible) continue;
+                    r.enabled = visible;
+                    if (!visible) hidden.Add(r);
+                }
+                if (visible) hidden.Clear();
+            }
+        }
+
+        private static readonly DetailGroup[] _details = new DetailGroup[3];
 
         private static int SanitizePictureToggle(int val)
         {
@@ -118,7 +135,14 @@ namespace WemobaLan
 
         public static void SetPictureToggle(int val)
         {
-            int clean = SanitizePictureToggle(val);
+            // UpdateCallBack.OnSuccess also writes 3 after a resource update.
+            // Only OnPic immediately follows its setter with the patched 20141 prompt.
+            _pendingHDSelection = val == 3 && GetPictureToggle() != 3;
+            if (!_pendingHDSelection) CommitPictureToggle(SanitizePictureToggle(val));
+        }
+
+        private static void CommitPictureToggle(int clean)
+        {
             _pictureToggleLoaded = true;
             _cachedPictureToggle = clean;
             try
@@ -131,36 +155,37 @@ namespace WemobaLan
             {
             }
 
-            ActorDisplayCtrl.IsLowRoleModel = (clean == 2 || clean == 0);
-            try
+            // Coalesce UI clicks. Never enter the scene-load path from a settings setter.
+            if (IsInBattleScene())
             {
-                if (ResProxy.Res != null)
-                {
-                    ResProxy.Res.SetLOD(clean == 2 ? 2 : (clean == 0 ? 1 : 0));
-                }
+                _applyAfter = Time.realtimeSinceStartup + 0.30f;
+                _pendingVisuals = true;
             }
-            catch
+            else
             {
+                ApplyGraphicsQuality(false);
             }
-
-            ApplyGraphicsQuality(IsInBattleScene());
-            EnsureEffectPoolCaps();
-            LanHooks.ApplyFrameRateAndVSync();
         }
 
         public static void OnPictureTogglePromptIntercept()
         {
             try
             {
+                if (_pendingHDSelection)
+                {
+                    _pendingHDSelection = false;
+                    CommitPictureToggle(3);
+                }
                 int pic = GetPictureToggle();
+                Debug.Log("[WemobaGraphics] OnPic=" + pic + " battle=" + IsInBattleScene());
                 string tierName = GetPictureTierDisplayName(pic);
                 if (IsInBattleScene())
                 {
-                    WemobaLanNativeRoomUI.ShowToast("已切换至「" + tierName + "」画质（实时生效，角色模型下局更新）");
+                    WemobaLanNativeRoomUI.ShowToast("已切换至「" + tierName + "」画质（本局更新特效，地图、贴图与模型下局生效）");
                 }
                 else
                 {
-                    WemobaLanNativeRoomUI.ShowToast("已切换至「" + tierName + "」画质（无需重启，进战自动生效）");
+                    WemobaLanNativeRoomUI.ShowToast("已切换至「" + tierName + "」画质（已保存，进战时应用完整画质）");
                 }
             }
             catch
@@ -172,27 +197,20 @@ namespace WemobaLan
         {
             try
             {
-                LODManager lod = LODManager.Instance;
-                if (lod == null) return;
-
-                // In HD-locked maps (CoreEntry.m_isInHDScene), scene/scene_lod0 holds essential walls/rocks/bushes.
-                // Never deactivate it on HD maps, otherwise Low/Mid quality loses jungle terrain geometry.
-                bool enableSceneEff = CoreEntry.m_isInHDScene || lod.EnableSceneEffect();
-                GameObject lod0 = _cachedBattleSceneLod0;
-                if (lod0 == null)
+                // Patched NotifySceneEffect also runs at FinishBattleAll. Never destroy
+                // or deactivate a scene subtree, even during HD flag transitions.
+                Messenger.Broadcast("LodSceneEffect");
+                if ((CoreEntry.m_isInHDScene || _offlineScene != null) && _sceneRoot == null && !_applyingQuality)
                 {
-                    lod0 = GameObject.Find("scene/scene_lod0");
-                    if (lod0 != null)
+                    // FinishBattleAll runs after LoadLevelAsync. Pay the one-time scan
+                    // under loading even for HD, so a later UI click just toggles renderers.
+                    GameObject root = GameObject.Find("scene");
+                    if (root != null)
                     {
-                        _cachedBattleSceneLod0 = lod0;
+                        IndexDetails(root);
+                        _pendingVisuals = true;
                     }
                 }
-                if (lod0 != null)
-                {
-                    lod0.SetActive(enableSceneEff);
-                }
-
-                Messenger.Broadcast("LodSceneEffect");
             }
             catch
             {
@@ -230,9 +248,8 @@ namespace WemobaLan
 
         public static int GetDefaultLodLevel()
         {
-            // Default first-install tier = 3 (HD) so SystemSetingsDataCache.InitSettings()
-            // keeps PictureToggle=3 and does not force FrameRate down to 30fps.
-            return 3;
+            // InitSettings may be called again after a settings migration.
+            return GetPictureToggle();
         }
 
         public static SystemSetingsConstant.FrameRateType GetFrameRateSetting()
@@ -330,11 +347,43 @@ namespace WemobaLan
             }
         }
 
-        /// <summary>
-        /// Always routes battle maps to the single authoritative HD scene base whenever
-        /// HDScenes bundle is available, regardless of PictureToggle (0/1/2/3), and never
-        /// diverges into *_s low-poly scenes whose baked NavMesh / GrassTriggerObj differ.
-        /// </summary>
+        private static bool HasNetworkOrReplayContext()
+        {
+            return WemobaLanSession.IsOnlineGame || WemobaLanSession.IsOnlineRoom ||
+                   WemobaLanSession.IsReplayMode || WemobaLanSession.ActiveReplayCtrl != null ||
+                   WemobaLanSession.CurrentMatchInit != null || WemobaLanSession.CurrentRoom != null ||
+                   WemobaLanSession.IsBattleStarted;
+        }
+
+        internal static void SetLocalDriverPending(bool local)
+        {
+            _offlineScene = null;
+            _localDriverPending = local;
+        }
+
+        internal static void SelectBattleScene(Battle battle)
+        {
+            bool local = _localDriverPending;
+            SetLocalDriverPending(false);
+            if (!local || !(battle is PVCMobaBattle) || HasNetworkOrReplayContext() ||
+                GetPictureToggle() == 3) return;
+            try
+            {
+                // InitMap runs before the driver is known. Keep its canonical stage
+                // for MeshMapMgr and spawners, which both normalize HD names.
+                // ChangeScene calls the resolver again after Battle.OnInit.
+                BattleStageCreationParams stage = battle.CreationParams.stageParams;
+                string normal = HDSceneController.GetNormalSceneName(stage.stageName);
+                if (normal != "moba2" && normal != "moba3_new") return;
+                if (stage.stageID == 1913 || !Application.CanStreamedLevelBeLoaded(normal)) return;
+                _offlineScene = normal;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaGraphics] Local scene unavailable: " + ex.Message);
+            }
+        }
+
         public static string ResolveBattleSceneName(string sceneName)
         {
             if (string.IsNullOrEmpty(sceneName))
@@ -343,6 +392,7 @@ namespace WemobaLan
             }
 
             string normalized = sceneName;
+            // moba2_y has moba2 grid bounds but its navigation and grass are in big-map space.
             if (normalized == "moba2_y" || normalized == "moba2_s")
             {
                 normalized = "moba2";
@@ -362,6 +412,11 @@ namespace WemobaLan
 
             try
             {
+                // Freeze the scene for the entire battle. UI changes only affect the next load.
+                if (_offlineScene != null && !HasNetworkOrReplayContext() &&
+                    HDSceneController.GetNormalSceneName(normalized) == _offlineScene)
+                    return _offlineScene;
+
                 if (HDSceneController.HDEnabled() && HDSceneController.HDPackageExists())
                 {
                     string hdName = HDSceneController.GetHDSceneName(normalized);
@@ -440,189 +495,80 @@ namespace WemobaLan
             }
         }
 
-        private static int ResolveUnityQualityLevelIndex(int pic)
+        // Battle.OnInit precedes BattleCreator.BeginCreateBattleStage / ChangeScene.
+        // Commit expensive settings here, before scene textures and cameras are created.
+        private static void ApplyLoadingQuality(int pic)
         {
-            string[] names = QualitySettings.names;
-            if (names == null || names.Length == 0)
-            {
-                return -1;
-            }
-            string preferredA;
-            string preferredB;
-            int fallbackIdx;
-            if (pic == 2)
-            {
-                preferredA = "fastest";
-                preferredB = "fast";
-                fallbackIdx = 0;
-            }
-            else if (pic == 0)
-            {
-                preferredA = "simple";
-                preferredB = "fast";
-                fallbackIdx = (names.Length > 2) ? (names.Length / 3) : 0;
-            }
-            else if (pic == 1)
-            {
-                preferredA = "beautiful";
-                preferredB = "good";
-                fallbackIdx = (names.Length > 2) ? (names.Length - 2) : (names.Length - 1);
-            }
-            else
-            {
-                preferredA = "fantastic";
-                preferredB = "beautiful";
-                fallbackIdx = names.Length - 1;
-            }
-
-            int idxB = -1;
-            for (int i = 0; i < names.Length; i++)
-            {
-                if (string.IsNullOrEmpty(names[i])) continue;
-                string lower = names[i].ToLower();
-                if (lower == preferredA) return i;
-                if (idxB < 0 && lower == preferredB) idxB = i;
-            }
-            if (idxB >= 0) return idxB;
-            if (fallbackIdx < 0) fallbackIdx = 0;
-            if (fallbackIdx >= names.Length) fallbackIdx = names.Length - 1;
-            return fallbackIdx;
-        }
-
-        private static void ApplySafeUnityQualityProperties(int pic, bool inBattleScene)
-        {
-            // Never pass applyExpensiveChanges: true (nor call twice via LODManager.NotifyGlobalQuality):
-            // applyExpensiveChanges: false applies Unity's non-destructive quality level properties
-            // without destroying/recreating Android GLES surface/FBO -> zero black screen on rapid switching.
+            string target = pic == 2 || pic == 0 ? "Fastest" : "Fantastic";
             try
             {
-                int qIdx = ResolveUnityQualityLevelIndex(pic);
-                if (qIdx >= 0)
+                string[] names = QualitySettings.names;
+                for (int i = 0; names != null && i < names.Length; ++i)
                 {
-                    QualitySettings.SetQualityLevel(qIdx, false);
+                    if (names[i] != target) continue;
+                    if (_unityLevel != i)
+                    {
+                        QualitySettings.SetQualityLevel(i, true);
+                        _unityLevel = i;
+                    }
+                    return;
                 }
-                if (pic == 2)
-                {
-                    // Official LODManager floor is 210: game terrain/wall/bush shaders have minimum SubShader LOD 200;
-                    // anything below 200 causes black terrain patches and missing walls/foliage.
-                    Shader.globalMaximumLOD = 210;
-                }
-                else if (pic == 0)
-                {
-                    Shader.globalMaximumLOD = 250;
-                }
-                else if (pic == 1)
-                {
-                    Shader.globalMaximumLOD = 310;
-                }
-                else
-                {
-                    Shader.globalMaximumLOD = 600;
-                }
+                Debug.LogWarning("[WemobaGraphics] Missing quality level " + target);
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[WemobaGraphics] ApplySafeUnityQualityProperties failed: " + ex.Message);
+                Debug.LogWarning("[WemobaGraphics] Loading quality failed: " + ex.Message);
             }
         }
 
-        private static void ApplySafeDistort(LODManager lod, bool enableDistort, bool inBattleScene)
+        private static void ApplyRenderSettings(int pic, bool loading)
         {
-            if (!inBattleScene)
+            bool reduced = pic == 2 || pic == 0;
+            LOD_STATE state = reduced ? LOD_STATE.DISABLE : LOD_STATE.ENABLE;
+            // HD terrain needs LOD >= 200. Match the two original shader ceilings.
+            Shader.globalMaximumLOD = reduced ? 210 : 310;
+            ActorDisplayCtrl.IsLowRoleModel = reduced;
+            ResPoolForNc.useShrink = pic == 2;
+            LODManager lod = LODManager.Instance;
+            if (lod != null)
             {
-                return;
-            }
-            try
-            {
-                LOD_STATE want = enableDistort ? LOD_STATE.ENABLE : LOD_STATE.DISABLE;
-                if (lod != null && lod.GetLod(LOD_TYPE.DISTORT) != want)
+                lod.mForceLOD = true;
+                if (loading)
                 {
-                    // SetLod triggers NotifyDistort() exactly once when state actually changes.
-                    lod.SetLod(LOD_TYPE.DISTORT, want);
+                    // Leave all camera targets exclusively under their owners' control.
+                    lod.SetLod(LOD_TYPE.POSTEFFECT, LOD_STATE.DISABLE);
+                    lod.SetLod(LOD_TYPE.CAM_R_TEX, state);
+                    lod.SetLod(LOD_TYPE.DISTORT, pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE);
                 }
-                if (!enableDistort && BattleCamera.Instance != null)
-                {
-                    Camera cam = BattleCamera.Instance.camera;
-                    if (cam == null)
-                    {
-                        cam = BattleCamera.Instance.GetComponent(typeof(Camera)) as Camera;
-                    }
-                    if (cam != null && cam.targetTexture != null)
-                    {
-                        cam.targetTexture = null;
-                    }
-                }
+                lod.SetLod(LOD_TYPE.MODEL_LOD, state);
+                lod.SetLod(LOD_TYPE.SCENE_EFFECT, state);
+                lod.SetLod(LOD_TYPE.EFFECT, state);
+                lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, state);
             }
-            catch (Exception ex)
-            {
-                Debug.LogWarning("[WemobaGraphics] ApplySafeDistort failed: " + ex.Message);
-            }
+            // NotifyEffect writes 1 for BOTH reduced tiers. Extreme must be written last.
+            if (ResProxy.Res != null)
+                ResProxy.Res.SetLOD(pic == 2 ? 2 : (pic == 0 ? 1 : 0));
+            EnsureEffectPoolCaps();
         }
 
         public static void ApplyGraphicsQuality(bool inBattleScene)
         {
-            if (_applyingQuality)
-            {
-                return;
-            }
-            int pic = GetPictureToggle();
-            float now = Time.realtimeSinceStartup;
-            if (_lastAppliedPic == pic && _lastAppliedInBattle == inBattleScene &&
-                (now - _lastQualityApplyRealtime) >= 0f && (now - _lastQualityApplyRealtime) < 0.25f)
-            {
-                return;
-            }
+            if (_applyingQuality) return;
             _applyingQuality = true;
             try
             {
-                ApplySafeUnityQualityProperties(pic, inBattleScene);
-
-                bool isLowOrMid = (pic == 2 || pic == 0);
-                ActorDisplayCtrl.IsLowRoleModel = isLowOrMid;
-                if (ResProxy.Res != null)
-                {
-                    ResProxy.Res.SetLOD(pic == 2 ? 2 : (pic == 0 ? 1 : 0));
-                }
-
-                LODManager lod = LODManager.Instance;
-                if (lod != null)
-                {
-                    lod.mForceLOD = true;
-                    LOD_STATE tierState = isLowOrMid ? LOD_STATE.DISABLE : LOD_STATE.ENABLE;
-                    // Never touch GLOBAL_QUALITY_HIGH (triggers QualitySettings.SetQualityLevel(..., true))
-                    // or SHADER_LOD_HIGH (handled directly above) or POSTEFFECT (RT leak in WeMobaPostProcessChain).
-                    lod.SetLod(LOD_TYPE.CAM_R_TEX, tierState);
-                    lod.SetLod(LOD_TYPE.MODEL_LOD, tierState);
-                    lod.SetLod(LOD_TYPE.SCENE_EFFECT, tierState);
-                    lod.SetLod(LOD_TYPE.EFFECT, tierState);
-                    lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, tierState);
-                    if (lod.GetLod(LOD_TYPE.POSTEFFECT) != LOD_STATE.DISABLE)
-                    {
-                        lod.SetLod(LOD_TYPE.POSTEFFECT, LOD_STATE.DISABLE);
-                    }
-
-                    if (inBattleScene)
-                    {
-                        SafeNotifySceneEffect();
-                        ApplySafeDistort(lod, pic == 3, true);
-                    }
-                }
-
-                EnsureEffectPoolCaps();
-
+                int pic = GetPictureToggle();
                 if (inBattleScene)
                 {
-                    ApplyBattleSceneVisualTrim(pic);
-                }
-                else
-                {
-                    _cachedBattleSceneLod0 = null;
                     ClearTrimmedBattleVisualCaches();
+                    ApplyLoadingQuality(pic);
+                    Debug.Log("[WemobaGraphics] battle picture=" + pic + " qualityIndex=" + _unityLevel +
+                              " localScene=" + (_offlineScene ?? "default"));
+                    // The new scene does not exist yet. Index it from BattleCamera.LateUpdate.
+                    _applyAfter = 0f;
+                    _pendingVisuals = true;
                 }
-
-                _lastAppliedPic = pic;
-                _lastAppliedInBattle = inBattleScene;
-                _lastQualityApplyRealtime = now;
+                ApplyRenderSettings(pic, inBattleScene);
             }
             catch (Exception ex)
             {
@@ -636,232 +582,113 @@ namespace WemobaLan
 
         public static void ClearTrimmedBattleVisualCaches()
         {
-            _trimmedGameObjects.Clear();
-            _trimmedBehaviours.Clear();
-            _trimmedColliders.Clear();
-            _trimmedParticles.Clear();
-            _trimmedRenderers.Clear();
+            for (int i = 0; i < _details.Length; ++i)
+            {
+                if (_details[i] != null) _details[i].SetVisible(true);
+                _details[i] = null;
+            }
+            _sceneRoot = null;
+            _visibleTier = -1;
         }
 
-        private static void RestoreTrimmedBattleVisuals()
+        // v19 maps: only individual decorative meshes under Mesh_GPR and
+        // GrassVertexColor. Exclude concealment grass (Dark_grass_017), bushes,
+        // stones, terrain and all colliders, including TouchBlend capsules.
+        private static int DetailIndex(string name)
         {
-            for (int i = 0; i < _trimmedGameObjects.Count; i++)
-            {
-                GameObject go = _trimmedGameObjects[i];
-                if (go != null)
-                {
-                    try { go.SetActive(true); } catch { }
-                }
-            }
-            _trimmedGameObjects.Clear();
-
-            for (int i = 0; i < _trimmedBehaviours.Count; i++)
-            {
-                Behaviour b = _trimmedBehaviours[i];
-                if (b != null)
-                {
-                    try { b.enabled = true; } catch { }
-                }
-            }
-            _trimmedBehaviours.Clear();
-
-            for (int i = 0; i < _trimmedColliders.Count; i++)
-            {
-                Collider c = _trimmedColliders[i];
-                if (c != null)
-                {
-                    try { c.enabled = true; } catch { }
-                }
-            }
-            _trimmedColliders.Clear();
-
-            for (int i = 0; i < _trimmedParticles.Count; i++)
-            {
-                ParticleSystem ps = _trimmedParticles[i];
-                if (ps != null)
-                {
-                    try { ps.Play(); } catch { }
-                }
-            }
-            _trimmedParticles.Clear();
-
-            for (int i = 0; i < _trimmedRenderers.Count; i++)
-            {
-                Renderer r = _trimmedRenderers[i];
-                if (r != null)
-                {
-                    try { r.enabled = true; } catch { }
-                }
-            }
-            _trimmedRenderers.Clear();
+            if (name.StartsWith("light_vine_", StringComparison.Ordinal) ||
+                name.StartsWith("wzg_Plant07", StringComparison.Ordinal)) return 2;
+            // byg_plant_grass001_pre is the concealment mesh under Mesh_GPR/caocong.
+            if (name.StartsWith("byg_plant_grass002", StringComparison.Ordinal) ||
+                name.StartsWith("byg_plant_grass003", StringComparison.Ordinal) ||
+                name.StartsWith("ngg_plant_grass", StringComparison.Ordinal)) return 1;
+            if (name.StartsWith("Forest_grass_09_b_pre", StringComparison.Ordinal) ||
+                name.StartsWith("Forest_grass_010_c", StringComparison.Ordinal) ||
+                name.StartsWith("Forest_grass_01_b_pre", StringComparison.Ordinal) ||
+                name.StartsWith("Forest_grass_02_pre", StringComparison.Ordinal) ||
+                name.StartsWith("HD_grass_t_01_pre", StringComparison.Ordinal)) return 0;
+            return -1;
         }
 
-        private static void ApplyBattleSceneVisualTrim(int pic)
+        private static void IndexDetails(GameObject root)
         {
-            RestoreTrimmedBattleVisuals();
-            if (pic == 3)
-            {
-                return;
-            }
+            ClearTrimmedBattleVisualCaches();
+            for (int i = 0; i < _details.Length; ++i) _details[i] = new DetailGroup();
+            IndexMeshes(root.transform.Find("Mesh_GPR"));
+            IndexMeshes(root.transform.Find("GrassVertexColor"));
 
-            // 1. Hide ambient scene_lod0 decorations on Low (2) & Middle (0) ONLY on non-HD scenes.
-            //    On HD-locked maps (CoreEntry.m_isInHDScene), scene_lod0 contains essential rock/wall/bush geometry.
-            if ((pic == 2 || pic == 0) && !CoreEntry.m_isInHDScene)
+            // moba_HD and moba3_HD place their ambient particles at different depths.
+            Transform fx = root.transform.Find("scene_lod0/Effect");
+            if (fx == null) fx = root.transform.Find("Mesh_GPR/scene_lod0/Effect");
+            if (fx != null)
             {
-                try
+                if (_offlineScene != null)
                 {
-                    GameObject lod0 = _cachedBattleSceneLod0;
-                    if (lod0 == null)
+                    // Baked decorative fire/water planes in the normal maps.
+                    Component[] planes = fx.gameObject.GetComponentsInChildren(typeof(MeshRenderer), true);
+                    for (int i = 0; i < planes.Length; ++i)
                     {
-                        lod0 = GameObject.Find("scene/scene_lod0");
-                        if (lod0 != null)
-                        {
-                            _cachedBattleSceneLod0 = lod0;
-                        }
-                    }
-                    if (lod0 != null && lod0.activeSelf)
-                    {
-                        lod0.SetActive(false);
-                        _trimmedGameObjects.Add(lod0);
+                        Renderer plane = planes[i] as Renderer;
+                        if (plane != null && (plane.name == "FXMakerNewPlanePrefab" || plane.name == "flare 24"))
+                            _details[0].Items.Add(plane);
                     }
                 }
-                catch
+                Component[] particles = fx.gameObject.GetComponentsInChildren(typeof(ParticleSystem), true);
+                for (int i = 0; i < particles.Length; ++i)
                 {
+                    Renderer r = particles[i].GetComponent(typeof(Renderer)) as Renderer;
+                    if (r != null) _details[1].Items.Add(r);
                 }
             }
+            _sceneRoot = root;
+            Debug.Log("[WemobaGraphics] scene details=" + _details[0].Items.Count + "/" +
+                      _details[1].Items.Count + "/" + _details[2].Items.Count);
+        }
 
-            // 2. Disable up to 3,454 dynamic bending foliage scripts (and their pure-visual CapsuleColliders)
-            //    on Low (2), Middle (0), and High (1). Never touches GrassTriggerObj or CtrlElement!
+        private static void IndexMeshes(Transform parent)
+        {
+            if (parent == null) return;
+            Component[] items = parent.gameObject.GetComponentsInChildren(typeof(MeshRenderer), true);
+            for (int i = 0; i < items.Length; ++i)
+            {
+                Renderer r = items[i] as Renderer;
+                if (r == null) continue;
+                int index = DetailIndex(r.name);
+                if (index >= 0) _details[index].Items.Add(r);
+            }
+        }
+
+        internal static void TickBattleVisuals()
+        {
+            if (!_pendingVisuals || _applyingQuality || Time.realtimeSinceStartup < _applyAfter) return;
+            _pendingVisuals = false;
+            _applyingQuality = true;
             try
             {
-                UnityEngine.Object[] blends = UnityEngine.Object.FindObjectsOfType(typeof(TouchBlend));
-                if (blends != null)
+                int pic = GetPictureToggle();
+                ApplyRenderSettings(pic, false);
+                if (!CoreEntry.m_isInHDScene && _offlineScene == null) return;
+                int tier = pic == 2 ? 0 : (pic == 0 ? 1 : (pic == 1 ? 2 : 3));
+                if (_sceneRoot == null)
                 {
-                    for (int i = 0; i < blends.Length; i++)
-                    {
-                        TouchBlend tb = blends[i] as TouchBlend;
-                        if (tb == null) continue;
-                        if (tb.enabled)
-                        {
-                            tb.enabled = false;
-                            _trimmedBehaviours.Add(tb);
-                        }
-                        GameObject go = tb.gameObject;
-                        if (go != null &&
-                            go.GetComponent(typeof(GrassTriggerObj)) == null &&
-                            go.GetComponent(typeof(CtrlElement)) == null)
-                        {
-                            CapsuleCollider cap = go.GetComponent(typeof(CapsuleCollider)) as CapsuleCollider;
-                            if (cap != null && cap.enabled)
-                            {
-                                cap.enabled = false;
-                                _trimmedColliders.Add(cap);
-                            }
-                        }
-                    }
+                    if (tier == 3) return;
+                    GameObject root = GameObject.Find("scene");
+                    if (root == null) return;
+                    IndexDetails(root);
                 }
+                if (_visibleTier == tier) return;
+                for (int i = 0; i < _details.Length; ++i)
+                    _details[i].SetVisible(tier > i);
+                _visibleTier = tier;
             }
-            catch
+            catch (Exception ex)
             {
+                Debug.LogWarning("[WemobaGraphics] Battle visuals failed: " + ex);
             }
-
-            // 3. Disable T4MPlantObjSC markers on Low (2) & Middle (0)
-            if (pic == 2 || pic == 0)
+            finally
             {
-                try
-                {
-                    UnityEngine.Object[] plants = UnityEngine.Object.FindObjectsOfType(typeof(T4MPlantObjSC));
-                    if (plants != null)
-                    {
-                        for (int i = 0; i < plants.Length; i++)
-                        {
-                            T4MPlantObjSC p = plants[i] as T4MPlantObjSC;
-                            if (p != null && p.enabled)
-                            {
-                                p.enabled = false;
-                                _trimmedBehaviours.Add(p);
-                            }
-                        }
-                    }
-                }
-                catch
-                {
-                }
+                _applyingQuality = false;
             }
-
-            // 4. On Low (2) only: pause purely ambient scene ParticleSystemUpdateControl nodes under scene hierarchy
-            if (pic == 2)
-            {
-                try
-                {
-                    UnityEngine.Object[] psCtrls = UnityEngine.Object.FindObjectsOfType(typeof(ParticleSystemUpdateControl));
-                    if (psCtrls != null)
-                    {
-                        for (int i = 0; i < psCtrls.Length; i++)
-                        {
-                            ParticleSystemUpdateControl ctrl = psCtrls[i] as ParticleSystemUpdateControl;
-                            if (ctrl == null || ctrl.gameObject == null) continue;
-                            if (!IsAmbientSceneDecorationNode(ctrl.transform)) continue;
-
-                            if (ctrl.enabled)
-                            {
-                                ctrl.enabled = false;
-                                _trimmedBehaviours.Add(ctrl);
-                            }
-                            ParticleSystem ps = ctrl.GetComponent(typeof(ParticleSystem)) as ParticleSystem;
-                            if (ps != null && !ps.isPaused)
-                            {
-                                ps.Pause();
-                                _trimmedParticles.Add(ps);
-                            }
-                            Renderer psRen = ctrl.GetComponent(typeof(Renderer)) as Renderer;
-                            if (psRen != null && psRen.enabled)
-                            {
-                                psRen.enabled = false;
-                                _trimmedRenderers.Add(psRen);
-                            }
-                        }
-                    }
-                }
-                catch
-                {
-                }
-            }
-        }
-
-        private static bool IsAmbientSceneDecorationNode(Transform tr)
-        {
-            if (tr == null) return false;
-            bool underScene = false;
-            Transform cur = tr;
-            int depth = 0;
-            while (cur != null && depth < 16)
-            {
-                string n = cur.name;
-                if (!string.IsNullOrEmpty(n))
-                {
-                    string low = n.ToLowerInvariant();
-                    if (low.IndexOf("hero", StringComparison.Ordinal) >= 0 ||
-                        low.IndexOf("actor", StringComparison.Ordinal) >= 0 ||
-                        low.IndexOf("tower", StringComparison.Ordinal) >= 0 ||
-                        low.IndexOf("crystal", StringComparison.Ordinal) >= 0 ||
-                        low.IndexOf("fountain", StringComparison.Ordinal) >= 0 ||
-                        low.IndexOf("buff", StringComparison.Ordinal) >= 0 ||
-                        low.IndexOf("skill", StringComparison.Ordinal) >= 0 ||
-                        low.IndexOf("boss", StringComparison.Ordinal) >= 0)
-                    {
-                        return false;
-                    }
-                    if (low == "scene" || low.StartsWith("scene_", StringComparison.Ordinal) ||
-                        low.StartsWith("moba", StringComparison.Ordinal))
-                    {
-                        underScene = true;
-                    }
-                }
-                cur = cur.parent;
-                depth++;
-            }
-            return underScene;
         }
     }
 }

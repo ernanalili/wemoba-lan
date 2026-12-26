@@ -1514,6 +1514,7 @@ namespace WemobaLan
             WemobaSmartAiV2.ResetMatchState();
             WemobaTargetRingOverlay.Reset();
             WemobaSkillCancelFix.ResetMatchState();
+            WemobaGraphicsQuality.SetLocalDriverPending(!WemobaLanSession.IsOnlineGame);
             if (WemobaLanSession.IsOnlineGame)
             {
                 return new WemobaLanLockstepDriver();
@@ -4832,6 +4833,7 @@ namespace WemobaLan
             WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(battle);
             ResetOnlineBattleHooksState();
             EnsureBattleEffectPoolCaps();
+            WemobaGraphicsQuality.SelectBattleScene(battle);
             WemobaGraphicsQuality.ApplyGraphicsQuality(true);
             EnsureWideBattleCameraViewRange();
             WemobaBattlePrewarmer.RunPrewarmUnderLoading(battle);
@@ -5349,6 +5351,7 @@ namespace WemobaLan
 
         public static void OnBattleCameraPreLateUpdate(BattleCamera cam)
         {
+            WemobaGraphicsQuality.TickBattleVisuals();
             WemobaWildRiftTargeting.Tick();
             TickHoldNormalAttack();
             WemobaSkillCancelFix.TickInBattle();
@@ -12908,6 +12911,7 @@ namespace WemobaLan
 
         public static void OnLocalDriverDeInit()
         {
+            WemobaGraphicsQuality.SetLocalDriverPending(false);
             WemobaPracticeSandbox.ResetOnBattleExit();
             WemobaPveSandbox.OnBattleExit();
             WemobaSingleplayerCampaign.ResetOfflineAllyAfkMatchState();
