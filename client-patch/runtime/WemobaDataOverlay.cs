@@ -596,6 +596,9 @@ namespace WemobaLan
 
             // W6 Plan B: Deterministic PVP Building Armor/MagicDef & Backdoor Buff 20020010 anti-cheese fix
             ApplyBuildingMagicResistancePlanB(dm);
+
+            // G2: 11 built-in hidden skins + 8 standalone skin voice packs + 1.19.0 uncensored texts
+            WemobaHiddenSkinsAndAudio.ApplyAll(dm);
         }
 
         private static void PatchBuildingAttrRow(GameData<DataKey1, PvpMonsterAttrDesc> tbl, int id, int minArmor, int minMagicDef)

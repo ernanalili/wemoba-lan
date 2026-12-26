@@ -162,7 +162,7 @@ export function loadConfigFromEnv(
     maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
     createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
     createRoomSecretFile: (env.CREATE_ROOM_SECRET_FILE ?? '').trim(),
-    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 17, 0, 1000000),
+    minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 18, 0, 1000000),
     maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 36, 1, 1000),
     maxRooms: parseIntInRange(env.MAX_ROOMS, 60, 1, 5000),
     authFailWindowMs: parseIntInRange(

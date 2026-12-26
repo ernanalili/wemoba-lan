@@ -169,6 +169,7 @@ namespace WemobaLan
                 {
                     _setVSyncCountMethod.Invoke(null, new object[] { 0 });
                 }
+                WemobaHighRefreshRate.ApplyAndroidDisplayRefreshRate(wantFps, false);
             }
             catch
             {
@@ -194,6 +195,7 @@ namespace WemobaLan
                     _graphicsQualityBootApplied = true;
                     WemobaGraphicsQuality.ApplyGraphicsQuality(false);
                 }
+                WemobaHomeBgSettingsUi.ApplySavedLobbyBgm(false);
                 ReassertAndroidFullscreenAndCutout(false);
                 if (!_aiDefaultHardInitialized)
                 {
@@ -448,6 +450,7 @@ namespace WemobaLan
                         activity.Call("runOnUiThread", new object[] { new AndroidJavaRunnable(ApplyAndroidFullscreenAndCutoutOnUiThread) });
                     }
                 }
+                WemobaHighRefreshRate.ApplyAndroidDisplayRefreshRate(WemobaGraphicsQuality.ResolveTargetFps(), force);
             }
             catch (Exception ex)
             {
@@ -7144,6 +7147,22 @@ namespace WemobaLan
         public static void OnPvpSettingsInit(PVPSetingsCtrl ctrl)
         {
             WemobaSkillMargin.AttachToPvpSettings(ctrl);
+            WemobaHighRefreshRate.AttachToPvpSettings(ctrl);
+        }
+
+        public static float ComputeCameraSmoothLerpFactor(float origPercent)
+        {
+            return WemobaHighRefreshRate.ComputeCameraSmoothLerpFactor(origPercent);
+        }
+
+        public static string ResolveSkinMiddleTextureName(string orig, int heroId, string skinId)
+        {
+            return WemobaHiddenSkinsAndAudio.ResolveSkinMiddleTextureName(orig, heroId, skinId);
+        }
+
+        public static string ResolveSkinBigTextureName(string orig, int heroId, string skinId)
+        {
+            return WemobaHiddenSkinsAndAudio.ResolveSkinBigTextureName(orig, heroId, skinId);
         }
 
         // ---------------- Top MoneyBar 21:9 Edge Expansion & Gold / Diamond / Stamina Overflow Shrink Guard ----------------
@@ -7482,17 +7501,19 @@ namespace WemobaLan
             }
             try
             {
-                if (ctrl.festivalObj != null && !ctrl.festivalObj.activeSelf)
+                WemobaHomeBgSettingsUi.ApplySavedLobbyBgm(true);
+                bool winterFxOn = WemobaHomeBgSwitcher.IsWinterFestivalFxEnabled();
+                if (ctrl.festivalObj != null && ctrl.festivalObj.activeSelf != winterFxOn)
                 {
-                    ctrl.festivalObj.SetActive(true);
+                    ctrl.festivalObj.SetActive(winterFxOn);
                 }
                 if (ctrl.effectObjs != null)
                 {
                     for (int i = 0; i < ctrl.effectObjs.Length; i++)
                     {
-                        if (ctrl.effectObjs[i] != null && !ctrl.effectObjs[i].activeSelf)
+                        if (ctrl.effectObjs[i] != null && ctrl.effectObjs[i].activeSelf != winterFxOn)
                         {
-                            ctrl.effectObjs[i].SetActive(true);
+                            ctrl.effectObjs[i].SetActive(winterFxOn);
                         }
                     }
                 }
@@ -10205,13 +10226,17 @@ namespace WemobaLan
             {
                 return false;
             }
-            if (BattleUitls.IsRANDOMPVP() || BattleUitls.Is3V3Mode() || BattleUitls.IsArenaMode())
+            if (BattleUitls.IsRANDOMPVP() || BattleUitls.Is1V1Mode() || BattleUitls.Is3V3Mode() || BattleUitls.IsArenaMode())
             {
                 return false;
             }
             bool isOnline = WemobaLanSession.IsOnlineGame;
             MatchInitData init = isOnline ? WemobaLanSession.CurrentMatchInit : null;
             int mapId = (init != null && init.MapId > 0) ? init.MapId : BattleServerLogicCtrl.iMapID;
+            if (mapId == 1908)
+            {
+                return false;
+            }
             if (mapId == 1901 || mapId == 1902 || mapId == 1913 || mapId == 1914)
             {
                 return true;
@@ -10225,9 +10250,20 @@ namespace WemobaLan
 
         public static bool InterceptSnIf5v5OnStart(Moba.Skill.SNIf5v5 node, Moba.Skill.SkillFlow owner)
         {
-            if (node == null) return false;
-            if (!IsOfficial5v5RuleActive()) return false;
-            node.onYes.Go(node);
+            if (node == null || owner == null) return false;
+            // Exact equivalent of SkillNode.OnStart(owner) (SkillNode.cs:134-140)
+            node.bIsEnd = false;
+            node.CurrState = Moba.Skill.NodeState.Running;
+            node.owner = owner;
+            node.request = null;
+            if (IsOfficial5v5RuleActive())
+            {
+                node.onYes.Go(node);
+            }
+            else
+            {
+                node.onNo.Go(node);
+            }
             node.SetFinished();
             return true;
         }
@@ -12271,6 +12307,8 @@ namespace WemobaLan
             WemobaGraphicsQuality.SyncSystemSettingsToggles(ctrl);
             WemobaSingleplayerCampaign.OnSystemSettingsShow(ctrl);
             WemobaSkillMargin.AttachToSystemSettings(ctrl);
+            WemobaHomeBgSettingsUi.AttachToSystemSettings(ctrl);
+            WemobaHighRefreshRate.AttachToSystemSettings(ctrl);
         }
 
         public static bool InterceptSectionSaodang(SectionInfoCtrl ctrl)

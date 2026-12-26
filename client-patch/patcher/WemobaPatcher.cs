@@ -2251,6 +2251,36 @@ namespace WemobaPatcher
                 Instruction.Create(OpCodes.Ldarg_0)
             );
 
+            // G1: Make BattleCamera.UpdateBufferedPos camera smoothing frame-rate-independent (60 / 90 / 120 FPS)
+            {
+                MethodDefinition updBufMd = RequireMethod(camType, "UpdateBufferedPos", 1);
+                MethodReference smoothHook = ImportHook(mod, hooksType, "ComputeCameraSmoothLerpFactor", 1);
+                ExpandShortBranches(updBufMd.Body);
+                ILProcessor ilCam = updBufMd.Body.GetILProcessor();
+                var camIns = updBufMd.Body.Instructions;
+                int patchedSmooth = 0;
+                for (int i = 0; i < camIns.Count; i++)
+                {
+                    Instruction ins = camIns[i];
+                    if (ins.OpCode == OpCodes.Ldfld && ins.Operand is FieldReference)
+                    {
+                        FieldReference fr = (FieldReference)ins.Operand;
+                        if (fr.Name == "CameraSmoothPercent")
+                        {
+                            Instruction callSmooth = ilCam.Create(OpCodes.Call, smoothHook);
+                            ilCam.InsertAfter(ins, callSmooth);
+                            patchedSmooth++;
+                            i++;
+                        }
+                    }
+                }
+                if (patchedSmooth == 0)
+                {
+                    throw new InvalidOperationException("[WemobaPatcher] G1 failed: CameraSmoothPercent ldfld not found in BattleCamera::UpdateBufferedPos");
+                }
+                Console.WriteLine("[WemobaPatcher] G1: Patched BattleCamera::UpdateBufferedPos CameraSmoothPercent (" + patchedSmooth + " site(s)) for 90/120fps smoothing.");
+            }
+
             Console.WriteLine("[WemobaPatcher] Applied Left Teammate Avatar tap-to-switch & hold-to-peek camera hooks (AllyHeroInfo + BattleCamera + EasyJoyStickHandle).");
         }
 
@@ -7989,9 +8019,22 @@ namespace WemobaPatcher
                 throw new InvalidOperationException("Expected >=4 spawner TextAsset::get_bytes sites, hooked " + spHookCount);
             }
 
+            // 5. G2: Hidden skins H_R / H_T portrait & poster fallback (0 black/white boxes)
+            TypeDefinition heroSkinMgrType = RequireType(mod, "HeroSkinMgr");
+            InsertBeforeEveryRet(
+                RequireMethod(heroSkinMgrType, "GetSkinMiddleTextureName", 2),
+                ImportHook(mod, hooksType, "ResolveSkinMiddleTextureName", 3),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
+            );
+            InsertBeforeEveryRet(
+                RequireMethod(heroSkinMgrType, "GetSkinBigTextureName", 2),
+                ImportHook(mod, hooksType, "ResolveSkinBigTextureName", 3),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
+            );
+
             Console.WriteLine(
                 "[WemobaPatcher] Applied Runtime Resource Override hooks (TDR=1, SkillFlow=" + sfHookCount +
-                ", BevTree=" + bevHookCount + ", Spawner=" + spHookCount + ").");
+                ", BevTree=" + bevHookCount + ", Spawner=" + spHookCount + ", HiddenSkinArt=2).");
         }
 
         private static int WrapTextAssetGetBytes(MethodDefinition md, MethodReference hookRef, bool passMapAndId, OpCode idArgOp = default(OpCode))

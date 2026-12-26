@@ -1033,6 +1033,31 @@ namespace WemobaLan
             int myMpPct = GetMpPctD4(owner);
             bool hasManaBar = (owner.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_MP) > 0);
 
+            // Preserve an active recall channel (ActorStateId.Spell inside BevActionTp) against
+            // passive HP regen crossing tpHpGate mid-5s-channel, unless immediate danger appears.
+            bool isChannelingTp =
+                (owner.m_AISystem != null &&
+                 owner.m_AISystem.m_BevRootNode != null &&
+                 (owner.m_AISystem.m_BevRootNode.GetActiveNode() is BevActionTp) &&
+                 owner.actorInfo != null &&
+                 owner.actorInfo.behavior != null &&
+                 owner.actorInfo.behavior.logicMovement != null &&
+                 owner.actorInfo.behavior.logicMovement.state != null &&
+                 owner.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Spell);
+            if (isChannelingTp)
+            {
+                if (IsInDangerForRecall(owner))
+                {
+                    if (input.escapeParam != null)
+                    {
+                        input.escapeParam.bTrigger = true;
+                        input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
+                    }
+                    return 0;
+                }
+                return 1;
+            }
+
             // Already near fountain & healed enough -> stop camping fountain
             LogicVector3 spawnPos = ActorAIUtils.GetActorSpawnPos(owner);
             int distToFountain = ActorAIUtils.GetTargetDistance(owner, spawnPos);
@@ -1055,8 +1080,38 @@ namespace WemobaLan
                 return 0;
             }
 
-            // Safe Recall Gate: NEVER channel recall under enemy tower or with nearby enemies; escape first!
-            if (IsInDangerForRecall(owner))
+            // Vanilla BevActionTp::DoUseTpSkill skips casting 9990201 when dist <= 20m (200000),
+            // leaving stateId=Running -> CheckDeBuffFinished(BevActionTp.cs:154) aborts on Frame 1
+            // in a 15Hz thrash loop. Walk home cleanly via BevActionEscape for 11.5m~20m instead.
+            if (distToFountain <= 200000)
+            {
+                if (distToFountain > 115000 && input.escapeParam != null)
+                {
+                    input.escapeParam.bTrigger = true;
+                    input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
+                }
+                return 0;
+            }
+
+            // Pre-check all BevActionTp::DoUseTpSkill guards (danger, IsInBattle 3s timer,
+            // visual-range enemy hero/minion, TP skill CD/mCommCD) so we NEVER enter BevActionTp
+            // when DoUseTpSkill would skip casting and trigger CheckDeBuffFinished Frame-1 thrash.
+            bool tpSkillReady = false;
+            if (owner.actorInfo != null && owner.actorInfo.behavior != null)
+            {
+                MobaSkill tpSkill = owner.actorInfo.behavior.FindMobaSkillById(ActorAIUtils.GetTpSkillID());
+                if (tpSkill != null && tpSkill.skillData != null && tpSkill.iRestCoolDownFrames <= 0)
+                {
+                    bool inCommCd = (owner.mCommCD != null && owner.mCommCD.IsInCDByCapIndex(tpSkill.skillData.iCapIndex));
+                    tpSkillReady = !inCommCd;
+                }
+            }
+            bool inBattle = (owner.m_AISystem != null && owner.m_AISystem.IsInBattle());
+            bool visualEnemyNear = (ActorAIUtils.GetTpAllEnemyCntByVisualRange(owner) > 0);
+
+            // Safe Recall Gate: NEVER channel recall under enemy tower, with nearby/visual enemies,
+            // during 3s combat timer, or while TP skill is on CD; retreat via BevActionEscape first!
+            if (IsInDangerForRecall(owner) || inBattle || visualEnemyNear || !tpSkillReady)
             {
                 if (input.escapeParam != null)
                 {

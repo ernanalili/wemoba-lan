@@ -17,7 +17,9 @@ namespace WemobaLan
     /// </summary>
     public static class WemobaEffectSanitizer
     {
-        private const float MaxSafeScale = 8.0f;
+        // Legitimate ground rings & AoE indicators reach 12m (towers), 20m (fountain), up to ~35m (global ults).
+        // Only clamp truly runaway/corrupt scale explosions (> 50f or NaN/Infinity) so tower range rings are never shrunk.
+        private const float MaxSafeScale = 50.0f;
         private const float MinSafeScale = 0.05f;
         private const float MaxSafeAbsY = 80.0f;
         private const float NearClipHideZ = 4.5f;

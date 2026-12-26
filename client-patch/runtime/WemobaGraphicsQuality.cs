@@ -229,6 +229,8 @@ namespace WemobaLan
                         }
                     }
                 }
+
+                WemobaHighRefreshRate.RefreshAllLabels();
             }
             catch
             {
@@ -267,6 +269,7 @@ namespace WemobaLan
             int clean = SanitizeFrameRate((int)val);
             _frameRateLoaded = true;
             _cachedFrameRate = clean;
+            WemobaHighRefreshRate.ClearHighFpsOverrideSilently();
             try
             {
                 PlayerPrefs.SetInt(PrefFrameRateKey, clean);
@@ -288,6 +291,12 @@ namespace WemobaLan
                 if (rFps < 10) rFps = 10;
                 if (rFps > 120) rFps = 120;
                 return rFps;
+            }
+
+            int highCap = WemobaHighRefreshRate.GetHighFpsCap();
+            if (highCap == 90 || highCap == 120)
+            {
+                return highCap;
             }
 
             SystemSetingsConstant.FrameRateType fr = GetFrameRateSetting();
