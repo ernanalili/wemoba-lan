@@ -642,6 +642,7 @@ namespace WemobaLan
             ClearOnlineLocalTargetSwitchCaches(true);
             WemobaOfflineCustomRoom.ResetAllState(true);
             WemobaHeroFixes.ResetMatchTransientState();
+            WemobaEffectSanitizer.ResetMatchTransientState();
             WemobaSmartAiV2.ResetMatchState();
             WemobaSurrenderAndModeRules.OnBattleReset();
             WemobaPracticeSandbox.ResetOnBattleExit();
@@ -1523,6 +1524,7 @@ namespace WemobaLan
         public static BattleDriver CreateBattleDriver()
         {
             WemobaHeroFixes.ResetMatchTransientState();
+            WemobaEffectSanitizer.ResetMatchTransientState();
             WemobaSmartAiV2.ResetMatchState();
             if (WemobaLanSession.IsOnlineGame)
             {
@@ -2027,6 +2029,295 @@ namespace WemobaLan
                 }
             }
             return curNext;
+        }
+
+        // W7 [P0 #95 霜狼酋长 2技能推墙 + 吕布/霜狼大招动态墙]: Pure 64-bit integer Liang-Barsky OBB & Ring raycasts
+        private static bool RaycastSegmentObb2D(
+            OnlineDoorObb obb,
+            LogicVector3 src,
+            LogicVector3 dst,
+            out long bestTD4)
+        {
+            bestTD4 = 10000L;
+            long halfU = (long)obb.HalfExtU;
+            long halfV = (long)obb.HalfExtV;
+
+            long sDx = (long)src.x - (long)obb.CenterX;
+            long sDz = (long)src.z - (long)obb.CenterZ;
+            long srcU = (sDx * (long)obb.AxisUX + sDz * (long)obb.AxisUZ) / 10000L;
+            long srcV = (sDx * (long)obb.AxisVX + sDz * (long)obb.AxisVZ) / 10000L;
+
+            long dDx = (long)dst.x - (long)obb.CenterX;
+            long dDz = (long)dst.z - (long)obb.CenterZ;
+            long dstU = (dDx * (long)obb.AxisUX + dDz * (long)obb.AxisUZ) / 10000L;
+            long dstV = (dDx * (long)obb.AxisVX + dDz * (long)obb.AxisVZ) / 10000L;
+
+            if (Math.Abs(srcU) <= halfU && Math.Abs(srcV) <= halfV)
+            {
+                return false;
+            }
+
+            long du = dstU - srcU;
+            long dv = dstV - srcV;
+            long t0Num = 0L;
+            long t0Den = 1L;
+            long t1Num = 1L;
+            long t1Den = 1L;
+
+            for (int edge = 0; edge < 4; edge++)
+            {
+                long p;
+                long q;
+                if (edge == 0) { p = -du; q = srcU + halfU; }
+                else if (edge == 1) { p = du; q = halfU - srcU; }
+                else if (edge == 2) { p = -dv; q = srcV + halfV; }
+                else { p = dv; q = halfV - srcV; }
+
+                if (p == 0L)
+                {
+                    if (q < 0L) return false;
+                }
+                else if (p < 0L)
+                {
+                    long num = -q;
+                    long den = -p;
+                    if (num * t0Den > t0Num * den)
+                    {
+                        t0Num = num;
+                        t0Den = den;
+                    }
+                }
+                else
+                {
+                    long num = q;
+                    long den = p;
+                    if (num * t1Den < t1Num * den)
+                    {
+                        t1Num = num;
+                        t1Den = den;
+                    }
+                }
+                if (t0Num * t1Den > t1Num * t0Den)
+                {
+                    return false;
+                }
+            }
+
+            if (t0Den <= 0L || t0Num < 0L || t0Num > t0Den)
+            {
+                return false;
+            }
+            bestTD4 = (t0Num * 10000L) / t0Den;
+            return true;
+        }
+
+        private static bool RaycastSegmentRing2D(
+            OnlineDynamicObstruct ring,
+            LogicVector3 src,
+            LogicVector3 dst,
+            out long bestTD4)
+        {
+            bestTD4 = 10000L;
+            long sx = ((long)src.x - (long)ring.CenterX) / 100L;
+            long sz = ((long)src.z - (long)ring.CenterZ) / 100L;
+            long dx = ((long)dst.x - (long)src.x) / 100L;
+            long dz = ((long)dst.z - (long)src.z) / 100L;
+            long a = dx * dx + dz * dz;
+            if (a <= 0L) return false;
+
+            long srcR2 = sx * sx + sz * sz;
+            long innerR = (long)ring.InnerR / 100L;
+            long outerR = (long)ring.OuterR / 100L;
+
+            long targetR;
+            bool crossingOutward;
+            if (srcR2 <= innerR * innerR)
+            {
+                targetR = innerR;
+                crossingOutward = true;
+            }
+            else if (srcR2 >= outerR * outerR)
+            {
+                targetR = outerR;
+                crossingOutward = false;
+            }
+            else
+            {
+                return false;
+            }
+
+            long b = 2L * (sx * dx + sz * dz);
+            long c = srcR2 - targetR * targetR;
+            long disc = b * b - 4L * a * c;
+            if (disc < 0L) return false;
+
+            long sqrtDisc = ISqrt64Hooks(disc);
+            long num = crossingOutward ? (-b + sqrtDisc) : (-b - sqrtDisc);
+            long den = 2L * a;
+            if (den <= 0L || num < 0L || num > den) return false;
+
+            bestTD4 = (num * 10000L) / den;
+            return true;
+        }
+
+        private static bool RaycastOnlineDynamicObstructs(
+            LogicVector3 srcD4,
+            LogicVector3 dstD4,
+            out LogicVector3 hitD4)
+        {
+            hitD4 = dstD4;
+            if (!WemobaLanSession.IsOnlineGame)
+            {
+                return false;
+            }
+            bool anyHit = false;
+            long minTD4 = 10001L;
+
+            if (!_onlineDoorOpened)
+            {
+                int doorCount = _onlineFountainDoors.Count;
+                for (int i = 0; i < doorCount; i++)
+                {
+                    long tD4;
+                    if (RaycastSegmentObb2D(_onlineFountainDoors[i], srcD4, dstD4, out tD4) && tD4 < minTD4)
+                    {
+                        minTD4 = tD4;
+                        anyHit = true;
+                    }
+                }
+            }
+
+            int obsCount = _activeOnlineObstructs.Count;
+            for (int i = 0; i < obsCount; i++)
+            {
+                OnlineDynamicObstruct dynObs = _activeOnlineObstructs[i];
+                long tD4;
+                bool hit = dynObs.IsRing
+                    ? RaycastSegmentRing2D(dynObs, srcD4, dstD4, out tD4)
+                    : RaycastSegmentObb2D(dynObs.Obb, srcD4, dstD4, out tD4);
+                if (hit && tD4 < minTD4)
+                {
+                    minTD4 = tD4;
+                    anyHit = true;
+                }
+            }
+
+            if (!anyHit) return false;
+
+            long segDx = (long)dstD4.x - (long)srcD4.x;
+            long segDy = (long)dstD4.y - (long)srcD4.y;
+            long segDz = (long)dstD4.z - (long)srcD4.z;
+            long segLen = ISqrt64Hooks(segDx * segDx + segDz * segDz);
+            long hitDist = (segLen * minTD4) / 10000L;
+            if (hitDist > 1000L) hitDist -= 1000L;
+            else hitDist = 0L;
+
+            if (segLen > 0L)
+            {
+                hitD4 = new LogicVector3(
+                    srcD4.x + (int)((segDx * hitDist) / segLen),
+                    srcD4.y + (int)((segDy * hitDist) / segLen),
+                    srcD4.z + (int)((segDz * hitDist) / segLen)
+                );
+            }
+            else
+            {
+                hitD4 = srcD4;
+            }
+            return true;
+        }
+
+        public static bool ResolveCanReachPositionEx(Moba.MeshMap.MeshMapMgr meshMap, Vector3 src, ref Vector3 dst)
+        {
+            LogicVector3 srcD4 = LogicVector3.FromFloat(src);
+            LogicVector3 dstD4 = LogicVector3.FromFloat(dst);
+            Vector3 qSrc = srcD4.ToFloat();
+            Vector3 qDst = dstD4.ToFloat();
+
+            NavMeshHit navHit;
+            bool hit = NavMesh.Raycast(qSrc, qDst, out navHit, -1);
+
+            if (!hit && meshMap != null && meshMap.mMapBaseY != null)
+            {
+                Vector3 adjSrc = qSrc;
+                Vector3 adjDst = qDst;
+                adjSrc.y = meshMap.mMapBaseY.GetBaseYAndAdjust(qSrc);
+                adjDst.y = meshMap.mMapBaseY.GetBaseYAndAdjust(qDst);
+                adjSrc = LogicVector3.FromFloat(adjSrc).ToFloat();
+                adjDst = LogicVector3.FromFloat(adjDst).ToFloat();
+                hit = NavMesh.Raycast(adjSrc, adjDst, out navHit, -1);
+                if (!hit)
+                {
+                    NavMeshHit snapSrc;
+                    if (NavMesh.SamplePosition(adjSrc, out snapSrc, 1.0f, -1))
+                    {
+                        Vector3 sSrc = LogicVector3.FromFloat(snapSrc.position).ToFloat();
+                        hit = NavMesh.Raycast(sSrc, adjDst, out navHit, -1);
+                    }
+                }
+            }
+
+            LogicVector3 bestDstD4 = hit ? LogicVector3.FromFloat(navHit.position) : dstD4;
+
+            LogicVector3 dynHitD4;
+            if (RaycastOnlineDynamicObstructs(srcD4, bestDstD4, out dynHitD4))
+            {
+                bestDstD4 = dynHitD4;
+                hit = true;
+            }
+
+            if (hit)
+            {
+                dst = bestDstD4.ToFloat();
+            }
+            return hit;
+        }
+
+        public static Vector3 ResolveCanReachPosition(Moba.MeshMap.MeshMapMgr meshMap, Vector3 src, Vector3 dst)
+        {
+            ResolveCanReachPositionEx(meshMap, src, ref dst);
+            return dst;
+        }
+
+        public static void OnPreHeroTimeMoveFlyLogicFinished(Moba.Skill.HeroTimeMove node)
+        {
+            WemobaHeroFixes.OnPreHeroTimeMoveFlyLogicFinished(node);
+        }
+
+        public static bool ShouldBlockBevHeroCondStand(Moba.BevNodeInputParam input)
+        {
+            return WemobaHeroFixes.ShouldBlockBevHeroCondStand(input);
+        }
+
+        public static bool HasMovePosCmdBreakingBevActionSkill(Moba.AICmdSystem cmdSys, Moba.Bev_Command cmd, Moba.BevNodeInputParam input)
+        {
+            return WemobaHeroFixes.HasMovePosCmdBreakingBevActionSkill(cmdSys, cmd, input);
+        }
+
+        public static long ScaleBuildingApBonusDmg(MAMI_Logic.DamageCalculator dc, long rawBonus)
+        {
+            return WemobaHeroFixes.ScaleBuildingApBonusDmg(dc, rawBonus);
+        }
+
+        // W2: Pure visual-layer VFX pool & near-clip giant-fog guardrail hooks
+        public static void OnPreEffectPlayerPlayPos(Moba.EffectPlayer ep)
+        {
+            WemobaEffectSanitizer.OnPreEffectPlayerPlayPos(ep);
+        }
+
+        public static void OnPostReplayEffect(PoolResItem item, Vector3 pos, GameObject parent)
+        {
+            WemobaEffectSanitizer.OnPostReplayEffect(item, pos, parent);
+        }
+
+        public static void OnPostEffectPlayerRecycle(Moba.EffectPlayer ep)
+        {
+            WemobaEffectSanitizer.OnPostEffectPlayerRecycle(ep);
+        }
+
+        public static void OnPostEffectPlayerLateUpdate(Moba.EffectPlayer ep)
+        {
+            WemobaEffectSanitizer.OnPostEffectPlayerLateUpdate(ep);
         }
 
         // A.1: BattleAIGankGroupSystem::CheckGankGroupStatus symmetric local-owner & human-member checks
@@ -6414,14 +6705,13 @@ namespace WemobaLan
                 return 0f;
             }
             float aspect = (float)w / (float)h;
+            if (Moba.BattleUitls.CurrentBattle != null)
+            {
+                return WemobaSkillMargin.GetBattleLeftInsetRatio(aspect);
+            }
             if (aspect <= 1.85f)
             {
                 return 0f;
-            }
-            // ABSOLUTE RED LINE: In-battle HUD keeps exact 0.04f baseline (with 1.8% right skill-button inset & 0px center shift)
-            if (Moba.BattleUitls.CurrentBattle != null)
-            {
-                return 0.04f;
             }
             // Non-battle pages use symmetric 2.4% per-side safe margin for rounded corners / punch-holes
             return 0.024f;
@@ -6798,21 +7088,25 @@ namespace WemobaLan
             }
         }
 
-        // ---------------- In-Battle Skill & Attack Button 1.8% Right Limit (Zero Center HUD Shift) ----------------
+        // ---------------- In-Battle Customizable Skill Side-Margin (0% ~ 8%, <=160px cap) ----------------
 
         public static float AdjustBattleRightViewport(Camera cam, float origRight)
         {
             if (cam == null || !cam.orthographic) return origRight;
-            if (Moba.BattleUitls.CurrentBattle != null && WidescreenSafe55.GetSafeInsetRatio() > 0f)
+            if (Moba.BattleUitls.CurrentBattle != null)
             {
-                return 0.982f; // 局内右边缘留 1.8% (~57px)，比原版右移 ~70px 且不贴死右边缘
+                float r = WemobaSkillMargin.GetBattleRightInsetRatio();
+                if (r > 0f || WemobaSkillMargin.HasCustomUserMargin())
+                {
+                    return 1f - r;
+                }
             }
             return origRight;
         }
 
         public static void AdjustBattleAnchorUnclippedPanel(UIAnchor anchor, float halfScale)
         {
-            if (anchor == null || Moba.BattleUitls.CurrentBattle == null || WidescreenSafe55.GetSafeInsetRatio() <= 0f)
+            if (anchor == null || Moba.BattleUitls.CurrentBattle == null)
             {
                 return;
             }
@@ -6820,14 +7114,17 @@ namespace WemobaLan
                 anchor.side == UIAnchor.Side.TopRight ||
                 anchor.side == UIAnchor.Side.BottomRight)
             {
-                // Centered local rect: (1 - 2 * 0.018) * Screen.width * halfScale = 0.964f * Screen.width * halfScale
-                anchor.mRect.xMax = (float)Screen.width * 0.964f * halfScale;
+                float r = WemobaSkillMargin.GetBattleRightInsetRatio();
+                if (r > 0f || WemobaSkillMargin.HasCustomUserMargin())
+                {
+                    anchor.mRect.xMax = (float)Screen.width * (1f - 2f * r) * halfScale;
+                }
             }
         }
 
         public static void AdjustBattleAnchorCameraPixelRect(UIAnchor anchor)
         {
-            if (anchor == null || anchor.uiCamera == null || Moba.BattleUitls.CurrentBattle == null || WidescreenSafe55.GetSafeInsetRatio() <= 0f)
+            if (anchor == null || anchor.uiCamera == null || Moba.BattleUitls.CurrentBattle == null)
             {
                 return;
             }
@@ -6835,9 +7132,18 @@ namespace WemobaLan
                 anchor.side == UIAnchor.Side.TopRight ||
                 anchor.side == UIAnchor.Side.BottomRight)
             {
-                Rect raw = anchor.uiCamera.pixelRect;
-                anchor.mRect.xMax = raw.xMax - raw.width * 0.018f;
+                float r = WemobaSkillMargin.GetBattleRightInsetRatio();
+                if (r > 0f || WemobaSkillMargin.HasCustomUserMargin())
+                {
+                    Rect raw = anchor.uiCamera.pixelRect;
+                    anchor.mRect.xMax = raw.xMax - raw.width * r;
+                }
             }
+        }
+
+        public static void OnPvpSettingsInit(PVPSetingsCtrl ctrl)
+        {
+            WemobaSkillMargin.AttachToPvpSettings(ctrl);
         }
 
         // ---------------- Top MoneyBar 21:9 Edge Expansion & Gold / Diamond / Stamina Overflow Shrink Guard ----------------
@@ -9892,6 +10198,62 @@ namespace WemobaLan
             return 2;      // Guaranteed valid fallback (5v5 PVC, all ratios 100%, never 0)
         }
 
+        // W8-B: Official 5v5 PVP rules (5.0s recall, 15.0m exp share radius, 0 PVC exp inflation)
+        public static bool IsOfficial5v5RuleActive()
+        {
+            if (BattleUitls.IsPVEMode() || GodxModesLocal.ChallengeActive())
+            {
+                return false;
+            }
+            if (BattleUitls.IsRANDOMPVP() || BattleUitls.Is3V3Mode() || BattleUitls.IsArenaMode())
+            {
+                return false;
+            }
+            bool isOnline = WemobaLanSession.IsOnlineGame;
+            MatchInitData init = isOnline ? WemobaLanSession.CurrentMatchInit : null;
+            int mapId = (init != null && init.MapId > 0) ? init.MapId : BattleServerLogicCtrl.iMapID;
+            if (mapId == 1901 || mapId == 1902 || mapId == 1913 || mapId == 1914)
+            {
+                return true;
+            }
+            if (MobaGameType.mainLandType == MainlandPlayType.EN_MAINLAND_PLAY_TYPE_PVP_MOBA_5V5)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public static bool InterceptSnIf5v5OnStart(Moba.Skill.SNIf5v5 node, Moba.Skill.SkillFlow owner)
+        {
+            if (node == null) return false;
+            if (!IsOfficial5v5RuleActive()) return false;
+            node.onYes.Go(node);
+            node.SetFinished();
+            return true;
+        }
+
+        public static int ResolveBiologyExpShareRange(int origRange)
+        {
+            return IsOfficial5v5RuleActive() ? 150000 : origRange;
+        }
+
+        public static bool InterceptCheckLevelUp(Moba.BattleRecordSystem recSys, ActorInfo to)
+        {
+            if (to == null || to.RoleData == null) return false;
+            if (BattleUitls.IsOnlineBattle()) return false;
+            while (to.RoleData.Level < 10)
+            {
+                uint needExp = ActorDataBase.GetHeroLevelUpNeedExp(to.RoleData.Level);
+                if (needExp == 0u || to.RoleData.Exp < needExp)
+                {
+                    break;
+                }
+                to.RoleData.Exp -= needExp;
+                to.LevelUp(1);
+            }
+            return true;
+        }
+
         public static int OverrideBattleExpIncreaseRatio(int mode, int orig)
         {
             return WemobaSurrenderAndModeRules.OverrideExpIncreaseRatio(mode, orig);
@@ -11908,6 +12270,7 @@ namespace WemobaLan
         {
             WemobaGraphicsQuality.SyncSystemSettingsToggles(ctrl);
             WemobaSingleplayerCampaign.OnSystemSettingsShow(ctrl);
+            WemobaSkillMargin.AttachToSystemSettings(ctrl);
         }
 
         public static bool InterceptSectionSaodang(SectionInfoCtrl ctrl)

@@ -591,7 +591,97 @@ namespace WemobaLan
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[WemobaDataOverlay] InjectBackportedTdrRows failed: " + ex.Message);
+                Debug.LogWarning("[WemobaDataOverlay] InjectBackportedTdrRows (HeroSkinDesc) failed: " + ex.Message);
+            }
+
+            // W6 Plan B: Deterministic PVP Building Armor/MagicDef & Backdoor Buff 20020010 anti-cheese fix
+            ApplyBuildingMagicResistancePlanB(dm);
+        }
+
+        private static void PatchBuildingAttrRow(GameData<DataKey1, PvpMonsterAttrDesc> tbl, int id, int minArmor, int minMagicDef)
+        {
+            PvpMonsterAttrDesc row;
+            if (tbl.dataTable.TryGetValue(DataKey1.Key(id), out row) && row != null)
+            {
+                if (row.iArmor < minArmor) row.iArmor = minArmor;
+                if (row.iMagicDef < minMagicDef) row.iMagicDef = minMagicDef;
+            }
+        }
+
+        private static void ApplyBuildingMagicResistancePlanB(GameDataMgr dm)
+        {
+            if (dm == null || dm.gameTables == null) return;
+            try
+            {
+                // 1. PvpMonsterAttrDesc: backfill missing Armor & MagicDef on 1v1/3v3 & legacy 5v5 buildings
+                object rawPma;
+                if (dm.gameTables.TryGetValue(typeof(PvpMonsterAttrDesc).GetHashCode(), out rawPma))
+                {
+                    GameData<DataKey1, PvpMonsterAttrDesc> pmaTbl = rawPma as GameData<DataKey1, PvpMonsterAttrDesc>;
+                    if (pmaTbl != null && pmaTbl.dataTable != null)
+                    {
+                        // 1v1 / 3v3 towers & crystals (2468~2471): Armor=100, MagicDef=200
+                        PatchBuildingAttrRow(pmaTbl, 2468, 100, 200);
+                        PatchBuildingAttrRow(pmaTbl, 2470, 100, 200);
+                        PatchBuildingAttrRow(pmaTbl, 2469, 100, 200);
+                        PatchBuildingAttrRow(pmaTbl, 2471, 100, 200);
+
+                        // Legacy 5v5 towers: Armor=100, MagicDef=300
+                        int[] legacyTowers = new int[] { 2444, 2446, 2201, 2221, 2321, 2341, 2456, 2458 };
+                        for (int i = 0; i < legacyTowers.Length; i++)
+                        {
+                            PatchBuildingAttrRow(pmaTbl, legacyTowers[i], 100, 300);
+                        }
+                        // Legacy 5v5 crystals: Armor=200, MagicDef=300
+                        int[] legacyCrystals = new int[] { 2445, 2447, 2211, 2231, 2331, 2351, 2457, 2459 };
+                        for (int i = 0; i < legacyCrystals.Length; i++)
+                        {
+                            PatchBuildingAttrRow(pmaTbl, legacyCrystals[i], 200, 300);
+                        }
+                    }
+                }
+
+                // 2. CreatureDescCompress: ensure legacy 2456~2459 buildings carry backdoor detector Buff 20020010
+                object rawCr;
+                if (dm.gameTables.TryGetValue(typeof(CreatureDescCompress).GetHashCode(), out rawCr))
+                {
+                    GameData<DataKey1, CreatureDescCompress> crTbl = rawCr as GameData<DataKey1, CreatureDescCompress>;
+                    if (crTbl != null && crTbl.dataTable != null)
+                    {
+                        int[] legacyNoBuff = new int[] { 2456, 2457, 2458, 2459 };
+                        for (int i = 0; i < legacyNoBuff.Length; i++)
+                        {
+                            CreatureDescCompress cr;
+                            if (crTbl.dataTable.TryGetValue(DataKey1.Key(legacyNoBuff[i]), out cr) && cr != null)
+                            {
+                                if (cr.iInitialBuffID == 0) cr.iInitialBuffID = 20020010;
+                            }
+                        }
+                    }
+                }
+
+                // 3. BuffDescCompress: fix Buff 20020010 backdoor shield cheese (iTriggerParam1: 1007005 -> 7)
+                //    so both mount & unmount strictly check OppositeDogface (enemy minions) every 0.5s!
+                object rawBuff;
+                if (dm.gameTables.TryGetValue(typeof(BuffDescCompress).GetHashCode(), out rawBuff))
+                {
+                    GameData<DataKey1, BuffDescCompress> buffTbl = rawBuff as GameData<DataKey1, BuffDescCompress>;
+                    if (buffTbl != null && buffTbl.dataTable != null)
+                    {
+                        BuffDescCompress b20020010;
+                        if (buffTbl.dataTable.TryGetValue(DataKey1.Key(20020010), out b20020010) &&
+                            b20020010 != null && b20020010.astEffects != null && b20020010.astEffects.Length > 0 &&
+                            b20020010.astEffects[0] != null && b20020010.astEffects[0].bType == 79)
+                        {
+                            b20020010.astEffects[0].iTriggerParam1 = 7;
+                            Debug.Log("[WemobaDataOverlay] W6 Plan B applied: legacy building MR/Armor + Buff 20020010 anti-cheese (7)");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaDataOverlay] ApplyBuildingMagicResistancePlanB failed: " + ex.Message);
             }
         }
     }

@@ -956,13 +956,15 @@ namespace WemobaLan
                                         // Putting [MoveForward(2), PlaySkill(4)] in the same frame sets BEVCMD_MOVEPOS on the cast tick,
                                         // causing BevActionSkill::_DoExecute (invoked in the same BevNodeTerminal::_DoTick right after _DoEnter)
                                         // to immediately abort and cancel HeroTimeMove dash skills (e.g. #54 灵狐公主 Skill 2) before they move.
+                                        // W3 [P0]: Discard stale pre-cast _pendingMoveForward instead of flushing it 95ms later
+                                        // right into SNSpell's 0~0.3s ActorStateNode lock window (Longnv R / Fengbao / Panshen).
+                                        // If the player keeps holding the joystick after casting, subsequent frames emit fresh MoveForward.
                                         if (_hasPendingMoveForward)
                                         {
                                             _lastMoveForwardDirX = _pendingMoveForward.t5;
                                             _lastMoveForwardDirZ = _pendingMoveForward.t6;
+                                            _hasPendingMoveForward = false;
                                         }
-                                        // Keep _hasPendingMoveForward intact so a held joystick vector flushes right after
-                                        // the 95ms debounce window (where AISystem::CmdPre protects active skill QianYao).
                                         _lastLocalNonNormalSkillSendTime = now;
                                         _lastLocalNonNormalSkillFrame = _currFrame;
                                     }

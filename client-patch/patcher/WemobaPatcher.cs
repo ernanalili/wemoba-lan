@@ -549,11 +549,18 @@ namespace WemobaPatcher
                 "ActorMovement",
                 "ActorEffectCtrl",
                 "ResPoolForNc",
+                "PoolResItem",
+                "Moba.EffectPlayer",
                 "Moba.Skill.VarCtrlFlyEffectNode",
                 "Moba.Skill.SpeedEffect",
                 "Moba.Skill.SNTwoPoint",
                 "Moba.Skill.ColliderCheckNode",
                 "Moba.Skill.HeroTimeMove",
+                "Moba.Skill.Repeat",
+                "Moba.Skill.SNIf5v5",
+                "Moba.BevHeroCondStand",
+                "Moba.BevActionSkill",
+                "PVPSetingsCtrl",
                 "Moba.Skill.MoveP2PNode",
                 "Moba.Skill.EffectRandomPlay",
                 "Moba.Skill.SNOnePoint",
@@ -9520,6 +9527,277 @@ namespace WemobaPatcher
                     throw new InvalidOperationException("Expected 1 HashSet::Add in LoadingArtwork::StartOfflineAdventure, found " + patchedHashAdd);
                 }
                 verifiedPkg3.Add(startOffAdvMd);
+            }
+
+            // 8. W3 (Longnv R & SNSpell Official Cast) + W6 Plan B (Building MR) + W7 (Frostwolf W Wall Stun) + W8 (Custom Margin & Official 5v5 Recall/Exp)
+            {
+                // W3-1: BevHeroCondStand::ExternalCondition -> block StandLS from killing ActorStateId.Spell
+                MethodDefinition condStandMd = RequireMethod(RequireType(mod, "Moba.BevHeroCondStand"), "ExternalCondition", 1);
+                ExpandShortBranches(condStandMd.Body);
+                {
+                    MethodReference blockStandHook = ImportHook(mod, hooksType, "ShouldBlockBevHeroCondStand", 1);
+                    ILProcessor ilCs = condStandMd.Body.GetILProcessor();
+                    Instruction firstCs = condStandMd.Body.Instructions[0];
+                    ilCs.InsertBefore(firstCs, ilCs.Create(OpCodes.Ldarg_1));
+                    ilCs.InsertBefore(firstCs, ilCs.Create(OpCodes.Call, blockStandHook));
+                    ilCs.InsertBefore(firstCs, ilCs.Create(OpCodes.Brfalse, firstCs));
+                    ilCs.InsertBefore(firstCs, ilCs.Create(OpCodes.Ldc_I4_0));
+                    ilCs.InsertBefore(firstCs, ilCs.Create(OpCodes.Ret));
+                }
+                verifiedPkg3.Add(condStandMd);
+
+                // W3-3: BevActionSkill::_DoExecute -> protect SNSpell during initial ActorStateNode(bCanNotMove=true) window
+                MethodDefinition bevSkillExecMd = RequireMethod(RequireType(mod, "Moba.BevActionSkill"), "_DoExecute", 2);
+                ExpandShortBranches(bevSkillExecMd.Body);
+                {
+                    MethodReference moveBreakHook = ImportHook(mod, hooksType, "HasMovePosCmdBreakingBevActionSkill", 3);
+                    ILProcessor ilBs = bevSkillExecMd.Body.GetILProcessor();
+                    int patchedHasCmd = 0;
+                    var bsIns = bevSkillExecMd.Body.Instructions;
+                    for (int i = 0; i < bsIns.Count; i++)
+                    {
+                        if (bsIns[i].OpCode == OpCodes.Callvirt || bsIns[i].OpCode == OpCodes.Call)
+                        {
+                            MethodReference mr = bsIns[i].Operand as MethodReference;
+                            if (mr != null && mr.Name == "HasCurFrameCmd" && mr.Parameters.Count == 1 &&
+                                mr.DeclaringType != null && mr.DeclaringType.FullName == "Moba.AICmdSystem")
+                            {
+                                Instruction target = bsIns[i];
+                                ilBs.InsertBefore(target, ilBs.Create(OpCodes.Ldarg_1));
+                                target.OpCode = OpCodes.Call;
+                                target.Operand = moveBreakHook;
+                                patchedHasCmd++;
+                                i++;
+                            }
+                        }
+                    }
+                    if (patchedHasCmd != 1)
+                    {
+                        throw new InvalidOperationException("Expected 1 AICmdSystem::HasCurFrameCmd in BevActionSkill::_DoExecute, patched=" + patchedHasCmd);
+                    }
+                }
+                verifiedPkg3.Add(bevSkillExecMd);
+
+                // W6 Plan B: DamageCalculator::CalcHitValue -> route BaseConfig(44) +30% AP building bonus through ScaleBuildingApBonusDmg
+                MethodDefinition dmgCalcMd = RequireMethod(RequireType(mod, "MAMI_Logic.DamageCalculator"), "CalcHitValue", 0);
+                ExpandShortBranches(dmgCalcMd.Body);
+                {
+                    MethodReference scaleBldHook = ImportHook(mod, hooksType, "ScaleBuildingApBonusDmg", 2);
+                    ILProcessor ilDc = dmgCalcMd.Body.GetILProcessor();
+                    var dcIns = dmgCalcMd.Body.Instructions;
+                    int patchedBldBonus = 0;
+                    for (int i = 0; i < dcIns.Count; i++)
+                    {
+                        // Match ldc.i4.s 44 / ldc.i4 44 followed within 3 instructions by GetGameData<BaseConfig>
+                        if ((dcIns[i].OpCode == OpCodes.Ldc_I4_S && (sbyte)dcIns[i].Operand == 44) ||
+                            (dcIns[i].OpCode == OpCodes.Ldc_I4 && (int)dcIns[i].Operand == 44))
+                        {
+                            bool isBaseCfg44 = false;
+                            for (int k = i + 1; k < Math.Min(dcIns.Count, i + 4); k++)
+                            {
+                                MethodReference mr = dcIns[k].Operand as MethodReference;
+                                if (mr != null && mr.Name == "GetGameData" && mr.FullName.Contains("BaseConfig"))
+                                {
+                                    isBaseCfg44 = true;
+                                    break;
+                                }
+                            }
+                            if (isBaseCfg44)
+                            {
+                                for (int j = i + 1; j < Math.Min(dcIns.Count, i + 30); j++)
+                                {
+                                    MethodReference mrProd = dcIns[j].Operand as MethodReference;
+                                    if ((dcIns[j].OpCode == OpCodes.Call || dcIns[j].OpCode == OpCodes.Callvirt) &&
+                                        mrProd != null && mrProd.Name == "Product" && mrProd.Parameters.Count == 2)
+                                    {
+                                        // Stack right after Product(...) has [dmg, rawBonus]; store rawBonus in temp local, push (this, rawBonus), call ScaleBuildingApBonusDmg
+                                        VariableDefinition rawBonusVar = new VariableDefinition(mod.TypeSystem.Int64);
+                                        dmgCalcMd.Body.Variables.Add(rawBonusVar);
+                                        dmgCalcMd.Body.InitLocals = true;
+                                        Instruction st = ilDc.Create(OpCodes.Stloc, rawBonusVar);
+                                        Instruction ld0 = ilDc.Create(OpCodes.Ldarg_0);
+                                        Instruction ldVal = ilDc.Create(OpCodes.Ldloc, rawBonusVar);
+                                        Instruction callScale = ilDc.Create(OpCodes.Call, scaleBldHook);
+                                        ilDc.InsertAfter(dcIns[j], st);
+                                        ilDc.InsertAfter(st, ld0);
+                                        ilDc.InsertAfter(ld0, ldVal);
+                                        ilDc.InsertAfter(ldVal, callScale);
+                                        patchedBldBonus++;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (patchedBldBonus != 1)
+                    {
+                        throw new InvalidOperationException("Expected 1 BaseConfig(44) Product in DamageCalculator::CalcHitValue, patched=" + patchedBldBonus);
+                    }
+                }
+                verifiedPkg3.Add(dmgCalcMd);
+
+                // W7-A: MeshMapMgr::GetCanReachPositionEx & GetCanReachPosition -> deterministic D4 online BattleObstruct (2001/2000) & MapBaseY
+                TypeDefinition meshMapTd = RequireType(mod, "Moba.MeshMap.MeshMapMgr");
+                {
+                    MethodDefinition reachExMd = RequireMethod(meshMapTd, "GetCanReachPositionEx", 2);
+                    MethodReference resolveExHook = ImportHook(mod, hooksType, "ResolveCanReachPositionEx", 3);
+                    reachExMd.Body.Variables.Clear();
+                    reachExMd.Body.ExceptionHandlers.Clear();
+                    reachExMd.Body.InitLocals = false;
+                    reachExMd.Body.Instructions.Clear();
+                    ILProcessor ilEx = reachExMd.Body.GetILProcessor();
+                    ilEx.Append(ilEx.Create(OpCodes.Ldarg_0));
+                    ilEx.Append(ilEx.Create(OpCodes.Ldarg_1));
+                    ilEx.Append(ilEx.Create(OpCodes.Ldarg_2));
+                    ilEx.Append(ilEx.Create(OpCodes.Call, resolveExHook));
+                    ilEx.Append(ilEx.Create(OpCodes.Ret));
+                    verifiedPkg3.Add(reachExMd);
+
+                    MethodDefinition reachMd = RequireMethod(meshMapTd, "GetCanReachPosition", 2);
+                    MethodReference resolveHook = ImportHook(mod, hooksType, "ResolveCanReachPosition", 3);
+                    reachMd.Body.Variables.Clear();
+                    reachMd.Body.ExceptionHandlers.Clear();
+                    reachMd.Body.InitLocals = false;
+                    reachMd.Body.Instructions.Clear();
+                    ILProcessor ilR = reachMd.Body.GetILProcessor();
+                    ilR.Append(ilR.Create(OpCodes.Ldarg_0));
+                    ilR.Append(ilR.Create(OpCodes.Ldarg_1));
+                    ilR.Append(ilR.Create(OpCodes.Ldarg_2));
+                    ilR.Append(ilR.Create(OpCodes.Call, resolveHook));
+                    ilR.Append(ilR.Create(OpCodes.Ret));
+                    verifiedPkg3.Add(reachMd);
+                }
+
+                // W7-B: HeroTimeMove::FlyLogicFinished -> Frostwolf W +2.5m wall probe + final-position sync RangeHit sweep
+                MethodDefinition htmFinishMd = RequireMethod(RequireType(mod, "Moba.Skill.HeroTimeMove"), "FlyLogicFinished", 0);
+                PrependVoidCall(
+                    htmFinishMd,
+                    ImportHook(mod, hooksType, "OnPreHeroTimeMoveFlyLogicFinished", 1),
+                    Instruction.Create(OpCodes.Ldarg_0));
+                verifiedPkg3.Add(htmFinishMd);
+
+                // W8-A: PVPSetingsCtrl::Init -> attach in-battle customizable skill side-margin bar
+                MethodDefinition pvpSetInitMd = RequireMethod(RequireType(mod, "PVPSetingsCtrl"), "Init", 0);
+                InsertBeforeEveryRet(
+                    pvpSetInitMd,
+                    ImportHook(mod, hooksType, "OnPvpSettingsInit", 1),
+                    il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                verifiedPkg3.Add(pvpSetInitMd);
+
+                // W8-B1: SNIf5v5::OnStart -> official 5v5 5.0s recall (instead of 3.0s PVC recall)
+                MethodDefinition snIf5v5Md = RequireMethod(RequireType(mod, "Moba.Skill.SNIf5v5"), "OnStart", 1);
+                PrependBoolInterceptVoid(
+                    snIf5v5Md,
+                    ImportHook(mod, hooksType, "InterceptSnIf5v5OnStart", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1));
+                verifiedPkg3.Add(snIf5v5Md);
+
+                // W8-B2: Narrow 5v5 biology & hero-kill exp share radius from 30.0m (300000) to official PVP 15.0m (150000)
+                MethodReference resolveRangeHook = ImportHook(mod, hooksType, "ResolveBiologyExpShareRange", 1);
+                {
+                    MethodDefinition killBioMd = RequireMethod(RequireType(mod, "Moba.BattlePvcMobaRecordSystem"), "KillBiology", 2);
+                    ExpandShortBranches(killBioMd.Body);
+                    ILProcessor ilKb = killBioMd.Body.GetILProcessor();
+                    var kbIns = killBioMd.Body.Instructions;
+                    int patchedKb = 0;
+                    for (int i = 0; i < kbIns.Count; i++)
+                    {
+                        if (kbIns[i].OpCode == OpCodes.Ldc_I4 && (int)kbIns[i].Operand == 300000)
+                        {
+                            ilKb.InsertAfter(kbIns[i], ilKb.Create(OpCodes.Call, resolveRangeHook));
+                            patchedKb++;
+                            i++;
+                        }
+                    }
+                    if (patchedKb != 1)
+                    {
+                        throw new InvalidOperationException("Expected 1 ldc.i4 300000 in BattlePvcMobaRecordSystem::KillBiology, patched=" + patchedKb);
+                    }
+                    verifiedPkg3.Add(killBioMd);
+
+                    MethodDefinition gainHeroMd = RequireMethod(RequireType(mod, "Moba.BattleRecordSystem"), "GainMoneyByKillHero", 2);
+                    ExpandShortBranches(gainHeroMd.Body);
+                    ILProcessor ilGh = gainHeroMd.Body.GetILProcessor();
+                    var ghIns = gainHeroMd.Body.Instructions;
+                    int patchedGh = 0;
+                    for (int i = 0; i < ghIns.Count; i++)
+                    {
+                        if (ghIns[i].OpCode == OpCodes.Ldc_I4 && (int)ghIns[i].Operand == 300000)
+                        {
+                            ilGh.InsertAfter(ghIns[i], ilGh.Create(OpCodes.Call, resolveRangeHook));
+                            patchedGh++;
+                            i++;
+                        }
+                    }
+                    if (patchedGh != 2)
+                    {
+                        throw new InvalidOperationException("Expected 2 ldc.i4 300000 in BattleRecordSystem::GainMoneyByKillHero, patched=" + patchedGh);
+                    }
+                    verifiedPkg3.Add(gainHeroMd);
+
+                    // W8-B3: BattleRecordSystem::CheckLevelUp -> re-query GetHeroLevelUpNeedExp on multi-level-up
+                    MethodDefinition chkLvMd = RequireMethod(RequireType(mod, "Moba.BattleRecordSystem"), "CheckLevelUp", 1);
+                    PrependBoolInterceptVoid(
+                        chkLvMd,
+                        ImportHook(mod, hooksType, "InterceptCheckLevelUp", 2),
+                        Instruction.Create(OpCodes.Ldarg_0),
+                        Instruction.Create(OpCodes.Ldarg_1));
+                    verifiedPkg3.Add(chkLvMd);
+                }
+
+                // W2: Pure visual-layer EffectPlayer & ResPoolForNc sanitizer (zero logic/desync touch)
+                {
+                    TypeDefinition epTd = RequireType(mod, "Moba.EffectPlayer");
+                    MethodDefinition epPlayPosMd = null;
+                    for (int i = 0; i < epTd.Methods.Count; i++)
+                    {
+                        MethodDefinition m = epTd.Methods[i];
+                        if (m.Name == "Play" && m.Parameters.Count == 2 &&
+                            m.Parameters[0].ParameterType.FullName == "UnityEngine.Vector3" &&
+                            m.Parameters[1].ParameterType.FullName == "UnityEngine.Quaternion")
+                        {
+                            epPlayPosMd = m;
+                            break;
+                        }
+                    }
+                    if (epPlayPosMd == null)
+                    {
+                        throw new InvalidOperationException("Moba.EffectPlayer::Play(Vector3, Quaternion) not found");
+                    }
+                    PrependVoidCall(
+                        epPlayPosMd,
+                        ImportHook(mod, hooksType, "OnPreEffectPlayerPlayPos", 1),
+                        Instruction.Create(OpCodes.Ldarg_0));
+                    verifiedPkg3.Add(epPlayPosMd);
+
+                    MethodDefinition epRecycleMd = RequireMethod(epTd, "OnRecyle", 0);
+                    InsertBeforeEveryRet(
+                        epRecycleMd,
+                        ImportHook(mod, hooksType, "OnPostEffectPlayerRecycle", 1),
+                        il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                    verifiedPkg3.Add(epRecycleMd);
+
+                    MethodDefinition epLateMd = RequireMethod(epTd, "LateUpdate", 0);
+                    InsertBeforeEveryRet(
+                        epLateMd,
+                        ImportHook(mod, hooksType, "OnPostEffectPlayerLateUpdate", 1),
+                        il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                    verifiedPkg3.Add(epLateMd);
+
+                    MethodDefinition replayEffMd = RequireMethod(RequireType(mod, "ResPoolForNc"), "ReplayEffect", 7);
+                    InsertBeforeEveryRet(
+                        replayEffMd,
+                        ImportHook(mod, hooksType, "OnPostReplayEffect", 3),
+                        il => new Instruction[]
+                        {
+                            il.Create(OpCodes.Ldarg_1),
+                            il.Create(OpCodes.Ldarg_2),
+                            il.Create(OpCodes.Ldarg_S, replayEffMd.Parameters[3])
+                        });
+                    verifiedPkg3.Add(replayEffMd);
+                }
             }
 
             foreach (MethodDefinition vm in verifiedPkg3)

@@ -43,8 +43,9 @@ namespace WemobaLan
         private static PVEHeroSelecetCtrl _activeSelectCtrl = null;
 
         // ==================== NGUI 沙盒面板引用 ====================
-        private static GameObject _hudRoot;
-        private static GameObject _drawerPanel;
+        private static GameObject _toggleRoot;
+        private static UILabel _toggleBtnLabel;
+        private static GameObject _drawerRoot;
         private static bool _drawerOpen = false;
         private static Font _cachedTtfFont;
         private static UIFont _cachedUiFont;
@@ -706,7 +707,7 @@ namespace WemobaLan
             _activeSelectCtrl = ctrl;
             try
             {
-                Transform existing = ctrl.transform.Find("WemobaPveClone3Btn");
+                Transform existing = ctrl.transform.Find("WemobaPveClone3Root");
                 if (existing != null)
                 {
                     existing.gameObject.SetActive(true);
@@ -716,40 +717,27 @@ namespace WemobaLan
                 HarvestHudFont(ctrl.gameObject);
                 EnsureWhiteTex();
 
-                GameObject btnObj = new GameObject("WemobaPveClone3Btn");
-                btnObj.layer = ctrl.gameObject.layer;
-                btnObj.transform.parent = ctrl.transform;
-                btnObj.transform.localPosition = new Vector3(310f, 185f, 0f);
-                btnObj.transform.localRotation = Quaternion.identity;
-                btnObj.transform.localScale = Vector3.one;
+                int uiLayer = ctrl.gameObject.layer;
+                GameObject rootObj = new GameObject("WemobaPveClone3Root");
+                rootObj.layer = uiLayer;
+                rootObj.transform.parent = ctrl.transform;
+                rootObj.transform.localPosition = new Vector3(310f, 185f, 0f);
+                rootObj.transform.localRotation = Quaternion.identity;
+                rootObj.transform.localScale = Vector3.one;
 
-                UITexture bg = (UITexture)btnObj.AddComponent(typeof(UITexture));
-                bg.mainTexture = _whiteTex;
-                bg.color = new Color(0.14f, 0.45f, 0.82f, 0.92f);
-                bg.width = 116;
-                bg.height = 40;
-                bg.depth = 60;
+                // 独立 UIPanel (depth=20)：高于选人界面 Left_logic(3/4) 与 Buttom_logic(2)，低于进战场遮罩 mask(30)
+                UIPanel clonePanel = rootObj.AddComponent(typeof(UIPanel)) as UIPanel;
+                if (clonePanel != null)
+                {
+                    clonePanel.depth = 20;
+                }
 
-                BoxCollider col = (BoxCollider)btnObj.AddComponent(typeof(BoxCollider));
-                col.size = new Vector3(116f, 40f, 1f);
-                col.center = Vector3.zero;
-
-                GameObject lblObj = new GameObject("Label");
-                lblObj.layer = btnObj.layer;
-                lblObj.transform.parent = btnObj.transform;
-                lblObj.transform.localPosition = Vector3.zero;
-                lblObj.transform.localRotation = Quaternion.identity;
-                lblObj.transform.localScale = Vector3.one;
-
-                UILabel lbl = (UILabel)lblObj.AddComponent(typeof(UILabel));
-                ApplyLabelFont(lbl, 20);
-                lbl.text = "克隆×3";
-                lbl.color = Color.white;
-                lbl.depth = 61;
-                lbl.width = 110;
-                lbl.height = 34;
-
-                UIEventListener.Get(btnObj).onClick = new UIEventListener.VoidDelegate(OnClone3ButtonClicked);
+                CreateFlatButton(
+                    rootObj, "WemobaPveClone3Btn", 0f, 0f, 116, 40,
+                    new Color(0.14f, 0.45f, 0.82f, 0.94f),
+                    new Color(0.84f, 0.67f, 0.28f, 0.92f),
+                    "克隆×3", 20, 10, uiLayer,
+                    new UIEventListener.VoidDelegate(OnClone3ButtonClicked));
             }
             catch (Exception ex)
             {
@@ -834,56 +822,123 @@ namespace WemobaLan
 
         private static void EnsureHudBuilt(GameObject parentGo)
         {
-            if (_hudRoot != null) return;
             if (parentGo == null) return;
+            if (_toggleRoot != null && _drawerRoot != null) return;
 
             HarvestHudFont(parentGo);
             EnsureWhiteTex();
 
-            _hudRoot = new GameObject("WemobaPveSandboxHud");
-            _hudRoot.layer = parentGo.layer;
-            _hudRoot.transform.parent = parentGo.transform;
-            _hudRoot.transform.localPosition = Vector3.zero;
-            _hudRoot.transform.localRotation = Quaternion.identity;
-            _hudRoot.transform.localScale = Vector3.one;
+            int uiLayer = parentGo.layer;
+            Color borderGold = new Color(0.84f, 0.67f, 0.28f, 0.90f);
+            Color borderSlate = new Color(0.32f, 0.45f, 0.62f, 0.85f);
+            Color btnNormal = new Color(0.14f, 0.20f, 0.31f, 0.95f);
+            Color btnAction = new Color(0.16f, 0.38f, 0.25f, 0.95f);
+            Color btnDanger = new Color(0.48f, 0.16f, 0.17f, 0.95f);
 
-            CreateButton(_hudRoot, "ToggleDrawer", "沙盒", 195f, 322f, 84, 34,
-                new Color(0.10f, 0.14f, 0.22f, 0.88f), 85);
+            // 1. 顶部入口按钮：独立 UIPanel(depth=590) + UIAnchor(Side.Top, pixelOffset=(230, -34))
+            // 避开左上 PVEInfo/HDInfo/ChallengeScore (X<=-196)、正中 PVETargetHead/HeroTargetHead (X:[-123,+178])、右上 BigSkillButton/PVETeamInfo (X>=+301)
+            if (_toggleRoot == null)
+            {
+                _toggleRoot = new GameObject("__WemobaPveSandboxToggleRoot__");
+                _toggleRoot.layer = uiLayer;
+                _toggleRoot.transform.parent = parentGo.transform;
+                _toggleRoot.transform.localPosition = Vector3.zero;
+                _toggleRoot.transform.localRotation = Quaternion.identity;
+                _toggleRoot.transform.localScale = Vector3.one;
 
-            _drawerPanel = new GameObject("DrawerPanel");
-            _drawerPanel.layer = _hudRoot.layer;
-            _drawerPanel.transform.parent = _hudRoot.transform;
-            _drawerPanel.transform.localPosition = new Vector3(110f, 115f, 0f);
-            _drawerPanel.transform.localRotation = Quaternion.identity;
-            _drawerPanel.transform.localScale = Vector3.one;
+                UIPanel togglePanel = _toggleRoot.AddComponent(typeof(UIPanel)) as UIPanel;
+                if (togglePanel != null)
+                {
+                    togglePanel.depth = 590;
+                }
 
-            UITexture panelBg = (UITexture)_drawerPanel.AddComponent(typeof(UITexture));
-            panelBg.mainTexture = _whiteTex;
-            panelBg.color = new Color(0.06f, 0.08f, 0.13f, 0.90f);
-            panelBg.width = 330;
-            panelBg.height = 310;
-            panelBg.depth = 86;
+                UIAnchor anchor = _toggleRoot.AddComponent(typeof(UIAnchor)) as UIAnchor;
+                if (anchor != null)
+                {
+                    anchor.side = UIAnchor.Side.Top;
+                    anchor.pixelOffset = new Vector2(230f, -34f);
+                    anchor.runOnlyOnce = false;
+                }
 
-            float colL = -78f;
-            float colR = 78f;
-            float row0 = 115f;
-            float stepY = 56f;
-            Color btnNormal = new Color(0.16f, 0.22f, 0.34f, 0.95f);
-            Color btnAction = new Color(0.18f, 0.42f, 0.28f, 0.95f);
-            Color btnDanger = new Color(0.52f, 0.18f, 0.18f, 0.95f);
+                _toggleBtnLabel = CreateFlatButton(
+                    _toggleRoot, "Btn_ToggleDrawer", 0f, 0f, 96, 38,
+                    new Color(0.10f, 0.16f, 0.24f, 0.92f), borderGold,
+                    _drawerOpen ? "收起沙盒" : "沙盒", 18, 10, uiLayer,
+                    new UIEventListener.VoidDelegate(OnSandboxHudButtonClick));
+            }
 
-            _lblHpMult     = CreateButton(_drawerPanel, "CycleHp",      "血量: 1x",    colL, row0 - stepY * 0, 146, 44, btnNormal, 87);
-            _lblAtkMult    = CreateButton(_drawerPanel, "CycleAtk",     "攻击: 1x",    colR, row0 - stepY * 0, 146, 44, btnNormal, 87);
-            _lblGod        = CreateButton(_drawerPanel, "ToggleGod",    "无敌: 关",    colL, row0 - stepY * 1, 146, 44, btnNormal, 87);
-            _lblNoCd       = CreateButton(_drawerPanel, "ToggleNoCd",   "无CD满蓝: 关", colR, row0 - stepY * 1, 146, 44, btnNormal, 87);
-            _lblAutoRevive = CreateButton(_drawerPanel, "CycleRevive",  "无限复活: 关", colL, row0 - stepY * 2, 146, 44, btnNormal, 87);
-            CreateButton(_drawerPanel,                  "ReviveNow",    "全队复活满血", colR, row0 - stepY * 2, 146, 44, btnAction, 87);
-            _lblPause      = CreateButton(_drawerPanel, "TogglePause",  "暂停: 关",    colL, row0 - stepY * 3, 146, 44, btnNormal, 87);
-            _lblSpeed      = CreateButton(_drawerPanel, "CycleSpeed",   "倍速: 1x",    colR, row0 - stepY * 3, 146, 44, btnNormal, 87);
-            CreateButton(_drawerPanel,                  "ClearWave",    "一键清当前波", colL, row0 - stepY * 4, 146, 44, btnDanger, 87);
-            CreateButton(_drawerPanel,                  "ResetAll",     "重置沙盒",     colR, row0 - stepY * 4, 146, 44, btnNormal, 87);
+            // 2. 居中展开面板：独立 UIPanel(depth=600) + Backdrop BoxCollider 吸收穿透点击 + [×] 关闭按钮
+            if (_drawerRoot == null)
+            {
+                _drawerRoot = new GameObject("__WemobaPveSandboxDrawer__");
+                _drawerRoot.layer = uiLayer;
+                _drawerRoot.transform.parent = parentGo.transform;
+                _drawerRoot.transform.localPosition = new Vector3(0f, 16f, 0f);
+                _drawerRoot.transform.localRotation = Quaternion.identity;
+                _drawerRoot.transform.localScale = Vector3.one;
 
-            _drawerPanel.SetActive(_drawerOpen);
+                UIPanel drawerPanel = _drawerRoot.AddComponent(typeof(UIPanel)) as UIPanel;
+                if (drawerPanel != null)
+                {
+                    drawerPanel.depth = 600;
+                }
+
+                const int panelW = 368;
+                const int panelH = 344;
+
+                CreateSolidRect(_drawerRoot, "OuterBorder", 0f, 0f, panelW + 4, panelH + 4, borderGold, 1, uiLayer);
+                UITexture bg = CreateSolidRect(_drawerRoot, "Backdrop", 0f, 0f, panelW, panelH, new Color(0.05f, 0.08f, 0.13f, 0.92f), 2, uiLayer);
+                if (bg != null)
+                {
+                    BoxCollider blockClick = bg.gameObject.AddComponent(typeof(BoxCollider)) as BoxCollider;
+                    if (blockClick != null)
+                    {
+                        blockClick.size = new Vector3((float)panelW, (float)panelH, 2f);
+                        blockClick.center = Vector3.zero;
+                    }
+                }
+
+                // 顶栏标题 + [×] 关闭按钮
+                CreateSolidRect(_drawerRoot, "HeaderBar", 0f, 152f, panelW, 38, new Color(0.10f, 0.15f, 0.23f, 0.96f), 4, uiLayer);
+                CreateHudLabel(_drawerRoot, "LblTitle", -18f, 152f, 290, 30, 18, "[fbc932]PVE 沙盒控制台[-]", Color.white, 6, uiLayer);
+                CreateFlatButton(
+                    _drawerRoot, "Btn_CloseDrawer", 160f, 152f, 36, 28,
+                    new Color(0.45f, 0.14f, 0.16f, 0.95f), borderGold,
+                    "×", 20, 8, uiLayer,
+                    new UIEventListener.VoidDelegate(OnSandboxHudButtonClick));
+
+                float colL = -88f;
+                float colR = 88f;
+                float row0 = 96f;
+                float stepY = 56f;
+                UIEventListener.VoidDelegate clickCb = new UIEventListener.VoidDelegate(OnSandboxHudButtonClick);
+
+                _lblHpMult     = CreateFlatButton(_drawerRoot, "Btn_CycleHp",     colL, row0 - stepY * 0, 162, 44, btnNormal, borderSlate, "血量: 1x",    18, 10, uiLayer, clickCb);
+                _lblAtkMult    = CreateFlatButton(_drawerRoot, "Btn_CycleAtk",    colR, row0 - stepY * 0, 162, 44, btnNormal, borderSlate, "攻击: 1x",    18, 10, uiLayer, clickCb);
+                _lblGod        = CreateFlatButton(_drawerRoot, "Btn_ToggleGod",   colL, row0 - stepY * 1, 162, 44, btnNormal, borderSlate, "无敌: 关",    18, 10, uiLayer, clickCb);
+                _lblNoCd       = CreateFlatButton(_drawerRoot, "Btn_ToggleNoCd",  colR, row0 - stepY * 1, 162, 44, btnNormal, borderSlate, "无CD满蓝: 关", 18, 10, uiLayer, clickCb);
+                _lblAutoRevive = CreateFlatButton(_drawerRoot, "Btn_CycleRevive", colL, row0 - stepY * 2, 162, 44, btnNormal, borderSlate, "无限复活: 关", 18, 10, uiLayer, clickCb);
+                CreateFlatButton(_drawerRoot,                  "Btn_ReviveNow",   colR, row0 - stepY * 2, 162, 44, btnAction, borderGold,  "全队复活满血", 18, 10, uiLayer, clickCb);
+                _lblPause      = CreateFlatButton(_drawerRoot, "Btn_TogglePause", colL, row0 - stepY * 3, 162, 44, btnNormal, borderSlate, "暂停: 关",    18, 10, uiLayer, clickCb);
+                _lblSpeed      = CreateFlatButton(_drawerRoot, "Btn_CycleSpeed",  colR, row0 - stepY * 3, 162, 44, btnNormal, borderSlate, "倍速: 1x",    18, 10, uiLayer, clickCb);
+                CreateFlatButton(_drawerRoot,                  "Btn_ClearWave",   colL, row0 - stepY * 4, 162, 44, btnDanger, borderSlate, "一键清当前波", 18, 10, uiLayer, clickCb);
+                CreateFlatButton(_drawerRoot,                  "Btn_ResetAll",    colR, row0 - stepY * 4, 162, 44, btnNormal, borderSlate, "重置沙盒",    18, 10, uiLayer, clickCb);
+
+                _drawerRoot.SetActive(_drawerOpen);
+            }
+        }
+
+        private static void SetDrawerOpen(bool open)
+        {
+            _drawerOpen = open;
+            if (_drawerRoot != null)
+            {
+                _drawerRoot.SetActive(_drawerOpen);
+            }
+            if (_toggleBtnLabel != null)
+            {
+                _toggleBtnLabel.text = _drawerOpen ? "收起沙盒" : "沙盒";
+            }
         }
 
         private static void OnSandboxHudButtonClick(GameObject go)
@@ -901,8 +956,12 @@ namespace WemobaLan
 
             if (action == "ToggleDrawer")
             {
-                _drawerOpen = !_drawerOpen;
-                if (_drawerPanel != null) _drawerPanel.SetActive(_drawerOpen);
+                SetDrawerOpen(!_drawerOpen);
+                return;
+            }
+            if (action == "CloseDrawer")
+            {
+                SetDrawerOpen(false);
                 return;
             }
             if (action == "CycleHp")
@@ -966,6 +1025,7 @@ namespace WemobaLan
 
         private static void RefreshAllButtonLabels()
         {
+            if (_toggleBtnLabel != null) _toggleBtnLabel.text = _drawerOpen ? "收起沙盒" : "沙盒";
             if (_lblHpMult != null) _lblHpMult.text = "血量: " + HpMultOptions[_hpMultIdx] + "x";
             if (_lblAtkMult != null) _lblAtkMult.text = "攻击: " + AtkMultOptions[_atkMultIdx] + "x";
             if (_lblGod != null) _lblGod.text = _godMode ? "无敌: 开" : "无敌: 关";
@@ -979,43 +1039,80 @@ namespace WemobaLan
             if (_lblSpeed != null) _lblSpeed.text = "倍速: " + (int)SpeedOptions[_speedIdx] + "x";
         }
 
-        private static UILabel CreateButton(GameObject parent, string action, string text, float x, float y, int w, int h, Color bgColor, int depth)
+        private static UITexture CreateSolidRect(GameObject parent, string name, float x, float y, int width, int height, Color color, int depth, int layer)
         {
-            GameObject btn = new GameObject("Btn_" + action);
-            btn.layer = parent.layer;
-            btn.transform.parent = parent.transform;
-            btn.transform.localPosition = new Vector3(x, y, 0f);
-            btn.transform.localRotation = Quaternion.identity;
-            btn.transform.localScale = Vector3.one;
+            GameObject go = new GameObject(name);
+            go.layer = layer;
+            go.transform.parent = parent.transform;
+            go.transform.localPosition = new Vector3(x, y, 0f);
+            go.transform.localRotation = Quaternion.identity;
+            go.transform.localScale = Vector3.one;
 
-            UITexture tex = (UITexture)btn.AddComponent(typeof(UITexture));
-            tex.mainTexture = _whiteTex;
-            tex.color = bgColor;
-            tex.width = w;
-            tex.height = h;
-            tex.depth = depth;
+            UITexture tex = go.AddComponent(typeof(UITexture)) as UITexture;
+            if (tex != null)
+            {
+                tex.mainTexture = _whiteTex;
+                tex.shader = Shader.Find("Unlit/Transparent Colored");
+                tex.width = width;
+                tex.height = height;
+                tex.color = color;
+                tex.depth = depth;
+            }
+            return tex;
+        }
 
-            BoxCollider col = (BoxCollider)btn.AddComponent(typeof(BoxCollider));
-            col.size = new Vector3((float)w, (float)h, 1f);
-            col.center = Vector3.zero;
+        private static UILabel CreateHudLabel(GameObject parent, string name, float x, float y, int width, int height, int fontSize, string text, Color color, int depth, int layer)
+        {
+            GameObject go = new GameObject(name);
+            go.layer = layer;
+            go.transform.parent = parent.transform;
+            go.transform.localPosition = new Vector3(x, y, 0f);
+            go.transform.localRotation = Quaternion.identity;
+            go.transform.localScale = Vector3.one;
 
-            UIEventListener.Get(btn).onClick = new UIEventListener.VoidDelegate(OnSandboxHudButtonClick);
-
-            GameObject lblObj = new GameObject("Label");
-            lblObj.layer = btn.layer;
-            lblObj.transform.parent = btn.transform;
-            lblObj.transform.localPosition = Vector3.zero;
-            lblObj.transform.localRotation = Quaternion.identity;
-            lblObj.transform.localScale = Vector3.one;
-
-            UILabel lbl = (UILabel)lblObj.AddComponent(typeof(UILabel));
-            ApplyLabelFont(lbl, 18);
-            lbl.text = text;
-            lbl.color = Color.white;
-            lbl.depth = depth + 1;
-            lbl.width = w - 6;
-            lbl.height = h - 4;
+            UILabel lbl = go.AddComponent(typeof(UILabel)) as UILabel;
+            if (lbl != null)
+            {
+                ApplyLabelFont(lbl, fontSize);
+                lbl.width = width;
+                lbl.height = height;
+                lbl.color = color;
+                lbl.text = text;
+                lbl.alignment = NGUIText.Alignment.Center;
+                lbl.effectStyle = UILabel.Effect.Outline;
+                lbl.effectColor = new Color(0f, 0f, 0f, 0.85f);
+                lbl.effectDistance = new Vector2(1f, 1f);
+                lbl.depth = depth;
+            }
             return lbl;
+        }
+
+        private static UILabel CreateFlatButton(GameObject parent, string name, float x, float y, int width, int height, Color bgColor, Color borderColor, string text, int fontSize, int baseDepth, int layer, UIEventListener.VoidDelegate onClick)
+        {
+            GameObject btnGo = new GameObject(name);
+            btnGo.layer = layer;
+            btnGo.transform.parent = parent.transform;
+            btnGo.transform.localPosition = new Vector3(x, y, 0f);
+            btnGo.transform.localRotation = Quaternion.identity;
+            btnGo.transform.localScale = Vector3.one;
+
+            CreateSolidRect(btnGo, "Border", 0f, 0f, width + 2, height + 2, borderColor, baseDepth, layer);
+            CreateSolidRect(btnGo, "Bg", 0f, 0f, width, height, bgColor, baseDepth + 1, layer);
+
+            BoxCollider bc = btnGo.AddComponent(typeof(BoxCollider)) as BoxCollider;
+            if (bc != null)
+            {
+                bc.size = new Vector3((float)width, (float)height, 2f);
+                bc.center = Vector3.zero;
+            }
+
+            UIEventListener ev = UIEventListener.Get(btnGo);
+            if (ev != null)
+            {
+                ev.onClick = onClick;
+            }
+
+            return CreateHudLabel(btnGo, "Label", 0f, 0f, width - 8, height - 4, fontSize, text, Color.white, baseDepth + 2, layer);
         }
 
         private static void HarvestHudFont(GameObject root)
@@ -1035,9 +1132,17 @@ namespace WemobaLan
                             _cachedTtfFont = l.trueTypeFont;
                             return;
                         }
-                        if (l.bitmapFont != null && _cachedUiFont == null)
+                        if (l.bitmapFont != null)
                         {
-                            _cachedUiFont = l.bitmapFont;
+                            if (l.bitmapFont.isDynamic && l.bitmapFont.dynamicFont != null)
+                            {
+                                _cachedTtfFont = l.bitmapFont.dynamicFont;
+                                return;
+                            }
+                            if (_cachedUiFont == null)
+                            {
+                                _cachedUiFont = l.bitmapFont;
+                            }
                         }
                     }
                 }
@@ -1067,17 +1172,23 @@ namespace WemobaLan
             _whiteTex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
             Color[] px = new Color[] { Color.white, Color.white, Color.white, Color.white };
             _whiteTex.SetPixels(px);
-            _whiteTex.Apply();
+            _whiteTex.Apply(false, false);
+            _whiteTex.hideFlags = HideFlags.HideAndDontSave;
         }
 
         private static void DestroyHudQuietly()
         {
-            if (_hudRoot != null)
+            if (_toggleRoot != null)
             {
-                try { UnityEngine.Object.Destroy(_hudRoot); } catch { }
+                try { UnityEngine.Object.Destroy(_toggleRoot); } catch { }
             }
-            _hudRoot = null;
-            _drawerPanel = null;
+            if (_drawerRoot != null)
+            {
+                try { UnityEngine.Object.Destroy(_drawerRoot); } catch { }
+            }
+            _toggleRoot = null;
+            _toggleBtnLabel = null;
+            _drawerRoot = null;
             _lblHpMult = null;
             _lblAtkMult = null;
             _lblGod = null;

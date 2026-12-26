@@ -160,6 +160,145 @@ namespace WemobaLan
         /// Excludes normal attacks (preserves walk-canceling AA), post-QianYao backswing
         /// (preserves backswing cancel), turnable skills, and Spell channeling states.
         /// </summary>
+        /// <summary>
+        /// W7 [P0 #95 霜狼酋长 2技能 愤怒之刃 (1950200..1950204)]:
+        /// 1. +2.5m push-ahead wall probe (PushMoveNode places enemies 2.0m in front of Frostwolf + 0.5m radius),
+        ///    eliminating the 12.0m~14.5m blind zone where enemies visually slam into walls while bReachObstruct==false.
+        /// 2. Synchronously execute one final-position RangeHit -> ActorUnique -> HurtNode sweep at posTo
+        ///    BEFORE mObstructOutput fires GetActorUniqueList -> BatchHurtNode (Phase 2 stun),
+        ///    fixing both HeroTimeMove-before-Repeat tick-order race and Repeat.timeLen(2000) < mMovingTime(2400).
+        /// 100% deterministic offline & online (0 floats in obb/ring math, 0 generic MethodSpec).
+        /// </summary>
+        public static void OnPreHeroTimeMoveFlyLogicFinished(HeroTimeMove node)
+        {
+            if (node == null || node.owner == null || node.owner.skillData == null)
+            {
+                return;
+            }
+            int sid = node.owner.skillData.iSkillId;
+            if (sid < 1950200 || sid > 1950204)
+            {
+                return;
+            }
+
+            if (!node.bReachObstruct && node.isJudgeObstruct &&
+                BattleDriver.Instance != null && BattleDriver.Instance.CurrentBattle != null &&
+                BattleDriver.Instance.CurrentBattle.mMeshMap != null)
+            {
+                LogicVector3 dir = node.posTo - node.posFrom;
+                dir.y = 0;
+                if (dir.magnitudeD4 <= 100 && node.mActor.IsVaild() &&
+                    node.mActor.battleActor.actorInfo != null &&
+                    node.mActor.battleActor.actorInfo.Transform != null)
+                {
+                    dir = node.mActor.battleActor.actorInfo.Transform.faceToD4;
+                    dir.y = 0;
+                }
+                if (dir.magnitudeD4 > 100)
+                {
+                    dir.NormalizeD4();
+                    LogicVector3 probeEnd = node.posTo + dir * 25000 / 10000;
+                    UnityEngine.Vector3 probeDst = probeEnd.ToFloat();
+                    if (BattleDriver.Instance.CurrentBattle.mMeshMap.GetCanReachPositionEx(node.posTo.ToFloat(), ref probeDst))
+                    {
+                        node.bReachObstruct = true;
+                    }
+                }
+            }
+
+            if (!node.bReachObstruct)
+            {
+                return;
+            }
+
+            bool triggeredSweep = false;
+            List<SkillNode> running = node.owner.runningNode;
+            if (running != null)
+            {
+                int count = running.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    Repeat rep = running[i] as Repeat;
+                    if (rep != null && rep.CurrState == NodeState.Running && rep.output != null)
+                    {
+                        rep.output.Go(rep);
+                        triggeredSweep = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!triggeredSweep && node.mStartFlyOut != null && node.mStartFlyOut.outConnections != null)
+            {
+                List<SkillNodeConnection> startConns = node.mStartFlyOut.outConnections;
+                for (int i = 0; i < startConns.Count; i++)
+                {
+                    Repeat repTpl = (startConns[i] != null) ? (startConns[i].nextNodeTemplate as Repeat) : null;
+                    if (repTpl != null && repTpl.output != null && repTpl.output.outConnections != null)
+                    {
+                        List<SkillNodeConnection> repConns = repTpl.output.outConnections;
+                        for (int j = 0; j < repConns.Count; j++)
+                        {
+                            if (repConns[j] != null && repConns[j].nextNodeTemplate != null)
+                            {
+                                node.owner.ExecuteTemplateNode(repConns[j].nextNodeTemplate, node.GetDomain());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// W3 [P0 龙女大招/风暴/沙神/潘神/科技/回城]:
+        /// BevHeroCondStand.ExternalCondition omitted ActorStateId.Spell, allowing StandLS -> SetStand()
+        /// to kill MySpellLS mid-channel during an active ActorStateNode(bCanNotMove=true) window and eat full CD.
+        /// </summary>
+        public static bool ShouldBlockBevHeroCondStand(BevNodeInputParam input)
+        {
+            if (input == null || input.owner == null)
+            {
+                return false;
+            }
+            BattleActor owner = input.owner;
+            if (owner.actorInfo != null &&
+                owner.actorInfo.behavior != null &&
+                owner.actorInfo.behavior.logicMovement != null &&
+                owner.actorInfo.behavior.logicMovement.state != null &&
+                owner.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Spell)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// W3 [P0]: Protect SNSpell channels ONLY during their official initial ActorStateNode(bCanNotMove=true)
+        /// lock window (e.g. 0.3s Longnv, 0.8s Fengbao, 0.25s Panshen/BackCastle) so stale/micro joystick input
+        /// cannot kick BevActionSkill out. Once IsCanMove() becomes true, intentional joystick cancels normally.
+        /// </summary>
+        public static bool HasMovePosCmdBreakingBevActionSkill(AICmdSystem cmdSys, Bev_Command cmd, BevNodeInputParam input)
+        {
+            if (cmdSys == null) return false;
+            if (!cmdSys.HasCurFrameCmd(cmd)) return false;
+            if (cmd == Bev_Command.BEVCMD_MOVEPOS && input != null && input.owner != null)
+            {
+                BattleActor owner = input.owner;
+                if (owner.actorInfo != null &&
+                    owner.actorInfo.behavior != null &&
+                    owner.actorInfo.behavior.logicMovement != null &&
+                    owner.actorInfo.behavior.logicMovement.state != null &&
+                    owner.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Spell &&
+                    owner.m_BuffCtrlEffect != null &&
+                    !owner.m_BuffCtrlEffect.IsCanMove())
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         public static bool IsActorInProtectedSkillCast(BattleActor actor)
         {
             if (actor == null || actor.IsInvalid)
@@ -241,7 +380,8 @@ namespace WemobaLan
             {
                 return;
             }
-            if (!ai.m_AICmdSystem.HasCurFrameCmd(Bev_Command.BEVCMD_CASTSKILL))
+            if (!ai.m_AICmdSystem.HasCurFrameCmd(Bev_Command.BEVCMD_CASTSKILL) &&
+                !ai.m_AICmdSystem.HasDelayFrameCmd(Bev_Command.BEVCMD_CASTSKILL))
             {
                 return;
             }
@@ -417,9 +557,32 @@ namespace WemobaLan
         }
 
         /// <summary>
-        /// Batch H3 [P1 #33/#35/#37/#44]:
-        /// Deterministic pure-Int64 formula damage override for the 4 audited skills whose RPN formulas
-        /// bypassed Armor/MagicRes/Pierce/Immunity or risked divide-by-zero on negative armor.
+        /// W6 Plan B [Building Magic Resistance]:
+        /// DamageCalculator::CalcHitValue originally added BaseConfig(44) (+30% AP) AFTER armor/MR as pure
+        /// true damage on EVERY iCapIndex < 10 SET_HURT against buildings (double-firing on Lucifer R E2 x3
+        /// and firing 5x on Tech God R turrets). Restrict it strictly to primary Phy auto-attacks and mitigate
+        /// via pure-Int64 deterministic MagicArmorCoe (respecting base 300 MR + backdoor +1200 MR).
+        /// </summary>
+        public static long ScaleBuildingApBonusDmg(DamageCalculator dc, long rawBonus)
+        {
+            if (dc == null || rawBonus <= 0L)
+            {
+                return 0L;
+            }
+            if (dc.input.dmgType != MobaSkillData.DamageType.Phy)
+            {
+                return 0L;
+            }
+            if (IsMagicImmune(dc))
+            {
+                return 0L;
+            }
+            return rawBonus * CalcDeterministicMagicArmorCoe(dc) / 10000L;
+        }
+
+        /// <summary>
+        /// Batch H3 [P1 #33/#35/#37/#44] + W6 Plan B [Building Magic Resistance #56/#57/7160022]:
+        /// Deterministic pure-Int64 formula damage override for audited skills & building damage balance.
         /// Returns true if handled (result written to finalDmg), false to fall through to vanilla CalcHitValue.
         /// </summary>
         public static bool TryCalcDeterministicFormulaHurt(DoHurtEffect effect, out long finalDmg)
@@ -427,13 +590,73 @@ namespace WemobaLan
             finalDmg = 0L;
             if (effect == null || effect.damageCalculator == null ||
                 effect.carrier == null || effect.carrier.mobaSkill == null ||
-                effect.carrier.mobaSkill.skillData == null ||
-                string.IsNullOrEmpty(effect.skillEffect.szFormula))
+                effect.carrier.mobaSkill.skillData == null)
             {
                 return false;
             }
 
             int sid = effect.carrier.mobaSkill.skillData.iSkillId;
+            DamageCalculator dc = effect.damageCalculator;
+            BattleActor attacker = effect.attacker.IsVaild() ? effect.attacker.battleActor : null;
+            BattleActor target = effect.behit.IsVaild() ? effect.behit.battleActor : null;
+
+            // W6 Plan B — Tech God (#57) Ult Turret auto-attack (6770101/6770102, empty szFormula) vs buildings:
+            // BaseConfig(44) true dmg is already excluded (dmgType==Magic); apply Plan B 50% building multiplier.
+            if ((sid == 6770101 || sid == 6770102) && target != null && !target.IsBiology())
+            {
+                long turretDmg = dc.CalcHitValue();
+                if (turretDmg < 0L) turretDmg = 0L;
+                finalDmg = turretDmg * 5000L / 10000L;
+                return true;
+            }
+
+            if (string.IsNullOrEmpty(effect.skillEffect.szFormula))
+            {
+                return false;
+            }
+
+            // W6 Plan B — Lucifer (#56) Ult enchanted auto-attack magic segment vs buildings:
+            // BaseConfig(44) is already excluded (dmgType==Magic); apply Plan B 35% building multiplier after MR & x3 RPN.
+            bool isLuciferUltAuto =
+                (sid == 1560000 || sid == 1560001 || (sid >= 1561000 && sid <= 1561004)) &&
+                effect.skillEffect.bDmgType == 1 &&
+                effect.skillEffect.szFormula.IndexOf("luxifa_skill3", StringComparison.Ordinal) >= 0;
+            if (isLuciferUltAuto && attacker != null && target != null && !target.IsBiology())
+            {
+                long baseLucifer = dc.CalcHitValue();
+                MobaHitVars lVars = new MobaHitVars();
+                lVars.varHelper.SetVar("dmg", (int)baseLucifer);
+                RPN lRpn = BattleDriver.Instance.rpnCache.GetRpn(effect.skillEffect.szFormula);
+                MobaVarHelper.ApplyRPNBaseVar(lRpn, attacker, target, effect.carrier, lVars);
+                long lVal = (lRpn != null) ? lRpn.Evaluate() : baseLucifer;
+                if (lVal < 0L) lVal = 0L;
+                lVal = lVal * 3500L / 10000L;
+                dc.DoPVCDamageMultiplier(ref lVal);
+                finalDmg = lVal;
+                return true;
+            }
+
+            // W6 Plan B — Jungle Spellblade (追猎者法刃 SID=7160022) vs buildings: apply deterministic MagicArmorCoe.
+            if (sid == 7160022 && attacker != null && target != null && !target.IsBiology())
+            {
+                if (IsMagicImmune(dc))
+                {
+                    finalDmg = 0L;
+                    return true;
+                }
+                long baseBlade = dc.CalcHitValue();
+                MobaHitVars bVars = new MobaHitVars();
+                bVars.varHelper.SetVar("dmg", (int)baseBlade);
+                RPN bRpn = BattleDriver.Instance.rpnCache.GetRpn(effect.skillEffect.szFormula);
+                MobaVarHelper.ApplyRPNBaseVar(bRpn, attacker, target, effect.carrier, bVars);
+                long bVal = (bRpn != null) ? bRpn.Evaluate() : baseBlade;
+                if (bVal < 0L) bVal = 0L;
+                long bDmg = bVal * CalcDeterministicMagicArmorCoe(dc) / 10000L;
+                dc.DoPVCDamageMultiplier(ref bDmg);
+                finalDmg = bDmg;
+                return true;
+            }
+
             bool isHero33Q = (sid >= 1330100 && sid <= 1330104);
             bool isHero33Poison = (sid == 1331001 || sid == 1331002);
             bool isHero35Passive = (sid == 1350000 || sid == 1350001) &&
@@ -446,9 +669,6 @@ namespace WemobaLan
                 return false;
             }
 
-            DamageCalculator dc = effect.damageCalculator;
-            BattleActor attacker = effect.attacker.IsVaild() ? effect.attacker.battleActor : null;
-            BattleActor target = effect.behit.IsVaild() ? effect.behit.battleActor : null;
             if (attacker == null || target == null || attacker.actorInfo == null || target.actorInfo == null)
             {
                 return false;

@@ -542,7 +542,15 @@ namespace WemobaLan
 
         public static int OverrideExpIncreaseRatio(int fightMode, int origRatio)
         {
-            return IsAramMode() ? 1000 : origRatio;
+            if (IsAramMode()) return 1000;
+            // W8-B: Official 5v5 PVP (1901/1902/1913/1914) must not apply PVC +5000*shareNum bonus
+            // (which inflated solo lane to 1.5x, duo lane to 1.5x each, and 5-man group to 5.25x total).
+            if (LanHooks.IsOfficial5v5RuleActive() &&
+                (fightMode == 7 || fightMode == 9 || fightMode == 12 || fightMode == 13))
+            {
+                return 0;
+            }
+            return origRatio;
         }
 
         public static int OverrideExpAssignFactor(int heroCount, int origFactor)
