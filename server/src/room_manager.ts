@@ -4,6 +4,8 @@ import type net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import type { Duplex } from 'node:stream';
 import {
+  createHotfixVersionReader,
+  validHotfixVersion,
   resolveActiveCreateRoomSecret,
   type ServerConfig,
 } from './config.ts';
@@ -339,6 +341,7 @@ export class ClientSession {
   lastSeenMs: number;
   detachedAtMs: number | null = null;
   rttMs = 0;
+  hotfixVersion = '';
   roomCode: string | null = null;
   playerId: string | null = null;
   chatTimestampsMs: number[] = [];
@@ -529,6 +532,7 @@ interface Room {
   state: RoomPhase;
   hostPlayerId: string;
   clientBuild: number;
+  hotfixVersion: string;
   dataHash: string;
   mapId: number;
   mainlandPlayType: number;
@@ -604,7 +608,10 @@ export class RoomManager {
   private readonly joinLookupFailuresByIp = new Map<string, number[]>();
   private shuttingDown = false;
 
+  readonly requiredHotfixVersion: () => string;
+
   constructor(config: ServerConfig) {
+    this.requiredHotfixVersion = createHotfixVersionReader(config);
     this.config = config;
     this.replayStore = new ReplayStore(config);
     this.replayRunner = new ReplayRunner(config, this.replayStore, {
@@ -1088,6 +1095,9 @@ export class RoomManager {
 
   private handlePing(session: ClientSession, payload: Buffer): void {
     const req = parseJsonPayload<PingPayload>(payload);
+    if (req.hotfix_version !== undefined) {
+      session.hotfixVersion = validHotfixVersion(req.hotfix_version);
+    }
     const clientTs =
       typeof req.client_ts === 'number' && Number.isFinite(req.client_ts)
         ? Math.trunc(req.client_ts)
@@ -1242,6 +1252,20 @@ export class RoomManager {
     }
   }
 
+  private checkHotfix(
+    session: ClientSession, msgType: number, payloadBytes: number, version: unknown,
+  ): boolean {
+    if (version !== undefined) session.hotfixVersion = validHotfixVersion(version);
+    const required = this.requiredHotfixVersion();
+    if (!required || session.hotfixVersion === required) return true;
+    this.rejectWithLog(
+      session, msgType, payloadBytes, 'HOTFIX_OUTDATED',
+      `发现新热更新版本(${required})，请完全退出并重启游戏自动更新后再联机，避免新旧版本混排不同步`,
+      { hotfixVersion: session.hotfixVersion, required },
+    );
+    return false;
+  }
+
   private handleCreateRoom(session: ClientSession, payload: Buffer): void {
     const nowMs = Date.now();
     if (this.isCreateAuthRateLimited(session.clientIp, nowMs)) {
@@ -1257,6 +1281,7 @@ export class RoomManager {
     }
 
     const req = parseJsonPayload<CreateRoomReq>(payload);
+    if (!this.checkHotfix(session, MsgType.CREATE_ROOM_REQ, payload.length, req.hotfix_version)) return;
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
     if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
       this.rejectWithLog(
@@ -1413,6 +1438,7 @@ export class RoomManager {
       state: 'LOBBY',
       hostPlayerId: playerId,
       clientBuild,
+      hotfixVersion: session.hotfixVersion,
       dataHash: clientDataHash,
       mapId: sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId),
       mainlandPlayType: spec.defaultMainlandPlayType,
@@ -1505,6 +1531,7 @@ export class RoomManager {
 
     // Never check create_secret here: friends join zero-friction with 6-digit room_code only
     const req = parseJsonPayload<JoinRoomReq>(payload);
+    if (!this.checkHotfix(session, MsgType.JOIN_ROOM_REQ, payload.length, req.hotfix_version)) return;
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
     if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
       this.rejectWithLog(
@@ -1557,6 +1584,16 @@ export class RoomManager {
           ip: session.clientIp,
           lookupMissCount: missCount,
         },
+      );
+      return;
+    }
+
+    // A lobby may predate the latest metadata refresh.
+    if (room.hotfixVersion !== session.hotfixVersion && this.requiredHotfixVersion()) {
+      this.rejectWithLog(
+        session, MsgType.JOIN_ROOM_REQ, payload.length, 'ROOM_HOTFIX_MISMATCH',
+        '房间热更新版本已过期，请房主完全退出并重启游戏自动更新后重新建房',
+        { targetRoom: roomCode, roomHotfixVersion: room.hotfixVersion },
       );
       return;
     }
@@ -4619,7 +4656,7 @@ export class RoomManager {
         });
         this.beginBattle(room, true);
       }
-    }, 25000);
+    }, 8000);
     room.loadingDisconnectGraceTimer.unref();
   }
 

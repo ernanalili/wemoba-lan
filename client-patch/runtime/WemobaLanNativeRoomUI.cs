@@ -63,6 +63,17 @@ namespace WemobaLan
 
         // ---------------- Native System Toast & Top-Left BackCtrl Registration ----------------
 
+        internal static bool HotfixOutdated;
+        internal const string HotfixHint = "发现新热更新，请完全退出并重启游戏自动更新后再联机";
+
+        internal static void ShowHotfixOutdated()
+        {
+            HotfixOutdated = true;
+            WemobaLanSession.StatusMessage = HotfixHint;
+            ShowToast(HotfixHint, 5f);
+            LanHooks.EnsureCleanLobbyWorldChatNotice(null);
+        }
+
         public static void ShowToast(string msg, float duration = 1.8f)
         {
             if (string.IsNullOrEmpty(msg)) return;

@@ -23,7 +23,7 @@ namespace WemobaLan
         private static DistortEffect _fx;
         private static DistortEffectFinal _fxFinal;
         private static WeMobaPostProcessChain _legacy;
-        private static bool _forceDirect, _reported, _rebuilt;
+        private static string _lastResult;
         private static int _start, _next = -1, _sceneStart, _sceneNext = -1;
         private static string _reason;
 
@@ -36,7 +36,7 @@ namespace WemobaLan
             _fx = null;
             _fxFinal = null;
             _legacy = null;
-            _forceDirect = _reported = _rebuilt = false;
+            _lastResult = null;
             _next = _sceneNext = -1;
         }
 
@@ -46,12 +46,12 @@ namespace WemobaLan
             if (reason == "scene")
             {
                 _sceneStart = Time.frameCount;
-                _sceneNext = _sceneStart + 2;
+                _sceneNext = _sceneStart + 4;
                 return;
             }
             _reason = reason;
             _start = Time.frameCount;
-            _next = _start + 2;
+            _next = _start + 4;
         }
 
         private static int NextProbe(int start, int now)
@@ -71,18 +71,23 @@ namespace WemobaLan
             if (rig != BattleCamera.Instance) return;
             _observedRig = rig;
             _observedCamera = rig.camera;
-            if (changed) RequestCheck("camera");
+            if (changed)
+            {
+                RequestCheck("camera");
+                // An older scene probe must also wait for the new camera's Start.
+                if (_sceneNext >= 0 && _sceneNext < _next) _sceneNext = _next;
+                _lastResult = null;
+                return;
+            }
             if (scene) _sceneNext = NextProbe(_sceneStart, now);
             if (_next >= 0 && now >= _next) _next = NextProbe(_start, now);
-            Check(rig, scene ? "scene" : _reason);
+            Check(rig, scene ? "scene" : _reason, false);
         }
 
         internal static bool ForceDirectCameraOutput(BattleCamera rig)
         {
             if (rig == null) return false;
-            RequestCheck("manual");
-            _forceDirect = true;
-            try { return Check(rig, "manual"); }
+            try { return Check(rig, "manual", true); }
             catch (Exception ex)
             {
                 Debug.LogWarning("[WemobaRender] manual " + ex.Message);
@@ -90,7 +95,7 @@ namespace WemobaLan
             }
         }
 
-        private static bool Bind(BattleCamera rig)
+        private static bool Bind(BattleCamera rig, bool manual)
         {
             Camera main = rig.camera;
             Transform root = Root != null ? Root.GetValue(rig) as Transform : null;
@@ -102,7 +107,7 @@ namespace WemobaLan
                 if (node == null || !node.gameObject.activeInHierarchy) return false;
                 main = node.GetComponent(typeof(Camera)) as Camera;
                 if (main == null) return false;
-                rig.camera = main;
+                if (manual) rig.camera = main;
             }
             if (_main == main && _rig == rig && _final != null && _final.transform.IsChildOf(root)) return true;
             _rig = rig;
@@ -172,36 +177,20 @@ namespace WemobaLan
                 _fx.distortRenderTexture.height != (int)distort.y ? "fx-size" : null;
         }
 
-        private static bool Check(BattleCamera rig, string reason)
+        private static bool Check(BattleCamera rig, string reason, bool manual)
         {
-            if (!Bind(rig))
+            if (!Bind(rig, manual))
             {
-                if (reason == "manual" || (!_reported && _next < 0 && _sceneNext < 0))
+                if (manual || (_lastResult == null && _next < 0 && _sceneNext < 0))
                     Debug.LogWarning("[WemobaRender] " + reason + " no active camera root");
                 return false;
             }
-            bool manual = reason == "manual";
             int pic = WemobaGraphicsQuality.GetPictureToggle();
             string fault = null;
-            bool rebuilt = false;
             try
             {
-                if (_forceDirect) fault = manual ? "manual" : "direct";
-                else if (_hd != null)
-                {
-                    fault = pic == 0 || pic == 2 ? "low" : HdFault();
-                    if (fault == "hd-size" && !_rebuilt && Screen.width > 0 && Screen.height > 0)
-                    {
-                        // OnDisable destroys the old origin. OnEnable allocates at the new screen size.
-                        _rebuilt = rebuilt = true;
-                        _final.enabled = false;
-                        _main.targetTexture = null;
-                        _hd.enabled = false;
-                        _hd.enabled = true;
-                        _final.enabled = true;
-                        fault = HdFault();
-                    }
-                }
+                if (manual) fault = "manual";
+                else if (_hd != null) fault = HdFault();
                 else if (_fx != null) fault = FxFault();
                 else if (_legacy != null && _legacy.enabled &&
                     (!Supported(_legacy.distortShader) || !Supported(_legacy.outlineShader) ||
@@ -210,26 +199,21 @@ namespace WemobaLan
             }
             catch (Exception ex) { fault = ex.GetType().Name; }
 
-            bool recovered = false;
-            if (fault != null)
+            // OnDisable destroys native render textures synchronously. Only the button may do this.
+            if (manual) DisableDirectFallback();
+            string result = fault ?? "ok";
+            if (manual || result != _lastResult)
             {
-                _forceDirect = true;
-                recovered = DisableDirectFallback();
-            }
-            if (!_reported || manual || rebuilt || recovered)
-            {
-                _reported = true;
+                _lastResult = result;
                 Debug.Log("[WemobaRender] " + reason + " pic=" + pic + " " + Screen.width + "x" + Screen.height +
                     " pipe=" + (_hd != null ? "hd" : _fx != null ? "fx" : _legacy != null ? "legacy" : "plain") +
-                    " result=" + (fault ?? (rebuilt ? "rebuilt" : "ok")) + " screen=" + (_main.targetTexture == null));
+                    " result=" + result + " screen=" + (_main.targetTexture == null));
             }
             return _main.enabled && _main.targetTexture == null;
         }
 
-        private static bool DisableDirectFallback()
+        private static void DisableDirectFallback()
         {
-            bool changed = !_main.enabled || (_final != null && _final.enabled) ||
-                (_hd != null && _hd.enabled) || (_fx != null && _fx.enabled) || (_legacy != null && _legacy.enabled);
             RenderTexture target = _main.targetTexture;
             bool owned = target != null && (target == HdTexture() ||
                 (_fx != null && target == _fx.cameraRenderTexture) ||
@@ -270,7 +254,6 @@ namespace WemobaLan
                 if (_final != null) _final.enabled = false;
                 _main.enabled = true;
             }
-            return changed || owned;
         }
     }
 }

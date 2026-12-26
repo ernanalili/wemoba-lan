@@ -20,6 +20,7 @@ export const CMD_EXT_SET_SLOT_VOTE_ACTIVE = 25;
 export const MsgType = {
   // System & Heartbeat (0x01 - 0x0F, JSON payload)
   PING: 0x01,
+  HELLO_REQ: 0x01, // First PING carries optional client metadata for legacy compatibility.
   PONG: 0x02,
   ERROR: 0x0f,
 
@@ -175,7 +176,11 @@ export function normalizeStoneIds(
 
 // ---------------- JSON Control Payload Interfaces ----------------
 
-export interface PingPayload {
+export interface HelloReq {
+  hotfix_version?: string;
+}
+
+export interface PingPayload extends HelloReq {
   client_ts: number;
   seq?: number;
   last_rtt_ms?: number;
@@ -231,7 +236,7 @@ export interface RoomSnapshot {
   players: PlayerPublicView[];
 }
 
-export interface CreateRoomReq {
+export interface CreateRoomReq extends HelloReq {
   mode?: MatchMode;
   create_secret?: string;
   nickname?: string;
@@ -259,7 +264,7 @@ export interface CreateRoomResp {
   room: RoomSnapshot;
 }
 
-export interface JoinRoomReq {
+export interface JoinRoomReq extends HelloReq {
   room_code: string;
   nickname?: string;
   player_id?: string;

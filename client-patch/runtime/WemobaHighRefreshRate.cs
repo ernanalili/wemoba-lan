@@ -30,7 +30,7 @@ namespace WemobaLan
         private static volatile float _detectedMaxRefreshHz = 0f;
         // Written by the Android UI thread only after applying or verifying LayoutParams.
         private static volatile int _confirmedFps = -1;
-        private static int _lastRequestedFps = -1;
+        private static volatile int _lastRequestedFps = -1;
         private static float _lastApplyRealtime = -999f;
 
         private static MethodInfo _closedGetStaticAndroidObj = null;
@@ -249,8 +249,12 @@ namespace WemobaLan
                 return;
             }
 
-            if (targetFps < 20) targetFps = 20;
-            if (targetFps > 120) targetFps = 120;
+            if ((targetFps != 90 && targetFps != 120) || GetHighFpsCap() != targetFps)
+            {
+                _lastRequestedFps = -1;
+                _confirmedFps = -1;
+                return;
+            }
 
             float now = Time.realtimeSinceStartup;
             if (targetFps == _lastRequestedFps)
@@ -262,14 +266,11 @@ namespace WemobaLan
                     return;
                 }
             }
-            // Leave a failed request retryable even if an older request had the same FPS.
-            _lastRequestedFps = -1;
+            // Throttle failed posts too, but only the UI callback can confirm success.
+            _lastRequestedFps = targetFps;
+            _lastApplyRealtime = now;
             _confirmedFps = -1;
-            if (PostAndroidUiWork(ApplyAndroidDisplayRefreshRateOnUiThread, targetFps))
-            {
-                _lastRequestedFps = targetFps;
-                _lastApplyRealtime = now;
-            }
+            PostAndroidUiWork(ApplyAndroidDisplayRefreshRateOnUiThread, targetFps);
         }
 
         internal static bool PostAndroidUiWork(AndroidUiWork work, int targetFps)
@@ -350,6 +351,7 @@ namespace WemobaLan
         /// </summary>
         private static void ApplyAndroidDisplayRefreshRateOnUiThread(IntPtr act, int wantFps)
         {
+            if (wantFps != _lastRequestedFps) return;
             IntPtr versionClass = IntPtr.Zero;
             IntPtr activityClass = IntPtr.Zero;
             IntPtr window = IntPtr.Zero;
@@ -503,8 +505,6 @@ namespace WemobaLan
                                                 float bestGeRate = 9999f;
                                                 int highestId = 0;
                                                 float highestRate = 0f;
-                                                int bestLeId = 0;
-                                                float bestLeRate = 0f;
 
                                                 for (int i = 0; i < count; i++)
                                                 {
@@ -532,11 +532,6 @@ namespace WemobaLan
                                                             bestGeRate = mr;
                                                             bestGeId = mid;
                                                         }
-                                                        if (mr <= ((float)wantFps + 0.5f) && mr > bestLeRate)
-                                                        {
-                                                            bestLeRate = mr;
-                                                            bestLeId = mid;
-                                                        }
                                                     }
                                                     finally
                                                     {
@@ -544,31 +539,15 @@ namespace WemobaLan
                                                     }
                                                 }
 
-                                                if (wantFps <= 60)
+                                                if (bestGeId != 0)
                                                 {
-                                                    if (bestLeId != 0)
-                                                    {
-                                                        bestModeId = bestLeId;
-                                                        bestRate = bestLeRate;
-                                                    }
-                                                    else
-                                                    {
-                                                        bestModeId = 0;
-                                                        bestRate = (float)wantFps;
-                                                    }
+                                                    bestModeId = bestGeId;
+                                                    bestRate = bestGeRate;
                                                 }
-                                                else
+                                                else if (highestId != 0)
                                                 {
-                                                    if (bestGeId != 0)
-                                                    {
-                                                        bestModeId = bestGeId;
-                                                        bestRate = bestGeRate;
-                                                    }
-                                                    else if (highestId != 0)
-                                                    {
-                                                        bestModeId = highestId;
-                                                        bestRate = highestRate;
-                                                    }
+                                                    bestModeId = highestId;
+                                                    bestRate = highestRate;
                                                 }
                                             }
                                         }
@@ -695,7 +674,7 @@ namespace WemobaLan
 
                             if (valid)
                             {
-                                // FRAME_RATE_COMPATIBILITY_FIXED_SOURCE = 1, CHANGE_FRAME_RATE_ALWAYS = 1
+                                // FRAME_RATE_COMPATIBILITY_FIXED_SOURCE = 1, CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS = 0
                                 if (sdkInt >= 31)
                                 {
                                     IntPtr midSetFrameRate31 = AndroidJNI.GetMethodID(surfaceClass, "setFrameRate", "(FII)V");
@@ -705,7 +684,7 @@ namespace WemobaLan
                                         jvalue[] args31 = new jvalue[3];
                                         args31[0].f = (float)wantFps;
                                         args31[1].i = 1;
-                                        args31[2].i = 1;
+                                        args31[2].i = 0;
                                         AndroidJNI.CallVoidMethod(surface, midSetFrameRate31, args31);
                                         ClearPendingJniException();
                                     }

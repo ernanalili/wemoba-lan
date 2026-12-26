@@ -10,6 +10,8 @@ namespace WemobaLan
     public static class MsgType
     {
         public const byte PING = 0x01;
+        // The first heartbeat doubles as HELLO so older servers still reply with PONG.
+        public const byte HELLO_REQ = PING;
         public const byte PONG = 0x02;
         public const byte ERROR = 0x0F;
 

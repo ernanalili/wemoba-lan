@@ -23,6 +23,8 @@ export interface ServerConfig {
   createRoomSecret: string;
   createRoomSecretFile: string;
   minClientBuild: number;
+  hotfixMetaPath?: string;
+  minHotfixVersion?: string;
   maxConnsPerIp: number;
   maxRooms: number;
   authFailWindowMs: number;
@@ -162,6 +164,8 @@ export function loadConfigFromEnv(
     maxPacketBytes: 1024 * 1024, // Hard 1 MB cap per packet
     createRoomSecret: (env.CREATE_ROOM_SECRET ?? '').trim(),
     createRoomSecretFile: (env.CREATE_ROOM_SECRET_FILE ?? '').trim(),
+    hotfixMetaPath: env.HOTFIX_META_PATH?.trim() ?? '',
+    minHotfixVersion: validHotfixVersion(env.MIN_HOTFIX_VERSION?.trim()),
     minClientBuild: parseIntInRange(env.MIN_CLIENT_BUILD, 19, 0, 1000000),
     maxConnsPerIp: parseIntInRange(env.MAX_CONNS_PER_IP, 36, 1, 1000),
     maxRooms: parseIntInRange(env.MAX_ROOMS, 60, 1, 5000),
@@ -288,4 +292,28 @@ export function resolveActiveCreateRoomSecret(config: ServerConfig): string {
   return config.createRoomSecret.length > 0
     ? config.createRoomSecret.normalize('NFC')
     : '';
+}
+
+export function validHotfixVersion(value: unknown): string {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value)
+    ? value : '';
+}
+
+// One reader per server. Keep the last good version across transient mount/read failures.
+export function createHotfixVersionReader(config: ServerConfig): () => string {
+  let version = validHotfixVersion(config.minHotfixVersion);
+  let nextRead = 0;
+  return () => {
+    const now = Date.now();
+    if (config.hotfixMetaPath && now >= nextRead) {
+      nextRead = now + 5000;
+      try {
+        const meta = JSON.parse(fs.readFileSync(config.hotfixMetaPath, 'utf8'));
+        version = validHotfixVersion(meta?.version) || version;
+      } catch {
+        // Unmounted or invalid metadata uses the static fallback until the first valid read.
+      }
+    }
+    return version;
+  };
 }

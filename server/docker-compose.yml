@@ -16,6 +16,8 @@ services:
       - "./replays:/app/replays"
       - "./logs:/app/logs"
       - "./config:/app/config:ro"
+      # Mount the directory so atomic hotfix-meta.json replacements remain visible.
+      - "${HOTFIX_DIST_DIR:-./hotfix}:/hotfix:ro"
     environment:
       TCP_ADDR: "${TCP_ADDR:-0.0.0.0:19100}"
       HTTP_ADDR: "${HTTP_ADDR:-0.0.0.0:19101}"
@@ -36,6 +38,8 @@ services:
       MAX_FRAME_HISTORY_BYTES: "${MAX_FRAME_HISTORY_BYTES:-12582912}"
       MAX_FRAME_HISTORY_FRAMES: "${MAX_FRAME_HISTORY_FRAMES:-45000}"
       MAX_REPLAY_FRAMES_PER_RESP: "${MAX_REPLAY_FRAMES_PER_RESP:-900}"
+      HOTFIX_META_PATH: "${HOTFIX_META_PATH:-}"
+      MIN_HOTFIX_VERSION: "${MIN_HOTFIX_VERSION:-}"
       MIN_CLIENT_BUILD: "${MIN_CLIENT_BUILD:-19}"
       REPLAY_DIR: "${REPLAY_DIR:-./replays}"
       REPLAY_SAVE_MODE: "${REPLAY_SAVE_MODE:-desync_only}"

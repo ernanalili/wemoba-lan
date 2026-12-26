@@ -410,10 +410,8 @@ namespace WemobaLan
             {
                 return;
             }
-            if (WemobaHighRefreshRate.PostAndroidUiWork(ApplyAndroidFullscreenAndCutoutOnUiThread, 0))
-            {
-                _lastCutoutReassertTime = now;
-            }
+            _lastCutoutReassertTime = now;
+            WemobaHighRefreshRate.PostAndroidUiWork(ApplyAndroidFullscreenAndCutoutOnUiThread, 0);
             WemobaHighRefreshRate.ApplyAndroidDisplayRefreshRate(WemobaGraphicsQuality.ResolveTargetFps(), force);
         }
 
@@ -8440,7 +8438,9 @@ namespace WemobaLan
                 {
                     FChatInfo notice = new FChatInfo();
                     notice.chn = EChatChn.System;
-                    notice.text = ColoredLobbyChatNoticeText;
+                    notice.text = WemobaLanNativeRoomUI.HotfixOutdated
+                        ? WemobaLanNativeRoomUI.HotfixHint + "\n" + ColoredLobbyChatNoticeText
+                        : ColoredLobbyChatNoticeText;
                     notice.sender = new FChatPlayer(ulong.MaxValue, "系统消息");
                     notice.time = GetCurrentUnixSecondsUtc();
                     return notice;
@@ -8471,6 +8471,11 @@ namespace WemobaLan
                             if (keptNoticeIdx < 0)
                             {
                                 keptNoticeIdx = i;
+                                if (WemobaLanNativeRoomUI.HotfixOutdated && txt.IndexOf(WemobaLanNativeRoomUI.HotfixHint, StringComparison.Ordinal) < 0)
+                                {
+                                    item.text = WemobaLanNativeRoomUI.HotfixHint + "\n" + txt;
+                                    changed = true;
+                                }
                             }
                             else
                             {

@@ -146,11 +146,7 @@ namespace WemobaLan
                 _pingSeq++;
                 seqToSend = _pingSeq;
             }
-            JsonData ping = new JsonData();
-            ping["client_ts"] = now;
-            ping["seq"] = seqToSend;
-            ping["last_rtt_ms"] = _rttMs;
-            SendJson(MsgType.PING, ping);
+            SendHeartbeat(now, seqToSend);
         }
 
         public void ConnectAsync(string host, int port)
@@ -334,6 +330,7 @@ namespace WemobaLan
                         return;
                     }
                     _socket = connectedSock;
+                    _pingSeq = 0;
                     _connected = true;
                     _connecting = false;
                     _lastPingSentMs = 0;
@@ -770,11 +767,17 @@ namespace WemobaLan
                 OnSocketFault(timeoutSock, timeoutReason);
                 return;
             }
+            SendHeartbeat(now, seqToSend);
+        }
+
+        private void SendHeartbeat(long now, int seqToSend)
+        {
             JsonData ping = new JsonData();
             ping["client_ts"] = now;
             ping["seq"] = seqToSend;
             ping["last_rtt_ms"] = _rttMs;
-            SendJson(MsgType.PING, ping);
+            if (seqToSend == 1) ping["hotfix_version"] = WemobaLanSession.CLIENT_HOTFIX_VERSION;
+            SendJson(seqToSend == 1 ? MsgType.HELLO_REQ : MsgType.PING, ping);
         }
 
         public void RecordPong(long clientTs)

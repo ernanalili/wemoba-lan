@@ -463,6 +463,7 @@ export class WeMobaLanServer {
           virtual_rooms: this.roomManager.replayRunner.getVirtualRoomCount(),
           max_rooms: this.config.maxRooms,
           min_client_build: this.config.minClientBuild,
+          required_hotfix_version: this.roomManager.requiredHotfixVersion(),
           create_secret_enabled: this.roomManager.isCreateRoomSecretEnabled(),
           connected_clients: this.roomManager.getConnectedSessionCount(),
           memory_rss_mb: Number((mem.rss / (1024 * 1024)).toFixed(2)),

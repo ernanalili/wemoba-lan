@@ -202,7 +202,7 @@ namespace WemobaLan
         private int _lastSyncedAimActorId = 0;
 
         // Per-render-frame catch-up quota & wall-clock budget to eliminate Unity FixedUpdate death-spiral / ANR
-        private const int MAX_CATCHUP_STEPS_PER_RENDER_FRAME = 20;
+        private const int MAX_CATCHUP_STEPS_PER_RENDER_FRAME = 10;
         private const int MAX_NORMAL_STEPS_PER_RENDER_FRAME = 1;
         private const float MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC = 0.012f;
         private int _lastStepRenderFrame = -1;
@@ -1524,8 +1524,8 @@ namespace WemobaLan
                 return;
             }
 
-            // Smooth 4-tier adaptive catch-up capped STRICTLY per render frame (<= 20 steps & <= 12ms in catch-up,
-            // <= 2 steps in normal following) so multiple Unity FixedUpdate ticks in one render frame NEVER spiral into ANR.
+            // Smooth 4-tier adaptive catch-up capped STRICTLY per render frame (<= 10 steps & 12/14ms budget in catch-up,
+            // one step in normal following) so multiple Unity FixedUpdate ticks in one render frame NEVER spiral into ANR.
             long backlog = (long)WemobaLanSession.HighestReceivedFrame - _currFrame;
             if (backlog <= 0L)
             {
@@ -1547,7 +1547,7 @@ namespace WemobaLan
                 {
                 }
             }
-            int normalQuota = replayFast ? Math.Max(4, rCtrl.SpeedMult + 1) : MAX_NORMAL_STEPS_PER_RENDER_FRAME;
+            int normalQuota = replayFast ? Math.Min(MAX_CATCHUP_STEPS_PER_RENDER_FRAME, Math.Max(4, rCtrl.SpeedMult + 1)) : MAX_NORMAL_STEPS_PER_RENDER_FRAME;
             int renderFrameQuota = (backlog >= 6L || (replayFast && backlog > (long)normalQuota))
                 ? MAX_CATCHUP_STEPS_PER_RENDER_FRAME
                 : normalQuota;
@@ -1571,9 +1571,8 @@ namespace WemobaLan
                 }
             }
 
-            int tierMaxSteps = replayFast
-                ? Math.Min(MAX_CATCHUP_STEPS_PER_RENDER_FRAME, Math.Max(normalQuota, (backlog > 45L) ? 12 : normalQuota))
-                : ((backlog > 45L) ? 20 : ((backlog >= 10L) ? 8 : ((backlog >= 6L) ? 2 : 1)));
+            int tierMaxSteps = backlog > 45L ? MAX_CATCHUP_STEPS_PER_RENDER_FRAME
+                : (replayFast ? normalQuota : (backlog >= 10L ? 8 : (backlog >= 6L ? 2 : 1)));
             int remainingQuota = renderFrameQuota - _stepsThisRenderFrame;
             int maxSteps = (tierMaxSteps < remainingQuota) ? tierMaxSteps : remainingQuota;
             // Audit #1 [P2-2]: Only disable visual smoothing during real catch-up (>=10 frames),
@@ -1585,22 +1584,12 @@ namespace WemobaLan
                 WemobaSurrenderAndModeRules.ReconcileLocalUiAfterCatchUp((uint)_currFrame);
             }
             _wasCatchingUp = isCatchingUp;
-            float frameStepBudgetSec = (backlog > 45L) ? 0.022f : MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC;
-            float unscaledDt = Time.unscaledDeltaTime;
-            if (unscaledDt < 0f) unscaledDt = 0f;
-            if (unscaledDt > 0.5f) unscaledDt = 0.5f;
-            int minKeepUpSteps = isCatchingUp
-                ? Math.Min(maxSteps, Math.Max(2, (int)(unscaledDt * 15.5f) + 1))
-                : 1;
-            if (_stepsThisRenderFrame >= minKeepUpSteps && _renderFrameStepElapsedSec >= frameStepBudgetSec)
-            {
-                return;
-            }
-
+            float frameStepBudgetSec = (backlog > 45L) ? 0.014f : MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC;
+            // Stop between steps even when a single expensive step exhausts the budget.
             int stepped = 0;
             while (stepped < maxSteps && !m_bWillEndBattle && !m_bBattleIsFinished)
             {
-                if (_stepsThisRenderFrame >= minKeepUpSteps && _renderFrameStepElapsedSec >= frameStepBudgetSec)
+                if (_renderFrameStepElapsedSec >= frameStepBudgetSec)
                 {
                     break;
                 }

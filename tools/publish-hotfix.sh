@@ -81,6 +81,12 @@ if [[ ! "${HOTFIX_VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
   exit 1
 fi
 
+CLIENT_HOTFIX_VERSION="$(sed -n 's/^[[:space:]]*public const string CLIENT_HOTFIX_VERSION = "\([^"]*\)";[[:space:]]*$/\1/p' "${CLIENT_PATCH_DIR}/runtime/WemobaLanSession.cs")"
+if [[ "${HOTFIX_VERSION}" != "${CLIENT_HOTFIX_VERSION}" ]]; then
+  echo "[ERROR] HOTFIX_VERSION=${HOTFIX_VERSION} differs from CLIENT_HOTFIX_VERSION=${CLIENT_HOTFIX_VERSION}. Update WemobaLanSession.cs before publishing." >&2
+  exit 1
+fi
+
 if [[ ! -f "${ABI_TXT_FILE}" || ! -f "${ABI_SYMBOLS_FILE}" ]]; then
   echo "[ERROR] Base APK ABI snapshot missing: ${ABI_TXT_FILE} or ${ABI_SYMBOLS_FILE}" >&2
   echo "        Build the DEV_HOTFIX=1 base APK once first so hotfix-abi.txt matches installed devices." >&2

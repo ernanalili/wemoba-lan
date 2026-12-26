@@ -511,7 +511,8 @@ namespace WemobaLan
                     if (names[i] != target) continue;
                     if (_unityLevel != i)
                     {
-                        QualitySettings.SetQualityLevel(i, true);
+                        // Avoid MSAA changes that can recreate the Android EGLSurface.
+                        QualitySettings.SetQualityLevel(i, Application.platform != RuntimePlatform.Android);
                         _unityLevel = i;
                     }
                     return;

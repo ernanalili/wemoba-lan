@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Reflection;
 using LitJson;
 using MAMI;
 using MAMI_Logic;
@@ -13,6 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
+        public const string CLIENT_HOTFIX_VERSION = "v19-hf5";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -97,6 +99,7 @@ namespace WemobaLan
         private static bool _autoReconnectAbandoned = false;
         private static bool _autoReconnectLowFreqMode = false;
         private static float _lastReplayReqTime = 0f;
+        private static readonly Dictionary<uint, float> _pendingReplayRequests = new Dictionary<uint, float>();
         private static float _pendingIdleDisconnectAt = 0f;
         private static string _lastValidRoomCode = "";
 
@@ -713,6 +716,7 @@ namespace WemobaLan
             req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
             req["map_id"] = targetMap;
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
+            req["hotfix_version"] = CLIENT_HOTFIX_VERSION;
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
             req["capabilities"] = BuildBpCapabilitiesArray();
             if (!string.IsNullOrEmpty(CreateRoomSecret))
@@ -802,6 +806,7 @@ namespace WemobaLan
             req["summoner_skill_id"] = SelectedSummonerSkillId;
             req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
+            req["hotfix_version"] = CLIENT_HOTFIX_VERSION;
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
             req["capabilities"] = BuildBpCapabilitiesArray();
             _awaitingRoomJoinResp = true;
@@ -883,10 +888,44 @@ namespace WemobaLan
             _pendingEndMatchDeadline = 0f;
         }
 
+        private static bool _waitingForPlayers;
+
+        private static void ShowBattleLoadWait()
+        {
+            StatusMessage = "已加载完成，等待其他玩家进入战场...";
+            try
+            {
+                // NetDelayInfo.Update calls QuitReconnect after ~20s. A slow peer is not a disconnect.
+                FieldInfo timer = typeof(NetDelayInfo).GetField("pvpTime",
+                    BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                if (timer != null)
+                {
+                    SetBattleReconnectSpinner(true, StatusMessage);
+                    if (_showingReconnectNetDelay)
+                    {
+                        timer.SetValue(null, 0L);
+                        _waitingForPlayers = true;
+                        return;
+                    }
+                }
+            }
+            catch
+            {
+                SetBattleReconnectSpinner(false, null);
+            }
+            WemobaLanNativeRoomUI.ShowToast(StatusMessage, 5f);
+        }
+
         private static void SetBattleReconnectSpinner(bool show, string text)
         {
             try
             {
+                if (_waitingForPlayers)
+                {
+                    _waitingForPlayers = false;
+                    // A real reconnect needs a fresh native timeout.
+                    if (show) NetDelayInfo.HidePanel(true);
+                }
                 if (show)
                 {
                     _showingReconnectNetDelay = true;
@@ -900,7 +939,7 @@ namespace WemobaLan
             }
             catch
             {
-                if (!show) _showingReconnectNetDelay = false;
+                _showingReconnectNetDelay = false;
             }
         }
 
@@ -919,6 +958,8 @@ namespace WemobaLan
 
         private static void ResetReplayTracking()
         {
+            _pendingReplayRequests.Clear();
+            _lastReplayReqTime = 0f;
             _lastReplayReqFromFrame = 0u;
             _replayNoProgressCount = 0;
             _replayAbortedClipped = false;
@@ -1281,7 +1322,6 @@ namespace WemobaLan
                 _pendingReplayAfterSceneReady = false;
                 if (HighestReceivedFrame > LastExecutedFrame)
                 {
-                    _lastReplayReqTime = 0f;
                     uint fromF = (_contiguousBufferedFrame >= LastExecutedFrame ? _contiguousBufferedFrame : LastExecutedFrame) + 1u;
                     SendReplayReq(fromF, LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD);
                 }
@@ -1292,7 +1332,8 @@ namespace WemobaLan
             req["match_id"] = CurrentMatchInit.MatchId;
             req["progress"] = 100;
             Socket.SendJson(MsgType.BATTLE_LOADED, req);
-            StatusMessage = "MAP LOADED - WAITING FOR ALL PLAYERS...";
+            // Both driver Start and a LOADING reconnect report through this path.
+            if (!IsBattleStarted) ShowBattleLoadWait();
         }
 
         public static void SendReplayReq(uint fromFrame, uint toFrame)
@@ -1301,9 +1342,13 @@ namespace WemobaLan
             uint baseContig = (_contiguousBufferedFrame >= LastExecutedFrame) ? _contiguousBufferedFrame : LastExecutedFrame;
             uint reqFrom = (fromFrame > 0u) ? fromFrame : (baseContig + 1u);
             uint reqTo = (toFrame > 0u) ? toFrame : (LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD);
-            bool isAdvancingBatch = (reqFrom > _lastReplayReqFromFrame);
-            if (!isAdvancingBatch && (Time.realtimeSinceStartup - _lastReplayReqTime < 0.8f)) return;
-            _lastReplayReqTime = Time.realtimeSinceStartup;
+            float now = Time.realtimeSinceStartup;
+            float sentAt;
+            // Backpressure can drop a request without a response. Allow a bounded retry.
+            if (_pendingReplayRequests.TryGetValue(reqFrom, out sentAt) && now - sentAt < 2.5f) return;
+            if (reqFrom <= _lastReplayReqFromFrame && now - _lastReplayReqTime < 0.8f) return;
+            _pendingReplayRequests[reqFrom] = now;
+            _lastReplayReqTime = now;
             _lastReplayReqFromFrame = reqFrom;
             byte[] wire = LanProtocol.EncodeReplayReqWireFrame(reqFrom, reqTo);
             Socket.SendRawFrame(wire);
@@ -1567,7 +1612,6 @@ namespace WemobaLan
             _autoReconnectAbandoned = false;
             _autoReconnectLowFreqMode = false;
             _nextAutoReconnectTime = keepPendingEnd ? (Time.realtimeSinceStartup + 0.5f) : 0f;
-            _lastReplayReqTime = 0f;
             _frameBuffer.Clear();
             _pendingExtCmds.Clear();
             _unackedCriticalExtCmds.Clear();
@@ -2214,6 +2258,11 @@ namespace WemobaLan
                             Socket.Disconnect();
                         }
 
+                        if (code == "HOTFIX_OUTDATED")
+                        {
+                            WemobaLanNativeRoomUI.ShowHotfixOutdated();
+                            break;
+                        }
                         if (reqType == (int)MsgType.JOIN_ROOM_REQ && code == "ROOM_NOT_FOUND")
                         {
                             _lastNotFoundRoomCode = _lastJoinAttemptRoomCode;
@@ -2359,6 +2408,7 @@ namespace WemobaLan
                     {
                         if (MatchEndReported) break;
                         IsBattleStarted = true;
+                        SetBattleReconnectSpinner(false, null);
                         StatusMessage = "BATTLE STARTED!";
                         break;
                     }
@@ -2475,7 +2525,6 @@ namespace WemobaLan
                                 if (driverReady)
                                 {
                                     _pendingReplayAfterSceneReady = false;
-                                    _lastReplayReqTime = 0f;
                                     uint fromF = (_contiguousBufferedFrame >= LastExecutedFrame ? _contiguousBufferedFrame : LastExecutedFrame) + 1u;
                                     SendReplayReq(fromF, LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD);
                                 }
@@ -2690,6 +2739,7 @@ namespace WemobaLan
                         uint latest;
                         bool hasMore;
                         List<ServerFrameBroadcast> list = LanProtocol.DecodeReplayRespPayload(pkt.Payload, out respFromFrame, out latest, out hasMore);
+                        _pendingReplayRequests.Remove(respFromFrame);
                         if (latest > HighestReceivedFrame)
                         {
                             HighestReceivedFrame = latest;
@@ -2757,7 +2807,6 @@ namespace WemobaLan
                                 {
                                     _pendingPrefetchFromFrame = 0u;
                                     _pendingPrefetchSetTime = 0f;
-                                    _lastReplayReqTime = 0f;
                                     SendReplayReq(nextFrom, LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD);
                                 }
                                 else
@@ -3055,7 +3104,6 @@ namespace WemobaLan
                 _autoReconnectAbandoned = false;
                 _autoReconnectLowFreqMode = false;
                 _nextAutoReconnectTime = 0f;
-                _lastReplayReqTime = 0f;
                 _frameBuffer.Clear();
                 _pendingExtCmds.Clear();
                 _actorIdToSlot.Clear();
