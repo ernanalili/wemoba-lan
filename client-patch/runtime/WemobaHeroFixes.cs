@@ -154,6 +154,109 @@ namespace WemobaLan
         }
 
         /// <summary>
+        /// Deterministic predicate (100% symmetric offline &amp; online):
+        /// Returns true when the actor is locked inside a non-turnable non-normal skill QianYao
+        /// (ActorStateId.Attacking) OR an active HeroTimeMove dash (mSkillState.bInSkillMove).
+        /// Excludes normal attacks (preserves walk-canceling AA), post-QianYao backswing
+        /// (preserves backswing cancel), turnable skills, and Spell channeling states.
+        /// </summary>
+        public static bool IsActorInProtectedSkillCast(BattleActor actor)
+        {
+            if (actor == null || actor.IsInvalid)
+            {
+                return false;
+            }
+            if (actor.mSkillState != null && actor.mSkillState.bInSkillMove)
+            {
+                return true;
+            }
+            if (actor.actorInfo != null &&
+                actor.actorInfo.behavior != null &&
+                actor.actorInfo.behavior.logicMovement != null &&
+                actor.actorInfo.behavior.logicMovement.state != null &&
+                actor.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Attacking)
+            {
+                MAMI_Logic.SkillLS.OpMethod skillLSMethod = actor.actorInfo.behavior.logicMovement.state.GetSkillLSMethod();
+                if (skillLSMethod != null &&
+                    !skillLSMethod.CanTurnDir() &&
+                    skillLSMethod.IsSkillFlowValid() &&
+                    skillLSMethod.IsInQianYao() &&
+                    !skillLSMethod.IsPlayNomalSkill())
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Pre-hook on Moba.BevActionMoving::MovePath(BevNodeInputParam):
+        /// Defers MoveByPath -> SwitchToRun -> MySkillLS.OnExit -> BreakSkill while in protected skill cast
+        /// (#90 步生花, #54 闪避射击, #86 核动力冲刺, #23/#29/#38/#40/#52 &amp; all HeroTimeMove skills),
+        /// and marks m_TargetPos dirty with an unreachable sentinel so held-joystick movement resumes
+        /// on the exact first frame after QianYao / HeroTimeMove finishes.
+        /// </summary>
+        public static bool ShouldDeferBevActionMovingMovePath(BevActionMoving moving, BevNodeInputParam input)
+        {
+            if (moving == null || input == null || input.owner == null)
+            {
+                return false;
+            }
+            if (!IsActorInProtectedSkillCast(input.owner))
+            {
+                return false;
+            }
+            moving.m_RunningStatus = BevRunningStatus.k_BRS_Executing;
+            moving.m_TargetPos = new LogicVector3(int.MinValue, 0, int.MinValue);
+            return true;
+        }
+
+        /// <summary>
+        /// Pre-hook on Moba.BevActionMoving::ChangeDir(BevNodeInputParam):
+        /// Prevents a held left joystick from twisting facing direction mid-dash / mid-QianYao.
+        /// </summary>
+        public static bool ShouldSkipBevActionMovingChangeDir(BevNodeInputParam input)
+        {
+            if (input == null || input.owner == null)
+            {
+                return false;
+            }
+            return IsActorInProtectedSkillCast(input.owner);
+        }
+
+        /// <summary>
+        /// Post-hook on Moba.AISystem::CmdSkill(BattleInput):
+        /// When [MoveForward(2), PlaySkill(4)] arrive in the same logic frame for a non-normal skill,
+        /// clear the stale same-frame BEVCMD_MOVEPOS so BevActionSkill::_DoExecute does not
+        /// self-abort on the cast frame and re-enter BevActionMoving prematurely.
+        /// </summary>
+        public static void OnPostAISystemCmdSkillClearMovePos(AISystem ai, BattleInput input)
+        {
+            if (ai == null || input == null || input.cmdId != 4 || ai.m_AICmdSystem == null || ai.m_Owner == null)
+            {
+                return;
+            }
+            BattleInputArgs_PlaySkill args = input.args as BattleInputArgs_PlaySkill;
+            if (args == null)
+            {
+                return;
+            }
+            if (!ai.m_AICmdSystem.HasCurFrameCmd(Bev_Command.BEVCMD_CASTSKILL))
+            {
+                return;
+            }
+            MobaSkill skill = null;
+            if (ai.m_Owner.actorInfo != null && ai.m_Owner.actorInfo.behavior != null)
+            {
+                skill = ai.m_Owner.actorInfo.behavior.FindSkillById(args.skillID);
+            }
+            if (skill != null && !skill.IsNormalSkill())
+            {
+                ai.m_AICmdSystem.RemoveCurCmd(Bev_Command.BEVCMD_MOVEPOS);
+            }
+        }
+
+        /// <summary>
         /// Batch H2 [P1/P2 #54/#33/#69/#90/#97]:
         /// Implement ignored GetPositionRoleToward.rotToHit == true using pure D4 integer math,
         /// and tag the resulting LogicTransform so TeleportNode::DoTeleport honors it.
@@ -241,6 +344,32 @@ namespace WemobaLan
             long mdPierce = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_MD_PIERCE);
             long md = dc.input.behit.attrib.GetAttr(AttrType.EN_ATTR_MAGIC_DEF);
             long effMd = dc.Product(md, 10000L - mdPierceRate) - mdPierce;
+
+            // PVE / Challenge uses RoleLevelCoeDesc.iMagicDefAttenuation (ConstantCoeDesc(3)/(4) == 10000)
+            // instead of PVP's fixed 100 denominator. Zero impact on online PVP (DamageCalculator != PveDamageCalculator).
+            if (dc is PveDamageCalculator)
+            {
+                int atkLv = (dc.input.attacker.RoleData != null && dc.input.attacker.RoleData.Level > 0)
+                    ? (int)dc.input.attacker.RoleData.Level : 1;
+                int defLv = (dc.input.behit.RoleData != null && dc.input.behit.RoleData.Level > 0)
+                    ? (int)dc.input.behit.RoleData.Level : 1;
+                RoleLevelCoeDesc atkCoe = ActorDataBase.GetRoleLevelCoeDesc(atkLv);
+                RoleLevelCoeDesc defCoe = ActorDataBase.GetRoleLevelCoeDesc(defLv);
+                long attenAtk = (atkCoe != null && atkCoe.iMagicDefAttenuation > 0) ? (long)atkCoe.iMagicDefAttenuation : 100L;
+                long attenDef = (defCoe != null && defCoe.iMagicDefAttenuation > 0) ? (long)defCoe.iMagicDefAttenuation : 100L;
+
+                long pveCoe;
+                if (effMd < 0L)
+                {
+                    pveCoe = 10000L - dc.Divid(dc.Product(10000L, effMd), attenDef);
+                }
+                else
+                {
+                    pveCoe = dc.Divid(attenAtk, attenAtk + dc.Product(10000L, effMd));
+                }
+                return dc.Clamp(pveCoe, 0L, 13000L);
+            }
+
             long coe;
             if (effMd < 0L)
             {
@@ -276,8 +405,15 @@ namespace WemobaLan
         private static bool IsNeutralMonsterOrBoss(BattleActor actor)
         {
             if (actor == null) return false;
+            // Never cap PVE Campaign / Challenge enemies (they are Red team stage mobs/bosses, not PVP neutral creeps)
+            if (MobaGameType.gameType == GameType.PVE || BattleUitls.IsPVEMode() || GodxModesLocal.ChallengeActive())
+            {
+                return false;
+            }
             int t = (int)actor.ActorType;
-            return t == 2 || t == 3;
+            if (t != 2 && t != 3) return false;
+            // In PVP/PVC, only cap neutral jungle creeps & Dragon/Baron (TeamType_White)
+            return actor.Team == null || actor.Team.m_TeamType == BattleTeamType.TeamType_White;
         }
 
         /// <summary>

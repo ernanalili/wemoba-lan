@@ -124,6 +124,9 @@ namespace WemobaLan
         private static bool _desyncDiagSentThisMatch = false;
         private static string _ignoringRoomCode = "";
         private static string _lastJoinAttemptRoomCode = "";
+        private static float _lastJoinRequestTime = -10f;
+        private static string _lastNotFoundRoomCode = "";
+        private static float _lastNotFoundRoomTime = -10f;
         private static bool _triedJoinFallbackReconnect = false;
         private static bool _awaitingRoomJoinResp = false;
 
@@ -738,6 +741,25 @@ namespace WemobaLan
                 WemobaLanNativeRoomUI.ShowToast("请输入6位数字房间号");
                 return;
             }
+
+            float nowJoin = Time.realtimeSinceStartup;
+            if (trimmed == _lastNotFoundRoomCode &&
+                nowJoin - _lastNotFoundRoomTime >= 0f &&
+                nowJoin - _lastNotFoundRoomTime < 3.0f)
+            {
+                StatusMessage = "ROOM NOT FOUND [" + trimmed + "]";
+                WemobaLanNativeRoomUI.ShowToast("房间 " + trimmed + " 不存在或已解散，请核对6位房号", 2.2f);
+                return;
+            }
+            if (nowJoin - _lastJoinRequestTime >= 0f &&
+                nowJoin - _lastJoinRequestTime < 1.0f &&
+                (_awaitingRoomJoinResp || _pendingActionAfterConnect == "JOIN" || trimmed == _lastJoinAttemptRoomCode))
+            {
+                WemobaLanNativeRoomUI.ShowToast("操作太快，请稍候 1 秒再试", 1.2f);
+                return;
+            }
+            _lastJoinRequestTime = nowJoin;
+            _lastJoinAttemptRoomCode = trimmed;
 
             if (IsOnlineRoom && Socket.IsConnected && RoomCode != trimmed)
             {
@@ -2122,7 +2144,17 @@ namespace WemobaLan
                         if ((reqType == (int)MsgType.JOIN_ROOM_REQ || reqType == (int)MsgType.CREATE_ROOM_REQ) &&
                             !IsOnlineRoom && !IsOnlineGame)
                         {
+                            _awaitingRoomJoinResp = false;
                             Socket.Disconnect();
+                        }
+
+                        if (reqType == (int)MsgType.JOIN_ROOM_REQ && code == "ROOM_NOT_FOUND")
+                        {
+                            _lastNotFoundRoomCode = _lastJoinAttemptRoomCode;
+                            _lastNotFoundRoomTime = Time.realtimeSinceStartup;
+                            string nfCode = string.IsNullOrEmpty(_lastJoinAttemptRoomCode) ? "" : (" " + _lastJoinAttemptRoomCode);
+                            WemobaLanNativeRoomUI.ShowToast("房间" + nfCode + " 不存在或已解散，请核对6位房号", 2.6f);
+                            break;
                         }
 
                         string safeMsg = (msg ?? "").Replace(LEGACY_SERVER_IP, "").Replace(DEFAULT_SERVER_HOST, "");

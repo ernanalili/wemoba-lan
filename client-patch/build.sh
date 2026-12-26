@@ -619,6 +619,12 @@ else
   )
 fi
 
+POSEIDON_T01_G_BUNDLE="${SCRIPT_DIR}/assets-overlay/char_h_bosaidong_g.bytes"
+if [[ -f "${POSEIDON_T01_G_BUNDLE}" ]]; then
+  APK_SPECS+=("assets/Res/char_h_bosaidong_g.bytes=${POSEIDON_T01_G_BUNDLE}")
+  echo "  [OVERLAY] Poseidon t01 high-res model: assets/Res/char_h_bosaidong_g.bytes"
+fi
+
 if [[ "${FAST_SIGN}" == "1" ]]; then
   "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/fast_repack_sign.py" \
     --base-apk "${BASE_APK}" \
@@ -781,14 +787,19 @@ if [[ "${APK_SA4_S0_MD5}" != "${EXPECTED_V54_SA4_S0_MD5}" || "${APK_SA4_S1_MD5}"
 fi
 
 if [[ "${IOS_LOSSLESS_ASSETS}" == "1" && -n "${IOS_LOSSLESS_MANIFEST}" ]]; then
-  "${PYTHON_BIN}" - "${SIGNED_APK}" "${IOS_LOSSLESS_MANIFEST}" << 'PY'
-import hashlib, json, struct, sys, zipfile
-apk_path, manifest_path = sys.argv[1], sys.argv[2]
+  "${PYTHON_BIN}" - "${SIGNED_APK}" "${IOS_LOSSLESS_MANIFEST}" "${POSEIDON_T01_G_BUNDLE}" << 'PY'
+import hashlib, json, os, struct, sys, zipfile
+apk_path, manifest_path, poseidon_overlay = sys.argv[1], sys.argv[2], sys.argv[3]
 m = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+poseidon_sha = hashlib.sha256(open(poseidon_overlay, "rb").read()).hexdigest() if (poseidon_overlay and os.path.isfile(poseidon_overlay)) else ""
 with zipfile.ZipFile(apk_path, "r") as zf:
     for b in m["bundles"]:
         raw = zf.read(b["arcname"])
         sha = hashlib.sha256(raw).hexdigest()
+        if b["arcname"] == "assets/Res/char_h_bosaidong_g.bytes" and poseidon_sha:
+            if sha != poseidon_sha:
+                raise SystemExit(f"[GATE 3 FAILED] {b['arcname']} SHA-256 mismatch against Poseidon t01 overlay!")
+            continue
         if sha != b["sha256"]:
             raise SystemExit(f"[GATE 3 FAILED] {b['arcname']} SHA-256 mismatch in signed APK!")
         if b.get("asset_kind") == "bindata_sf9":

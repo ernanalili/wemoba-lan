@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using MAMI;
 using MAMI_Logic;
 using Moba;
@@ -31,8 +32,10 @@ namespace WemobaLan
         private static bool _freezeMinions = false;
         private static bool _disableTowers = false;
         private static bool _drawerOpen = false;
-        private static int _controlCycleIdx = 0;
         private static BattleActor _initialControlledActor = null;
+        private static int _initialPlayerId = 0;
+        private static BattleTeamType _initialTeamType = BattleTeamType.TeamType_Blue;
+        private static bool _preserveSandboxOnNextReload = false;
 
         private static readonly int[] _telemetry = new int[8];
 
@@ -65,15 +68,31 @@ namespace WemobaLan
         private static UILabel _btnSwitchHeroLabel = null;
         private static UILabel _dummyStatsLabel = null;
         private static UILabel _telemetryLabel = null;
+        private static GameObject _pickerRoot = null;
+        private static UILabel _pickerModeLabel = null;
+        private static UILabel _pickerPageLabel = null;
+        private static readonly UILabel[] _pickerCellLabels = new UILabel[16];
+        private static readonly int[] _pickerCellHeroIds = new int[16];
+        private static List<HeroChoiceInfo> _pickerCatalog = null;
+        private static int _pickerPageIdx = 0;
+        private static bool _pickerTargetEnemy = false;
+        private static FieldInfo _fiHeroInfoActor = null;
+        private static FieldInfo _fiHeroInfoArmRule = null;
+        private static MethodInfo _miHeroInfoMoneyChanged = null;
+        private static FieldInfo _fiPlaySkillActorInfo = null;
+        private static bool _reflectionInitDone = false;
         private static float _nextUiRefreshRealtime = 0f;
 
         // ---------------- Lifecycle & Hard Online Cutoff ----------------
 
         public static void ResetOnBattleExit()
         {
-            IsSandboxSession = false;
+            bool keepSandbox = _preserveSandboxOnNextReload;
+            _preserveSandboxOnNextReload = false;
+
+            IsSandboxSession = keepSandbox;
             HasUsedCheatThisMatch = false;
-            AutoOpenOnBattleStart = false;
+            AutoOpenOnBattleStart = keepSandbox;
             _isPaused = false;
             _speedIdx = 0;
             _speedMult = 1f;
@@ -82,8 +101,9 @@ namespace WemobaLan
             _freezeMinions = false;
             _disableTowers = false;
             _drawerOpen = false;
-            _controlCycleIdx = 0;
             _initialControlledActor = null;
+            _initialPlayerId = 0;
+            _initialTeamType = BattleTeamType.TeamType_Blue;
             _dummySerial = 0;
             _dummies.Clear();
             for (int i = 0; i < _telemetry.Length; i++)
@@ -103,6 +123,16 @@ namespace WemobaLan
             _btnSwitchHeroLabel = null;
             _dummyStatsLabel = null;
             _telemetryLabel = null;
+            _pickerRoot = null;
+            _pickerModeLabel = null;
+            _pickerPageLabel = null;
+            for (int i = 0; i < _pickerCellLabels.Length; i++)
+            {
+                _pickerCellLabels[i] = null;
+                _pickerCellHeroIds[i] = 0;
+            }
+            _pickerPageIdx = 0;
+            _pickerTargetEnemy = false;
             _nextUiRefreshRealtime = 0f;
 
             Time.timeScale = 1f;
@@ -145,23 +175,18 @@ namespace WemobaLan
                     BattleActor cur = GetControlledActor(battle);
                     if (cur != null && cur != _initialControlledActor)
                     {
-                        cur.EnableAutoAI(true);
-                    }
-                    _initialControlledActor.EnableAutoAI(false);
-                    Moba.BattlePlayer ctrlPlayer = battle.mPlayerManager.GetControlPlayer();
-                    if (ctrlPlayer != null)
-                    {
-                        ctrlPlayer.BindActor(_initialControlledActor);
-                    }
-                    battle.mPlayerManager.SetControlPlayerId(_initialControlledActor.ActorId);
-                    if (_initialControlledActor.Team != null)
-                    {
-                        battle.mPlayerManager.SetControlTeamType(_initialControlledActor.Team.m_TeamType);
+                        SwitchControlToActor(battle, _initialControlledActor, true);
                     }
                     if (CoreEntry.gameContext != null)
                     {
                         CoreEntry.gameContext.OwnerPlayerObjID = _initialControlledActor.ActorId;
+                        if (_initialControlledActor.actorInfo != null)
+                        {
+                            CoreEntry.gameContext.MobaPlayerID = _initialControlledActor.actorInfo.iRole;
+                        }
+                        CoreEntry.gameContext.battleTeamType = _initialTeamType;
                     }
+                    battle.mPlayerManager.SetControlTeamType(_initialTeamType);
                 }
             }
             catch
@@ -170,6 +195,7 @@ namespace WemobaLan
             finally
             {
                 _initialControlledActor = null;
+                _initialPlayerId = 0;
             }
         }
 
@@ -596,8 +622,9 @@ namespace WemobaLan
                 _btnMinionLabel = CreateFlatButton(_drawerRoot, "BtnMinions", -110f, -80f, 208, 36, btnSlate, borderSlate, "兵线: 开/清兵", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnToggleMinionsClicked));
                 _btnTowerLabel = CreateFlatButton(_drawerRoot, "BtnTowers", 110f, -80f, 208, 36, btnSlate, borderSlate, "禁塔攻击: 关", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnToggleTowersClicked));
 
-                // Row 6: Hero Switch
-                _btnSwitchHeroLabel = CreateFlatButton(_drawerRoot, "BtnSwitchHero", 0f, -124f, 428, 34, btnAccent, borderSlate, "切换接管英雄", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnSwitchHeroClicked));
+                // Row 6: Hero Switch (Ability A: Takeover on-map hero | Ability B: Pick any of 73 heroes & seamless reload)
+                _btnSwitchHeroLabel = CreateFlatButton(_drawerRoot, "BtnSwitchHero", -110f, -124f, 208, 34, btnAccent, borderSlate, "接管场上英雄", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnSwitchHeroClicked));
+                CreateFlatButton(_drawerRoot, "BtnPickAnyHero", 110f, -124f, 208, 34, btnAccent, borderGold, "更换任意英雄", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnOpenHeroPickerClicked));
 
                 // Footer stats
                 _dummyStatsLabel = CreateHudLabel(_drawerRoot, "LblDummyStats", 0f, -160f, 432, 24, 15, "[9ee8ff]木桩统计: 未生成[-]", Color.white, 12, uiLayer, hudTtf, hudBitmap, NGUIText.Alignment.Center);
@@ -634,12 +661,15 @@ namespace WemobaLan
             if (_btnSwitchHeroLabel != null)
             {
                 BattleActor ctrl = GetControlledActor(GetActiveBattle());
-                string sideTag = string.Empty;
-                if (ctrl != null && ctrl.Team != null)
+                string heroTag = string.Empty;
+                if (ctrl != null && ctrl.Team != null && ctrl.actorInfo != null)
                 {
-                    sideTag = (ctrl.Team.m_TeamType == BattleTeamType.TeamType_Blue) ? " (蓝方)" : " (红方)";
+                    string side = (ctrl.Team.m_TeamType == BattleTeamType.TeamType_Blue) ? "蓝" : "红";
+                    string hName = WemobaLanDetRandom.ResolveHeroName(ctrl.actorInfo.iRole);
+                    if (hName.Length > 4) hName = hName.Substring(0, 4);
+                    heroTag = "(" + side + ":" + hName + ")";
                 }
-                _btnSwitchHeroLabel.text = "切换接管英雄" + sideTag;
+                _btnSwitchHeroLabel.text = "接管英雄" + heroTag;
             }
             RefreshTelemetryAndDummyHud(Time.realtimeSinceStartup);
         }
@@ -1079,39 +1109,648 @@ namespace WemobaLan
             List<BattleActor> candidates = new List<BattleActor>(12);
             CollectAliveHeroes(battle.mBlueTeam, candidates);
             CollectAliveHeroes(battle.mRedTeam, candidates);
-            if (candidates.Count == 0) return;
+            if (candidates.Count <= 1) return;
 
-            BattleActor prev = GetControlledActor(battle);
-            if (_initialControlledActor == null && prev != null)
+            BattleActor cur = GetControlledActor(battle);
+            if (_initialControlledActor == null && cur != null)
             {
-                _initialControlledActor = prev;
+                _initialControlledActor = cur;
+                Moba.BattlePlayer p0 = battle.mPlayerManager.GetControlPlayer();
+                if (p0 != null) _initialPlayerId = p0.PlayerId;
+                if (CoreEntry.gameContext != null) _initialTeamType = CoreEntry.gameContext.battleTeamType;
             }
 
-            _controlCycleIdx = (_controlCycleIdx + 1) % candidates.Count;
-            BattleActor target = candidates[_controlCycleIdx];
-            if (target == null) return;
+            int curIdx = -1;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (candidates[i] == cur)
+                {
+                    curIdx = i;
+                    break;
+                }
+            }
+            int nextIdx = (curIdx + 1) % candidates.Count;
+
+            BattleActor target = candidates[nextIdx];
+            if (target == null || target == cur) return;
+
+            SwitchControlToActor(battle, target, false);
+            RefreshDrawerLabels();
+        }
+
+        private static void SwitchControlToActor(Battle battle, BattleActor target, bool isSettlementRestore)
+        {
+            if (battle == null || battle.mPlayerManager == null || target == null || target.actorInfo == null) return;
+
+            Moba.BattlePlayer ctrlPlayer = battle.mPlayerManager.GetControlPlayer();
+            if (ctrlPlayer == null && _initialPlayerId > 0)
+            {
+                ctrlPlayer = battle.mPlayerManager.GetPlayerById(_initialPlayerId);
+            }
+            if (ctrlPlayer == null) return;
+
+            BattleActor prev = ctrlPlayer.GetControlledActor();
+
+            try
+            {
+                battle.SendCmd_MoveEnd();
+            }
+            catch
+            {
+            }
 
             if (prev != null && prev != target)
             {
-                prev.EnableAutoAI(true);
+                prev.curAim = null;
+                if (prev.actorInfo != null)
+                {
+                    if (_godMode) prev.actorInfo.god = false;
+                    if (prev.actorInfo.headInfo != null)
+                    {
+                        prev.actorInfo.headInfo.ChangePVCBloodDisp(false);
+                    }
+                }
+                if (!isSettlementRestore)
+                {
+                    prev.EnableAutoAI(true);
+                    prev.EnableAI(true);
+                }
             }
 
+            target.curAim = null;
             target.EnableAutoAI(false);
-            Moba.BattlePlayer ctrlPlayer = battle.mPlayerManager.GetControlPlayer();
-            if (ctrlPlayer != null)
+            target.EnableAI(false);
+            if (!isSettlementRestore && target.actorInfo != null)
             {
-                ctrlPlayer.BindActor(target);
+                target.actorInfo.god = _godMode;
             }
-            battle.mPlayerManager.SetControlPlayerId(target.ActorId);
+
+            // Keep the single offline BattlePlayer & its PlayerID intact (never call SetControlPlayerId with an AI ActorId!)
+            List<BattleActor> actorList = ctrlPlayer.GetActorList();
+            int targetListIdx = -1;
+            if (actorList != null)
+            {
+                for (int i = 0; i < actorList.Count; i++)
+                {
+                    if (actorList[i] == target)
+                    {
+                        targetListIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (targetListIdx < 0)
+            {
+                int uniqueKey = 1000000 + target.ActorId;
+                ctrlPlayer.AddBattleActor(uniqueKey, target);
+                actorList = ctrlPlayer.GetActorList();
+                if (actorList != null)
+                {
+                    for (int i = 0; i < actorList.Count; i++)
+                    {
+                        if (actorList[i] == target)
+                        {
+                            targetListIdx = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (targetListIdx < 0) return;
+
+            try
+            {
+                BattleIndicator.HideAllIndicator();
+            }
+            catch
+            {
+            }
+            ctrlPlayer.ChangeBattleActorByIndex(targetListIdx);
+
             if (target.Team != null)
             {
                 battle.mPlayerManager.SetControlTeamType(target.Team.m_TeamType);
+                if (CoreEntry.gameContext != null)
+                {
+                    CoreEntry.gameContext.battleTeamType = target.Team.m_TeamType;
+                }
             }
             if (CoreEntry.gameContext != null)
             {
                 CoreEntry.gameContext.OwnerPlayerObjID = target.ActorId;
+                CoreEntry.gameContext.MobaPlayerID = target.actorInfo.iRole;
             }
-            RefreshDrawerLabels();
+            if (target.actorInfo.headInfo != null)
+            {
+                target.actorInfo.headInfo.ChangePVCBloodDisp(true);
+            }
+
+            EnsureControlledActorVisualSetup(target);
+            Messenger.Broadcast("OnSetControlPlayerId");
+
+            if (isSettlementRestore) return;
+
+            try
+            {
+                if (SkillHandlerMgr.Instance != null)
+                {
+                    SkillHandlerMgr.Instance.Reset();
+                }
+            }
+            catch
+            {
+            }
+
+            LanHooks.BroadcastTyped1("Event_Battle_PVEHeroChange", ctrlPlayer);
+            RebindAllPlaySkillActorInfos(target.actorInfo);
+
+            try
+            {
+                if (battle.mShowCountCtrl != null)
+                {
+                    battle.mShowCountCtrl.OnSwitchCtrlActor();
+                }
+            }
+            catch
+            {
+            }
+            Messenger.Broadcast("PlayerSpellPointChanged");
+
+            try
+            {
+                BattleEquipSystem equipSys = battle.GetBattleEquipSystem();
+                if (equipSys != null)
+                {
+                    if (prev != null && prev != target && prev.actorInfo != null)
+                    {
+                        if (equipSys.GetAIArmActor(prev.actorInfo) == null)
+                        {
+                            equipSys.InitArmShopServer(AIActorType.PVC, prev.actorInfo);
+                        }
+                        equipSys.EnableActorArmAI(prev.actorInfo, true, 0u);
+                    }
+                    equipSys.EnableActorArmAI(target.actorInfo, false, 0u);
+                    equipSys.InitPlayerArmShop(target.actorInfo);
+                }
+            }
+            catch
+            {
+            }
+
+            RebindGameHeroInfo(target.actorInfo);
+
+            try
+            {
+                if (BattleCamera.Instance != null)
+                {
+                    BattleCamera.Instance.Reset();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void EnsureReflectionCached()
+        {
+            if (_reflectionInitDone) return;
+            _reflectionInitDone = true;
+            try
+            {
+                BindingFlags bf = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+                _fiHeroInfoActor = typeof(MobaGameHeroInfo).GetField("_actorInfo", bf);
+                _fiHeroInfoArmRule = typeof(MobaGameHeroInfo).GetField("armRecommendRule", bf);
+                _miHeroInfoMoneyChanged = typeof(MobaGameHeroInfo).GetMethod("MoneryChanged", bf);
+                _fiPlaySkillActorInfo = typeof(PlaySkill).GetField("mActorInfo", bf);
+            }
+            catch
+            {
+            }
+        }
+
+        private static void EnsureControlledActorVisualSetup(BattleActor actor)
+        {
+            if (actor == null || actor.actorInfo == null || actor.actorInfo.behavior == null) return;
+            ActorMovement move = actor.actorInfo.behavior.actorMovement;
+            if (move == null) return;
+            try
+            {
+                Animation anim = move.GetComponent(typeof(Animation)) as Animation;
+                if (anim != null)
+                {
+                    anim.cullingType = AnimationCullingType.AlwaysAnimate;
+                }
+                if (CoreEntry.m_isInHDScene)
+                {
+                    Rigidbody rb = move.GetComponent(typeof(Rigidbody)) as Rigidbody;
+                    if (rb == null)
+                    {
+                        rb = move.gameObject.AddComponent(typeof(Rigidbody)) as Rigidbody;
+                    }
+                    if (rb != null)
+                    {
+                        rb.mass = 1f;
+                        rb.drag = 0f;
+                        rb.angularDrag = 0.05f;
+                        rb.isKinematic = false;
+                    }
+                    if (move.gameObject.GetComponent(typeof(TouchListener)) == null)
+                    {
+                        move.gameObject.AddComponent(typeof(TouchListener));
+                    }
+                    CapsuleCollider cc = move.GetComponent(typeof(CapsuleCollider)) as CapsuleCollider;
+                    if (cc != null) cc.enabled = true;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void RebindAllPlaySkillActorInfos(ActorInfo newActor)
+        {
+            if (newActor == null) return;
+            EnsureReflectionCached();
+            try
+            {
+                UnityEngine.Object[] allSkills = UnityEngine.Object.FindObjectsOfType(typeof(PlaySkill));
+                if (allSkills == null) return;
+                for (int i = 0; i < allSkills.Length; i++)
+                {
+                    PlaySkill ps = allSkills[i] as PlaySkill;
+                    if (ps == null) continue;
+                    if (_fiPlaySkillActorInfo != null)
+                    {
+                        _fiPlaySkillActorInfo.SetValue(ps, newActor);
+                    }
+                    try
+                    {
+                        ps.InitEnergyPoint(newActor.iRole);
+                        ps.RefreshSkillIcon();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void RebindGameHeroInfo(ActorInfo newActor)
+        {
+            if (newActor == null || CoreEntry.uiMgr == null || CoreEntry.uiMgr.DataRoot == null) return;
+            MobaGameHeroInfo heroInfo = CoreEntry.uiMgr.DataRoot.gameHeroInfo;
+            if (heroInfo == null) return;
+            EnsureReflectionCached();
+
+            try
+            {
+                ActorInfo.MoneyChanged moneyCb = null;
+                if (_miHeroInfoMoneyChanged != null)
+                {
+                    moneyCb = Delegate.CreateDelegate(typeof(ActorInfo.MoneyChanged), heroInfo, _miHeroInfoMoneyChanged) as ActorInfo.MoneyChanged;
+                }
+
+                if (_fiHeroInfoActor != null)
+                {
+                    ActorInfo oldActor = _fiHeroInfoActor.GetValue(heroInfo) as ActorInfo;
+                    if (oldActor != null && moneyCb != null)
+                    {
+                        oldActor.moneyChanged = (ActorInfo.MoneyChanged)Delegate.Remove(oldActor.moneyChanged, moneyCb);
+                    }
+                    _fiHeroInfoActor.SetValue(heroInfo, newActor);
+                }
+
+                if (_fiHeroInfoArmRule != null)
+                {
+                    ArmRecommendRule oldRule = _fiHeroInfoArmRule.GetValue(heroInfo) as ArmRecommendRule;
+                    if (oldRule != null)
+                    {
+                        oldRule.UnInit();
+                    }
+                    ArmRecommendRule newRule = new ArmRecommendRule();
+                    newRule.Init(newActor, ChapterDataCache.CurMainlandID, true, true, true);
+                    _fiHeroInfoArmRule.SetValue(heroInfo, newRule);
+                }
+
+                if (moneyCb != null)
+                {
+                    newActor.moneyChanged = (ActorInfo.MoneyChanged)Delegate.Combine(newActor.moneyChanged, moneyCb);
+                }
+
+                heroInfo.UpdatePlayerInfo();
+                heroInfo.UpdateMoney();
+                if (newActor.RoleData != null)
+                {
+                    heroInfo.Level = newActor.RoleData.Level;
+                    uint needExp = ActorDataBase.GetHeroLevelUpNeedExp(newActor.RoleData.Level);
+                    if (needExp == 0u) needExp = 1u;
+                    heroInfo.UpdateExp((int)newActor.RoleData.Exp, (int)needExp);
+                }
+                if (newActor.attrib != null)
+                {
+                    int maxHp = newActor.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_HP);
+                    int curHp = newActor.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
+                    int maxMp = newActor.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_MP);
+                    int curMp = newActor.attrib.GetAttrValue(AttrType.EN_ATTR_MP);
+                    heroInfo.UpdateHP(curHp, (maxHp > 0) ? maxHp : 1);
+                    heroInfo.UpdateMP(curMp, (maxMp > 0) ? maxMp : 1);
+                }
+                heroInfo.EnableArmShop();
+                heroInfo.ForceUpdateQuickItems();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaSandbox] RebindGameHeroInfo warning: " + ex.Message);
+            }
+        }
+
+        // ---------------- Ability B: Pure NGUI 73-Hero Picker Modal + Seamless Sandbox Reload ----------------
+
+        private static void OnBtnOpenHeroPickerClicked(GameObject go)
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            if (_drawerRoot == null || _drawerRoot.transform == null || _drawerRoot.transform.parent == null) return;
+
+            EnsureHeroPickerUi(_drawerRoot.transform.parent.gameObject);
+            _pickerCatalog = WemobaLanDetRandom.GetValidHeroCatalog();
+            _pickerPageIdx = 0;
+            RefreshHeroPickerUi();
+            if (_pickerRoot != null)
+            {
+                _pickerRoot.SetActive(true);
+            }
+        }
+
+        private static void EnsureHeroPickerUi(GameObject gpRoot)
+        {
+            if (_pickerRoot != null || gpRoot == null) return;
+
+            int uiLayer = gpRoot.layer;
+            Font hudTtf;
+            UIFont hudBitmap;
+            GamePlay gp = gpRoot.GetComponent(typeof(GamePlay)) as GamePlay;
+            HarvestHudFont(gp, out hudTtf, out hudBitmap);
+
+            Color borderGold = new Color(0.84f, 0.67f, 0.28f, 0.95f);
+            Color borderSlate = new Color(0.32f, 0.45f, 0.62f, 0.90f);
+            Color btnSlate = new Color(0.12f, 0.18f, 0.27f, 0.95f);
+            Color btnAccent = new Color(0.18f, 0.25f, 0.38f, 0.96f);
+
+            _pickerRoot = new GameObject("__WemobaSandboxHeroPicker__");
+            _pickerRoot.layer = uiLayer;
+            _pickerRoot.transform.parent = gpRoot.transform;
+            _pickerRoot.transform.localPosition = new Vector3(0f, 16f, 0f);
+            _pickerRoot.transform.localRotation = Quaternion.identity;
+            _pickerRoot.transform.localScale = Vector3.one;
+
+            UIPanel panel = _pickerRoot.AddComponent(typeof(UIPanel)) as UIPanel;
+            if (panel != null) panel.depth = 620;
+
+            const int w = 540;
+            const int h = 388;
+
+            CreateSolidRect(_pickerRoot, "OuterBorder", 0f, 0f, w + 4, h + 4, borderGold, 1, uiLayer);
+            UITexture bg = CreateSolidRect(_pickerRoot, "Backdrop", 0f, 0f, w, h, new Color(0.04f, 0.07f, 0.12f, 0.96f), 2, uiLayer);
+            if (bg != null)
+            {
+                BoxCollider bc = bg.gameObject.AddComponent(typeof(BoxCollider)) as BoxCollider;
+                if (bc != null) bc.size = new Vector3((float)w, (float)h, 2f);
+            }
+
+            CreateSolidRect(_pickerRoot, "HeaderBar", 0f, 174f, w, 38, new Color(0.10f, 0.15f, 0.23f, 0.98f), 4, uiLayer);
+            CreateHudLabel(
+                _pickerRoot, "LblPickerTitle", -70f, 174f, 340, 30, 18,
+                "[fbc932]沙盒更换英雄（重载对局）[-]", Color.white, 6, uiLayer, hudTtf, hudBitmap, NGUIText.Alignment.Center);
+
+            _pickerModeLabel = CreateFlatButton(
+                _pickerRoot, "BtnToggleTarget", 142f, 174f, 140, 28,
+                btnAccent, borderGold, "目标: 我方主角", 15, 8, uiLayer, hudTtf, hudBitmap,
+                new UIEventListener.VoidDelegate(OnPickerToggleTargetClicked));
+
+            CreateFlatButton(
+                _pickerRoot, "BtnClosePicker", 244f, 174f, 36, 28,
+                new Color(0.45f, 0.14f, 0.16f, 0.95f), borderGold, "×", 20, 8, uiLayer, hudTtf, hudBitmap,
+                new UIEventListener.VoidDelegate(OnPickerCloseClicked));
+
+            const int cols = 4;
+            const int cellW = 122;
+            const int cellH = 54;
+            const float startX = -192f;
+            const float startY = 110f;
+            const float stepX = 128f;
+            const float stepY = 64f;
+
+            for (int i = 0; i < 16; i++)
+            {
+                int r = i / cols;
+                int c = i % cols;
+                float cx = startX + c * stepX;
+                float cy = startY - r * stepY;
+                string btnName = "BtnHeroCell_" + i;
+                _pickerCellLabels[i] = CreateFlatButton(
+                    _pickerRoot, btnName, cx, cy, cellW, cellH,
+                    btnSlate, borderSlate, "", 15, 10, uiLayer, hudTtf, hudBitmap,
+                    new UIEventListener.VoidDelegate(OnPickerHeroCellClicked));
+            }
+
+            CreateFlatButton(_pickerRoot, "BtnPrevPage", -160f, -158f, 120, 34, btnAccent, borderSlate, "上一页", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnPickerPrevPageClicked));
+            _pickerPageLabel = CreateHudLabel(_pickerRoot, "LblPage", 0f, -158f, 160, 30, 16, "1 / 5", Color.white, 12, uiLayer, hudTtf, hudBitmap, NGUIText.Alignment.Center);
+            CreateFlatButton(_pickerRoot, "BtnNextPage", 160f, -158f, 120, 34, btnAccent, borderSlate, "下一页", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnPickerNextPageClicked));
+        }
+
+        private static void RefreshHeroPickerUi()
+        {
+            if (_pickerRoot == null) return;
+            if (_pickerCatalog == null) _pickerCatalog = WemobaLanDetRandom.GetValidHeroCatalog();
+            int total = (_pickerCatalog != null) ? _pickerCatalog.Count : 0;
+            int totalPages = (total > 0) ? ((total + 15) / 16) : 1;
+            if (_pickerPageIdx < 0) _pickerPageIdx = 0;
+            if (_pickerPageIdx >= totalPages) _pickerPageIdx = totalPages - 1;
+
+            if (_pickerModeLabel != null)
+            {
+                _pickerModeLabel.text = _pickerTargetEnemy ? "[ff8866]目标: 敌方英雄[-]" : "[66ff88]目标: 我方主角[-]";
+            }
+            if (_pickerPageLabel != null)
+            {
+                _pickerPageLabel.text = (_pickerPageIdx + 1) + " / " + totalPages + " (" + total + "人)";
+            }
+
+            int baseIdx = _pickerPageIdx * 16;
+            for (int i = 0; i < 16; i++)
+            {
+                int idx = baseIdx + i;
+                UILabel lbl = _pickerCellLabels[i];
+                if (lbl == null || lbl.transform == null || lbl.transform.parent == null) continue;
+                GameObject cellGo = lbl.transform.parent.gameObject;
+
+                if (idx < total)
+                {
+                    HeroChoiceInfo info = _pickerCatalog[idx];
+                    _pickerCellHeroIds[i] = info.HeroId;
+                    lbl.text = info.Name + "\n[99b8d8]#" + info.HeroId + "[-]";
+                    cellGo.SetActive(true);
+                }
+                else
+                {
+                    _pickerCellHeroIds[i] = 0;
+                    cellGo.SetActive(false);
+                }
+            }
+        }
+
+        private static void OnPickerToggleTargetClicked(GameObject go)
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            _pickerTargetEnemy = !_pickerTargetEnemy;
+            RefreshHeroPickerUi();
+        }
+
+        private static void OnPickerPrevPageClicked(GameObject go)
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            _pickerPageIdx--;
+            RefreshHeroPickerUi();
+        }
+
+        private static void OnPickerNextPageClicked(GameObject go)
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            _pickerPageIdx++;
+            RefreshHeroPickerUi();
+        }
+
+        private static void OnPickerCloseClicked(GameObject go)
+        {
+            if (_pickerRoot != null) _pickerRoot.SetActive(false);
+        }
+
+        private static void OnPickerHeroCellClicked(GameObject go)
+        {
+            if (WemobaLanSession.IsOnlineGame || go == null) return;
+            string name = go.name;
+            const string prefix = "BtnHeroCell_";
+            if (string.IsNullOrEmpty(name) || !name.StartsWith(prefix)) return;
+
+            int slotIdx;
+            if (!int.TryParse(name.Substring(prefix.Length), out slotIdx)) return;
+            if (slotIdx < 0 || slotIdx >= 16) return;
+
+            int pickedHeroId = _pickerCellHeroIds[slotIdx];
+            if (pickedHeroId <= 0) return;
+
+            if (_pickerRoot != null) _pickerRoot.SetActive(false);
+            ReloadOfflineSandboxWithHero(pickedHeroId, _pickerTargetEnemy);
+        }
+
+        private static void ReloadOfflineSandboxWithHero(int newHeroId, bool replaceEnemy)
+        {
+            if (WemobaLanSession.IsOnlineGame || newHeroId <= 0) return;
+            try
+            {
+                Battle battle = GetActiveBattle();
+                GameContext gc = CoreEntry.gameContext;
+                if (gc == null || CoreEntry.transActionMgr == null) return;
+
+                int[] blueIds = ExtractTeamHeroIds(battle != null ? battle.mBlueTeam : null, BattleServerLogicCtrl.myTeam, 22);
+                int[] redIds = ExtractTeamHeroIds(battle != null ? battle.mRedTeam : null, BattleServerLogicCtrl.enemyTeam, 23);
+
+                bool playerIsRed = WemobaOfflineCustomRoom.IsInBattle && (WemobaOfflineCustomRoom.PlayerTeam == 2);
+                int[] myIds = playerIsRed ? redIds : blueIds;
+                int[] enemyIds = playerIsRed ? blueIds : redIds;
+
+                if (replaceEnemy)
+                {
+                    enemyIds[0] = newHeroId;
+                }
+                else
+                {
+                    myIds[0] = newHeroId;
+                }
+
+                MBHeroData[] myLineup = BuildOfflineLineup(myIds);
+                MBHeroData[] enemyLineup = BuildOfflineLineup(enemyIds);
+
+                BattleServerLogicCtrl.myTeam = myIds;
+                BattleServerLogicCtrl.enemyTeam = enemyIds;
+                GodxBotRoster.Begin(myLineup, enemyLineup);
+
+                MBHeroData[] blueLineup = playerIsRed ? enemyLineup : myLineup;
+                MBHeroData[] redLineup = playerIsRed ? myLineup : enemyLineup;
+
+                gc.InitLocalTeam(blueLineup, redLineup);
+                gc.SetOwnerPlayerID(myIds[0]);
+                gc.battleTeamType = playerIsRed ? BattleTeamType.TeamType_Red : BattleTeamType.TeamType_Blue;
+
+                int realMapId = (BattleServerLogicCtrl.iMapID > 0) ? BattleServerLogicCtrl.iMapID : ChapterDataCache.CurEnterMainlandID;
+                if (realMapId == 3) realMapId = 1;
+                if (realMapId <= 0) realMapId = 1;
+                gc.InitMap(realMapId);
+
+                BattleServerLogicCtrl.Default = false;
+                GodxRankedLocal.ranked = false;
+                GodxRankedLocal.StartBattle();
+
+                _preserveSandboxOnNextReload = true;
+                _isPaused = false;
+                Time.timeScale = 1f;
+                CoreEntry.transActionMgr.ChangeScene(SceneType.MobaEntry, "MobaEntry", false);
+            }
+            catch (Exception ex)
+            {
+                _preserveSandboxOnNextReload = false;
+                Debug.LogWarning("[WemobaSandbox] ReloadOfflineSandboxWithHero error: " + ex);
+            }
+        }
+
+        private static int[] ExtractTeamHeroIds(BattleTeam team, int[] fallbackIds, int defaultHeroId)
+        {
+            List<int> ids = new List<int>(5);
+            if (team != null)
+            {
+                List<BattleActor> heroes = null;
+                team.GetMembersByType(BattleActorType.BattleActorTypeHero, ref heroes);
+                if (heroes != null)
+                {
+                    for (int i = 0; i < heroes.Count; i++)
+                    {
+                        BattleActor h = heroes[i];
+                        if (h == null || h.actorInfo == null || IsDummyActor(h)) continue;
+                        if (h.actorInfo.iRole > 0)
+                        {
+                            ids.Add(h.actorInfo.iRole);
+                        }
+                    }
+                }
+            }
+            if (ids.Count == 0 && fallbackIds != null && fallbackIds.Length > 0)
+            {
+                for (int i = 0; i < fallbackIds.Length; i++)
+                {
+                    if (fallbackIds[i] > 0) ids.Add(fallbackIds[i]);
+                }
+            }
+            if (ids.Count == 0)
+            {
+                ids.Add(defaultHeroId);
+            }
+            return ids.ToArray();
+        }
+
+        private static MBHeroData[] BuildOfflineLineup(int[] heroIds)
+        {
+            MBHeroData[] arr = new MBHeroData[heroIds.Length];
+            for (int i = 0; i < heroIds.Length; i++)
+            {
+                HeroDataCS hd = new HeroDataCS();
+                hd.wID = (ushort)heroIds[i];
+                hd.dwUsingSkin = 0u;
+                arr[i] = MBHeroData.CreateHeroDataBySeverData(hd);
+            }
+            return arr;
         }
 
         // ---------------- Internal Battle Helpers ----------------

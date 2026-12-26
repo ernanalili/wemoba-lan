@@ -1741,5 +1741,455 @@ namespace WemobaLan
             if (b == null) return 1;
             return a.wID.CompareTo(b.wID);
         }
+
+        // ==================== W4-1 Part A: Challenge Mode 24-Round Group-Table Driver ====================
+        // Exact 1.21.1 ChallengeGroupDesc (groups 1..25, all 97 unique MainlandIDs verified 0 missing scenes/spawners)
+        // paired with exact 1.14.0 ChallengeLevelListDesc rounds 1..24 (unlocking Groups 12/19/20/24).
+        private static readonly int[][] CHALLENGE_GROUP_STAGES = new int[][]
+        {
+            null, // 1-based index
+            new int[] { 15, 25, 35, 605 },       // G1
+            new int[] { 45, 55, 65, 615 },       // G2
+            new int[] { 75, 85, 95, 625 },       // G3
+            new int[] { 105, 115, 125, 635 },    // G4
+            new int[] { 135, 145, 155, 645 },    // G5
+            new int[] { 165, 175, 185, 655 },    // G6
+            new int[] { 195, 205, 215, 665 },    // G7
+            new int[] { 225, 235, 245, 675 },    // G8
+            new int[] { 255, 265, 275, 685 },    // G9
+            new int[] { 285, 295, 305, 695 },    // G10
+            new int[] { 1015, 1025, 1035, 725 }, // G11
+            new int[] { 1045, 1055, 1065, 705 }, // G12 (Forest05)
+            new int[] { 1075, 1085, 1095, 735 }, // G13
+            new int[] { 1105, 1115, 1125, 715 }, // G14
+            new int[] { 1135, 1145, 1155, 745 }, // G15
+            new int[] { 1545, 1555, 1565, 765 }, // G16
+            new int[] { 1575, 1585, 1595, 775 }, // G17
+            new int[] { 1605, 1615, 1625, 785 }, // G18
+            new int[] { 1635, 1645, 1655, 825 }, // G19 (map=52:map1 火箭关)
+            new int[] { 1665, 1675, 1685, 795 }, // G20 (Forest04)
+            new int[] { 1695, 1705, 1715, 805 }, // G21
+            new int[] { 1515, 1525, 1535, 755 }, // G22
+            new int[] { 1725, 1735, 1745, 815 }, // G23
+            new int[] { 1755, 1765, 1775, 835 }, // G24 (Forest01)
+            new int[] { 1845, 1845, 1845, 1845 } // G25
+        };
+
+        private static readonly int[][] CHALLENGE_ROUND_GROUPS = new int[][]
+        {
+            new int[] { 1 },          // Round 1
+            new int[] { 3, 11, 14 },  // Round 2
+            new int[] { 6, 11, 14 },  // Round 3
+            new int[] { 4, 11, 14 },  // Round 4
+            new int[] { 5 },          // Round 5
+            new int[] { 15, 13 },     // Round 6
+            new int[] { 7, 11, 14 },  // Round 7
+            new int[] { 8, 11, 14 },  // Round 8
+            new int[] { 9, 11, 14 },  // Round 9
+            new int[] { 10, 11, 14 }, // Round 10
+            new int[] { 22 },         // Round 11
+            new int[] { 23 },         // Round 12
+            new int[] { 16 },         // Round 13
+            new int[] { 19 },         // Round 14 (1.14.0 backport: G19 火箭关)
+            new int[] { 20 },         // Round 15 (1.14.0 backport: G20 Forest04)
+            new int[] { 24 },         // Round 16 (1.14.0 backport: G24 Forest01)
+            new int[] { 11 },         // Round 17 (1.14.0 backport)
+            new int[] { 12 },         // Round 18 (1.14.0 backport: G12 Forest05)
+            new int[] { 14 },         // Round 19 (1.14.0 backport)
+            new int[] { 13 },         // Round 20 (1.14.0 backport)
+            new int[] { 15 },         // Round 21 (1.14.0 backport)
+            new int[] { 16 },         // Round 22 (1.14.0 backport)
+            new int[] { 19 },         // Round 23 (1.14.0 backport)
+            new int[] { 23 }          // Round 24 (1.14.0 backport)
+        };
+
+        private static int _activeChallengeRunSeed = 0;
+        private static readonly int[] _activeChallengeRoundPickedGroup = new int[24];
+
+        public static void ResetChallengeRoundPlan()
+        {
+            _activeChallengeRunSeed = Environment.TickCount ^ (int)(Time.realtimeSinceStartup * 1000f);
+            for (int i = 0; i < _activeChallengeRoundPickedGroup.Length; i++)
+            {
+                _activeChallengeRoundPickedGroup[i] = 0;
+            }
+        }
+
+        private static bool TrySelectChallengeStageByRound(int nextProgress, out int stageId, out int sectionType)
+        {
+            stageId = 0;
+            sectionType = 0;
+            if (nextProgress <= 0)
+            {
+                return false;
+            }
+            int totalStages = CHALLENGE_ROUND_GROUPS.Length * 4;
+            if (nextProgress > totalStages)
+            {
+                return false;
+            }
+            int roundIdx = (nextProgress - 1) / 4;
+            int subIdx = (nextProgress - 1) % 4;
+            if (_activeChallengeRunSeed == 0)
+            {
+                ResetChallengeRoundPlan();
+            }
+            int groupId = _activeChallengeRoundPickedGroup[roundIdx];
+            if (groupId <= 0)
+            {
+                int[] pool = CHALLENGE_ROUND_GROUPS[roundIdx];
+                if (pool == null || pool.Length == 0)
+                {
+                    return false;
+                }
+                int pickIdx = (pool.Length == 1)
+                    ? 0
+                    : (int)(((uint)(_activeChallengeRunSeed + (roundIdx + 1) * 2654435761u)) % (uint)pool.Length);
+                groupId = pool[pickIdx];
+                _activeChallengeRoundPickedGroup[roundIdx] = groupId;
+            }
+            if (groupId <= 0 || groupId >= CHALLENGE_GROUP_STAGES.Length || CHALLENGE_GROUP_STAGES[groupId] == null)
+            {
+                return false;
+            }
+            int[] stages = CHALLENGE_GROUP_STAGES[groupId];
+            stageId = stages[subIdx < stages.Length ? subIdx : 0];
+            sectionType = (subIdx == 3) ? 1 : 0;
+
+            MainlandDesc md = ChapterDataCache.GetMainlandDescByID(stageId);
+            if (md == null)
+            {
+                return false;
+            }
+            string mapFile = LevelDataBase.GetMapFileName((int)md.dwMapID);
+            if (string.IsNullOrEmpty(mapFile) || !Application.CanStreamedLevelBeLoaded(mapFile))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        public static bool InterceptGodxNextChallenge(bool unused)
+        {
+            if (!GodxModesLocal.challenge)
+            {
+                return true;
+            }
+            int nextProgress = GodxModesLocal.progress + 1;
+            if (nextProgress <= 1)
+            {
+                ResetChallengeRoundPlan();
+            }
+            int stageId;
+            int secType;
+            if (!TrySelectChallengeStageByRound(nextProgress, out stageId, out secType))
+            {
+                if (nextProgress > CHALLENGE_ROUND_GROUPS.Length * 4)
+                {
+                    GodxModesLocal.FinishChallenge();
+                    return true;
+                }
+                return false;
+            }
+            LoadingArtwork.EndOfflineAdventure();
+            ChapterDataCache.CurEnterMainlandID = stageId;
+            if (LoadingArtwork.StartOfflineAdventure(GodxModesLocal.heroes))
+            {
+                GodxModesLocal.progress = nextProgress;
+                GodxModesLocal.map = stageId;
+                GodxModesLocal.type = secType;
+                GodxModesLocal.settled = false;
+                GodxModesLocal.started = Time.realtimeSinceStartup;
+                CoreEntry.instance.gameType = EGameType.ChallengelType;
+                ChallengeManager challenger = CoreEntry.gameContext.Challenger;
+                challenger.mCurrentSection = GodxModesLocal.progress;
+                challenger.mCurrentMainlandID = GodxModesLocal.map;
+                challenger.mCurrentSectionType = GodxModesLocal.type;
+                challenger.mCurrentGlobalScore = GodxModesLocal.score;
+                challenger.mLastSectionGlobalScore = GodxModesLocal.score;
+                challenger.mHeroList.Clear();
+                challenger.mHeroList.AddRange(GodxModesLocal.heroes);
+                challenger.mChapterSectionIDList.Clear();
+                challenger.mChapterSectionIDList.Add(GodxModesLocal.map);
+                LanHooks.BroadcastTyped1("UI_RegBackImp", (Callback)null);
+                Messenger.Broadcast("UI_StartPveBattle");
+                GodxModesLocal.transition = GodxModesLocal.progress > 1;
+                CoreEntry.transActionMgr.ChangeScene(SceneType.MobaPveEntry, "MobaPveEntry", false);
+            }
+            return true;
+        }
+
+        // ==================== W4-2: Native Offline PVE/Challenge Revive & Blessing/Skill Sync ====================
+        private static bool _offlineAllDeadDialogOpen = false;
+        private static bool _offlineReviveCancelled = false;
+        private static int _offlineReviveUsedCount = 0;
+        private const int OfflineReviveMaxCount = 99;
+        private const int OfflineReviveCostDiamond = 0;
+
+        public static void ResetOfflineReviveState()
+        {
+            _offlineAllDeadDialogOpen = false;
+            _offlineReviveCancelled = false;
+            _offlineReviveUsedCount = 0;
+        }
+
+        private static bool IsOfflinePveOrChallengeBattle()
+        {
+            if (WemobaLanSession.IsOnlineGame) return false;
+            return LoadingArtwork.OfflineAdventureActive() || GodxModesLocal.ChallengeActive();
+        }
+
+        public static void OnPostBindAdventurePlayer(Battle battle)
+        {
+            ResetOfflineReviveState();
+            if (battle == null || !IsOfflinePveOrChallengeBattle()) return;
+            if (battle.BlueTeam == null || battle.BlueTeam.Members == null) return;
+
+            try
+            {
+                BattlePropsEffect blessEff = null;
+                if (CoreEntry.instance != null && CoreEntry.instance.battleBlessWare > 0u)
+                {
+                    blessEff = BagCache.GetPropsEffectByID(CoreEntry.instance.battleBlessWare);
+                }
+
+                List<BattleActor> members = battle.BlueTeam.Members;
+                for (int i = 0; i < members.Count; i++)
+                {
+                    BattleActor actor = members[i];
+                    if (actor == null || !actor.IsHero() || actor.actorInfo == null) continue;
+
+                    // 1. Apply Challenge/PVE pre-battle blessing attributes (dwBlessWare, iAddType == 2)
+                    if (blessEff != null && blessEff.iAddType == 2 && blessEff.astEffectList != null && actor.actorInfo.attrib != null)
+                    {
+                        for (int j = 0; j < blessEff.astEffectList.Length; j++)
+                        {
+                            BattlePropsEffectOne av = blessEff.astEffectList[j];
+                            if (av != null && av.iAttrType > 0 && av.iValue > 0)
+                            {
+                                actor.actorInfo.attrib.IncAttrMul((AttrType)av.iAttrType, av.iValue);
+                            }
+                        }
+                        int maxHp = actor.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MAX_HP);
+                        int maxMp = actor.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MAX_MP);
+                        if (maxHp > 0) actor.actorInfo.attrib.SetAttrBase(AttrType.EN_ATTR_HP, maxHp);
+                        if (maxMp > 0) actor.actorInfo.attrib.SetAttrBase(AttrType.EN_ATTR_MP, maxMp);
+                    }
+
+                    // 2. Sync PVE/Challenge skill levels for Growth35 max-level heroes (spawned at level 1 before Growth35.Apply)
+                    if (actor.actorInfo.RoleData != null && actor.actorInfo.RoleData.Level >= 15 && actor.actorInfo.RoleData.Spells != null)
+                    {
+                        List<HeroSpellInfo> spells = actor.actorInfo.RoleData.Spells;
+                        for (int s = 0; s < spells.Count; s++)
+                        {
+                            HeroSpellInfo sp = spells[s];
+                            if (sp == null) continue;
+                            ushort targetLv = sp.IsXP() ? (ushort)3 : (ushort)4;
+                            if (sp.Level < targetLv)
+                            {
+                                sp.Level = targetLv;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] OnPostBindAdventurePlayer failed: " + ex.Message);
+            }
+        }
+
+        public static bool InterceptOfflineAllDeadSettlement(Battle b)
+        {
+            if (b == null || !IsOfflinePveOrChallengeBattle() || b.IsPVEGameFinished() || TransAction.IsLoading)
+            {
+                return false;
+            }
+            // Sandbox auto-revive rescues team before native revive popup or defeat settlement runs
+            WemobaPveSandbox.OnPreTickAdventureSettlement(b);
+
+            if (b.BlueTeam == null || b.BlueTeam.Members == null || b.BlueTeam.Members.Count == 0)
+            {
+                return false;
+            }
+            if (GodxModesLocal.TeamAlive(b.BlueTeam))
+            {
+                _offlineAllDeadDialogOpen = false;
+                _offlineReviveCancelled = false;
+                return false;
+            }
+            if (_offlineReviveCancelled)
+            {
+                return false;
+            }
+            if (_offlineAllDeadDialogOpen)
+            {
+                return true;
+            }
+
+            bool isChallenge = GodxModesLocal.ChallengeActive();
+            if (isChallenge && CoreEntry.gameContext != null && CoreEntry.gameContext.Challenger != null)
+            {
+                ChallengeManager cm = CoreEntry.gameContext.Challenger;
+                cm.mHeroReviveCount = _offlineReviveUsedCount;
+                cm.mHeroReviveMaxCount = OfflineReviveMaxCount;
+                cm.mHeroAllReviveDimond = OfflineReviveCostDiamond;
+            }
+
+            _offlineAllDeadDialogOpen = true;
+            try
+            {
+                b.OnBattlePause(true, 0f);
+                BattleActorEventDispatch disp = b.GetBattleActorEventDispatch();
+                if (disp != null)
+                {
+                    disp.OnAllDead(isChallenge, isChallenge ? 10 : OfflineReviveCostDiamond);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaCampaign] Open native revive dialog failed: " + ex.Message);
+                _offlineAllDeadDialogOpen = false;
+                _offlineReviveCancelled = true;
+                return false;
+            }
+            return true;
+        }
+
+        public static void OnPostPveHeroDead(BattleActor owner)
+        {
+            if (owner == null || !owner.IsHero() || WemobaLanSession.IsOnlineGame || !GodxModesLocal.ChallengeActive())
+            {
+                return;
+            }
+            Moba.BattlePlayer ctrlPlayer = BattleUitls.GetControlPlayer();
+            if (ctrlPlayer == null || !ctrlPlayer.IsSameTeam(owner))
+            {
+                return;
+            }
+            if (CoreEntry.gameContext != null && CoreEntry.gameContext.Challenger != null)
+            {
+                CoreEntry.gameContext.Challenger.SetHeroDeadInfo(
+                    owner.ActorId,
+                    2,
+                    OfflineReviveCostDiamond,
+                    _offlineReviveUsedCount,
+                    OfflineReviveMaxCount,
+                    _offlineReviveUsedCount
+                );
+            }
+        }
+
+        public static bool InterceptOfflinePveReviveRequest(int type, int objId)
+        {
+            if (!IsOfflinePveOrChallengeBattle())
+            {
+                return false;
+            }
+            Battle b = BattleUitls.CurrentBattle;
+            if (b == null || b.BlueTeam == null || b.BlueTeam.Members == null)
+            {
+                return true;
+            }
+
+            Vector3 anchorPos = Vector3.zero;
+            bool hasAnchor = false;
+            List<BattleActor> members = b.BlueTeam.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor a = members[i];
+                if (a != null && a.IsHero() && a.actorInfo != null && !a.actorInfo.IsDead())
+                {
+                    anchorPos = a.GetActorPosition();
+                    hasAnchor = true;
+                    break;
+                }
+            }
+
+            int revivedCount = 0;
+            BattleActor firstRevived = null;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleActor a = members[i];
+                if (a == null || !a.IsHero() || a.actorInfo == null || !a.actorInfo.IsDead())
+                {
+                    continue;
+                }
+                if (type == 0 && a.ActorId != objId)
+                {
+                    continue;
+                }
+                a.Respawn();
+                if (hasAnchor)
+                {
+                    a.SetActorPosition(anchorPos);
+                }
+                else if (a.actorInfo != null)
+                {
+                    a.SetActorPosition(a.actorInfo.m_SpawnPos.ToFloat());
+                }
+                if (a.actorInfo != null)
+                {
+                    a.actorInfo.deadAndHide = false;
+                    if (a.actorInfo.attrib != null)
+                    {
+                        int maxHp = a.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MAX_HP);
+                        int maxMp = a.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MAX_MP);
+                        if (maxHp > 0) a.actorInfo.attrib.SetAttrBase(AttrType.EN_ATTR_HP, maxHp);
+                        if (maxMp > 0) a.actorInfo.attrib.SetAttrBase(AttrType.EN_ATTR_MP, maxMp);
+                    }
+                    LanHooks.BroadcastTyped1("BloodChanged", a.actorInfo);
+                }
+                if (firstRevived == null) firstRevived = a;
+                revivedCount++;
+            }
+
+            if (revivedCount > 0)
+            {
+                _offlineReviveUsedCount++;
+                _offlineAllDeadDialogOpen = false;
+                _offlineReviveCancelled = false;
+
+                if (UIManager.Instance != null)
+                {
+                    UIManager.Instance.DisableInterface("PVEAllReviveDialog");
+                    UIManager.Instance.DisableInterface("ChallengeAllDeadDialog");
+                }
+                b.OnBattlePause(false, 0f);
+
+                if (GodxModesLocal.ChallengeActive() && CoreEntry.gameContext != null && CoreEntry.gameContext.Challenger != null)
+                {
+                    int targetId = (type == 0) ? objId : (firstRevived != null ? firstRevived.ActorId : 0);
+                    CoreEntry.gameContext.Challenger.SetHeroDeadInfo(
+                        targetId, 2, OfflineReviveCostDiamond,
+                        _offlineReviveUsedCount, OfflineReviveMaxCount, _offlineReviveUsedCount);
+                    LanHooks.BroadcastTyped1("Event_Battle_Is_Hero_AllDead", (object)false);
+                }
+                WemobaPveSandbox.RebindAllPlaySkillActorInfos();
+                TipsMgr.ShowSysTips("复活成功！", null, string.Empty, 1.5f);
+            }
+            return true;
+        }
+
+        public static bool InterceptOfflinePveCancelReviveReq()
+        {
+            if (!IsOfflinePveOrChallengeBattle())
+            {
+                return false;
+            }
+            _offlineAllDeadDialogOpen = false;
+            _offlineReviveCancelled = true;
+            if (UIManager.Instance != null)
+            {
+                UIManager.Instance.DisableInterface("PVEAllReviveDialog");
+                UIManager.Instance.DisableInterface("ChallengeAllDeadDialog");
+            }
+            Battle b = BattleUitls.CurrentBattle;
+            if (b != null)
+            {
+                b.OnBattlePause(false, 0f);
+            }
+            return true;
+        }
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using MobaResDBMeta;
 using UnityEngine;
 
 namespace WemobaLan
@@ -22,6 +23,7 @@ namespace WemobaLan
     {
         private static readonly object InitLock = new object();
         private static bool _initialized;
+        private static bool _backportedTdrInjected;
         private static string _overlayRoot = "";
         private static string _activeDataHash = "";
         private static int _tdrCount;
@@ -538,6 +540,59 @@ namespace WemobaLan
                 }
             }
             return new string(hex);
+        }
+
+        /// <summary>
+        /// W4-1 Part B: Inject Poseidon (#59 bosaidong) t01 skin (wSkinID=10591) into HeroSkinDesc table
+        /// at GameDataMgr.AfterLoadTdrFinish() with ZERO generic MethodSpec.
+        /// All UI/in-battle assets (Hero_Head_59, H_R_59_10591, H_T_59_10591, char_h_bosaidong) already exist
+        /// natively in 1.21.1, and char_h_bosaidong_g.bytes is backported from 1.14.0 via build.sh assets-overlay.
+        /// </summary>
+        public static void InjectBackportedTdrRows(GameDataMgr dm)
+        {
+            if (_backportedTdrInjected || dm == null || dm.gameTables == null)
+            {
+                return;
+            }
+            _backportedTdrInjected = true;
+            try
+            {
+                object rawTable;
+                if (!dm.gameTables.TryGetValue(typeof(HeroSkinDesc).GetHashCode(), out rawTable))
+                {
+                    return;
+                }
+                GameData<DataKey1, HeroSkinDesc> skinTable = rawTable as GameData<DataKey1, HeroSkinDesc>;
+                if (skinTable == null || skinTable.dataTable == null)
+                {
+                    return;
+                }
+                DataKey1 key10591 = DataKey1.Key(10591);
+                if (!skinTable.dataTable.ContainsKey(key10591))
+                {
+                    HeroSkinDesc desc = new HeroSkinDesc();
+                    desc.wSkinID = 10591;
+                    desc.wHeroID = 59;
+                    desc.bMoneyType = 2;
+                    desc.iPrice = 500;
+                    desc.dwAsyncArenaPrice = 0u;
+                    desc.tShowBeginTime = 0uL;
+                    desc.tShowEndTime = 0uL;
+                    GameDataMgr.StringToDBBytes(desc.szName, "海皇之怒");
+                    GameDataMgr.StringToDBBytes(desc.szModel, "Prefab/Character/h_bosaidong/h_bosaidong_t01_pre");
+                    GameDataMgr.StringToDBBytes(desc.szUImodel, "Prefab/Character/h_bosaidong_g/h_bosaidong_t01_g_pre");
+                    GameDataMgr.StringToDBBytes(desc.szLowModel, "Prefab/Character/h_bosaidong/h_bosaidong_t01_pre_low");
+                    GameDataMgr.StringToDBBytes(desc.szAudioPath, "bosaidong");
+                    GameDataMgr.StringToDBBytes(desc.szPoster, "H_T_59_10591");
+                    skinTable.dataTable[key10591] = desc;
+                    HeroSkinMgr.CacheSkin2Hero(10591, 59);
+                    Debug.Log("[WemobaDataOverlay] Injected HeroSkinDesc wSkinID=10591 (Poseidon t01)");
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaDataOverlay] InjectBackportedTdrRows failed: " + ex.Message);
+            }
         }
     }
 }

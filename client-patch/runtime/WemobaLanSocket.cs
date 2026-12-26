@@ -879,11 +879,14 @@ namespace WemobaLan
             Socket sock = (Socket)state;
             byte[] headerBuf = new byte[4];
             byte[] msgTypeBuf = new byte[1];
+            byte[] recvRing = new byte[4096];
+            int ringOff = 0;
+            int ringLen = 0;
             try
             {
                 while (_running && _connected && _socket == sock)
                 {
-                    if (!ReadExact(sock, headerBuf, 0, 4))
+                    if (!ReadExactBuffered(sock, recvRing, ref ringOff, ref ringLen, headerBuf, 0, 4))
                     {
                         OnSocketFault(sock, "服务器连接已断开");
                         return;
@@ -896,8 +899,8 @@ namespace WemobaLan
                         return;
                     }
 
-                    // Single-allocation direct read: read 1-byte msgType, then read payloadLen directly into payload
-                    if (!ReadExact(sock, msgTypeBuf, 0, 1))
+                    // Buffered user-space read eliminates 3x kernel recv syscalls per 15Hz packet
+                    if (!ReadExactBuffered(sock, recvRing, ref ringOff, ref ringLen, msgTypeBuf, 0, 1))
                     {
                         OnSocketFault(sock, "读取消息类型时连接中断");
                         return;
@@ -909,7 +912,7 @@ namespace WemobaLan
                     if (payloadLen > 0)
                     {
                         payload = new byte[payloadLen];
-                        if (!ReadExact(sock, payload, 0, payloadLen))
+                        if (!ReadExactBuffered(sock, recvRing, ref ringOff, ref ringLen, payload, 0, payloadLen))
                         {
                             OnSocketFault(sock, "读取消息体时连接中断");
                             return;
@@ -984,17 +987,35 @@ namespace WemobaLan
             }
         }
 
-        private static bool ReadExact(Socket sock, byte[] buf, int offset, int count)
+        private static bool ReadExactBuffered(
+            Socket sock,
+            byte[] ring,
+            ref int ringOff,
+            ref int ringLen,
+            byte[] dst,
+            int dstOffset,
+            int count)
         {
-            int readTotal = 0;
-            while (readTotal < count)
+            int remaining = count;
+            int writePos = dstOffset;
+            while (remaining > 0)
             {
-                int n = sock.Receive(buf, offset + readTotal, count - readTotal, SocketFlags.None);
-                if (n <= 0)
+                if (ringLen == 0)
                 {
-                    return false;
+                    ringOff = 0;
+                    int n = sock.Receive(ring, 0, ring.Length, SocketFlags.None);
+                    if (n <= 0)
+                    {
+                        return false;
+                    }
+                    ringLen = n;
                 }
-                readTotal += n;
+                int take = (ringLen < remaining) ? ringLen : remaining;
+                Buffer.BlockCopy(ring, ringOff, dst, writePos, take);
+                ringOff += take;
+                ringLen -= take;
+                writePos += take;
+                remaining -= take;
             }
             return true;
         }

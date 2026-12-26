@@ -33,6 +33,8 @@ namespace WemobaLan
 
         private static readonly List<WemobaLanDeterministicMoveAgent> sActiveAgents =
             new List<WemobaLanDeterministicMoveAgent>(128);
+        private static readonly Dictionary<int, WemobaLanDeterministicMoveAgent> sAgentByActorId =
+            new Dictionary<int, WemobaLanDeterministicMoveAgent>(128);
 
         // Shared NavMeshPath avoids per-call native allocations; used strictly synchronously on main thread.
         private static NavMeshPath sReusableNavPath;
@@ -107,6 +109,7 @@ namespace WemobaLan
                 }
             }
             sActiveAgents.Clear();
+            sAgentByActorId.Clear();
             sReusableNavPath = null;
         }
 
@@ -132,11 +135,35 @@ namespace WemobaLan
             unexpDx = 0;
             unexpDz = 0;
             if (actor == null) return false;
+            WemobaLanDeterministicMoveAgent ag;
+            if (sAgentByActorId.TryGetValue(actor.ActorId, out ag) && ag != null && ag.mActor == actor)
+            {
+                int f = 0;
+                if (ag._enabled) f |= 1;
+                if (ag._isStopped) f |= 2;
+                if (ag._hasPendingTarget) f |= 4;
+                if (ag._hasLastTarget) f |= 8;
+                f |= ((ag._disableRefCount & 0xF) << 4);
+                flags = f;
+                speedD4 = ag._speedD4;
+                rem = ag._stepRemainder;
+                pathIdx = ag._pathIndex;
+                pathCnt = ag._pathCount;
+                if (ag._hasLastTarget)
+                {
+                    targetX = ag._lastRequestedTarget.x;
+                    targetZ = ag._lastRequestedTarget.z;
+                }
+                unexpDx = ag._lastUnexpDxD4;
+                unexpDz = ag._lastUnexpDzD4;
+                return true;
+            }
             for (int i = 0; i < sActiveAgents.Count; i++)
             {
-                WemobaLanDeterministicMoveAgent ag = sActiveAgents[i];
+                ag = sActiveAgents[i];
                 if (ag != null && ag.mActor == actor)
                 {
+                    sAgentByActorId[actor.ActorId] = ag;
                     int f = 0;
                     if (ag._enabled) f |= 1;
                     if (ag._isStopped) f |= 2;
@@ -196,6 +223,10 @@ namespace WemobaLan
                 _registered = true;
                 sActiveAgents.Add(this);
             }
+            if (mActor != null)
+            {
+                sAgentByActorId[mActor.ActorId] = this;
+            }
         }
 
         private void Unregister()
@@ -204,6 +235,14 @@ namespace WemobaLan
             {
                 _registered = false;
                 sActiveAgents.Remove(this);
+            }
+            if (mActor != null)
+            {
+                WemobaLanDeterministicMoveAgent cur;
+                if (sAgentByActorId.TryGetValue(mActor.ActorId, out cur) && cur == this)
+                {
+                    sAgentByActorId.Remove(mActor.ActorId);
+                }
             }
         }
 
@@ -417,7 +456,9 @@ namespace WemobaLan
             long unexpDz = actualDz - _steppedDzD4;
             _lastUnexpDxD4 = (unexpDx > int.MaxValue) ? int.MaxValue : ((unexpDx < int.MinValue) ? int.MinValue : (int)unexpDx);
             _lastUnexpDzD4 = (unexpDz > int.MaxValue) ? int.MaxValue : ((unexpDz < int.MinValue) ? int.MinValue : (int)unexpDz);
-            bool movedExternally = (unexpDx * unexpDx + unexpDz * unexpDz) > (100L * 100L);
+            // Only hard-snap visual position on real teleports/flashes/knockbacks (> 1.50m = 15000 D4);
+            // small unit collisions & wall-sliding adjustments glide smoothly via the continuous visual controller.
+            bool movedExternally = (unexpDx * unexpDx + unexpDz * unexpDz) > (15000L * 15000L);
             bool stoppedTurned = false;
             if (_isStopped && _hasLogicFaceDir && _visualForward.sqrMagnitude > 0.0001f)
             {
@@ -1287,11 +1328,30 @@ namespace WemobaLan
                 float baseSpeed = (_speedD4 > 0) ? ((float)_speedD4 / (float)D4_SCALE) : 4.641f;
                 int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : LOGIC_FPS;
                 float oneStepDist = baseSpeed / (float)fps;
-                // Audit #1 [P2-3]: Constant 1.0x velocity when actively walking within 1.25 logic steps to
-                // eliminate the 22ms beat-frequency micro-pause; ramp up smoothly only when lagging behind or stopping.
-                float chaseSpeed = (!_isStopped && dist <= oneStepDist * 1.25f)
-                    ? baseSpeed
-                    : Mathf.Max(baseSpeed * 1.15f, dist * 16.0f);
+                if (oneStepDist < 0.05f) oneStepDist = 0.05f;
+                // Continuous C0 velocity ramp (eliminates the 1.25x -> 2.13x speed cliff & brake-lurch jitter)
+                float chaseSpeed;
+                if (_isStopped)
+                {
+                    chaseSpeed = Mathf.Max(baseSpeed * 1.05f, Mathf.Min(baseSpeed * 1.6f, dist * 12.0f));
+                }
+                else
+                {
+                    float ratio = dist / oneStepDist;
+                    if (ratio <= 1.05f)
+                    {
+                        chaseSpeed = (ratio < 0.35f) ? (baseSpeed * 0.92f) : baseSpeed;
+                    }
+                    else if (ratio <= 2.5f)
+                    {
+                        float t = (ratio - 1.05f) / 1.45f;
+                        chaseSpeed = baseSpeed * (1.0f + 0.55f * t);
+                    }
+                    else
+                    {
+                        chaseSpeed = Mathf.Min(baseSpeed * 2.2f, Mathf.Max(baseSpeed * 1.55f, dist * 12.0f));
+                    }
+                }
                 float maxStep = chaseSpeed * dt;
                 if (dist <= maxStep)
                 {

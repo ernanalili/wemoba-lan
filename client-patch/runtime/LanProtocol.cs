@@ -46,7 +46,7 @@ namespace WemobaLan
     public static class LanBuildInfo
     {
         // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
-        public const int CLIENT_BUILD_VERSION = 15;
+        public const int CLIENT_BUILD_VERSION = 16;
     }
 
     public static class ExtCmdId
@@ -356,6 +356,8 @@ namespace WemobaLan
             return EncodeWireFrame(MsgType.FRAME_STATE_HASH, payload);
         }
 
+        private static readonly SlotSyncCommand[] EmptySlotCommands = new SlotSyncCommand[0];
+
         // 0x31 MSG_FRAME_BROADCAST Payload Decoder
         public static ServerFrameBroadcast DecodeFrameBroadcastPayload(byte[] buf, int startOffset, out int bytesRead)
         {
@@ -368,7 +370,7 @@ namespace WemobaLan
             ushort cmdCount = ReadUInt16BE(buf, startOffset + 4);
             int cursor = startOffset + 6;
 
-            SlotSyncCommand[] cmds = new SlotSyncCommand[cmdCount];
+            SlotSyncCommand[] cmds = (cmdCount == 0) ? EmptySlotCommands : new SlotSyncCommand[cmdCount];
             for (int i = 0; i < cmdCount; i++)
             {
                 if (buf.Length - cursor < 3)

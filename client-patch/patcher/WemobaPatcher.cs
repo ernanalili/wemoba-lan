@@ -2475,7 +2475,37 @@ namespace WemobaPatcher
                 throw new InvalidOperationException("Expected 3 *_s scene redirects in MAMI.TransAction::ChangeScene, neutralized " + lowSceneNeutralized);
             }
 
-            Console.WriteLine("[WemobaPatcher] Applied v10 4-Tier Zero-Desync Graphics Quality, Independent 30/60fps, DeleteHDPackage seal, Unified HD Scene Base (LevelDataBase+GodxVisuals+TransAction) & HalveFram=false IL patches.");
+            // Replace legacy "restart game to apply" popup (20141) in SystemSetingsCtrl::OnPic with live non-blocking toast.
+            MethodReference onPicPromptIntercept = ImportHook(mod, hooksType, "OnPictureTogglePromptIntercept", 0);
+            MethodDefinition onPicMd = RequireMethod(RequireType(mod, "SystemSetingsCtrl"), "OnPic", 1);
+            ExpandShortBranches(onPicMd.Body);
+            int promptPatched = 0;
+            var picIns = onPicMd.Body.Instructions;
+            for (int i = 1; i < picIns.Count; i++)
+            {
+                if (picIns[i].OpCode == OpCodes.Call)
+                {
+                    MethodReference mr = picIns[i].Operand as MethodReference;
+                    if (mr != null &&
+                        mr.Name == "ShowPromptMessageBox" &&
+                        picIns[i - 1].OpCode == OpCodes.Ldc_I4 &&
+                        picIns[i - 1].Operand is int &&
+                        (int)picIns[i - 1].Operand == 20141)
+                    {
+                        picIns[i - 1].OpCode = OpCodes.Nop;
+                        picIns[i - 1].Operand = null;
+                        picIns[i].Operand = onPicPromptIntercept;
+                        promptPatched++;
+                    }
+                }
+            }
+            if (promptPatched != 1)
+            {
+                throw new InvalidOperationException("Expected 1 ShowPromptMessageBox(20141) in SystemSetingsCtrl::OnPic, patched=" + promptPatched);
+            }
+            VerifyPatchedMethodStackBalance(onPicMd);
+
+            Console.WriteLine("[WemobaPatcher] Applied v10 4-Tier Zero-Desync Graphics Quality, Independent 30/60fps, DeleteHDPackage seal, Unified HD Scene Base (LevelDataBase+GodxVisuals+TransAction), Live OnPic Toast & HalveFram=false IL patches.");
         }
 
         private static void ReplaceBodyWithStaticCall0(MethodDefinition md, MethodReference target)
@@ -8170,36 +8200,77 @@ namespace WemobaPatcher
                 null
             );
 
-            // M4: Shop compose links fix + recipe tree text + pre-order button + custom recommend list priority
+            // M4: Shop compose links fix + recipe tree text + pre-order button + isolated quick-buy priority
             TypeDefinition shopTd = RequireType(mod, "Moba.GameShopingPanelCtrl");
+            MethodDefinition drawLinksMd = RequireMethod(shopTd, "DrawComItemLinks", 1);
             PrependBoolInterceptVoid(
-                RequireMethod(shopTd, "DrawComItemLinks", 1),
+                drawLinksMd,
                 ImportHook(mod, hooksType, "InterceptDrawComItemLinks", 2),
                 Instruction.Create(OpCodes.Ldarg_0),
                 Instruction.Create(OpCodes.Ldarg_1)
             );
+            MethodDefinition initArmDetailMd = RequireMethod(shopTd, "InitArmDetail", 1);
             InsertBeforeEveryRet(
-                RequireMethod(shopTd, "InitArmDetail", 1),
+                initArmDetailMd,
                 ImportHook(mod, hooksType, "OnPostInitArmDetail", 2),
                 il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
             );
+            MethodDefinition clearArmDetailMd = RequireMethod(shopTd, "ClearArmDetail", 0);
             InsertBeforeEveryRet(
-                RequireMethod(shopTd, "ClearArmDetail", 0),
+                clearArmDetailMd,
                 ImportHook(mod, hooksType, "OnPostClearArmDetail", 1),
                 il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
             );
+            MethodDefinition initAttrArmDetailMd = RequireMethod(shopTd, "InitAttrArmDetail", 1);
             InsertBeforeEveryRet(
-                RequireMethod(shopTd, "UpdateShopListStatus", 0),
-                ImportHook(mod, hooksType, "OnShopListStatusUpdated", 0),
-                null
+                initAttrArmDetailMd,
+                ImportHook(mod, hooksType, "OnPostClearArmDetail", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
             );
+            MethodDefinition shopOnHideMd = RequireMethod(shopTd, "OnHide", 1);
             InsertBeforeEveryRet(
-                RequireMethod(RequireType(mod, "ArmDataBase"), "GetCustomRecommendDescList", 3),
+                shopOnHideMd,
+                ImportHook(mod, hooksType, "OnPostClearArmDetail", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+            MethodDefinition updShopListMd = RequireMethod(shopTd, "UpdateShopListStatus", 0);
+            InsertBeforeEveryRet(
+                updShopListMd,
+                ImportHook(mod, hooksType, "OnShopListStatusUpdated", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
+            );
+            MethodDefinition recPageMd = RequireMethod(RequireType(mod, "ArmDataBase"), "GetRecommendPageDescList", 2);
+            PrependVoidCall(recPageMd, ImportHook(mod, hooksType, "BeginShopRecommendPageScope", 0));
+            InsertBeforeEveryRet(recPageMd, ImportHook(mod, hooksType, "EndShopRecommendPageScope", 0), null);
+
+            MethodDefinition customRecMd = RequireMethod(RequireType(mod, "ArmDataBase"), "GetCustomRecommendDescList", 3);
+            InsertBeforeEveryRet(
+                customRecMd,
                 ImportHook(mod, hooksType, "ApplyPreOrderToCustomRecommendList", 1),
                 null
             );
+            MethodDefinition popQuickMd = RequireMethod(RequireType(mod, "Moba.ArmRecommendRule"), "PopulateQuickItems", 3);
+            InsertBeforeEveryRet(
+                popQuickMd,
+                ImportHook(mod, hooksType, "OnPostPopulateQuickItems", 2),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
+            );
+            MethodDefinition quickBuyPostMd = RequireMethodByFirstParam(
+                RequireType(mod, "MAMI.MobaGameHeroInfo"), "SendQuickBuyArm", 1, "System.UInt32");
+            InsertBeforeEveryRet(
+                quickBuyPostMd,
+                ImportHook(mod, hooksType, "OnLocalArmBought", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_1) }
+            );
 
-            Console.WriteLine("[WemobaPatcher] Applied M1/M2/M4 hooks (Lv9 gem isolation, online custom Lv5 stone sync, shop compose links, recipe tree & Pre-Order).");
+            VerifyPatchedMethodStackBalance(initAttrArmDetailMd);
+            VerifyPatchedMethodStackBalance(shopOnHideMd);
+            VerifyPatchedMethodStackBalance(updShopListMd);
+            VerifyPatchedMethodStackBalance(recPageMd);
+            VerifyPatchedMethodStackBalance(popQuickMd);
+            VerifyPatchedMethodStackBalance(quickBuyPostMd);
+
+            Console.WriteLine("[WemobaPatcher] Applied M1/M2/M4 hooks (Lv9 gem isolation, online custom Lv5 stone sync, shop compose links, recipe tree, isolated quick-buy & Pre-Order).");
         }
 
         private static void NoOpVoidMethod(MethodDefinition md)
@@ -9264,6 +9335,191 @@ namespace WemobaPatcher
                     Instruction.Create(OpCodes.Ldarg_1),
                     Instruction.Create(OpCodes.Ldarg_2));
                 verifiedPkg3.Add(backMatchRes);
+            }
+
+            // 6. v16 Fixes: Drag-cast moving skill protection (#90 Q et al.) + First-match cold-start prewarm & reveal GC skip
+            {
+                TypeDefinition bevMovingTd = RequireType(mod, "Moba.BevActionMoving");
+                MethodDefinition bevMovePathMd = RequireMethod(bevMovingTd, "MovePath", 1);
+                PrependBoolInterceptVoid(
+                    bevMovePathMd,
+                    ImportHook(mod, hooksType, "ShouldDeferBevActionMovingMovePath", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1));
+                verifiedPkg3.Add(bevMovePathMd);
+
+                MethodDefinition bevChangeDirMd = RequireMethod(bevMovingTd, "ChangeDir", 1);
+                PrependBoolInterceptVoid(
+                    bevChangeDirMd,
+                    ImportHook(mod, hooksType, "ShouldSkipBevActionMovingChangeDir", 1),
+                    Instruction.Create(OpCodes.Ldarg_1));
+                verifiedPkg3.Add(bevChangeDirMd);
+
+                MethodDefinition aiCmdSkillMd = RequireMethod(RequireType(mod, "Moba.AISystem"), "CmdSkill", 1);
+                InsertBeforeEveryRet(
+                    aiCmdSkillMd,
+                    ImportHook(mod, hooksType, "OnPostAISystemCmdSkillClearMovePos", 2),
+                    il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) });
+                verifiedPkg3.Add(aiCmdSkillMd);
+
+                TypeDefinition taTd = RequireType(mod, "MAMI.TransAction");
+                MethodDefinition onFinishBattleAllMd = RequireMethod(taTd, "OnFinishBattleAll", 0);
+                FieldDefinition loadingBattleFd = RequireField(taTd, "mLoadingBattle");
+                PrependVoidCall(
+                    onFinishBattleAllMd,
+                    ImportHook(mod, hooksType, "OnTransActionBeforeFinishBattleAll", 1),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldfld, loadingBattleFd));
+                verifiedPkg3.Add(onFinishBattleAllMd);
+
+                MethodDefinition taUpdateMd = RequireMethod(taTd, "Update", 0);
+                ExpandShortBranches(taUpdateMd.Body);
+                MethodReference skipGcHook = ImportHook(mod, hooksType, "ShouldSkipPostLoadingBattleGC", 1);
+                ILProcessor ilTa = taUpdateMd.Body.GetILProcessor();
+                var taIns = taUpdateMd.Body.Instructions;
+                int gcPatched = 0;
+                for (int i = 0; i < taIns.Count; i++)
+                {
+                    MethodReference mr = taIns[i].Operand as MethodReference;
+                    if (taIns[i].OpCode == OpCodes.Call &&
+                        mr != null &&
+                        mr.Name == "UnloadUnusedAssets" &&
+                        mr.DeclaringType != null &&
+                        mr.DeclaringType.FullName == "UnityEngine.Resources")
+                    {
+                        Instruction target = taIns[i];
+                        Instruction ldArg0 = ilTa.Create(OpCodes.Ldarg_0);
+                        ilTa.InsertBefore(target, ldArg0);
+                        RetargetBranches(taUpdateMd.Body, target, ldArg0);
+                        ilTa.InsertBefore(target, ilTa.Create(OpCodes.Call, skipGcHook));
+                        ilTa.InsertBefore(target, ilTa.Create(OpCodes.Brfalse, target));
+                        ilTa.InsertBefore(target, ilTa.Create(OpCodes.Ret));
+                        gcPatched++;
+                        break;
+                    }
+                }
+                if (gcPatched != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 Resources::UnloadUnusedAssets in MAMI.TransAction::Update, patched=" + gcPatched);
+                }
+                verifiedPkg3.Add(taUpdateMd);
+            }
+
+            // 7. W4-1 / W4-2 / W4-3: 24-Round Challenge Backport, Poseidon 10591 TDR Injection,
+            //    Offline Native PVE/Challenge Revive & Blessing Sync, and PVE/Challenge Sandbox + 3x Clone Hero
+            {
+                TypeDefinition godxModesTd = RequireType(mod, "GodxModesLocal");
+                MethodDefinition godxNextMd = RequireMethod(godxModesTd, "NextChallenge", 1);
+                PrependBoolInterceptVoid(
+                    godxNextMd,
+                    ImportHook(mod, hooksType, "InterceptGodxNextChallenge", 1),
+                    Instruction.Create(OpCodes.Ldarg_0));
+                verifiedPkg3.Add(godxNextMd);
+
+                MethodDefinition godxTickMd = RequireMethod(godxModesTd, "TickChallenge", 1);
+                PrependBoolInterceptVoid(
+                    godxTickMd,
+                    ImportHook(mod, hooksType, "InterceptOfflineAllDeadSettlement", 1),
+                    Instruction.Create(OpCodes.Ldarg_0));
+                verifiedPkg3.Add(godxTickMd);
+
+                MethodDefinition afterTdrMd = RequireMethod(RequireType(mod, "GameDataMgr"), "AfterLoadTdrFinish", 0);
+                PrependVoidCall(
+                    afterTdrMd,
+                    ImportHook(mod, hooksType, "OnAfterLoadTdrFinish", 1),
+                    Instruction.Create(OpCodes.Ldarg_0));
+                verifiedPkg3.Add(afterTdrMd);
+
+                MethodDefinition bindAdvMd = RequireMethod(laTd, "BindAdventurePlayer", 1);
+                InsertBeforeEveryRet(
+                    bindAdvMd,
+                    ImportHook(mod, hooksType, "OnPostBindAdventurePlayer", 1),
+                    il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                verifiedPkg3.Add(bindAdvMd);
+
+                PrependBoolInterceptVoid(
+                    tickAdvSettle,
+                    ImportHook(mod, hooksType, "InterceptOfflineAllDeadSettlement", 1),
+                    Instruction.Create(OpCodes.Ldarg_0));
+                verifiedPkg3.Add(tickAdvSettle);
+
+                MethodDefinition pveSingleDeadMd = RequireMethod(RequireType(mod, "Moba.BattlePveSingleActorEventDispatch"), "OnDead", 1);
+                InsertBeforeEveryRet(
+                    pveSingleDeadMd,
+                    ImportHook(mod, hooksType, "OnPostPveHeroDead", 1),
+                    il => new Instruction[] { il.Create(OpCodes.Ldarg_1) });
+                verifiedPkg3.Add(pveSingleDeadMd);
+
+                TypeDefinition netSyncTd = RequireType(mod, "NetSyncMessage");
+                MethodDefinition reviveReqMd = RequireMethod(netSyncTd, "BattleSVRPVEReviveRequest", 4);
+                PrependBoolInterceptVoid(
+                    reviveReqMd,
+                    ImportHook(mod, hooksType, "InterceptOfflinePveReviveRequest", 2),
+                    Instruction.Create(OpCodes.Ldarg_1),
+                    Instruction.Create(OpCodes.Ldarg_2));
+                verifiedPkg3.Add(reviveReqMd);
+
+                MethodDefinition cancelReviveMd = RequireMethod(netSyncTd, "BattleSVRPVECancelAllReviveReq", 0);
+                PrependBoolInterceptVoid(
+                    cancelReviveMd,
+                    ImportHook(mod, hooksType, "InterceptOfflinePveCancelReviveReq", 0));
+                verifiedPkg3.Add(cancelReviveMd);
+
+                TypeDefinition gpPveTd = RequireType(mod, "GamePlayPVE");
+                MethodDefinition gpPveAwakeMd = RequireMethod(gpPveTd, "Awake", 0);
+                InsertBeforeEveryRet(
+                    gpPveAwakeMd,
+                    ImportHook(mod, hooksType, "OnGamePlayPveAwake", 1),
+                    il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                verifiedPkg3.Add(gpPveAwakeMd);
+
+                MethodDefinition gpPvePostInitMd = RequireMethod(gpPveTd, "PlayerPostInit", 1);
+                PrependBoolInterceptVoid(
+                    gpPvePostInitMd,
+                    ImportHook(mod, hooksType, "InterceptGamePlayPvePlayerPostInit", 2),
+                    Instruction.Create(OpCodes.Ldarg_0),
+                    Instruction.Create(OpCodes.Ldarg_1));
+                verifiedPkg3.Add(gpPvePostInitMd);
+
+                MethodDefinition gpPveHeroChgMd = RequireMethod(gpPveTd, "OnChangeSkillByHeroChange", 1);
+                InsertBeforeEveryRet(
+                    gpPveHeroChgMd,
+                    ImportHook(mod, hooksType, "OnPostGamePlayPveHeroChange", 2),
+                    il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) });
+                verifiedPkg3.Add(gpPveHeroChgMd);
+
+                MethodDefinition dataHeroChgMd = RequireMethod(RequireType(mod, "MAMI.MobaGamePlayData"), "OnChangeSkillByHeroChange", 1);
+                InsertBeforeEveryRet(
+                    dataHeroChgMd,
+                    ImportHook(mod, hooksType, "OnPostMobaGamePlayDataHeroChange", 2),
+                    il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) });
+                verifiedPkg3.Add(dataHeroChgMd);
+
+                MethodDefinition startOffAdvMd = RequireMethod(laTd, "StartOfflineAdventure", 1);
+                ExpandShortBranches(startOffAdvMd.Body);
+                MethodReference allowCloneRef = ImportHook(mod, hooksType, "AllowPveCloneDuplicate", 1);
+                ILProcessor laIl = startOffAdvMd.Body.GetILProcessor();
+                int patchedHashAdd = 0;
+                for (int i = 0; i < startOffAdvMd.Body.Instructions.Count; i++)
+                {
+                    Instruction ins = startOffAdvMd.Body.Instructions[i];
+                    if (ins.OpCode == OpCodes.Callvirt || ins.OpCode == OpCodes.Call)
+                    {
+                        MethodReference mr = ins.Operand as MethodReference;
+                        if (mr != null && mr.Name == "Add" && mr.DeclaringType != null &&
+                            mr.DeclaringType.FullName.Contains("HashSet"))
+                        {
+                            laIl.InsertAfter(ins, laIl.Create(OpCodes.Call, allowCloneRef));
+                            patchedHashAdd++;
+                            i++;
+                        }
+                    }
+                }
+                if (patchedHashAdd != 1)
+                {
+                    throw new InvalidOperationException("Expected 1 HashSet::Add in LoadingArtwork::StartOfflineAdventure, found " + patchedHashAdd);
+                }
+                verifiedPkg3.Add(startOffAdvMd);
             }
 
             foreach (MethodDefinition vm in verifiedPkg3)

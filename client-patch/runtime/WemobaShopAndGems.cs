@@ -226,11 +226,15 @@ namespace WemobaLan
 
         // ==================== M4: Shop Compose Links Fix, Recipe Tree Text & In-Battle Pre-Order ====================
 
+        private const string RecipeSectionMarker = "\n\n[ffd700]── 合成与预购 ──[-]";
+        private const string PreOrderNamePrefix = "[ffd700][预购][-]";
+
         private static uint _inBattlePreOrderArmId = 0u;
         private static GameObject _preOrderBtnGo;
         private static UILabel _preOrderBtnLbl;
         private static GameShopingPanelCtrl _preOrderOwnerShop;
         private static uint _lastSelectedDetailArmId;
+        private static bool _suppressPreOrderInShopRecommendPage = false;
 
         public static uint ActivePreOrderArmId
         {
@@ -244,6 +248,30 @@ namespace WemobaLan
             _preOrderBtnGo = null;
             _preOrderBtnLbl = null;
             _preOrderOwnerShop = null;
+            _suppressPreOrderInShopRecommendPage = false;
+        }
+
+        public static void BeginShopRecommendPageScope()
+        {
+            _suppressPreOrderInShopRecommendPage = true;
+        }
+
+        public static void EndShopRecommendPageScope()
+        {
+            _suppressPreOrderInShopRecommendPage = false;
+        }
+
+        /// <summary>
+        /// Called on both in-shop and top-right quick-buy purchases (offline &amp; online) so
+        /// completing a pre-ordered item with the shop closed immediately clears pre-order &amp; notifies.
+        /// </summary>
+        public static void OnLocalArmBought(uint boughtArmId)
+        {
+            if (boughtArmId == 0u || _inBattlePreOrderArmId == 0u)
+            {
+                return;
+            }
+            CheckPreOrderCompletedAndSyncOwnerId();
         }
 
         public static void CheckPreOrderCompletedAndSyncOwnerId()
@@ -263,7 +291,10 @@ namespace WemobaLan
                     }
                     if (_inBattlePreOrderArmId != 0u)
                     {
-                        uint cnt = CoreEntry.gameContext.battleInfo.GetArmCountInList(owner.ActorId, _inBattlePreOrderArmId);
+                        int objId = (owner.actorInfo != null && owner.actorInfo.behavior != null)
+                            ? owner.actorInfo.behavior.objID
+                            : owner.ActorId;
+                        uint cnt = CoreEntry.gameContext.battleInfo.GetArmCountInList(objId, _inBattlePreOrderArmId);
                         if (cnt > 0u)
                         {
                             string armName = ArmDataBase.GetWareName(_inBattlePreOrderArmId);
@@ -290,6 +321,17 @@ namespace WemobaLan
             }
         }
 
+        public static void OnShopListStatusUpdated(GameShopingPanelCtrl shop)
+        {
+            CheckPreOrderCompletedAndSyncOwnerId();
+            RefreshPreOrderGridMarkers(shop);
+            if (shop != null && _lastSelectedDetailArmId != 0u && shop.showDetailArmId == _lastSelectedDetailArmId)
+            {
+                UpdateDetailRecipeText(shop, _lastSelectedDetailArmId);
+                RefreshPreOrderButtonUI(shop, _lastSelectedDetailArmId);
+            }
+        }
+
         private static void ForceRefreshLocalQuickItems()
         {
             try
@@ -307,9 +349,13 @@ namespace WemobaLan
             }
         }
 
+        /// <summary>
+        /// Injects pre-ordered target at slot 0 ONLY for ArmRecommendRule quick-buy calculation,
+        /// never polluting the shop Recommend tab grid or inserting duplicate icons.
+        /// </summary>
         public static List<PVPShopRecommendDesc> ApplyPreOrderToCustomRecommendList(List<PVPShopRecommendDesc> list)
         {
-            if (_inBattlePreOrderArmId == 0u || list == null)
+            if (_inBattlePreOrderArmId == 0u || list == null || _suppressPreOrderInShopRecommendPage)
             {
                 return list;
             }
@@ -321,37 +367,34 @@ namespace WemobaLan
                     return list;
                 }
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
-                if (owner != null && !owner.IsInvalid &&
-                    CoreEntry.gameContext.battleInfo.GetArmCountInList(owner.ActorId, _inBattlePreOrderArmId) > 0u)
+                if (owner != null && !owner.IsInvalid)
                 {
-                    _inBattlePreOrderArmId = 0u;
-                    return list;
-                }
-
-                uint histCount = (owner != null && !owner.IsInvalid)
-                    ? CoreEntry.gameContext.battleInfo.GetHistoryRecordCount(owner.ActorId, _inBattlePreOrderArmId)
-                    : 0u;
-                int insertCount = (int)histCount + 1;
-                if (insertCount < 1) insertCount = 1;
-                if (insertCount > 6) insertCount = 6;
-
-                List<PVPShopRecommendDesc> result = new List<PVPShopRecommendDesc>(list.Count + insertCount);
-                byte nextY = 1;
-                for (int k = 0; k < insertCount; k++)
-                {
-                    PVPShopRecommendDesc pre = new PVPShopRecommendDesc();
-                    pre.wArmID = (ushort)_inBattlePreOrderArmId;
-                    pre.bQuickBuy = 1;
-                    pre.bRecommendType = 1;
-                    pre.bListID_X = 3;
-                    pre.bListID_Y = nextY++;
-                    if (list.Count > 0 && list[0] != null)
+                    int objId = (owner.actorInfo != null && owner.actorInfo.behavior != null)
+                        ? owner.actorInfo.behavior.objID
+                        : owner.ActorId;
+                    if (CoreEntry.gameContext.battleInfo.GetArmCountInList(objId, _inBattlePreOrderArmId) > 0u)
                     {
-                        pre.iMapID = list[0].iMapID;
-                        pre.wHeroID = list[0].wHeroID;
+                        _inBattlePreOrderArmId = 0u;
+                        return list;
                     }
-                    result.Add(pre);
                 }
+
+                List<PVPShopRecommendDesc> result = new List<PVPShopRecommendDesc>(list.Count + 1);
+                byte nextY = 1;
+
+                PVPShopRecommendDesc pre = new PVPShopRecommendDesc();
+                pre.wArmID = (ushort)_inBattlePreOrderArmId;
+                pre.bQuickBuy = 1;
+                pre.bRecommendType = 1;
+                pre.bListID_X = 3;
+                pre.bListID_Y = nextY++;
+                if (list.Count > 0 && list[0] != null)
+                {
+                    pre.iMapID = list[0].iMapID;
+                    pre.wHeroID = list[0].wHeroID;
+                }
+                result.Add(pre);
+
                 Dictionary<ushort, bool> seenArmIds = new Dictionary<ushort, bool>();
                 seenArmIds[(ushort)_inBattlePreOrderArmId] = true;
                 for (int i = 0; i < list.Count; i++)
@@ -383,9 +426,50 @@ namespace WemobaLan
         }
 
         /// <summary>
+        /// Post-hook on ArmRecommendRule::PopulateQuickItems:
+        /// If player previously bought and sold the pre-ordered item, bump brotherNum = histCount + 1
+        /// so chkHistory does not suppress quick-buy components without duplicating list entries.
+        /// </summary>
+        public static void OnPostPopulateQuickItems(ArmRecommendRule rule, int playerId)
+        {
+            if (rule == null || _inBattlePreOrderArmId == 0u || !rule.m_useCustomRecommend)
+            {
+                return;
+            }
+            try
+            {
+                BattleInfo bi = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
+                if (bi == null || rule.composeTargetItems == null)
+                {
+                    return;
+                }
+                uint histCount = bi.GetHistoryRecordCount(playerId, _inBattlePreOrderArmId);
+                for (int i = 0; i < rule.composeTargetItems.Count; i++)
+                {
+                    ArmRecommendRule.QuickBuyItem qi = rule.composeTargetItems[i];
+                    if (qi != null && qi.itemId == _inBattlePreOrderArmId)
+                    {
+                        if (qi.brotherNum <= histCount)
+                        {
+                            qi.brotherNum = histCount + 1u;
+                        }
+                        if (qi.reqNum <= bi.GetArmCountInList(playerId, _inBattlePreOrderArmId))
+                        {
+                            qi.reqNum = bi.GetArmCountInList(playerId, _inBattlePreOrderArmId) + 1u;
+                        }
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        /// <summary>
         /// M4-1: Fix original GameShopingPanelCtrl::DrawComItemLinks bug where nested
         /// DrawCompItemLinks cleared shared `armItemList` mid-loop, dropping 2nd-tier lines.
-        /// Uses purely local Lists so every Col0 <-> Col1 <-> Col2 link renders cleanly.
+        /// Restricts links strictly to adjacent columns (|colA - colB| == 1) to avoid spurious cross-column lines.
         /// </summary>
         public static bool InterceptDrawComItemLinks(GameShopingPanelCtrl shop, ShopingItem item)
         {
@@ -401,12 +485,13 @@ namespace WemobaLan
             try
             {
                 DrawLinksForSingleItem(shop, armItem, false);
+                int itemCol = armItem.Pos % 3;
                 List<PVPArmDesc> composeList = ArmDataBase.GetComposeList(armItem.itemId);
                 if (composeList != null)
                 {
                     for (int i = 0; i < composeList.Count; i++)
                     {
-                        List<ArmShopingItem> upperCtrls = FindItemCtrlsById(shop, composeList[i].dwID);
+                        List<ArmShopingItem> upperCtrls = FindAdjacentItemCtrlsById(shop, composeList[i].dwID, itemCol + 1);
                         for (int j = 0; j < upperCtrls.Count; j++)
                         {
                             DrawLinksForSingleItem(shop, upperCtrls[j], true);
@@ -420,17 +505,18 @@ namespace WemobaLan
             return true;
         }
 
-        private static List<ArmShopingItem> FindItemCtrlsById(GameShopingPanelCtrl shop, uint armId)
+        private static List<ArmShopingItem> FindAdjacentItemCtrlsById(GameShopingPanelCtrl shop, uint armId, int targetCol)
         {
             List<ArmShopingItem> found = new List<ArmShopingItem>();
-            if (shop.itemList == null || armId == 0u)
+            if (shop.itemList == null || armId == 0u || targetCol < 0 || targetCol > 2)
             {
                 return found;
             }
             for (int i = 0; i < shop.itemList.Length; i++)
             {
                 ArmShopingItem it = shop.itemList[i];
-                if (it != null && it.gameObject != null && it.gameObject.activeSelf && it.itemId == armId)
+                if (it != null && it.IsEnable && it.gameObject != null && it.gameObject.activeSelf &&
+                    it.itemId == armId && (it.Pos % 3) == targetCol)
                 {
                     found.Add(it);
                 }
@@ -441,6 +527,7 @@ namespace WemobaLan
         private static void DrawLinksForSingleItem(GameShopingPanelCtrl shop, ArmShopingItem item, bool subLevel)
         {
             if (item == null) return;
+            int itemCol = item.Pos % 3;
             List<ArmShopingItem> connected = new List<ArmShopingItem>();
             if (!subLevel)
             {
@@ -450,7 +537,7 @@ namespace WemobaLan
                 {
                     for (int i = 0; i < matNum && i < mats.Length; i++)
                     {
-                        List<ArmShopingItem> matCtrls = FindItemCtrlsById(shop, mats[i]);
+                        List<ArmShopingItem> matCtrls = FindAdjacentItemCtrlsById(shop, mats[i], itemCol - 1);
                         for (int j = 0; j < matCtrls.Count; j++)
                         {
                             connected.Add(matCtrls[j]);
@@ -461,7 +548,7 @@ namespace WemobaLan
                                 List<ArmShopingItem> subConnected = new List<ArmShopingItem>();
                                 for (int k = 0; k < subMatNum && k < subMats.Length; k++)
                                 {
-                                    List<ArmShopingItem> subCtrls = FindItemCtrlsById(shop, subMats[k]);
+                                    List<ArmShopingItem> subCtrls = FindAdjacentItemCtrlsById(shop, subMats[k], itemCol - 2);
                                     for (int m = 0; m < subCtrls.Count; m++)
                                     {
                                         subConnected.Add(subCtrls[m]);
@@ -486,7 +573,7 @@ namespace WemobaLan
             {
                 for (int k = 0; k < composeList.Count; k++)
                 {
-                    List<ArmShopingItem> upCtrls = FindItemCtrlsById(shop, composeList[k].dwID);
+                    List<ArmShopingItem> upCtrls = FindAdjacentItemCtrlsById(shop, composeList[k].dwID, itemCol + 1);
                     for (int m = 0; m < upCtrls.Count; m++)
                     {
                         connected.Add(upCtrls[m]);
@@ -504,7 +591,7 @@ namespace WemobaLan
         }
 
         /// <summary>
-        /// M4-2: Append full recipe tree (with exact owned-count deduction) + compose targets + Pre-Order button.
+        /// M4-2: Append/update full recipe tree (with exact owned-count deduction) + compose targets + Pre-Order button.
         /// </summary>
         public static void OnPostInitArmDetail(GameShopingPanelCtrl shop, uint armId)
         {
@@ -516,18 +603,7 @@ namespace WemobaLan
             try
             {
                 CheckPreOrderCompletedAndSyncOwnerId();
-                if (shop.AttrText != null)
-                {
-                    string extra = BuildRecipeAndComposeSummary(armId);
-                    if (!string.IsNullOrEmpty(extra))
-                    {
-                        string cur = shop.AttrText.text ?? "";
-                        if (!cur.Contains("【合成配方】") && !cur.Contains("【可合成装备】") && !cur.Contains("★ 当前已设为预购目标"))
-                        {
-                            shop.AttrText.text = cur + extra;
-                        }
-                    }
-                }
+                UpdateDetailRecipeText(shop, armId);
                 RefreshPreOrderButtonUI(shop, armId);
             }
             catch
@@ -550,6 +626,65 @@ namespace WemobaLan
             }
         }
 
+        private static void UpdateDetailRecipeText(GameShopingPanelCtrl shop, uint armId)
+        {
+            if (shop == null || shop.AttrText == null || armId == 0u)
+            {
+                return;
+            }
+            string cur = shop.AttrText.text ?? string.Empty;
+            int markerIdx = cur.IndexOf(RecipeSectionMarker);
+            string baseText = (markerIdx >= 0) ? cur.Substring(0, markerIdx) : cur;
+            string extra = BuildRecipeAndComposeSummary(armId);
+            if (!string.IsNullOrEmpty(extra))
+            {
+                shop.AttrText.text = baseText + RecipeSectionMarker + extra;
+            }
+            else
+            {
+                shop.AttrText.text = baseText;
+            }
+        }
+
+        private static void RefreshPreOrderGridMarkers(GameShopingPanelCtrl shop)
+        {
+            if (shop == null || shop.itemList == null)
+            {
+                return;
+            }
+            try
+            {
+                for (int i = 0; i < shop.itemList.Length; i++)
+                {
+                    ArmShopingItem it = shop.itemList[i];
+                    if (it == null || !it.IsEnable || it.itemId == 0u || it.name == null)
+                    {
+                        continue;
+                    }
+                    string rawName = ArmDataBase.GetWareName(it.itemId);
+                    if (string.IsNullOrEmpty(rawName))
+                    {
+                        continue;
+                    }
+                    if (_inBattlePreOrderArmId != 0u && it.itemId == _inBattlePreOrderArmId)
+                    {
+                        string marked = PreOrderNamePrefix + rawName;
+                        if (it.name.text != marked)
+                        {
+                            it.name.text = marked;
+                        }
+                    }
+                    else if (it.name.text != rawName)
+                    {
+                        it.name.text = rawName;
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private static Dictionary<uint, int> CopyOwnedArmCounts(out int playerObjId)
         {
             Dictionary<uint, int> counts = new Dictionary<uint, int>();
@@ -559,7 +694,9 @@ namespace WemobaLan
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
                 if (owner != null && !owner.IsInvalid)
                 {
-                    playerObjId = owner.ActorId;
+                    playerObjId = (owner.actorInfo != null && owner.actorInfo.behavior != null)
+                        ? owner.actorInfo.behavior.objID
+                        : owner.ActorId;
                 }
                 else if (CoreEntry.gameContext != null)
                 {
@@ -607,14 +744,14 @@ namespace WemobaLan
 
             if (_inBattlePreOrderArmId == armId)
             {
-                sb.Append("\n[ffd700]★ 当前已设为预购目标（右上角快捷栏优先推送散件）[-]");
+                sb.Append("\n[ffd700]★ 当前已设为预购目标（快捷栏优先推送散件）[-]");
             }
 
             int matNum = 0;
             ushort[] mats = ArmDataBase.GetMaterialList(armId, ref matNum);
             if (mats != null && matNum > 0)
             {
-                sb.Append("\n\n[ffd700]【合成配方】[-]\n");
+                sb.Append("\n[ffd700]【合成配方】[-]\n");
                 List<uint> subLinesIds = new List<uint>();
                 for (int i = 0; i < matNum && i < mats.Length; i++)
                 {
@@ -669,12 +806,15 @@ namespace WemobaLan
             List<PVPArmDesc> composeList = ArmDataBase.GetComposeList(armId);
             if (composeList != null && composeList.Count > 0)
             {
-                sb.Append("\n\n[7fd4ff]【可合成装备】[-]\n→ ");
+                sb.Append("\n[7fd4ff]【可合成装备】[-]\n→ ");
                 for (int i = 0; i < composeList.Count; i++)
                 {
                     if (i > 0) sb.Append(" / ");
                     uint cid = composeList[i].dwID;
-                    sb.Append(ArmDataBase.GetWareName(cid)).Append("(").Append(ArmDataBase.GetPVPArmPrice(cid)).Append(")");
+                    uint displayPrice = (playerObjId > 0 && CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
+                        ? CoreEntry.gameContext.battleInfo.GetItemRealPrice(playerObjId, cid)
+                        : ArmDataBase.GetPVPArmPrice(cid);
+                    sb.Append(ArmDataBase.GetWareName(cid)).Append("(").Append(displayPrice).Append(")");
                 }
             }
 
@@ -712,8 +852,16 @@ namespace WemobaLan
                 clone.transform.parent = parent;
                 clone.transform.localScale = shop.buyBtn.transform.localScale;
                 Vector3 bp = shop.buyBtn.transform.localPosition;
-                // Place directly above buyBtn to avoid colliding with sellPriceObject or 21:9 edges
-                clone.transform.localPosition = new Vector3(bp.x, bp.y + 56f, bp.z);
+                float targetY = bp.y + 56f;
+                if (shop.sellPriceObject != null && shop.sellPriceObject.transform.parent == parent)
+                {
+                    float priceY = shop.sellPriceObject.transform.localPosition.y;
+                    if (Mathf.Abs(priceY - targetY) < 42f)
+                    {
+                        targetY = Mathf.Max(bp.y, priceY) + 48f;
+                    }
+                }
+                clone.transform.localPosition = new Vector3(bp.x, targetY, bp.z);
                 _preOrderBtnGo = clone;
             }
             _preOrderOwnerShop = shop;
@@ -721,6 +869,10 @@ namespace WemobaLan
             UIEventListener.Get(_preOrderBtnGo).onClick = OnClickPreOrderButton;
         }
 
+        /// <summary>
+        /// Uses selHandler.selShopItem / selArmItem directly instead of shop.opType (which official
+        /// GameShopingPanelCtrl assigns AFTER InitArmDetail returns), fixing first-click missing button.
+        /// </summary>
         private static void RefreshPreOrderButtonUI(GameShopingPanelCtrl shop, uint armId)
         {
             if (shop == null || shop.buyBtn == null)
@@ -728,17 +880,23 @@ namespace WemobaLan
                 return;
             }
             bool show = (armId != 0u &&
-                         shop.opType == GameShopingPanelCtrl.OpType.Buy &&
                          shop.selHandler != null &&
                          shop.selHandler.selShopItem != null &&
-                         shop.selHandler.selShopItem.GetType() == 0);
+                         shop.selHandler.selShopItem.GetType() == 0 &&
+                         shop.selHandler.selShopItem.itemId == armId &&
+                         shop.selHandler.selArmItem == null);
             if (show && CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
             {
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
-                if (owner != null && !owner.IsInvalid &&
-                    CoreEntry.gameContext.battleInfo.GetArmCountInList(owner.ActorId, armId) > 0u)
+                if (owner != null && !owner.IsInvalid)
                 {
-                    show = false;
+                    int objId = (owner.actorInfo != null && owner.actorInfo.behavior != null)
+                        ? owner.actorInfo.behavior.objID
+                        : owner.ActorId;
+                    if (CoreEntry.gameContext.battleInfo.GetArmCountInList(objId, armId) > 0u)
+                    {
+                        show = false;
+                    }
                 }
             }
             if (!show)
@@ -781,6 +939,8 @@ namespace WemobaLan
                     1.3f,
                     string.Empty);
                 _preOrderOwnerShop.UpdateShopListStatus();
+                RefreshPreOrderGridMarkers(_preOrderOwnerShop);
+                UpdateDetailRecipeText(_preOrderOwnerShop, targetId);
                 RefreshPreOrderButtonUI(_preOrderOwnerShop, targetId);
             }
             catch

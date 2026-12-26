@@ -537,6 +537,7 @@ interface Room {
   pendingEndMatchTimer: NodeJS.Timeout | null;
   tickTimer: NodeJS.Timeout | null;
   nextTickDeadlinePerf: number;
+  exactTickMs: number;
   abandonTimer: NodeJS.Timeout | null;
 }
 
@@ -1404,6 +1405,7 @@ export class RoomManager {
       pendingEndMatchTimer: null,
       tickTimer: null,
       nextTickDeadlinePerf: 0,
+      exactTickMs: 0,
       abandonTimer: null,
     };
 
@@ -3485,7 +3487,9 @@ export class RoomManager {
     };
     this.broadcastJsonToRoom(room, MsgType.BATTLE_START, startMsg);
 
-    room.nextTickDeadlinePerf = performance.now() + this.config.tickMs;
+    const exactTickMs = this.config.tickMs === 66 ? (1000 / 15) : this.config.tickMs;
+    room.exactTickMs = exactTickMs;
+    room.nextTickDeadlinePerf = performance.now() + exactTickMs;
     this.scheduleNextTick(room);
   }
 
@@ -3676,9 +3680,10 @@ export class RoomManager {
     }
 
     const nowPerf = performance.now();
-    room.nextTickDeadlinePerf += this.config.tickMs;
-    if (nowPerf - room.nextTickDeadlinePerf > this.config.tickMs * 2) {
-      room.nextTickDeadlinePerf = nowPerf + this.config.tickMs;
+    const stepMs = room.exactTickMs > 0 ? room.exactTickMs : this.config.tickMs;
+    room.nextTickDeadlinePerf += stepMs;
+    if (nowPerf - room.nextTickDeadlinePerf > stepMs * 2) {
+      room.nextTickDeadlinePerf = nowPerf + stepMs;
     }
     this.scheduleNextTick(room);
   }

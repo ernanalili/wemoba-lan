@@ -26,6 +26,7 @@ namespace WemobaLan
         private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
 
         private static bool _applyingQuality = false;
+        private static GameObject _cachedBattleSceneLod0 = null;
 
         private static readonly List<GameObject> _trimmedGameObjects = new List<GameObject>();
         private static readonly List<Behaviour> _trimmedBehaviours = new List<Behaviour>();
@@ -81,6 +82,37 @@ namespace WemobaLan
             return _cachedPictureToggle;
         }
 
+        public static bool IsInBattleScene()
+        {
+            try
+            {
+                if (BattleUitls.CurrentBattle != null)
+                {
+                    return true;
+                }
+                if (CoreEntry.transActionMgr != null && CoreEntry.transActionMgr.currentSceneType == SceneType.Battle)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static string GetPictureTierDisplayName(int pic)
+        {
+            switch (pic)
+            {
+                case 2: return "省电";
+                case 0: return "流畅";
+                case 1: return "清晰";
+                case 3:
+                default: return "超清";
+            }
+        }
+
         public static void SetPictureToggle(int val)
         {
             int clean = SanitizePictureToggle(val);
@@ -108,8 +140,99 @@ namespace WemobaLan
             {
             }
 
+            ApplyGraphicsQuality(IsInBattleScene());
             EnsureEffectPoolCaps();
             LanHooks.ApplyFrameRateAndVSync();
+        }
+
+        public static void OnPictureTogglePromptIntercept()
+        {
+            try
+            {
+                int pic = GetPictureToggle();
+                string tierName = GetPictureTierDisplayName(pic);
+                if (IsInBattleScene())
+                {
+                    WemobaLanNativeRoomUI.ShowToast("已切换至「" + tierName + "」画质（实时生效，角色模型下局更新）");
+                }
+                else
+                {
+                    WemobaLanNativeRoomUI.ShowToast("已切换至「" + tierName + "」画质（无需重启，进战自动生效）");
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void SafeNotifySceneEffect()
+        {
+            try
+            {
+                LODManager lod = LODManager.Instance;
+                if (lod == null) return;
+
+                bool enableSceneEff = lod.EnableSceneEffect();
+                GameObject lod0 = _cachedBattleSceneLod0;
+                if (lod0 == null)
+                {
+                    lod0 = GameObject.Find("scene/scene_lod0");
+                    if (lod0 != null)
+                    {
+                        _cachedBattleSceneLod0 = lod0;
+                    }
+                }
+                if (lod0 != null)
+                {
+                    lod0.SetActive(enableSceneEff);
+                }
+
+                Messenger.Broadcast("LodSceneEffect");
+            }
+            catch
+            {
+            }
+        }
+
+        public static void SyncSystemSettingsToggles(SystemSetingsCtrl ctrl)
+        {
+            if (ctrl == null) return;
+            try
+            {
+                int pic = GetPictureToggle();
+                if (ctrl.m_picToggleList != null)
+                {
+                    for (int i = 0; i < ctrl.m_picToggleList.Count; i++)
+                    {
+                        UIToggle t = ctrl.m_picToggleList[i];
+                        if (t == null) continue;
+                        bool want = false;
+                        if (i == 0) want = (pic == 2);
+                        else if (i == 1) want = (pic == 0);
+                        else if (i == 2) want = (pic == 1);
+                        else if (i == 3) want = (pic == 3);
+                        t.value = want;
+                    }
+                }
+
+                int fr = (int)GetFrameRateSetting();
+                if (ctrl.m_FrameRateToggleList != null)
+                {
+                    for (int i = 0; i < ctrl.m_FrameRateToggleList.Count; i++)
+                    {
+                        UIToggle t = ctrl.m_FrameRateToggleList[i];
+                        if (t == null) continue;
+                        int parsed;
+                        if (int.TryParse(t.name, out parsed))
+                        {
+                            t.value = (parsed == fr);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         public static int GetDefaultLodLevel()
@@ -318,6 +441,7 @@ namespace WemobaLan
                         lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.DISABLE);
+                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.DISABLE);
                         lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.DISABLE);
@@ -337,6 +461,7 @@ namespace WemobaLan
                         lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.ENABLE);
@@ -356,6 +481,7 @@ namespace WemobaLan
                         lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.MODEL_LOD, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.ENABLE);
+                        lod.SetLod(LOD_TYPE.GLOBAL_QUALITY_HIGH, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.SHADER_LOD_HIGH, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, LOD_STATE.ENABLE);
                         lod.SetLod(LOD_TYPE.EFFECT, LOD_STATE.ENABLE);
@@ -369,12 +495,18 @@ namespace WemobaLan
                         }
                     }
 
+                    // Explicitly re-apply because LODManager.SetLod skips notifications when state didn't change.
+                    lod.NotifyGlobalQuality();
+                    lod.NotifyShaderLod();
                     if (inBattleScene)
                     {
-                        // Explicitly re-apply because LODManager.SetLod skips notifications when state didn't change since lobby.
-                        lod.NotifyShaderLod();
+                        SafeNotifySceneEffect();
                         lod.NotifyDistort();
                         lod.NotifyPostEffect();
+                        if (pic == 3 && BattleCamera.Instance != null)
+                        {
+                            PostEffectHelper.Enable(BattleCamera.Instance);
+                        }
                     }
                 }
 
@@ -386,6 +518,7 @@ namespace WemobaLan
                 }
                 else
                 {
+                    _cachedBattleSceneLod0 = null;
                     ClearTrimmedBattleVisualCaches();
                 }
             }
@@ -474,7 +607,15 @@ namespace WemobaLan
             {
                 try
                 {
-                    GameObject lod0 = GameObject.Find("scene/scene_lod0");
+                    GameObject lod0 = _cachedBattleSceneLod0;
+                    if (lod0 == null)
+                    {
+                        lod0 = GameObject.Find("scene/scene_lod0");
+                        if (lod0 != null)
+                        {
+                            _cachedBattleSceneLod0 = lod0;
+                        }
+                    }
                     if (lod0 != null && lod0.activeSelf)
                     {
                         lod0.SetActive(false);

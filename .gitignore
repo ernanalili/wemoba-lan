@@ -10,6 +10,7 @@ __pycache__/
 *.key
 *.jks
 *.keystore
+server/config/create_room_secret.txt
 
 # Build artifacts & large binaries
 *.apk

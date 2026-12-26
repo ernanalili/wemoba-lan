@@ -49,7 +49,6 @@ namespace WemobaLan
         private static readonly TeamSurrenderState[] _teams = new TeamSurrenderState[2] { new TeamSurrenderState(), new TeamSurrenderState() };
         private static uint _lastAuthoritativeFrame = 0u;
         private static readonly Dictionary<int, bool> _aramLeftFountain = new Dictionary<int, bool>();
-        private static List<BattleActor> _heroListCache = new List<BattleActor>();
         private static bool _aramInitialGoldApplied = false;
         private static int _lastLocalAramCanBuy = -1;
         private static bool _aramFountainCentersCached = false;
@@ -432,11 +431,14 @@ namespace WemobaLan
         private static void ApplyAramInitialGoldForTeam(BattleTeam team)
         {
             if (team == null) return;
-            _heroListCache.Clear();
-            team.GetMembersByType(BattleActorType.BattleActorTypeHero, ref _heroListCache);
-            for (int i = 0; i < _heroListCache.Count; i++)
+            // CRITICAL: BattleTeam.GetMembersByType aliases team.mTypeMembers[(int)type] directly via ref;
+            // NEVER cache it in a static field or call .Clear() on it!
+            List<BattleActor> heroes = null;
+            team.GetMembersByType(BattleActorType.BattleActorTypeHero, ref heroes);
+            if (heroes == null) return;
+            for (int i = 0; i < heroes.Count; i++)
             {
-                BattleActor actor = _heroListCache[i];
+                BattleActor actor = heroes[i];
                 if (actor == null || actor.IsInvalid || actor.actorInfo == null) continue;
                 ActorInfo info = actor.actorInfo;
                 // SINGLE mode: Money = (Gold + TimeGainGold - LoseGold - ConsumeMoney + AssistMoney + SellMoney + TestMoney) * AILVLRatio / 10000
@@ -498,11 +500,13 @@ namespace WemobaLan
             long centerX = (team.m_TeamType == BattleTeamType.TeamType_Red) ? _aramRedFountainClientX : _aramBlueFountainClientX;
             long centerZ = (team.m_TeamType == BattleTeamType.TeamType_Red) ? _aramRedFountainClientZ : _aramBlueFountainClientZ;
 
-            _heroListCache.Clear();
-            team.GetMembersByType(BattleActorType.BattleActorTypeHero, ref _heroListCache);
-            for (int i = 0; i < _heroListCache.Count; i++)
+            // CRITICAL: Read-only alias to team.mTypeMembers[0]; NEVER call .Clear()!
+            List<BattleActor> heroes = null;
+            team.GetMembersByType(BattleActorType.BattleActorTypeHero, ref heroes);
+            if (heroes == null) return;
+            for (int i = 0; i < heroes.Count; i++)
             {
-                BattleActor actor = _heroListCache[i];
+                BattleActor actor = heroes[i];
                 if (actor == null || actor.IsInvalid || actor.actorInfo == null) continue;
                 int id = actor.ActorId;
                 if (actor.actorInfo.IsDead()) { _aramLeftFountain[id] = false; continue; }
