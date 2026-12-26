@@ -53,11 +53,117 @@ namespace WemobaLan
         private static readonly BeliefSlot[] _blueBeliefs = new BeliefSlot[MAX_BELIEF_SLOTS];
         private static readonly BeliefSlot[] _redBeliefs = new BeliefSlot[MAX_BELIEF_SLOTS];
         private static readonly DodgeSlot[] _dodgeSlots = new DodgeSlot[MAX_DODGE_SLOTS];
-        private static int _lastBattleStamp = 0;
+        private static Battle _lastBattle;
         private static int _lastBeliefTickMs = -1;
+
+        // Keep native iteration order. Snapshot membership and team sight only, independent of local presentation.
+        private sealed class Side
+        {
+            internal readonly List<BattleActor> Heroes = new List<BattleActor>(6);
+            internal readonly List<BattleActor> Minions = new List<BattleActor>(32);
+            internal readonly List<BattleActor> Towers = new List<BattleActor>(16);
+            internal readonly List<BattleActor> Fields = new List<BattleActor>(16);
+
+            internal void Build(BattleTeam team)
+            {
+                Heroes.Clear();
+                Minions.Clear();
+                Towers.Clear();
+                Fields.Clear();
+                if (team == null || team.Members == null) return;
+                List<BattleActor> actors = team.Members;
+                for (int i = 0; i < actors.Count; ++i)
+                {
+                    BattleActor a = actors[i];
+                    if (!IsActorAliveValid(a)) continue;
+                    switch (a.ActorType)
+                    {
+                        case 0: Heroes.Add(a); break;
+                        case 1: Minions.Add(a); break;
+                        case 5: case 6: Towers.Add(a); break;
+                        case 9: Fields.Add(a); break;
+                    }
+                }
+            }
+        }
+
+        private static readonly Side Blue = new Side(), Red = new Side();
+        private struct Threat
+        {
+            internal SkillFlow Flow;
+            internal SkillNode Node;
+            internal BattleActor Caster;
+            internal bool BlueVisible, RedVisible;
+        }
+        private static readonly List<Threat> Threats = new List<Threat>(64);
+        private static Battle _snapshotBattle;
+        private static int _snapshotMs;
+
+        private static void Snapshot(Battle battle)
+        {
+            EnsureBattleFresh(battle);
+            if (_snapshotBattle == battle && _snapshotMs == battle.AccuTime) return;
+            Blue.Build(battle.BlueTeam);
+            Red.Build(battle.RedTeam);
+            Threats.Clear();
+            BattleDriver driver = BattleDriver.Instance;
+            List<SkillFlow> flows = driver == null || driver.skillFlowMgr == null ? null : driver.skillFlowMgr.playingFlow;
+            if (flows != null)
+            {
+                for (int i = 0; i < flows.Count; ++i)
+                {
+                    SkillFlow flow = flows[i];
+                    if (flow == null || flow.state != SkillFlowState.Running || flow.runningNode == null) continue;
+                    if (flow.skillInfo == null || flow.skillInfo.attacker == null) continue;
+                    BattleActor caster = flow.skillInfo.attacker.battleActor;
+                    if (caster == null || caster.Team == null) continue;
+                    Threat threat = new Threat { Flow = flow, Caster = caster };
+                    bool first = true;
+                    for (int j = 0; j < flow.runningNode.Count; ++j)
+                    {
+                        SkillNode node = flow.runningNode[j];
+                        if (node == null || node.bIsEnd) continue;
+                        if (node is CreateFlyArrow || node is FlyBackArrow || node is CreateHelixArrow || node is RangeHitInterval)
+                        {
+                            if (first)
+                            {
+                                first = false;
+                                threat.BlueVisible = caster.Team != battle.BlueTeam && IsEnemyFairlyVisibleToTeam(battle.BlueTeam, caster);
+                                threat.RedVisible = caster.Team != battle.RedTeam && IsEnemyFairlyVisibleToTeam(battle.RedTeam, caster);
+                            }
+                            threat.Node = node;
+                            Threats.Add(threat);
+                        }
+                    }
+                }
+            }
+            _snapshotBattle = battle;
+            _snapshotMs = battle.AccuTime;
+        }
+
+        internal static List<BattleActor> Alive(BattleTeam team, int type)
+        {
+            Battle battle = team.Owner;
+            if (battle == null) return team.Members;
+            Side side = team == battle.BlueTeam ? Blue : team == battle.RedTeam ? Red : null;
+            if (side == null) return team.Members;
+            Snapshot(battle);
+            switch (type)
+            {
+                case 0: return side.Heroes;
+                case 1: return side.Minions;
+                case 5: return side.Towers;
+                case 9: return side.Fields;
+                default: return team.Members;
+            }
+        }
 
         public static void ResetMatchState()
         {
+            _snapshotBattle = null;
+            Blue.Build(null);
+            Red.Build(null);
+            Threats.Clear();
             for (int i = 0; i < MAX_BELIEF_SLOTS; i++)
             {
                 _blueBeliefs[i] = default(BeliefSlot);
@@ -67,7 +173,7 @@ namespace WemobaLan
             {
                 _dodgeSlots[i] = default(DodgeSlot);
             }
-            _lastBattleStamp = 0;
+            _lastBattle = null;
             _lastBeliefTickMs = -1;
         }
 
@@ -96,11 +202,10 @@ namespace WemobaLan
         private static void EnsureBattleFresh(Battle battle)
         {
             if (battle == null) return;
-            int stamp = battle.GetHashCode();
-            if (stamp != _lastBattleStamp)
+            if (!object.ReferenceEquals(battle, _lastBattle))
             {
                 ResetMatchState();
-                _lastBattleStamp = stamp;
+                _lastBattle = battle;
             }
         }
 
@@ -222,7 +327,7 @@ namespace WemobaLan
         private static void UpdateTeamBeliefsForSide(BattleTeam watcherTeam, BattleTeam enemyTeam, BeliefSlot[] beliefs, int nowMs)
         {
             if (watcherTeam == null || enemyTeam == null || beliefs == null) return;
-            List<BattleActor> enemies = enemyTeam.Members;
+            List<BattleActor> enemies = Alive(enemyTeam, 0);
             if (enemies == null) return;
 
             int count = enemies.Count;
@@ -308,7 +413,7 @@ namespace WemobaLan
             BeliefSlot[] beliefs = GetTeamBeliefs(owner.Team);
             int total = 0;
 
-            List<BattleActor> enemies = enemyTeam.Members;
+            List<BattleActor> enemies = Alive(enemyTeam, 0);
             int count = enemies.Count;
             for (int i = 0; i < count; i++)
             {
@@ -478,7 +583,7 @@ namespace WemobaLan
             bool canHideBehindMinion,
             bool flipNormal,
             out LogicVector3 dest,
-            out bool lethalCore)
+            out bool lethalCore, bool coreOnly)
         {
             dest = LogicVector3.zero;
             lethalCore = false;
@@ -519,6 +624,7 @@ namespace WemobaLan
 
             long coreRad = threatRad >> 1;
             lethalCore = distSq <= coreRad * coreRad;
+            if (coreOnly && !lethalCore) return false;
 
             if (canHideBehindMinion)
             {
@@ -568,7 +674,7 @@ namespace WemobaLan
             LogicVector3 center,
             int radiusD4,
             out LogicVector3 dest,
-            out bool lethalCore)
+            out bool lethalCore, bool coreOnly)
         {
             dest = LogicVector3.zero;
             lethalCore = false;
@@ -585,6 +691,7 @@ namespace WemobaLan
 
             long coreRad = threatRad >> 1;
             lethalCore = distSq <= coreRad * coreRad;
+            if (coreOnly && !lethalCore) return false;
 
             long escapeDist = threatRad + (long)DODGE_STEP_EXTRA_D4;
             if (distSq <= 100L)
@@ -664,6 +771,8 @@ namespace WemobaLan
             LogicVector3 ownerPos = GetActorPos(owner);
             LogicVector3 springPos = GetAllySpringPos(owner);
             bool lowHp = GetHpPctD4(owner) <= 3500;
+            // Always classify lethal cores. Defer shield search and escape geometry for grazing hits.
+            bool coreOnly = !lowHp && ((owner.OwnerBattle.FrameCount + owner.ActorId) & 1) == 0;
 
             bool flipNormal = _dodgeSlots[slotIdx].FlipNormal;
             if (_dodgeSlots[slotIdx].LastDodgeMs > 0 && nowMs >= _dodgeSlots[slotIdx].LastDodgeMs)
@@ -680,103 +789,86 @@ namespace WemobaLan
             }
 
             bool foundThreat = false;
-            BattleDriver driver = BattleDriver.Instance;
-            if (driver != null && driver.skillFlowMgr != null && driver.skillFlowMgr.playingFlow != null)
+            Snapshot(owner.OwnerBattle);
+            for (int f = 0; f < Threats.Count && !foundThreat; ++f)
             {
-                List<SkillFlow> flows = driver.skillFlowMgr.playingFlow;
-                int flowCount = flows.Count;
-                for (int f = 0; f < flowCount && !foundThreat; f++)
+                Threat threat = Threats[f];
+                SkillNode node = threat.Node;
+                BattleActor caster = threat.Caster;
+                if (node.bIsEnd || threat.Flow.state != SkillFlowState.Running || caster.Team == null ||
+                    caster.Team.m_TeamType == owner.Team.m_TeamType) continue;
+                bool casterVisible = owner.Team == owner.OwnerBattle.BlueTeam ? threat.BlueVisible : threat.RedVisible;
+                CreateFlyArrow cfa = node as CreateFlyArrow;
+                if (cfa != null)
                 {
-                    SkillFlow flow = flows[f];
-                    if (flow == null || flow.state != SkillFlowState.Running) continue;
-                    if (flow.skillInfo == null || flow.skillInfo.attacker == null) continue;
+                    if (cfa.mNowTime < reactionD4) continue;
+                    if (cfa.bNotAttackHero) continue;
+                    if (!casterVisible && !IsPointVisibleToTeam(owner.Team, cfa.mPos)) continue;
 
-                    BattleActor caster = flow.skillInfo.attacker.battleActor;
-                    if (caster == null || caster.Team == null || caster.Team.m_TeamType == owner.Team.m_TeamType) continue;
-
-                    bool casterVisible = IsEnemyFairlyVisibleToTeam(owner.Team, caster);
-                    List<SkillNode> nodes = flow.runningNode;
-                    if (nodes == null) continue;
-
-                    int nodeCount = nodes.Count;
-                    for (int n = 0; n < nodeCount; n++)
+                    int rad = cfa.mRadius > 1000 ? cfa.mRadius : (cfa.mDetectRadius > 1000 ? cfa.mDetectRadius : 8000);
+                    int rayLen = 150000;
+                    bool canHide = !cfa.bPenetrate && !cfa.bNotAttackDogface;
+                    bool core;
+                    if (EvaluateLinearSkillshot(owner, ownerPos, springPos, cfa.mPos, cfa.mFace, rayLen, rad, canHide, flipNormal, out dodgeDest, out core, coreOnly))
                     {
-                        SkillNode node = nodes[n];
-                        if (node == null || node.bIsEnd) continue;
-
-                        CreateFlyArrow cfa = node as CreateFlyArrow;
-                        if (cfa != null)
-                        {
-                            if (cfa.mNowTime < reactionD4) continue;
-                            if (cfa.bNotAttackHero) continue;
-                            if (!casterVisible && !IsPointVisibleToTeam(owner.Team, cfa.mPos)) continue;
-
-                            int rad = cfa.mRadius > 1000 ? cfa.mRadius : (cfa.mDetectRadius > 1000 ? cfa.mDetectRadius : 8000);
-                            int rayLen = 150000;
-                            bool canHide = !cfa.bPenetrate && !cfa.bNotAttackDogface;
-                            bool core;
-                            if (EvaluateLinearSkillshot(owner, ownerPos, springPos, cfa.mPos, cfa.mFace, rayLen, rad, canHide, flipNormal, out dodgeDest, out core))
-                            {
-                                isLethalThreat = core || lowHp;
-                                foundThreat = true;
-                                break;
-                            }
-                            continue;
-                        }
-
-                        FlyBackArrow fba = node as FlyBackArrow;
-                        if (fba != null)
-                        {
-                            if (!casterVisible && !IsPointVisibleToTeam(owner.Team, fba._Pos)) continue;
-
-                            int rad = fba.mDetectRadius > 1000 ? fba.mDetectRadius : 8000;
-                            int rayLen = fba.mMaxDist > 10000 ? fba.mMaxDist : 150000;
-                            bool canHide = !fba.mbPenetrate;
-                            bool core;
-                            if (EvaluateLinearSkillshot(owner, ownerPos, springPos, fba._Pos, fba._Face, rayLen, rad, canHide, flipNormal, out dodgeDest, out core))
-                            {
-                                isLethalThreat = core || lowHp;
-                                foundThreat = true;
-                                break;
-                            }
-                            continue;
-                        }
-
-                        CreateHelixArrow cha = node as CreateHelixArrow;
-                        if (cha != null)
-                        {
-                            if ((long)cha.mNowTime < reactionD4) continue;
-                            if (cha.bNotAttackHero) continue;
-                            if (!casterVisible && !IsPointVisibleToTeam(owner.Team, cha.mNowPos)) continue;
-
-                            int rad = cha.mDetectRadius > 1000 ? cha.mDetectRadius : 10000;
-                            bool core;
-                            if (EvaluateCircularThreat(owner, ownerPos, springPos, cha.mNowPos, rad + 3000, out dodgeDest, out core))
-                            {
-                                isLethalThreat = core || lowHp;
-                                foundThreat = true;
-                                break;
-                            }
-                            continue;
-                        }
-
-                        RangeHitInterval rhi = node as RangeHitInterval;
-                        if (rhi != null)
-                        {
-                            if ((long)rhi.timePassed < reactionD4) continue;
-                            if (!casterVisible && !IsPointVisibleToTeam(owner.Team, rhi.hitPos)) continue;
-
-                            int rad = rhi.phaseHit.iRange > 1000 ? rhi.phaseHit.iRange : 25000;
-                            bool core;
-                            if (EvaluateCircularThreat(owner, ownerPos, springPos, rhi.hitPos, rad, out dodgeDest, out core))
-                            {
-                                isLethalThreat = core || lowHp;
-                                foundThreat = true;
-                                break;
-                            }
-                            continue;
-                        }
+                        isLethalThreat = core || lowHp;
+                        foundThreat = true;
+                        break;
                     }
+                    continue;
+                }
+
+                FlyBackArrow fba = node as FlyBackArrow;
+                if (fba != null)
+                {
+                    if (!casterVisible && !IsPointVisibleToTeam(owner.Team, fba._Pos)) continue;
+
+                    int rad = fba.mDetectRadius > 1000 ? fba.mDetectRadius : 8000;
+                    int rayLen = fba.mMaxDist > 10000 ? fba.mMaxDist : 150000;
+                    bool canHide = !fba.mbPenetrate;
+                    bool core;
+                    if (EvaluateLinearSkillshot(owner, ownerPos, springPos, fba._Pos, fba._Face, rayLen, rad, canHide, flipNormal, out dodgeDest, out core, coreOnly))
+                    {
+                        isLethalThreat = core || lowHp;
+                        foundThreat = true;
+                        break;
+                    }
+                    continue;
+                }
+
+                CreateHelixArrow cha = node as CreateHelixArrow;
+                if (cha != null)
+                {
+                    if ((long)cha.mNowTime < reactionD4) continue;
+                    if (cha.bNotAttackHero) continue;
+                    if (!casterVisible && !IsPointVisibleToTeam(owner.Team, cha.mNowPos)) continue;
+
+                    int rad = cha.mDetectRadius > 1000 ? cha.mDetectRadius : 10000;
+                    bool core;
+                    if (EvaluateCircularThreat(owner, ownerPos, springPos, cha.mNowPos, rad + 3000, out dodgeDest, out core, coreOnly))
+                    {
+                        isLethalThreat = core || lowHp;
+                        foundThreat = true;
+                        break;
+                    }
+                    continue;
+                }
+
+                RangeHitInterval rhi = node as RangeHitInterval;
+                if (rhi != null)
+                {
+                    if ((long)rhi.timePassed < reactionD4) continue;
+                    if (!casterVisible && !IsPointVisibleToTeam(owner.Team, rhi.hitPos)) continue;
+
+                    int rad = rhi.phaseHit.iRange > 1000 ? rhi.phaseHit.iRange : 25000;
+                    bool core;
+                    if (EvaluateCircularThreat(owner, ownerPos, springPos, rhi.hitPos, rad, out dodgeDest, out core, coreOnly))
+                    {
+                        isLethalThreat = core || lowHp;
+                        foundThreat = true;
+                        break;
+                    }
+                    continue;
                 }
             }
 
@@ -786,7 +878,7 @@ namespace WemobaLan
                 BattleTeam enemyTeam = owner.OwnerBattle.GetOppositeTeam(owner.Team);
                 if (enemyTeam != null && enemyTeam.Members != null)
                 {
-                    List<BattleActor> actors = enemyTeam.Members;
+                    List<BattleActor> actors = Alive(enemyTeam, 9);
                     int actorCount = actors.Count;
                     for (int i = 0; i < actorCount && !foundThreat; i++)
                     {
@@ -815,7 +907,7 @@ namespace WemobaLan
                             if (IsInMagicFieldDesc(mfbe.effectDesc, mfaPos, ownerPos, out maxRad))
                             {
                                 bool core;
-                                if (EvaluateCircularThreat(owner, ownerPos, springPos, mfaPos, maxRad, out dodgeDest, out core))
+                                if (EvaluateCircularThreat(owner, ownerPos, springPos, mfaPos, maxRad, out dodgeDest, out core, coreOnly))
                                 {
                                     isLethalThreat = core || lowHp;
                                     foundThreat = true;
@@ -872,50 +964,33 @@ namespace WemobaLan
             int ownerRadius = GetActorRadiusD4(owner);
             LogicVector3 ownerPos = GetActorPos(owner);
 
-            BattleDriver driver = BattleDriver.Instance;
-            if (driver != null && driver.skillFlowMgr != null && driver.skillFlowMgr.playingFlow != null)
+            Snapshot(owner.OwnerBattle);
+            for (int f = 0; f < Threats.Count; ++f)
             {
-                List<SkillFlow> flows = driver.skillFlowMgr.playingFlow;
-                int flowCount = flows.Count;
-                for (int f = 0; f < flowCount; f++)
+                Threat threat = Threats[f];
+                SkillNode node = threat.Node;
+                BattleActor caster = threat.Caster;
+                if (node.bIsEnd || threat.Flow.state != SkillFlowState.Running || caster.Team == null ||
+                    caster.Team.m_TeamType == owner.Team.m_TeamType) continue;
+                bool casterVisible = owner.Team == owner.OwnerBattle.BlueTeam ? threat.BlueVisible : threat.RedVisible;
+                CreateFlyArrow cfa = node as CreateFlyArrow;
+                if (cfa != null && !cfa.bNotAttackHero)
                 {
-                    SkillFlow flow = flows[f];
-                    if (flow == null || flow.state != SkillFlowState.Running) continue;
-                    if (flow.skillInfo == null || flow.skillInfo.attacker == null) continue;
-
-                    BattleActor caster = flow.skillInfo.attacker.battleActor;
-                    if (caster == null || caster.Team == null || caster.Team.m_TeamType == owner.Team.m_TeamType) continue;
-
-                    bool casterVisible = IsEnemyFairlyVisibleToTeam(owner.Team, caster);
-                    List<SkillNode> nodes = flow.runningNode;
-                    if (nodes == null) continue;
-
-                    int nodeCount = nodes.Count;
-                    for (int n = 0; n < nodeCount; n++)
+                    if (!casterVisible && !IsPointVisibleToTeam(owner.Team, cfa.mPos)) continue;
+                    int speed = cfa.mArrowSpeed > 1000 ? cfa.mArrowSpeed : 100000;
+                    long maxTravelD4 = ((long)speed * windowD4) / 10000L;
+                    int rad = (cfa.mRadius > 1000 ? cfa.mRadius : 8000) + ownerRadius;
+                    long reach = maxTravelD4 + (long)rad;
+                    if (DistSqXZ(cfa.mPos, ownerPos) <= reach * reach)
                     {
-                        SkillNode node = nodes[n];
-                        if (node == null || node.bIsEnd) continue;
-
-                        CreateFlyArrow cfa = node as CreateFlyArrow;
-                        if (cfa != null && !cfa.bNotAttackHero)
+                        int dmg = EstimateCasterBurstDamage(caster);
+                        if (dmg >= curHp || curHp * 5 <= maxHp)
                         {
-                            if (!casterVisible && !IsPointVisibleToTeam(owner.Team, cfa.mPos)) continue;
-                            int speed = cfa.mArrowSpeed > 1000 ? cfa.mArrowSpeed : 100000;
-                            long maxTravelD4 = ((long)speed * windowD4) / 10000L;
-                            int rad = (cfa.mRadius > 1000 ? cfa.mRadius : 8000) + ownerRadius;
-                            long reach = maxTravelD4 + (long)rad;
-                            if (DistSqXZ(cfa.mPos, ownerPos) <= reach * reach)
-                            {
-                                int dmg = EstimateCasterBurstDamage(caster);
-                                if (dmg >= curHp || curHp * 5 <= maxHp)
-                                {
-                                    estDamage = dmg;
-                                    return true;
-                                }
-                            }
-                            continue;
+                            estDamage = dmg;
+                            return true;
                         }
                     }
+                    continue;
                 }
             }
 
@@ -923,7 +998,7 @@ namespace WemobaLan
             BattleTeam enemyTeam = owner.OwnerBattle.GetOppositeTeam(owner.Team);
             if (enemyTeam != null && enemyTeam.Members != null)
             {
-                List<BattleActor> enemies = enemyTeam.Members;
+                List<BattleActor> enemies = Alive(enemyTeam, 5);
                 int count = enemies.Count;
                 for (int i = 0; i < count; i++)
                 {

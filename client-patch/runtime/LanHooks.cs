@@ -5409,12 +5409,8 @@ namespace WemobaLan
             catch (Exception ex) { CameraModuleError(1, "quality", ex); }
             try { WemobaWildRiftTargeting.Tick(); }
             catch (Exception ex) { CameraModuleError(2, "target", ex); }
-            try { TickHoldNormalAttack(); }
-            catch (Exception ex) { CameraModuleError(3, "attack", ex); }
             try { WemobaSkillCancelFix.TickInBattle(); }
             catch (Exception ex) { CameraModuleError(4, "cancel", ex); }
-            try { WemobaBattleChatGuard.Tick(); }
-            catch (Exception ex) { CameraModuleError(5, "chat", ex); }
             try { WemobaTargetRingOverlay.Tick(ResolveLocalOverlayTarget()); }
             catch (Exception ex) { CameraModuleError(6, "ring", ex); }
             if (cam == null) return;
@@ -13125,6 +13121,9 @@ namespace WemobaLan
 
         public static void OnLocalDriverDeInit()
         {
+            WemobaSmartAiV2.ResetMatchState();
+            try { WemobaGraphicsQuality.EndBattleVisuals(); }
+            catch (Exception ex) { CameraModuleError(1, "exit", ex); }
             WemobaGraphicsQuality.SetLocalDriverPending(false);
             WemobaPracticeSandbox.ResetOnBattleExit();
             WemobaPveSandbox.OnBattleExit();

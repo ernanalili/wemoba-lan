@@ -31,8 +31,6 @@ namespace WemobaLan
         private static bool _bootQualityApplied;
         private static bool _pendingVisuals;
         private static bool _notifyVisuals;
-        private static Component[] _touchPlants;
-        private static readonly List<TouchBlend> _pausedPlants = new List<TouchBlend>();
         private static GameObject _sceneRoot;
         private static int _visibleTier = -1;
 
@@ -163,6 +161,8 @@ namespace WemobaLan
             if (IsInBattleScene())
             {
                 _pendingVisuals = true;
+                if ((clean == 1 || clean == 3) && WemobaBattleRenderGuard.HasDirectCamera)
+                    _notifyVisuals = true;
             }
             else
             {
@@ -205,7 +205,7 @@ namespace WemobaLan
                 // Patched NotifySceneEffect also runs at FinishBattleAll. Never destroy
                 // or deactivate a scene subtree, even during HD flag transitions.
                 Messenger.Broadcast("LodSceneEffect");
-                if ((CoreEntry.m_isInHDScene || _offlineScene != null) && _sceneRoot == null && !_applyingQuality)
+                if (_sceneRoot == null && !_applyingQuality && IsInBattleScene())
                 {
                     // FinishBattleAll runs after LoadLevelAsync. Pay the one-time scan
                     // under loading even for HD, so a later UI click just toggles renderers.
@@ -477,10 +477,10 @@ namespace WemobaLan
             if (pic == 2)
             {
                 // Low tier: leave headroom above the stock pool for projectiles.
-                V.MaxEffectInScene = 32;
-                V.MaxEffectInScene2 = 48;
-                V.MaxSingleEffectInScene = 16;
-                V.MaxSingleEffectInScene2 = 24;
+                V.MaxEffectInScene = 24;
+                V.MaxEffectInScene2 = 36;
+                V.MaxSingleEffectInScene = 10;
+                V.MaxSingleEffectInScene2 = 16;
             }
             else if (pic == 0)
             {
@@ -514,7 +514,7 @@ namespace WemobaLan
                     if (_unityLevel != i)
                     {
                         // Avoid MSAA changes that can recreate the Android EGLSurface.
-                        QualitySettings.SetQualityLevel(i, Application.platform != RuntimePlatform.Android);
+                        QualitySettings.SetQualityLevel(i, false);
                         _unityLevel = i;
                     }
                     return;
@@ -573,6 +573,7 @@ namespace WemobaLan
                 }
                 if (inBattleScene)
                 {
+                    ResetUnits();
                     ClearTrimmedBattleVisualCaches();
                     ApplyLoadingQuality(pic);
                     Debug.Log("[WemobaGraphics] battle picture=" + pic + " qualityIndex=" + _unityLevel +
@@ -600,40 +601,46 @@ namespace WemobaLan
                 if (_details[i] != null) _details[i].SetVisible(true);
                 _details[i] = null;
             }
-            SetPlantUpdates(true);
-            _touchPlants = null;
+
             _sceneRoot = null;
             _visibleTier = -1;
         }
 
-        // TouchBlend.Update only animates material parameters. Disabled behaviours
-        // can still receive Unity trigger events. Never alter their colliders or
-        // TouchListener, or reset the material/state owned by the script.
-        private static void SetPlantUpdates(bool enabled)
+        // Only reviewed decorative names. Keep the original scene hierarchy and physics intact.
+        private static readonly string[] PowerOnly = {
+            "Light_tree_003_pre", "light_tree_02a_pre", "light_tree_02b_pre",
+            "HD_xiaoguaidian02_e_pre", "HD_object03_c_pre", "HD_Object_zhanlan_02b_pre",
+            "HD_Object_zhanlan_02a_pre", "HD_Object_zhanlan_02c_pre", "dark_rock_01b_pre",
+            "HD_xiaoguaidian01_b1_pre", "HD_xiaoguaidian01_a1_pre", "Forest_building_chair_pre",
+            "dark_bone_01e_pre", "dark_bone_01d_pre", "HD_Stone_ed_001_A_pre",
+            "Forest_grass_017_c_pre", "Forest_object_015_c_pre", "Forest_object_015_d_pre"
+        };
+
+        private static bool Protected(Transform node, Transform root)
         {
-            if (enabled)
+            for (; node != null && node != root; node = node.parent)
             {
-                for (int i = 0; i < _pausedPlants.Count; ++i)
-                    if (_pausedPlants[i] != null) _pausedPlants[i].enabled = true;
-                _pausedPlants.Clear();
+                string n = node.name;
+                if (n.StartsWith("caocong", StringComparison.OrdinalIgnoreCase) ||
+                    n.StartsWith("Dark_grass_017", StringComparison.OrdinalIgnoreCase) ||
+                    n.StartsWith("byg_plant_grass001_pre", StringComparison.OrdinalIgnoreCase) ||
+                    n.IndexOf("water", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("spring", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("tower", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("crystal", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("terrain", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             }
-            else if (_touchPlants != null && _pausedPlants.Count == 0)
-            {
-                for (int i = 0; i < _touchPlants.Length; ++i)
-                {
-                    TouchBlend plant = _touchPlants[i] as TouchBlend;
-                    if (plant == null || !plant.enabled) continue;
-                    plant.enabled = false;
-                    _pausedPlants.Add(plant);
-                }
-            }
+            return false;
         }
 
-        // v19 maps: only individual decorative meshes under Mesh_GPR and
-        // GrassVertexColor. Exclude concealment grass (Dark_grass_017), bushes,
-        // stones, terrain and all colliders, including TouchBlend capsules.
         private static int DetailIndex(string name)
         {
+            if (name == "Light_bush_006_a_a_pre" || name == "dds_plant_frutex004_pre" ||
+                name == "wzg_plant_grass003_pre" || name == "Forest_tree_016_leaf2_pre" ||
+                name == "Forest_tree_016_leaf_pre" || name == "light_grass_06a_pre" ||
+                name == "lotus_leaf_001_a_pre") return 1;
+            for (int i = 0; i < PowerOnly.Length; ++i)
+                if (name == PowerOnly[i]) return 0;
             if (name.StartsWith("light_vine_", StringComparison.Ordinal) ||
                 name.StartsWith("wzg_Plant07", StringComparison.Ordinal)) return 2;
             // byg_plant_grass001_pre is the concealment mesh under Mesh_GPR/caocong.
@@ -653,34 +660,10 @@ namespace WemobaLan
             ClearTrimmedBattleVisualCaches();
             for (int i = 0; i < _details.Length; ++i) _details[i] = new DetailGroup();
             IndexMeshes(root.transform.Find("Mesh_GPR"));
-            Transform grass = root.transform.Find("GrassVertexColor");
-            IndexMeshes(grass);
-            if (grass != null && _offlineScene == null)
-                _touchPlants = grass.gameObject.GetComponentsInChildren(typeof(TouchBlend), true);
-
-            // moba_HD and moba3_HD place their ambient particles at different depths.
-            Transform fx = root.transform.Find("scene_lod0/Effect");
-            if (fx == null) fx = root.transform.Find("Mesh_GPR/scene_lod0/Effect");
-            if (fx != null)
-            {
-                if (_offlineScene != null)
-                {
-                    // Baked decorative fire/water planes in the normal maps.
-                    Component[] planes = fx.gameObject.GetComponentsInChildren(typeof(MeshRenderer), true);
-                    for (int i = 0; i < planes.Length; ++i)
-                    {
-                        Renderer plane = planes[i] as Renderer;
-                        if (plane != null && (plane.name == "FXMakerNewPlanePrefab" || plane.name == "flare 24"))
-                            _details[0].Items.Add(plane);
-                    }
-                }
-                Component[] particles = fx.gameObject.GetComponentsInChildren(typeof(ParticleSystem), true);
-                for (int i = 0; i < particles.Length; ++i)
-                {
-                    Renderer r = particles[i].GetComponent(typeof(Renderer)) as Renderer;
-                    if (r != null) _details[1].Items.Add(r);
-                }
-            }
+            IndexMeshes(root.transform.Find("GrassVertexColor"));
+            IndexMeshes(root.transform.Find("scene_lod0"));
+            IndexEffects(root.transform.Find("scene_lod0/Effect"));
+            IndexEffects(root.transform.Find("Mesh_GPR/scene_lod0/Effect"));
             _sceneRoot = root;
             Debug.Log("[WemobaGraphics] scene details=" + _details[0].Items.Count + "/" +
                       _details[1].Items.Count + "/" + _details[2].Items.Count);
@@ -694,31 +677,164 @@ namespace WemobaLan
             {
                 Renderer r = items[i] as Renderer;
                 if (r == null) continue;
-                string name = r.name;
-                int index = DetailIndex(name);
-                // These exact HD mesh nodes contain only Transform/MeshFilter/
-                // MeshRenderer in all three bundles. Leave the trees themselves.
-                if (_offlineScene == null && index < 0)
-                {
-                    if (name == "light_grass_06a_pre" || name == "lotus_leaf_001_a_pre") index = 1;
-                    else if (name == "Forest_tree_016_leaf2_pre" || name == "Forest_tree_016_leaf_pre") index = 0;
-                }
-                if (index >= 0) _details[index].Items.Add(r);
+                int index = DetailIndex(r.name);
+                if (index >= 0 && !Protected(r.transform, parent)) _details[index].Items.Add(r);
             }
+        }
+
+        private static void IndexEffects(Transform fx)
+        {
+            if (fx == null) return;
+            Component[] items = fx.gameObject.GetComponentsInChildren(typeof(Renderer), true);
+            for (int i = 0; i < items.Length; ++i)
+            {
+                Renderer r = items[i] as Renderer;
+                if (r == null || Protected(r.transform, fx)) continue;
+                if (r is MeshRenderer)
+                {
+                    Material mat = r.sharedMaterial;
+                    if (mat == null || mat.shader == null) continue;
+                    string shader = mat.shader.name;
+                    if (shader.IndexOf("water", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    if (mat.renderQueue < 3000 && shader.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        shader.IndexOf("Alpha Blend", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                }
+                else if (!(r is ParticleSystemRenderer)) continue;
+                _details[1].Items.Add(r);
+            }
+        }
+
+        private static ShadowMeshCombineHelper _pausedShadow;
+        private static Renderer _hiddenShadow;
+
+        private static void Shadows(bool reduce)
+        {
+            if (!reduce && object.ReferenceEquals(_pausedShadow, null)) return;
+            ShadowMeshCombineHelper helper = ShadowMeshCombineHelper.instace;
+            if (!reduce)
+            {
+                if (_hiddenShadow != null) _hiddenShadow.enabled = true;
+                if (_pausedShadow != null && _pausedShadow == helper && BattleCamera.Instance != null &&
+                    BattleCamera.Instance.eventProxy != null && BattleCamera.Instance.isActiveAndEnabled)
+                    _pausedShadow.enabled = true;
+                _pausedShadow = null;
+                _hiddenShadow = null;
+                return;
+            }
+            if (helper == null || !helper.enabled || BattleCamera.Instance == null ||
+                BattleCamera.Instance.eventProxy == null) return;
+            Renderer r = helper.GetComponent(typeof(MeshRenderer)) as Renderer;
+            if (r == null) return;
+            helper.enabled = false; // OnDisable unregisters MyPreRender from the battle camera.
+            _pausedShadow = helper;
+            if (r.enabled)
+            {
+                _hiddenShadow = r;
+                r.enabled = false;
+            }
+        }
+
+        private struct Skin
+        {
+            internal SkinnedMeshRenderer Renderer;
+            internal SkinQuality Quality;
+            internal bool Offscreen;
+        }
+        private static readonly Dictionary<int, Skin> Skins = new Dictionary<int, Skin>(128);
+        private static int _nextSkinFrame;
+
+        private static void RestoreSkins()
+        {
+            foreach (KeyValuePair<int, Skin> pair in Skins)
+            {
+                Skin skin = pair.Value;
+                if (skin.Renderer == null) continue;
+                skin.Renderer.quality = skin.Quality;
+                skin.Renderer.updateWhenOffscreen = skin.Offscreen;
+            }
+            Skins.Clear();
+        }
+
+        private static void ReduceSkins(BattleTeam team)
+        {
+            if (team == null || team.Members == null) return;
+            List<BattleActor> actors = team.Members;
+            for (int i = 0; i < actors.Count; ++i)
+            {
+                BattleActor actor = actors[i];
+                if (actor == null || actor.ActorType < 0 || actor.ActorType > 3 || actor.behavior == null ||
+                    actor.behavior.actorMovement == null) continue;
+                ActorEffectCtrl effects = actor.behavior.actorMovement.actorEffect;
+                Renderer[] parts = effects == null ? null : effects.CachedRenderers;
+                if (parts == null) continue;
+                SkinQuality quality = actor.ActorType == 0 ? SkinQuality.Bone2 : SkinQuality.Bone1;
+                for (int j = 0; j < parts.Length; ++j)
+                {
+                    SkinnedMeshRenderer r = parts[j] as SkinnedMeshRenderer;
+                    if (r == null) continue;
+                    int id = r.GetInstanceID();
+                    Skin old;
+                    if (!Skins.TryGetValue(id, out old) || old.Renderer != r)
+                        Skins[id] = new Skin { Renderer = r, Quality = r.quality, Offscreen = r.updateWhenOffscreen };
+                    if (r.quality != quality) r.quality = quality;
+                    if (r.updateWhenOffscreen) r.updateWhenOffscreen = false;
+                }
+            }
+        }
+
+        internal static void EndBattleVisuals()
+        {
+            _pendingVisuals = _notifyVisuals = false;
+            ResetUnits();
+            ClearTrimmedBattleVisualCaches();
+            WemobaEffectSanitizer.ResetMatchTransientState();
+            WemobaBattleRenderGuard.ResetMatch();
+        }
+
+        private static void ResetUnits()
+        {
+            Shadows(false);
+            RestoreSkins();
+            WemobaEffectSanitizer.RestoreEmission();
+            WemobaHudPerf.Reset();
+            _nextSkinFrame = 0;
+        }
+
+        private static void TickUnits(int pic)
+        {
+            Shadows(pic == 2 || pic == 0);
+            if (pic != 2)
+            {
+                if (Skins.Count != 0) RestoreSkins();
+                WemobaEffectSanitizer.RestoreEmission();
+                return;
+            }
+            Battle battle = BattleUitls.CurrentBattle;
+            if (battle == null || (!_pendingVisuals && Time.frameCount < _nextSkinFrame)) return;
+            _nextSkinFrame = Time.frameCount + 24;
+            ReduceSkins(battle.BlueTeam);
+            ReduceSkins(battle.RedTeam);
+            ReduceSkins(battle.WhiteTeam);
         }
 
         internal static void TickBattleVisuals()
         {
-            if (!_pendingVisuals || _applyingQuality) return;
+            if (_applyingQuality) return;
+            int pic = GetPictureToggle();
+            TickUnits(pic);
+            if (!_pendingVisuals)
+            {
+                WemobaHudPerf.Tick(pic);
+                return;
+            }
             _pendingVisuals = false;
             _applyingQuality = true;
             try
             {
-                int pic = GetPictureToggle();
                 ApplyRenderSettings(pic, false);
                 bool applied = WemobaBattleRenderGuard.ApplyCameraQuality(BattleCamera.Instance);
                 WemobaBattleRenderGuard.RequestCheck("quality");
-                if (CoreEntry.m_isInHDScene || _offlineScene != null)
+                if (IsInBattleScene())
                 {
                     int tier = pic == 2 ? 0 : (pic == 0 ? 1 : (pic == 1 ? 2 : 3));
                     if (_sceneRoot == null && tier != 3)
@@ -731,14 +847,15 @@ namespace WemobaLan
                     {
                         for (int i = 0; i < _details.Length; ++i)
                             _details[i].SetVisible(tier > i);
-                        SetPlantUpdates(tier >= 2);
                         _visibleTier = tier;
                     }
                 }
                 if (_notifyVisuals)
                 {
                     _notifyVisuals = false;
-                    WemobaLanNativeRoomUI.ShowToast("「" + GetPictureTierDisplayName(pic) +
+                    if ((pic == 1 || pic == 3) && WemobaBattleRenderGuard.HasDirectCamera)
+                        WemobaLanNativeRoomUI.ShowToast("清晰/超清后处理下局生效，已加载模型和地图下局更新");
+                    else WemobaLanNativeRoomUI.ShowToast("「" + GetPictureTierDisplayName(pic) +
                         (applied ? "」渲染设置已生效，已加载资源保持不变" : "」已保存，部分渲染设置下局生效"));
                 }
             }
@@ -750,6 +867,7 @@ namespace WemobaLan
             {
                 _applyingQuality = false;
             }
+            WemobaHudPerf.Tick(pic);
         }
     }
 }

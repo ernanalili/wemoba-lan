@@ -38,8 +38,6 @@ namespace WemobaLan
             typeof(EffectPlayer).GetField("sysNeedActive", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
         private static readonly FieldInfo _fiTrailNeedActive =
             typeof(EffectPlayer).GetField("trailNeedActive", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        private static readonly FieldInfo _fiTrailRender =
-            typeof(EffectPlayer).GetField("trailRender", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
         private static readonly FieldInfo _fiBeginFadeout =
             typeof(EffectPlayer).GetField("beginFadeout", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
 
@@ -68,6 +66,8 @@ namespace WemobaLan
 
         public static void ResetMatchTransientState()
         {
+            RestoreEmission();
+            Players.Clear();
             _cameraFrame = -1;
             _battleCamera = null;
             _suspectMatCache.Clear();
@@ -75,6 +75,73 @@ namespace WemobaLan
             _hiddenByNearClip.Clear();
             _loggedPrefabs.Clear();
             _origTrailTimes.Clear();
+        }
+
+        private sealed class PlayerState
+        {
+            internal EffectPlayer Owner;
+            internal IList Systems, PendingTrails;
+            internal TrailRenderer[] Trails;
+            internal Renderer[] Renderers;
+            internal bool Fog, Guarded;
+        }
+        private static readonly Dictionary<int, PlayerState> Players = new Dictionary<int, PlayerState>(256);
+
+        private static PlayerState Cached(EffectPlayer ep)
+        {
+            int key = ep.GetInstanceID();
+            PlayerState state;
+            if (!Players.TryGetValue(key, out state) || !object.ReferenceEquals(state.Owner, ep))
+            {
+                state = new PlayerState();
+                state.Owner = ep;
+                if (_fiSysNeedActive != null) state.Systems = _fiSysNeedActive.GetValue(ep) as IList;
+                if (_fiTrailNeedActive != null) state.PendingTrails = _fiTrailNeedActive.GetValue(ep) as IList;
+                Players[key] = state;
+            }
+            state.Trails = ep.trailRender;
+            if (state.Renderers != ep.renders)
+            {
+                state.Renderers = ep.renders;
+                state.Fog = false;
+                if (ep.renders != null)
+                    for (int i = 0; i < ep.renders.Length; ++i)
+                    {
+                        ParticleSystemRenderer r = ep.renders[i] as ParticleSystemRenderer;
+                        if (r != null && IsSuspectFogOrTranslucentMaterial(r.sharedMaterial))
+                        {
+                            state.Fog = true;
+                            break;
+                        }
+                    }
+            }
+            return state;
+        }
+
+        // ClipGroup 3 is the native pool's first discard tier. Never scale critical effects.
+        private static readonly Dictionary<ParticleSystem, float> Rates = new Dictionary<ParticleSystem, float>();
+        private static void ReduceEmission(ParticleSystem[] systems)
+        {
+            if (systems == null) return;
+            for (int i = 0; i < systems.Length; ++i)
+            {
+                ParticleSystem ps = systems[i];
+                if (ps == null || Rates.ContainsKey(ps)) continue;
+                float rate = ps.emissionRate;
+                if (rate > 0f)
+                {
+                    Rates.Add(ps, rate);
+                    ps.emissionRate = rate * 0.5f;
+                }
+            }
+        }
+
+        internal static void RestoreEmission()
+        {
+            if (Rates.Count == 0) return;
+            foreach (KeyValuePair<ParticleSystem, float> pair in Rates)
+                if (pair.Key != null) pair.Key.emissionRate = pair.Value;
+            Rates.Clear();
         }
 
         private static void DisableScaleKeywords(List<Material> mats)
@@ -166,6 +233,9 @@ namespace WemobaLan
             try
             {
                 EffectPlayer ep = item.effectPlayer;
+                PlayerState state = Cached(ep);
+                if (ep.ClipGroup == 3 && WemobaGraphicsQuality.GetPictureToggle() == 2)
+                    ReduceEmission(ep.particleSys);
                 Transform tr = item.obj.transform;
                 if (parent != null && tr.position.y < -500f)
                 {
@@ -189,28 +259,21 @@ namespace WemobaLan
                 }
 
                 // Restore any TrailRenderer.time zeroed on recycle, and drop stale sysNeedActive after ReplayEffect activation
-                if (_fiTrailRender != null)
+                TrailRenderer[] trails = state.Trails;
+                if (trails != null)
                 {
-                    TrailRenderer[] trails = _fiTrailRender.GetValue(ep) as TrailRenderer[];
-                    if (trails != null)
+                    for (int i = 0; i < trails.Length; i++)
                     {
-                        for (int i = 0; i < trails.Length; i++)
+                        TrailRenderer trail = trails[i];
+                        if (trail == null) continue;
+                        float origTime;
+                        if (_origTrailTimes.TryGetValue(trail.GetInstanceID(), out origTime) && origTime > 0f)
                         {
-                            TrailRenderer trail = trails[i];
-                            if (trail == null) continue;
-                            float origTime;
-                            if (_origTrailTimes.TryGetValue(trail.GetInstanceID(), out origTime) && origTime > 0f)
-                            {
-                                trail.time = origTime;
-                            }
+                            trail.time = origTime;
                         }
                     }
                 }
-                if (_fiSysNeedActive != null)
-                {
-                    IList pending = _fiSysNeedActive.GetValue(ep) as IList;
-                    if (pending != null) pending.Clear();
-                }
+                if (state.Systems != null) state.Systems.Clear();
 
                 if (ep.bScale)
                 {
@@ -235,6 +298,7 @@ namespace WemobaLan
             if (ep == null) return;
             try
             {
+                PlayerState state = Cached(ep);
                 // 1. Detach all bindList sub-points so LateUpdate never drags stale child VFX during URF high-frequency reuse
                 if (ep.bindList != null)
                 {
@@ -248,16 +312,8 @@ namespace WemobaLan
                 // 2. Clear rootParent / offset / deferred activation queues omitted by vanilla EffectPlayer.OnRecyle()
                 ep.offset = Vector3.zero;
                 if (_fiRootParent != null) _fiRootParent.SetValue(ep, null);
-                if (_fiSysNeedActive != null)
-                {
-                    IList list = _fiSysNeedActive.GetValue(ep) as IList;
-                    if (list != null) list.Clear();
-                }
-                if (_fiTrailNeedActive != null)
-                {
-                    IList list = _fiTrailNeedActive.GetValue(ep) as IList;
-                    if (list != null) list.Clear();
-                }
+                if (state.Systems != null) state.Systems.Clear();
+                if (state.PendingTrails != null) state.PendingTrails.Clear();
 
                 // 3. Stop/clear particles and zero TrailRenderer (caching original time for next replay)
                 if (ep.particleSys != null)
@@ -272,22 +328,19 @@ namespace WemobaLan
                         }
                     }
                 }
-                if (_fiTrailRender != null)
+                TrailRenderer[] trails = state.Trails;
+                if (trails != null)
                 {
-                    TrailRenderer[] trails = _fiTrailRender.GetValue(ep) as TrailRenderer[];
-                    if (trails != null)
+                    for (int i = 0; i < trails.Length; i++)
                     {
-                        for (int i = 0; i < trails.Length; i++)
+                        TrailRenderer trail = trails[i];
+                        if (trail == null) continue;
+                        int tid = trail.GetInstanceID();
+                        if (trail.time > 0f && !_origTrailTimes.ContainsKey(tid))
                         {
-                            TrailRenderer trail = trails[i];
-                            if (trail == null) continue;
-                            int tid = trail.GetInstanceID();
-                            if (trail.time > 0f && !_origTrailTimes.ContainsKey(tid))
-                            {
-                                _origTrailTimes[tid] = trail.time;
-                            }
-                            trail.time = 0f;
+                            _origTrailTimes[tid] = trail.time;
                         }
+                        trail.time = 0f;
                     }
                 }
 
@@ -374,8 +427,6 @@ namespace WemobaLan
             if (ep == null || ep.selfTrans == null || ep.renders == null) return;
             if (BattleUitls.CurrentBattle == null) return;
 
-            Camera cam = FrameBattleCamera();
-
             try
             {
                 Transform tr = ep.selfTrans;
@@ -397,26 +448,12 @@ namespace WemobaLan
                         Mathf.Clamp(float.IsNaN(ls.z) ? 1f : ls.z, -MaxSafeScale, MaxSafeScale));
                 }
 
-                if (!badPos && cam != null && Vector3.Dot(pos - _cameraPos, _cameraFwd) >= NearClipRestoreZ + 12f)
-                {
-                    // A long trail can still cross the near plane after its emitter moves away.
-                    bool guarded = false;
-                    if (_hiddenByPosition.Count != 0 || _hiddenByNearClip.Count != 0)
-                    {
-                        for (int i = 0; i < ep.renders.Length; i++)
-                        {
-                            Renderer candidate = ep.renders[i];
-                            if (candidate == null) continue;
-                            int id = candidate.GetInstanceID();
-                            if (_hiddenByPosition.ContainsKey(id) || _hiddenByNearClip.ContainsKey(id))
-                            {
-                                guarded = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!guarded) return;
-                }
+                PlayerState state = Cached(ep);
+                if (!badPos && !state.Guarded && !state.Fog) return;
+                Camera cam = FrameBattleCamera();
+                if (!badPos && !state.Guarded && cam != null &&
+                    Vector3.Dot(pos - _cameraPos, _cameraFwd) >= NearClipRestoreZ + 12f) return;
+                state.Guarded = false;
                 Renderer[] renders = ep.renders;
 
                 for (int i = 0; i < renders.Length; i++)
@@ -430,6 +467,7 @@ namespace WemobaLan
                     int rid = r.GetInstanceID();
                     if (badPos)
                     {
+                        state.Guarded = true;
                         if (r.enabled)
                         {
                             r.enabled = false;
@@ -453,7 +491,11 @@ namespace WemobaLan
                         continue;
                     }
 
-                    if (cam == null) continue;
+                    if (cam == null)
+                    {
+                        if (_hiddenByNearClip.ContainsKey(rid)) state.Guarded = true;
+                        continue;
+                    }
                     Vector3 center = psr.bounds.center;
                     if (!IsFiniteVector(center)) center = pos;
                     float zDist = Vector3.Dot(center - _cameraPos, _cameraFwd);
@@ -472,6 +514,7 @@ namespace WemobaLan
                     {
                         psr.enabled = true;
                     }
+                    if (_hiddenByNearClip.ContainsKey(rid)) state.Guarded = true;
                 }
             }
             catch
