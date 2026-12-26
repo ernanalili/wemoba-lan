@@ -11,12 +11,15 @@ namespace WemobaLan
         private const string Key = "Wemoba_TargetLockStyle_v1";
         private static int _style = -1;
         private static EnemyListCtrl _list;
-        private static bool _laidOut, _listening;
+        private static bool _laidOut;
         private static float _nextScan;
         private static readonly Collider[] _hits = new Collider[5];
         private static readonly bool[] _added = new bool[5];
         private static readonly bool[] _enabled = new bool[5];
         private static readonly Vector3[] _scales = new Vector3[5];
+        private static readonly Vector3[] _boxSizes = new Vector3[5];
+        private static readonly Vector3[] _boxCenters = new Vector3[5];
+        private static readonly bool[] _overlapsSkill = new bool[5];
 
         internal static int Style
         {
@@ -79,7 +82,7 @@ namespace WemobaLan
                     ? "LOL手游切敌：已切换为「原版切敌」"
                     : ((_style == 1)
                         ? "LOL手游切敌：已开启「手游头像锁敌」（点击敌方头像锁敌/再点解锁）"
-                        : "LOL手游切敌：已开启「手游头像+普攻拖拽锁敌」（支持360°拖拽普攻键锁敌）");
+                        : "LOL手游切敌：已开启「手游头像+普攻拖拽锁敌」（拖拽普攻键锁敌，射程内松手即攻）");
                 WemobaHomeBgSettingsUi.ShowSettingsToast(tip);
             }
         }
@@ -121,43 +124,86 @@ namespace WemobaLan
                     _added[i] = _hits[i] == null;
                     if (_added[i])
                     {
-                        BoxCollider box = item.gameObject.AddComponent(typeof(BoxCollider)) as BoxCollider;
-                        box.size = new Vector3(56f, 56f, 1f);
-                        _hits[i] = box;
+                        BoxCollider addedBox = item.gameObject.AddComponent(typeof(BoxCollider)) as BoxCollider;
+                        addedBox.size = new Vector3(60f, 60f, 1f);
+                        addedBox.center = Vector3.zero;
+                        _hits[i] = addedBox;
+                    }
+                    else
+                    {
+                        BoxCollider existingBox = _hits[i] as BoxCollider;
+                        if (existingBox != null)
+                        {
+                            _boxSizes[i] = existingBox.size;
+                            _boxCenters[i] = existingBox.center;
+                            existingBox.size = new Vector3(60f, 60f, 1f);
+                            existingBox.center = Vector3.zero;
+                        }
                     }
                     _hits[i].enabled = false;
                 }
-                // Follow the HUD's own safe-area anchors, including skill margin updates.
-                Transform slot = list.EnemyHeros.transform.Find("Layout1/Slot" + (i + 1));
-                if (slot != null) t.parent = slot;
+                // Prefer EnemyListCtrl.UIModeSettingChanged()'s native layout slot; only bind fallback slot if unparented.
+                if (list.EnemyHeros != null && object.ReferenceEquals(t.parent, list.EnemyHeros.transform))
+                {
+                    if (list.Slots != null && i < list.Slots.Length && list.Slots[i] != null)
+                    {
+                        t.parent = list.Slots[i].transform;
+                    }
+                    else
+                    {
+                        Transform slot = list.EnemyHeros.transform.Find("Layout1/Slot" + (i + 1));
+                        if (slot != null) t.parent = slot;
+                    }
+                }
                 t.localPosition = Vector3.zero;
                 t.localScale = Vector3.one;
                 if (item.actorInfo == null) item.Mode = 0;
                 else item.ChangeMode(0);
                 item.Show();
+                _overlapsSkill[i] = false;
             }
             _laidOut = true;
             _nextScan = 0f;
-            if (!_listening && Style == 2)
+            RefreshSkillOverlapGuard();
+        }
+
+        internal static void RefreshSkillOverlapGuard()
+        {
+            if (!_laidOut || _list == null || _list.enemies == null) return;
+            for (int i = 0; i < 5 && i < _list.enemies.Count; ++i)
             {
-                FingerRecognizer.On_FingerMoveHandler += Move;
-                _listening = true;
+                Collider col = _hits[i];
+                if (col == null)
+                {
+                    _overlapsSkill[i] = false;
+                    continue;
+                }
+                bool prevEn = col.enabled;
+                col.enabled = true;
+                bool overlaps = WemobaSkillCancelFix.OverlapsSkillButton(col.bounds);
+                col.enabled = prevEn;
+                _overlapsSkill[i] = overlaps;
             }
         }
 
         private static void Restore()
         {
-            if (_listening) FingerRecognizer.On_FingerMoveHandler -= Move;
-            _listening = false;
             LanHooks.ClearHoldNormalAttackState();
             for (int i = 0; i < 5; ++i)
             {
                 if (_hits[i] != null)
                 {
+                    BoxCollider box = _hits[i] as BoxCollider;
+                    if (box != null && !_added[i])
+                    {
+                        box.size = _boxSizes[i];
+                        box.center = _boxCenters[i];
+                    }
                     _hits[i].enabled = _enabled[i];
                     if (_added[i]) Object.Destroy(_hits[i]);
                 }
                 _hits[i] = null;
+                _overlapsSkill[i] = false;
                 if (_list != null && _list.enemies != null && i < _list.enemies.Count && _list.enemies[i] != null)
                     _list.enemies[i].transform.localScale = _scales[i];
             }
@@ -199,69 +245,110 @@ namespace WemobaLan
                     }
             }
             for (int i = 0; i < 5 && i < _list.enemies.Count; ++i)
+            {
                 if (_hits[i] != null)
                 {
                     EnemyItem item = _list.enemies[i];
-                    bool selectable = item != null && item.actorInfo != null && owner.actorInfo != null && item.CanbeSelect();
+                    bool selectable = !_overlapsSkill[i] &&
+                        item != null && item.actorInfo != null && owner.actorInfo != null && item.CanbeSelect();
                     if (_hits[i].enabled != selectable) _hits[i].enabled = selectable;
                 }
+            }
         }
 
         private static FingerGestures.Finger _finger;
         private static bool _dragging;
+        private static bool _cancelled;
         private static BattleActor _candidate;
+        private static Vector2 _start;
+        private static float _dead;
+        private static float _full;
+
         internal static bool Tracking { get { return _finger != null; } }
+        internal static bool Dragging { get { return _dragging; } }
+        internal static bool Cancelled { get { return _cancelled; } }
         internal static int CandidateId { get { return _candidate == null ? 0 : _candidate.ActorId; } }
+        internal static BattleActor Candidate { get { return _candidate; } }
 
         internal static void Begin(FingerGestures.Finger finger)
         {
-            if (Style == 2 && Enabled) _finger = finger;
+            if (Style != 2 || !Enabled || finger == null) return;
+            _finger = finger;
+            _start = finger.StartPosition;
+            _dragging = false;
+            _cancelled = false;
+            _candidate = null;
+
+            float scale = (float)Screen.height / 640f;
+            _dead = Mathf.Max(12f, 13f * scale);
+            _full = Mathf.Max(_dead + 24f, 94f * scale);
         }
 
         internal static bool Cancel()
         {
-            if (!Tracking) return false;
+            bool hadFinger = _finger != null;
             _finger = null;
             _dragging = false;
+            _cancelled = false;
             _candidate = null;
             if (_panel != null) _panel.SetActive(false);
-            return true;
-        }
-
-        private static void Move(FingerEvent e)
-        {
-            if (Tracking && e != null && e.Finger != null && e.Finger.Index == _finger.Index)
-                Aim(e.Position, true);
+            return hadFinger;
         }
 
         internal static bool Aim(Vector2 position, bool draw)
         {
-            Vector2 delta = position - _finger.StartPosition;
+            if (_finger == null) return false;
+            Vector2 delta = position - _start;
             float length = delta.magnitude;
-            float dead = Mathf.Max(26f, Screen.height * .032f);
-            if (!_dragging && length < dead) return false;
-            _dragging = true; // Returning to center cancels, never resumes hold fire.
-            BattleActor previous = _candidate;
-            _candidate = null;
-            if (_panel != null && _panel.activeSelf && length <= dead * .65f) _panel.SetActive(false);
-            if (length <= dead * .65f) return true;
+            if (!_dragging && length < _dead) return false;
+            _dragging = true;
+
+            if (length <= _dead * 0.65f)
+            {
+                _cancelled = true;
+                _candidate = null;
+                if (_panel != null) _panel.SetActive(false);
+                return true;
+            }
+            if (_cancelled && length < _dead)
+            {
+                return true;
+            }
+            _cancelled = false;
+
             BattleActor owner = BattleUitls.GetOwnerControlledActor();
             Camera cam = BattleCamera.Instance != null ? BattleCamera.Instance.camera : null;
             if (cam == null) cam = Camera.main;
             if (cam == null || !WemobaLanLockstepDriver.CanUnlock(owner) || owner.OwnerBattle == null || owner.Team == null)
             {
+                _candidate = null;
                 if (_panel != null) _panel.SetActive(false);
                 return true;
             }
             Vector3 origin = cam.WorldToScreenPoint(Feet(owner));
+            if (origin.z <= 0f)
+            {
+                _candidate = null;
+                if (_panel != null) _panel.SetActive(false);
+                return true;
+            }
+
+            BattleActor previous = _candidate;
+            _candidate = null;
+
             Vector2 direction = delta / length;
-            float reach = Mathf.Clamp01((length - dead) / Mathf.Max(1f, Screen.height * .18f));
-            float score = -1f;
+            float p = Mathf.Clamp01((length - _dead) / Mathf.Max(1f, _full - _dead));
+            float reach = p * (2f - p); // Quadratic ease-out for silky near-to-mid targeting precision
+            float score = -100f;
+
             Scan(owner.OwnerBattle.GetOppositeTeam(owner.Team), owner, previous, cam, origin, direction, reach, ref score);
             Scan(owner.OwnerBattle.WhiteTeam, owner, previous, cam, origin, direction, reach, ref score);
-            if (draw && origin.z > 0f)
+
+            if (draw)
             {
-                Vector3 end = _candidate == null ? origin + (Vector3)(direction * length) : cam.WorldToScreenPoint(Feet(_candidate));
+                Vector3 end = _candidate != null
+                    ? cam.WorldToScreenPoint(Feet(_candidate))
+                    : origin + (Vector3)(direction * Mathf.Min(length, _full));
                 Draw(origin, end);
             }
             return true;
@@ -279,19 +366,35 @@ namespace WemobaLan
             for (int i = 0; i < team.Members.Count; ++i)
             {
                 BattleActor a = team.Members[i];
-                // CanPick calls CanBeSelect(owner), including grass/stealth visibility.
-                if (a == null || a.ActorType < 0 || a.ActorType > 6 || a.m_HideController == null ||
-                    !WemobaLanLockstepDriver.CanPick(owner, a)) continue;
-                float distance = (a.actorInfo.Position - owner.actorInfo.Position).magnitudeD4;
-                if (distance >= BattleActorPicker.outViewRange) continue;
+                if (a == null || !WemobaLanLockstepDriver.CanPick(owner, a)) continue;
+
+                int type = a.ActorType;
+                bool hero = (type == 0 || type == 11 || type == 12);
+                bool building = (type == 4 || type == 5 || type == 6);
+                bool unit = (type == 1 || type == 2 || type == 3 || type == 13 || type == 16);
+                if (!hero && !building && !unit) continue;
+
                 Vector3 screen = cam.WorldToScreenPoint(Feet(a));
-                if (screen.z <= 0f) continue;
+                if (screen.z <= 0f || screen.x < 0f || screen.x > Screen.width ||
+                    screen.y < 0f || screen.y > Screen.height) continue;
+
                 Vector2 offset = screen - origin;
+                if (offset.sqrMagnitude < 9f) continue;
+
                 float dot = Vector2.Dot(direction, offset.normalized);
-                if (dot < .70710678f) continue;
-                float value = dot - .48f * Mathf.Abs(distance / BattleActorPicker.outViewRange - reach);
-                if (object.ReferenceEquals(a, previous)) value += .04f;
-                if (value > best || (value == best && a.ActorId < CandidateId))
+                bool retained = object.ReferenceEquals(a, previous);
+                float minDot = retained ? 0.78801075f : 0.84804810f; // 32° enter, 38° hysteresis retain
+                if (dot < minDot) continue;
+
+                float distance = (a.actorInfo.Transform.position - owner.actorInfo.Transform.position).magnitudeD4;
+                float normalizedDistance = Mathf.Clamp01(distance / 130000f);
+
+                float value = dot - 0.16f * Mathf.Abs(normalizedDistance - reach);
+                if (hero) value += 0.14f;
+                if (building) value -= 0.025f;
+                if (retained) value += 0.075f;
+
+                if (_candidate == null || value > best || (value == best && a.ActorId < _candidate.ActorId))
                 {
                     best = value;
                     _candidate = a;

@@ -934,57 +934,19 @@ namespace WemobaLan
 
         public static void AttachToPvpSettings(PVPSetingsCtrl ctrl)
         {
+            // FPS changing is intentionally lobby-only (SystemSetingsCtrl) to avoid mid-match display/surface instability.
             if (ctrl == null || ctrl.gameObject == null) return;
-            EnsureLoaded();
             try
             {
                 Transform existing = ctrl.transform.Find("__WemobaHighFpsBar__");
                 if (existing != null)
                 {
-                    existing.gameObject.SetActive(true);
-                    RefreshAllLabels();
-                    return;
+                    existing.gameObject.SetActive(false);
                 }
-
-                EnsureWhiteTex();
-                HarvestFont(ctrl.gameObject);
-
-                int uiLayer = ctrl.gameObject.layer;
-                int basePanelDepth = 0;
-                UIPanel parentPanel = ctrl.gameObject.GetComponent(typeof(UIPanel)) as UIPanel;
-                if (parentPanel != null)
-                {
-                    basePanelDepth = parentPanel.depth;
-                }
-
-                // Clean top-left button symmetric to __WemobaSkillMarginBar__ (+310, +223),
-                // well clear of centered "设置" title (shezi X:[-77..+77], Y:+223) and biaoti (Y:+108).
-                GameObject root = new GameObject("__WemobaHighFpsBar__");
-                root.layer = uiLayer;
-                root.transform.parent = ctrl.transform;
-                root.transform.localPosition = new Vector3(-260f, 223f, 0f);
-                root.transform.localRotation = Quaternion.identity;
-                root.transform.localScale = Vector3.one;
-
-                UIPanel barPanel = root.AddComponent(typeof(UIPanel)) as UIPanel;
-                if (barPanel != null)
-                {
-                    barPanel.depth = basePanelDepth + 60;
-                }
-
-                Color borderGold = new Color(0.84f, 0.67f, 0.28f, 0.90f);
-                Color btnBg = new Color(0.12f, 0.18f, 0.28f, 0.94f);
-
-                _pvpHighFpsLabel = CreateButton(
-                    root, "BtnHighFpsCycle", FormatPvpLabel(), 0f, 0f,
-                    132, 34, btnBg, borderGold, 10, uiLayer,
-                    new UIEventListener.VoidDelegate(OnCycleHighFpsClicked));
-
-                RefreshAllLabels();
+                _pvpHighFpsLabel = null;
             }
-            catch (Exception ex)
+            catch
             {
-                Debug.LogWarning("[WemobaHighRefreshRate] AttachToPvpSettings failed: " + ex.Message);
             }
         }
 

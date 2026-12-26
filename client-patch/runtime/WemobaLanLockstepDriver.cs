@@ -99,16 +99,95 @@ namespace WemobaLan
         }
 
         private bool _pendingUnlock;
+        private readonly Dictionary<int, int> _lifeBoundaryFrame = new Dictionary<int, int>();
 
         public static bool UnlockInFlight
         {
             get { return _activeInstance != null && _activeInstance._pendingUnlock; }
         }
 
+        internal static void MarkLifeBoundary(int actorId)
+        {
+            WemobaLanLockstepDriver driver = _activeInstance;
+            if (driver == null || !IsInAuthoritativeLogicFrame || actorId <= 0)
+            {
+                return;
+            }
+            driver._lifeBoundaryFrame[actorId] = (int)driver._currFrame;
+        }
+
+        private bool IsBeforeLifeBoundary(int actorId, int sourceFrame)
+        {
+            if (actorId <= 0) return false;
+            int boundary;
+            if (!_lifeBoundaryFrame.TryGetValue(actorId, out boundary))
+            {
+                return false;
+            }
+            return sourceFrame < boundary;
+        }
+
+        internal static bool IsAliveForTargeting(BattleActor actor)
+        {
+            if (actor == null || actor.IsInvalid ||
+                actor.actorInfo == null ||
+                actor.actorInfo.Transform == null ||
+                actor.actorInfo.attrib == null ||
+                actor.actorInfo.IsDead())
+            {
+                return false;
+            }
+            ActorInfo info = actor.actorInfo;
+            if (info.attrib.bIsDead ||
+                info.attrib.bIsReborn ||
+                info.attrib.bIsDyingSkill)
+            {
+                return false;
+            }
+            if (info.behavior != null &&
+                info.behavior.logicMovement != null &&
+                info.behavior.logicMovement.state != null &&
+                info.behavior.logicMovement.state.stateId == ActorStateId.Dead)
+            {
+                return false;
+            }
+            return true;
+        }
+
         public static bool CanUnlock(BattleActor owner)
         {
-            return owner != null && !owner.IsInvalid && owner.actorInfo != null && !owner.actorInfo.IsDead() &&
+            return IsAliveForTargeting(owner) &&
                 (owner.mTomatoMgr == null || owner.mTomatoMgr.CanAISwitchTarget());
+        }
+
+        internal static bool IsRetainableAim(BattleActor owner, BattleActor target)
+        {
+            if (!IsAliveForTargeting(owner) || !IsAliveForTargeting(target))
+            {
+                return false;
+            }
+            if (owner.Team == null || target.Team == null ||
+                owner.m_HideController == null || target.m_HideController == null)
+            {
+                return false;
+            }
+            Battle battle = owner.OwnerBattle;
+            if (battle == null || battle.ActorManager == null ||
+                !object.ReferenceEquals(target.OwnerBattle, battle) ||
+                !object.ReferenceEquals(battle.ActorManager.GetActorById(target.ActorId), target))
+            {
+                return false;
+            }
+            if (!IsValidEnemyAimTarget(owner, target))
+            {
+                return false;
+            }
+            int distance = (target.actorInfo.Transform.position - owner.actorInfo.Transform.position).magnitudeD4;
+            if (distance >= BattleActorPicker.outViewRange)
+            {
+                return false;
+            }
+            return true;
         }
 
         private float _pendingExplicitPickSentTime = -10f;
@@ -202,6 +281,7 @@ namespace WemobaLan
             _lastSyncedAimActorId = 0;
             _pendingUnlock = false;
             _pendingExplicitPickActorId = 0;
+            _lifeBoundaryFrame.Clear();
             _outgoingBatch.Clear();
 
             _postMatchLocalTickInit = false;
@@ -260,6 +340,7 @@ namespace WemobaLan
             _pendingUnlock = false;
             _pendingExplicitPickActorId = 0;
             _pendingExplicitPickSentTime = -10f;
+            _lifeBoundaryFrame.Clear();
             _outgoingBatch.Clear();
             _postMatchLocalTickInit = false;
             _postMatchResidualDrained = false;
@@ -691,11 +772,7 @@ namespace WemobaLan
 
         public static bool CanPick(BattleActor owner, BattleActor target)
         {
-            if (!IsValidEnemyAimTarget(owner, target) || owner.actorInfo == null || owner.actorInfo.IsDead() ||
-                (owner.mTomatoMgr != null && !owner.mTomatoMgr.CanAISwitchTarget())) return false;
-            return !WemobaLanSession.IsOnlineGame ||
-                (target.actorInfo.Transform != null && owner.actorInfo.Transform != null &&
-                 (target.actorInfo.Transform.position - owner.actorInfo.Transform.position).magnitudeD4 < BattleActorPicker.outViewRange);
+            return CanUnlock(owner) && IsRetainableAim(owner, target);
         }
 
         public static bool IsValidEnemyAimTarget(BattleActor self, BattleActor target)
@@ -1795,7 +1872,16 @@ namespace WemobaLan
                             {
                                 _lastSkillIdxBySlot[slotPre] = i;
                             }
-                            else _lastNormalIdxBySlot[slotPre] = i;
+                            else
+                            {
+                                BattlePlayer bpPre = CurrentBattle.PlayerManager.GetPlayerById(slotPre + 1);
+                                BattleActor actPre = (bpPre != null) ? bpPre.GetControlledActor() : null;
+                                if (actPre != null && scPre.Cmd.frame_cnt >= 0 &&
+                                    !IsBeforeLifeBoundary(actPre.ActorId, scPre.Cmd.frame_cnt))
+                                {
+                                    _lastNormalIdxBySlot[slotPre] = i;
+                                }
+                            }
                         }
                     }
 
@@ -1807,8 +1893,35 @@ namespace WemobaLan
                         int slotIdx = (int)sc.PlayerSlot;
                         comm_sync_struct cs = sc.Cmd;
                         if (cs.cmd_id >= 1 && cs.cmd_id <= 7 && (slotIdx < 0 || slotIdx >= 16)) continue;
+
+                        bool isNormalSkillCmd = (cs.cmd_id == 4 && !IsAuthoritativeSlotNonNormalSkill(slotIdx, cs.t1));
+                        if (cs.cmd_id == 7 || isNormalSkillCmd)
+                        {
+                            int sourceFrame = cs.frame_cnt;
+                            BattlePlayer bpLife = CurrentBattle.PlayerManager.GetPlayerById(slotIdx + 1);
+                            BattleActor actLife = (bpLife != null) ? bpLife.GetControlledActor() : null;
+                            bool stale = (actLife == null) || (sourceFrame < 0) || IsBeforeLifeBoundary(actLife.ActorId, sourceFrame);
+                            if (!stale && cs.cmd_id == 7 && cs.t1 > 0)
+                            {
+                                stale = IsBeforeLifeBoundary(cs.t1, sourceFrame);
+                            }
+                            if (stale)
+                            {
+                                if (cs.cmd_id == 7)
+                                {
+                                    _lastNormalIdxBySlot[slotIdx] = -1;
+                                    if (slotIdx == WemobaLanSession.MySlot)
+                                    {
+                                        if (cs.t1 == 0) _pendingUnlock = false;
+                                        else LanHooks.RejectLocalPick(actLife, cs.t1);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+
                         // All clients arbitrate exclusively from the ordered authoritative batch.
-                        if (cs.cmd_id == 4 && !IsAuthoritativeSlotNonNormalSkill(slotIdx, cs.t1) &&
+                        if (isNormalSkillCmd &&
                             (_lastSkillIdxBySlot[slotIdx] >= 0 || i != _lastNormalIdxBySlot[slotIdx])) continue;
                         // Drop only trailing MoveForward(2) after a non-normal skill in the same frame;
                         // NEVER drop MoveEnd(3) or MoveTo(1) (fixes walk-attack / joystick-release tower-slide bug).
@@ -1901,11 +2014,11 @@ namespace WemobaLan
                         BattleActor actPost = (bpPost != null) ? bpPost.GetControlledActor() : null;
                         if (object.ReferenceEquals(actPost, _resumeAttacker[s]) && !actPost.IsInvalid && actPost.actorInfo != null &&
                             !actPost.actorInfo.IsDead() && actPost.m_AISystem != null &&
-                            object.ReferenceEquals(actPost.curAim, _selected[s]) && CanPick(actPost, actPost.curAim) &&
+                            object.ReferenceEquals(actPost.curAim, _selected[s]) &&
+                            LanHooks.CanBasicAttackNow(actPost, actPost.curAim) &&
                             (actPost.m_BuffCtrlEffect == null || !actPost.m_BuffCtrlEffect.IsNoNormalAttInDebuff()))
                         {
                             actPost.m_AISystem.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL, true);
-                            actPost.m_AISystem.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, true);
                         }
                     }
                 }
@@ -2065,6 +2178,12 @@ namespace WemobaLan
                 if (prevAim == null)
                 {
                     ActorAIVisual visual = hero.AIActorAIVisual;
+                    if (visual != null && visual.m_LastCmdTarget != null &&
+                        !IsRetainableAim(hero, visual.m_LastCmdTarget))
+                    {
+                        visual.m_LastCmdTarget = null;
+                        visual.m_bTrigLockCmdTarget = false;
+                    }
                     if (hero.LastSelAim != null || (visual != null && visual.IsLockTarget() &&
                         !IsValidEnemyAimTarget(hero, visual.GetTarget())))
                         LanHooks.ClearActorAim(hero, false, false);
@@ -2072,7 +2191,8 @@ namespace WemobaLan
                 }
 
                 // 2) Unselectable / dead / stealthed OR outViewRange (>= 26m) target clears symmetrically for all 10 heroes.
-                bool invalidAim = !IsValidEnemyAimTarget(hero, prevAim);
+                bool humanHero = !WemobaLanSession.ShouldActorUseAutoAI(hero);
+                bool invalidAim = humanHero ? !IsRetainableAim(hero, prevAim) : !IsValidEnemyAimTarget(hero, prevAim);
                 bool outOfView = false;
                 if (!invalidAim && hero.actorInfo != null && hero.actorInfo.Transform != null &&
                     prevAim.actorInfo != null && prevAim.actorInfo.Transform != null)

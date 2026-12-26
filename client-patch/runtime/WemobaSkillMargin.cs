@@ -217,6 +217,7 @@ namespace WemobaLan
             }
 
             WemobaSkillCancelFix.RequestRefreshAfterHudAnchorUpdate();
+            WemobaWildRiftTargeting.RefreshSkillOverlapGuard();
         }
 
         /// <summary>
@@ -351,8 +352,8 @@ namespace WemobaLan
                 Color btnBg = new Color(0.12f, 0.18f, 0.28f, 0.94f);
                 Color pillBg = new Color(0.08f, 0.12f, 0.20f, 0.94f);
 
-                // Absolute center (-440,223), clear of the FPS bar centered at -260.
-                _targetLabel = CreateButton(root, "BtnTargetStyle", WemobaWildRiftTargeting.Label, -750f, 0f, 156, 34, btnBg, borderGold, 10, uiLayer,
+                // Centered cleanly on left side of "设置" title (absolute X = 310 - 610 = -300, Y = +223; no FPS button in battle).
+                _targetLabel = CreateButton(root, "BtnTargetStyle", WemobaWildRiftTargeting.Label, -610f, 0f, 176, 34, btnBg, borderGold, 10, uiLayer,
                     new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle));
                 CreateButton(root, "BtnMarginMinus", "-", -160f, 0f, 38, 34, btnBg, borderGold, 10, uiLayer,
                     new UIEventListener.VoidDelegate(OnStepMinusClicked));

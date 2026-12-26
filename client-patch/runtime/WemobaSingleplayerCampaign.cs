@@ -80,6 +80,11 @@ namespace WemobaLan
         private static Battle _protectBattleRef;
         private static readonly List<BattleActor> _protectFriendlyActors = new List<BattleActor>(4);
 
+        // PVE SingleBattle spawner rescue state (zero-patcher hotfix for TOWER/HOME/SPELLFIELD & invincible launchers)
+        private static PVESingleBattle _repairedSpawnBattle;
+        private static bool[][] _repairedBatchFlags;
+        private static readonly List<BattleActor> _stageEnemyHomes = new List<BattleActor>(2);
+
         // Challenge mode stratified stage cache
         private static bool _challengeStagesLoaded;
         private static readonly List<int> _challengeNormalStages = new List<int>();
@@ -1450,6 +1455,9 @@ namespace WemobaLan
                     _pveMobaSpawnMgr.OnFixedUpdate();
                 }
 
+                EnsureTeamTowersReady(battle.RedTeam);
+                EnsureTeamTowersReady(battle.BlueTeam);
+
                 bool redBaseDead = IsTeamHomeDestroyed(battle.RedTeam);
                 if (redBaseDead)
                 {
@@ -1520,12 +1528,28 @@ namespace WemobaLan
             }
         }
 
+        private static void EnsureTeamTowersReady(BattleTeam team)
+        {
+            if (team == null || team.Members == null) return;
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleTower tower = members[i] as BattleTower;
+                if (tower != null && !tower.IsInvalid && tower.m_AISystem == null)
+                {
+                    LanHooks.EnsureTowerAiReady(tower);
+                }
+            }
+        }
+
         private static bool IsTeamHomeDestroyed(BattleTeam team)
         {
             if (team == null || team.Members == null)
             {
                 return false;
             }
+            bool foundBase = false;
+            bool anyBaseAlive = false;
             List<BattleActor> members = team.Members;
             for (int i = 0; i < members.Count; i++)
             {
@@ -1534,15 +1558,22 @@ namespace WemobaLan
                 {
                     continue;
                 }
-                if (actor.ActorType == (int)BattleObjType.EN_ACT_TYPE_HOME)
+                // BattleBase.mActorType == 6 (BattleActorTypeBase); 7 is BattleSpring (fountain)!
+                if ((actor is BattleBase) || actor.ActorType == (int)BattleActorType.BattleActorTypeBase)
                 {
-                    if (actor.actorInfo.IsDead())
+                    foundBase = true;
+                    bool dead = actor.actorInfo.IsDead();
+                    if (!dead && actor.actorInfo.attrib != null)
                     {
-                        return true;
+                        dead = actor.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP) <= 0;
+                    }
+                    if (!dead)
+                    {
+                        anyBaseAlive = true;
                     }
                 }
             }
-            return false;
+            return foundBase && !anyBaseAlive;
         }
 
         private static void SettlePveMobaBattle(PVEMobaBattle battle, bool victory)
@@ -1999,11 +2030,417 @@ namespace WemobaLan
             }
         }
 
+        private static void ResetPveSingleSpawnRepairState(PVESingleBattle battle)
+        {
+            _repairedSpawnBattle = battle;
+            _repairedBatchFlags = null;
+            _stageEnemyHomes.Clear();
+            _protectBattleRef = battle;
+            _protectFriendlyActors.Clear();
+        }
+
+        private static bool IsNonBlockingInvincibleOrTrapActor(int resId, BattleActor actor)
+        {
+            if (actor == null) return false;
+            // 8119 = Rocket Launcher (iType=2, iInitialBuffID=17 buff_wudi01 permanent invincible hazard)
+            if (resId == 8119) return true;
+            // Never exclude Bosses (ActorType == 3); some Bosses temporarily spawn with Buff 17 during intros
+            if (actor.ActorType == 3) return false;
+            if (actor.ActorType == 2)
+            {
+                CreatureDescCompress cdesc = ActorDataBase.GetCreatureDescDesc(resId);
+                if (cdesc != null && (cdesc.iNoSelectFlag == 2 || cdesc.iInitialBuffID == 17))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int ResolveTowerOrBaseAiId(PVESingleBattleCreator creator, BatchConfig batch, CreatureDescCompress cdesc, BattleObjType objType)
+        {
+            if (batch != null && batch.stAIConfig != null && batch.stAIConfig.iID > 0)
+            {
+                return batch.stAIConfig.iID;
+            }
+            if (cdesc != null)
+            {
+                if (cdesc.iBattleAI1 > 0) return cdesc.iBattleAI1;
+                if (cdesc.iInitAIType > 0) return cdesc.iInitAIType;
+            }
+            if (objType == BattleObjType.EN_ACT_TYPE_TOWER)
+            {
+                int id = (creator != null) ? creator.GetTowerAIID(cdesc != null ? cdesc.iResID : 0) : 0;
+                return id > 0 ? id : AIBattleSetting.GetPvpMobaTowerAIID();
+            }
+            if (objType == BattleObjType.EN_ACT_TYPE_HOME)
+            {
+                return (creator != null) ? creator.GetBaseAIID(cdesc != null ? cdesc.iResID : 0) : 0;
+            }
+            return 0;
+        }
+
+        private static bool IsActorDeadSafe(BattleActor actor)
+        {
+            if (actor == null || actor.IsInvalid || actor.actorInfo == null) return true;
+            if (actor.actorInfo.IsDead()) return true;
+            if (actor.actorInfo.attrib != null && actor.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP) <= 0)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static void ForceMarkAllAdventureWavesCleared(PVESingleBattle battle)
+        {
+            if (battle == null || LoadingArtwork.adventureSpawnBattle != battle) return;
+            LoadingArtwork.adventureSpawnFailed = false;
+            LoadingArtwork.adventureHasCombatants = true;
+
+            if (LoadingArtwork.adventureGroupStartedAt != null)
+            {
+                for (int g = 0; g < LoadingArtwork.adventureGroupStartedAt.Length; g++)
+                {
+                    if (LoadingArtwork.adventureGroupStartedAt[g] < 0)
+                    {
+                        LoadingArtwork.adventureGroupStartedAt[g] = 0;
+                    }
+                    if (LoadingArtwork.adventureGroupAreaEntered != null && g < LoadingArtwork.adventureGroupAreaEntered.Length)
+                    {
+                        LoadingArtwork.adventureGroupAreaEntered[g] = true;
+                    }
+                }
+            }
+            if (LoadingArtwork.adventureBatchSpawned != null)
+            {
+                for (int g = 0; g < LoadingArtwork.adventureBatchSpawned.Length; g++)
+                {
+                    bool[] spawnedRow = LoadingArtwork.adventureBatchSpawned[g];
+                    BattleActor[] actorRow = (LoadingArtwork.adventureBatchActors != null && g < LoadingArtwork.adventureBatchActors.Length)
+                        ? LoadingArtwork.adventureBatchActors[g] : null;
+                    int[] idRow = (LoadingArtwork.adventureBatchActorIds != null && g < LoadingArtwork.adventureBatchActorIds.Length)
+                        ? LoadingArtwork.adventureBatchActorIds[g] : null;
+                    if (spawnedRow == null) continue;
+                    for (int j = 0; j < spawnedRow.Length; j++)
+                    {
+                        spawnedRow[j] = true;
+                        if (actorRow != null && j < actorRow.Length) actorRow[j] = null;
+                        if (idRow != null && j < idRow.Length) idRow[j] = 0;
+                    }
+                }
+            }
+        }
+
+        private static void TriggerProtectOrHomeDefeatSettlement(PVESingleBattle battle)
+        {
+            if (battle == null || battle.IsPVEGameFinished()) return;
+            if (GodxModesLocal.ChallengeActive())
+            {
+                GodxModesLocal.FinishChallenge();
+                return;
+            }
+            BattleInfo battleInfo = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
+            if (battleInfo == null || battleInfo.mainlandFinishRes != null) return;
+
+            int stageId = LoadingArtwork.offlineAdventureStage > 0
+                ? LoadingArtwork.offlineAdventureStage
+                : ChapterDataCache.CurEnterMainlandID;
+            CSMainlandFinishRes finishRes = new CSMainlandFinishRes();
+            finishRes.wMainlandID = (ushort)stageId;
+            finishRes.bStar = 0;
+
+            BattleTimer timer = battle.GetBattleTimer();
+            battleInfo.battleTime = (timer == null) ? 0f : (Time.time - timer.StartTime);
+            battleInfo.mainlandFinishTime = Time.realtimeSinceStartup;
+            BattleRatingPointSystem rating = battle.GetBattleRatingPointSystem();
+            if (rating != null) rating.OnEndRating();
+            battleInfo.mainlandFinishRes = finishRes;
+            battle.SetPVEGameFinished();
+        }
+
+        private static bool RepairOfflineAdventureSpawnsAndObjectives(Battle b)
+        {
+            PVESingleBattle battle = b as PVESingleBattle;
+            if (battle == null || LoadingArtwork.adventureSpawnBattle != battle)
+            {
+                return false;
+            }
+            MobaPveConfig desc = battle.GroupSpawnDesc;
+            if (desc == null || desc.iGourpCnt <= 0 || LoadingArtwork.adventureBatchSpawned == null)
+            {
+                return false;
+            }
+
+            if (_repairedSpawnBattle != battle ||
+                _repairedBatchFlags == null ||
+                _repairedBatchFlags.Length != desc.iGourpCnt)
+            {
+                ResetPveSingleSpawnRepairState(battle);
+                _repairedBatchFlags = new bool[desc.iGourpCnt][];
+                for (int g = 0; g < desc.iGourpCnt; g++)
+                {
+                    int bCnt = (desc.astGourpList != null && g < desc.astGourpList.Length && desc.astGourpList[g] != null)
+                        ? desc.astGourpList[g].iBatchCnt
+                        : 0;
+                    _repairedBatchFlags[g] = new bool[bCnt];
+                }
+            }
+
+            if (LoadingArtwork.adventureSpawnFailed)
+            {
+                LoadingArtwork.adventureSpawnFailed = false;
+            }
+
+            PVESingleBattleCreator creator = battle.Creator as PVESingleBattleCreator;
+            int stageId = ChapterDataCache.CurEnterMainlandID;
+            if (stageId <= 0) stageId = LoadingArtwork.offlineAdventureStage;
+            MainlandDesc stageDesc = ChapterDataCache.GetMainlandDescByID(stageId);
+            int baseStageLevel = (stageDesc != null && stageDesc.wLevel > 0) ? (int)stageDesc.wLevel : 1;
+
+            for (int g = 0; g < desc.iGourpCnt && g < LoadingArtwork.adventureBatchSpawned.Length; g++)
+            {
+                GroupConfig grp = (desc.astGourpList != null && g < desc.astGourpList.Length) ? desc.astGourpList[g] : null;
+                bool[] spawnedRow = LoadingArtwork.adventureBatchSpawned[g];
+                bool[] repairedRow = _repairedBatchFlags[g];
+                BattleActor[] actorRow = LoadingArtwork.adventureBatchActors[g];
+                int[] actorIdRow = LoadingArtwork.adventureBatchActorIds[g];
+                int[] resIdRow = LoadingArtwork.adventureBatchResourceIds[g];
+                if (grp == null || spawnedRow == null || repairedRow == null || actorRow == null) continue;
+
+                for (int j = 0; j < grp.iBatchCnt && j < spawnedRow.Length && j < repairedRow.Length; j++)
+                {
+                    if (!spawnedRow[j] || repairedRow[j]) continue;
+                    repairedRow[j] = true;
+
+                    BatchConfig batch = (grp.astBatchList != null && j < grp.astBatchList.Length) ? grp.astBatchList[j] : null;
+                    if (batch == null) continue;
+
+                    BattleActor existing = (j < actorRow.Length) ? actorRow[j] : null;
+                    int resId = (resIdRow != null && j < resIdRow.Length && resIdRow[j] > 0) ? resIdRow[j] : batch.iResID;
+
+                    if (existing != null)
+                    {
+                        if (IsNonBlockingInvincibleOrTrapActor(resId, existing))
+                        {
+                            actorRow[j] = null;
+                            if (actorIdRow != null && j < actorIdRow.Length) actorIdRow[j] = 0;
+                        }
+                        continue;
+                    }
+
+                    if (resId <= 0) continue;
+                    CreatureDescCompress cdesc = ActorDataBase.GetCreatureDescDesc(resId);
+                    if (cdesc == null) continue;
+
+                    BattleObjType objType = ActorDataBase.GetMonsterType(resId);
+                    if (objType != BattleObjType.EN_ACT_TYPE_TOWER &&
+                        objType != BattleObjType.EN_ACT_TYPE_HOME &&
+                        objType != BattleObjType.EN_ACT_TYPE_SPELLFIELD)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        Vector3 worldPos = (battle.mMeshMap != null)
+                            ? battle.mMeshMap.ConvertServerPosToClient(batch.stPosition.X, batch.stPosition.Z)
+                            : new Vector3(batch.stPosition.X / 10000f, 0f, batch.stPosition.Z / 10000f);
+                        LogicVector3 pos = LogicVector3.FromFloat(worldPos);
+                        int dir = (batch.stRotation != null) ? batch.stRotation.Y : 0;
+                        int level = Math.Max(1, baseStageLevel + grp.chLevelOffset);
+                        int nextActorId = battle.ActorManager.NextActorId;
+                        int campId = ActorDataBase.GetRoleCampId(resId);
+
+                        BattleActor spawned = null;
+                        bool isFriendly = false;
+
+                        if (objType == BattleObjType.EN_ACT_TYPE_SPELLFIELD)
+                        {
+                            if (Battle.IsMagicField(resId))
+                            {
+                                BattleTeam fieldTeam = (campId == 1)
+                                    ? battle.BlueTeam
+                                    : ((campId == 2) ? battle.RedTeam : (battle.WhiteTeam ?? battle.RedTeam));
+                                if (fieldTeam != null)
+                                {
+                                    int aiId = ResolveTowerOrBaseAiId(creator, batch, cdesc, objType);
+                                    spawned = fieldTeam.CreateMagicFieldImp(resId, nextActorId, aiId, pos, dir, null, level);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            isFriendly = (campId == 1) || IsProtectFriendlyUnit(stageId, resId);
+                            BattleTeam targetTeam = isFriendly ? battle.BlueTeam : battle.RedTeam;
+                            if (targetTeam != null)
+                            {
+                                int aiId = ResolveTowerOrBaseAiId(creator, batch, cdesc, objType);
+                                if (objType == BattleObjType.EN_ACT_TYPE_TOWER)
+                                {
+                                    BuildingInfo.BuildingType bType = isFriendly
+                                        ? BuildingInfo.BuildingType.BlueTower
+                                        : BuildingInfo.BuildingType.RedTower;
+                                    BattleTower tower = targetTeam.CreateTower(resId, nextActorId, aiId, pos, dir, bType, null, level);
+                                    if (tower != null) LanHooks.EnsureTowerAiReady(tower);
+                                    spawned = tower;
+                                }
+                                else
+                                {
+                                    spawned = targetTeam.CreateBase(resId, nextActorId, aiId, pos, dir, BuildingInfo.BuildingType.Invalid, null, level);
+                                }
+                            }
+                        }
+
+                        if (spawned == null || spawned.actorInfo == null) continue;
+
+                        if (creator != null)
+                        {
+                            creator.AddActor(nextActorId, spawned, 0uL, 0uL);
+                            spawned.EnableAI(true);
+                            creator.OnSynPveHDCreate(batch.iUid);
+                            creator.OnSynPveActorEventCreate(spawned, batch.iUid);
+                        }
+                        else
+                        {
+                            spawned.EnableAI(true);
+                        }
+
+                        if (objType == BattleObjType.EN_ACT_TYPE_SPELLFIELD) continue;
+
+                        if (isFriendly)
+                        {
+                            _protectFriendlyActors.Add(spawned);
+                        }
+                        else
+                        {
+                            LoadingArtwork.adventureHasCombatants = true;
+                            actorRow[j] = spawned;
+                            if (actorIdRow != null && j < actorIdRow.Length) actorIdRow[j] = nextActorId;
+                            if (resIdRow != null && j < resIdRow.Length) resIdRow[j] = resId;
+                            if (objType == BattleObjType.EN_ACT_TYPE_HOME)
+                            {
+                                _stageEnemyHomes.Add(spawned);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning("[WemobaCampaign] RepairOfflineAdventureSpawns failed resId=" + resId + ": " + ex.Message);
+                    }
+                }
+            }
+
+            // 1. Enemy crystal destroyed -> immediate victory settlement
+            if (_stageEnemyHomes.Count > 0)
+            {
+                bool anyEnemyHomeAlive = false;
+                for (int i = 0; i < _stageEnemyHomes.Count; i++)
+                {
+                    if (!IsActorDeadSafe(_stageEnemyHomes[i]))
+                    {
+                        anyEnemyHomeAlive = true;
+                        break;
+                    }
+                }
+                if (!anyEnemyHomeAlive)
+                {
+                    ForceMarkAllAdventureWavesCleared(battle);
+                    return false;
+                }
+            }
+
+            // 2. Friendly crystal destroyed -> defeat settlement
+            for (int i = 0; i < _protectFriendlyActors.Count; i++)
+            {
+                BattleActor ally = _protectFriendlyActors[i];
+                if (ally != null && ((ally is BattleBase) || ally.ActorType == (int)BattleActorType.BattleActorTypeBase))
+                {
+                    if (IsActorDeadSafe(ally))
+                    {
+                        TriggerProtectOrHomeDefeatSettlement(battle);
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        public static bool ForceUnblockPveSandboxClear(Battle battle, int killedCount)
+        {
+            PVEMobaBattle mobaBattle = battle as PVEMobaBattle;
+            if (mobaBattle != null && !mobaBattle.IsPVEGameFinished() && !_pveMobaSettled)
+            {
+                if (IsTeamHomeDestroyed(mobaBattle.RedTeam))
+                {
+                    SettlePveMobaBattle(mobaBattle, true);
+                    return true;
+                }
+                return false;
+            }
+
+            PVESingleBattle single = battle as PVESingleBattle;
+            if (single == null || LoadingArtwork.adventureSpawnBattle != single)
+            {
+                return false;
+            }
+
+            RepairOfflineAdventureSpawnsAndObjectives(single);
+            LoadingArtwork.adventureSpawnFailed = false;
+
+            if (_stageEnemyHomes.Count > 0)
+            {
+                bool anyHomeAlive = false;
+                for (int i = 0; i < _stageEnemyHomes.Count; i++)
+                {
+                    if (!IsActorDeadSafe(_stageEnemyHomes[i]))
+                    {
+                        anyHomeAlive = true;
+                        break;
+                    }
+                }
+                if (!anyHomeAlive)
+                {
+                    ForceMarkAllAdventureWavesCleared(single);
+                    return true;
+                }
+            }
+
+            if (killedCount == 0 && !LoadingArtwork.AdventureWavesCleared(single))
+            {
+                bool unlockedPendingArea = false;
+                if (LoadingArtwork.adventureGroupAreaEntered != null && LoadingArtwork.adventureGroupStartedAt != null)
+                {
+                    for (int g = 0; g < LoadingArtwork.adventureGroupStartedAt.Length; g++)
+                    {
+                        if (LoadingArtwork.adventureGroupStartedAt[g] < 0 &&
+                            g < LoadingArtwork.adventureGroupAreaEntered.Length &&
+                            !LoadingArtwork.adventureGroupAreaEntered[g])
+                        {
+                            LoadingArtwork.adventureGroupAreaEntered[g] = true;
+                            unlockedPendingArea = true;
+                        }
+                    }
+                }
+                if (!unlockedPendingArea)
+                {
+                    ForceMarkAllAdventureWavesCleared(single);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         public static bool InterceptOfflineAllDeadSettlement(Battle b)
         {
             if (b == null || !IsOfflinePveOrChallengeBattle() || b.IsPVEGameFinished() || TransAction.IsLoading)
             {
                 return false;
+            }
+            if (RepairOfflineAdventureSpawnsAndObjectives(b))
+            {
+                return true;
             }
             // Sandbox auto-revive rescues team before native revive popup or defeat settlement runs
             WemobaPveSandbox.OnPreTickAdventureSettlement(b);

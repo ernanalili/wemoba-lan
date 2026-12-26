@@ -493,7 +493,10 @@ namespace WemobaLan
                 BattleActor a = redMembers[i];
                 if (a == null || a.IsInvalid || a.actorInfo == null || a.actorInfo.attrib == null) continue;
                 if (a.actorInfo.IsDead()) continue;
-                if ((int)a.ActorType == 7) continue;
+                // ActorType 7 = BattleSpring (fountain, unkillable); ActorType 5=Tower, 6=Base are killable
+                if ((int)a.ActorType == (int)BattleActorType.BattleActorTypeSpring) continue;
+                // Skip permanent invincible rocket launcher hazards (8119)
+                if (a.roleID == 8119) continue;
                 snapshot.Add(a);
             }
 
@@ -517,7 +520,15 @@ namespace WemobaLan
                 }
             }
 
-            ShowToast(killed > 0 ? ("已清空本波敌人 (" + killed + ")") : "当前无存活敌人");
+            bool settledOrUnblocked = WemobaSingleplayerCampaign.ForceUnblockPveSandboxClear(battle, killed);
+            if (settledOrUnblocked)
+            {
+                ShowToast(killed > 0 ? ("已清空本波并触发通关结算 (" + killed + ")") : "已解除卡关并触发通关结算");
+            }
+            else
+            {
+                ShowToast(killed > 0 ? ("已清空本波敌人 (" + killed + ")") : "当前无存活敌人（再点一次强制结算）");
+            }
         }
 
         // ==================== 克隆 ×3 全链路核心修复 ====================

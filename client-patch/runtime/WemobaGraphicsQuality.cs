@@ -175,7 +175,9 @@ namespace WemobaLan
                 LODManager lod = LODManager.Instance;
                 if (lod == null) return;
 
-                bool enableSceneEff = lod.EnableSceneEffect();
+                // In HD-locked maps (CoreEntry.m_isInHDScene), scene/scene_lod0 holds essential walls/rocks/bushes.
+                // Never deactivate it on HD maps, otherwise Low/Mid quality loses jungle terrain geometry.
+                bool enableSceneEff = CoreEntry.m_isInHDScene || lod.EnableSceneEffect();
                 GameObject lod0 = _cachedBattleSceneLod0;
                 if (lod0 == null)
                 {
@@ -501,15 +503,17 @@ namespace WemobaLan
                 }
                 if (pic == 2)
                 {
-                    Shader.globalMaximumLOD = 150;
+                    // Official LODManager floor is 210: game terrain/wall/bush shaders have minimum SubShader LOD 200;
+                    // anything below 200 causes black terrain patches and missing walls/foliage.
+                    Shader.globalMaximumLOD = 210;
                 }
                 else if (pic == 0)
                 {
-                    Shader.globalMaximumLOD = 210;
+                    Shader.globalMaximumLOD = 250;
                 }
                 else if (pic == 1)
                 {
-                    Shader.globalMaximumLOD = 300;
+                    Shader.globalMaximumLOD = 310;
                 }
                 else
                 {
@@ -700,8 +704,9 @@ namespace WemobaLan
                 return;
             }
 
-            // 1. Hide heavy ambient scene_lod0 decorations on Low (2) & Middle (0)
-            if (pic == 2 || pic == 0)
+            // 1. Hide ambient scene_lod0 decorations on Low (2) & Middle (0) ONLY on non-HD scenes.
+            //    On HD-locked maps (CoreEntry.m_isInHDScene), scene_lod0 contains essential rock/wall/bush geometry.
+            if ((pic == 2 || pic == 0) && !CoreEntry.m_isInHDScene)
             {
                 try
                 {

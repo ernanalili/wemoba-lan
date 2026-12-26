@@ -448,7 +448,12 @@ namespace WemobaLan
                 if (ok)
                 {
                     decoded.player_id = (int)slot + 1;
-                    decoded.frame_cnt = (int)frameNo;
+                    // Preserve original source frame on Pick(7) and PlaySkill(4) so lockstep replay can reject
+                    // stale inputs sent before a hero's death/respawn life boundary (driver sets authoritative frameNo later).
+                    if (decoded.cmd_id != 7 && decoded.cmd_id != 4)
+                    {
+                        decoded.frame_cnt = (int)frameNo;
+                    }
                 }
                 cmds[i].PlayerSlot = slot;
                 cmds[i].Cmd = decoded;
