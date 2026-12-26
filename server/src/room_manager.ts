@@ -31,6 +31,7 @@ import {
   CMD_EXT_SET_SLOT_VOTE_ACTIVE,
   type ChatScope,
   type CreateRoomReq,
+  type GeometryHandshake,
   type CreateRoomResp,
   decodeFrameInputPayload,
   decodeFrameStateHashPayload,
@@ -532,6 +533,8 @@ interface Room {
   state: RoomPhase;
   hostPlayerId: string;
   clientBuild: number;
+  logicEngineVer: number;
+  navGeomHash: string;
   hotfixVersion: string;
   dataHash: string;
   mapId: number;
@@ -1266,6 +1269,36 @@ export class RoomManager {
     return false;
   }
 
+  private checkGeometry(
+    session: ClientSession, opcode: number, req: GeometryHandshake, clientBuild: number,
+    room?: Room,
+  ): boolean {
+    const version = req.logic_engine_ver === undefined ? 1 : req.logic_engine_ver;
+    if (version !== (clientBuild >= 20 ? 2 : 1) || (room && version !== room.logicEngineVer)) {
+      session.sendError('LOGIC_ENGINE_MISMATCH', '逻辑引擎版本不一致，请统一客户端版本', opcode);
+      return false;
+    }
+    const primary = req.nav_geom_hash === undefined ? '' : req.nav_geom_hash;
+    const hashes = req.nav_geom_hashes;
+    const valid = (value: unknown): boolean =>
+      typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
+    let hash = primary;
+    if (room && hashes !== undefined) {
+      if (!hashes || typeof hashes !== 'object' || Array.isArray(hashes) ||
+          typeof req.map_id !== 'number' || hashes[req.map_id] !== primary) {
+        session.sendError('NAV_GEOM_MISMATCH', '地图几何摘要列表无效，请更新客户端', opcode);
+        return false;
+      }
+      hash = hashes[room.mapId];
+    }
+    if ((version === 2 ? !valid(primary) || !valid(hash) : hash !== '') ||
+        (room && hash !== room.navGeomHash)) {
+      session.sendError('NAV_GEOM_MISMATCH', '地图几何数据不一致，请更新客户端后重试', opcode);
+      return false;
+    }
+    return true;
+  }
+
   private handleCreateRoom(session: ClientSession, payload: Buffer): void {
     const nowMs = Date.now();
     if (this.isCreateAuthRateLimited(session.clientIp, nowMs)) {
@@ -1355,6 +1388,7 @@ export class RoomManager {
       return;
     }
 
+    if (!this.checkGeometry(session, MsgType.CREATE_ROOM_REQ, req, clientBuild)) return;
     if (session.roomCode) {
       this.detachSessionExplicitly(session, 'switch_to_create_room');
     }
@@ -1438,6 +1472,8 @@ export class RoomManager {
       state: 'LOBBY',
       hostPlayerId: playerId,
       clientBuild,
+      logicEngineVer: req.logic_engine_ver ?? 1,
+      navGeomHash: req.nav_geom_hash ?? '',
       hotfixVersion: session.hotfixVersion,
       dataHash: clientDataHash,
       mapId: sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId),
@@ -1587,6 +1623,8 @@ export class RoomManager {
       );
       return;
     }
+
+    if (!this.checkGeometry(session, MsgType.JOIN_ROOM_REQ, req, clientBuild, room)) return;
 
     // A lobby may predate the latest metadata refresh.
     if (room.hotfixVersion !== session.hotfixVersion && this.requiredHotfixVersion()) {
@@ -2513,7 +2551,12 @@ export class RoomManager {
 
     const req = parseJsonPayload<StartMatchReq>(payload);
     if (req.map_id !== undefined) {
-      room.mapId = sanitizeMapIdForMode(room.mode, req.map_id, room.mapId);
+      const mapId = sanitizeMapIdForMode(room.mode, req.map_id, room.mapId);
+      if (room.logicEngineVer === 2 && mapId !== room.mapId) {
+        session.sendError('NAV_GEOM_MISMATCH', '地图已变更，请按新地图重新建房', MsgType.START_MATCH_REQ);
+        return;
+      }
+      room.mapId = mapId;
     }
     room.mainlandPlayType = MODE_SPECS[room.mode].defaultMainlandPlayType;
 
@@ -3045,6 +3088,8 @@ export class RoomManager {
       );
       return;
     }
+
+    if (!this.checkGeometry(session, MsgType.RECONNECT_REQ, req, clientBuild, room)) return;
 
     if (room.clientBuild > 0 && clientBuild !== room.clientBuild) {
       this.rejectWithLog(

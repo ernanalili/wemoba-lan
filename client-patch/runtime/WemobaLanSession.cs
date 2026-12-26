@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v19-hf6";
+        public const string CLIENT_HOTFIX_VERSION = "v20";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -698,6 +698,24 @@ namespace WemobaLan
             RequestCreateRoom(mode, mapId);
         }
 
+        private static void AddGeometry(JsonData req, int mapId)
+        {
+            req["logic_engine_ver"] = 2;
+            // Joining by code (including reconnect) gives us no room snapshot yet.
+            // Send all map commitments so the server can select the actual map.
+            if (mapId == 0)
+            {
+                mapId = GetPreferredMapIdForMode(SelectedMode);
+                JsonData hashes = new JsonData();
+                int[] ids = { 1, 1901, 1902, 1908, 1913, 1914 };
+                for (int i = 0; i < ids.Length; ++i)
+                    hashes[ids[i].ToString()] = WemobaAuthNavData.GetGeometryHashHex(ids[i]);
+                req["nav_geom_hashes"] = hashes;
+            }
+            req["map_id"] = mapId;
+            req["nav_geom_hash"] = WemobaAuthNavData.GetGeometryHashHex(mapId);
+        }
+
         private static void SendCreateRoomNow()
         {
             int targetMap = GetPreferredMapIdForMode(SelectedMode);
@@ -714,7 +732,7 @@ namespace WemobaLan
             req["skin_id"] = (targetMap == 1908) ? 0 : SelectedSkinId;
             req["summoner_skill_id"] = SelectedSummonerSkillId;
             req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
-            req["map_id"] = targetMap;
+            AddGeometry(req, targetMap);
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             req["hotfix_version"] = CLIENT_HOTFIX_VERSION;
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
@@ -810,6 +828,7 @@ namespace WemobaLan
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
             req["capabilities"] = BuildBpCapabilitiesArray();
             _awaitingRoomJoinResp = true;
+            AddGeometry(req, 0);
             Socket.SendJson(MsgType.JOIN_ROOM_REQ, req);
             StatusMessage = "JOINING ROOM [" + code + "]...";
         }
@@ -1758,6 +1777,7 @@ namespace WemobaLan
                         rec["last_synced_frame"] = (int)LastExecutedFrame;
                         rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
                         rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
+                        AddGeometry(rec, 0);
                         Socket.SendJson(MsgType.RECONNECT_REQ, rec);
                         StatusMessage = "RECONNECTING (F:" + LastExecutedFrame + ")...";
                     }
@@ -2168,6 +2188,7 @@ namespace WemobaLan
                                 rec["last_synced_frame"] = 0;
                                 rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
                                 rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
+                                AddGeometry(rec, 0);
                                 Socket.SendJson(MsgType.RECONNECT_REQ, rec);
                                 StatusMessage = "REJOINING ACTIVE MATCH [" + _lastJoinAttemptRoomCode + "]...";
                                 WemobaLanNativeRoomUI.ShowToast("对局进行中，正在尝试重连回原战局...", 2.2f);

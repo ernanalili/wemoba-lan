@@ -14,7 +14,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WEMOBA_LAN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORKSPACE_ROOT="$(cd "${WEMOBA_LAN_DIR}/.." && pwd)"
 CLIENT_PATCH_DIR="${WEMOBA_LAN_DIR}/client-patch"
-OUT_DIR="${CLIENT_PATCH_DIR}/out"
+OUT_DIR="${OUT_DIR:-${CLIENT_PATCH_DIR}/out/v20}"
 CACHE_DIR="${OUT_DIR}/.hotfix-cache"
 
 REMOTE_HOST="${REMOTE_HOST:-ubuntu@42.194.211.103}"
@@ -148,8 +148,7 @@ echo "=================================================================="
 
 mkdir -p "${CACHE_DIR}" "${LOCAL_TMP}/monopath" "${LOCAL_TMP}/upload"
 
-PATCHER_CS="${CLIENT_PATCH_DIR}/patcher/WemobaPatcher.cs"
-PATCHER_SHA="$(sha256_file "${PATCHER_CS}")"
+PATCHER_SHA="$(cat "${CLIENT_PATCH_DIR}"/patcher/*.cs | shasum -a 256)"
 BASE_SIG="$(stat -f '%z:%m' "${BASE_APK}" 2>/dev/null || stat -c '%s:%Y' "${BASE_APK}")"
 EXPECTED_CACHE_KEY="${BASE_SIG}|${PATCHER_SHA}"
 ACTUAL_CACHE_KEY=""
@@ -177,7 +176,7 @@ else
   "${MCS_BIN}" -warnaserror \
     -r:"${CECIL_GAC}" \
     -out:"${CACHED_PATCHER_EXE}" \
-    "${PATCHER_CS}"
+    "${CLIENT_PATCH_DIR}"/patcher/*.cs
 
   MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${CACHED_PATCHER_EXE}" \
     --prepare "${CACHED_MANAGED}" "${CACHED_PUBLIC_DLL}"
@@ -194,6 +193,11 @@ BUILT_RT_DLL="${LOCAL_TMP}/WemobaLanRuntime.dll"
   -r:"${CACHED_MANAGED}/Assembly-CSharp-firstpass.dll" \
   -r:"${CACHED_PUBLIC_DLL}" \
   -out:"${BUILT_RT_DLL}" \
+  -resource:"${CLIENT_PATCH_DIR}/data/route-b/bigmap.wmap",bigmap.wmap \
+  -resource:"${CLIENT_PATCH_DIR}/data/route-b/classicmap.wmap",classicmap.wmap \
+  -resource:"${CLIENT_PATCH_DIR}/data/route-b/map1.wmap",map1.wmap \
+  -resource:"${CLIENT_PATCH_DIR}/data/route-b/moba4.wmap",moba4.wmap \
+  -resource:"${CLIENT_PATCH_DIR}/data/route-b/touch.bin",touch.bin \
   "${CLIENT_PATCH_DIR}"/runtime/*.cs
 
 RT_BYTES="$(wc -c < "${BUILT_RT_DLL}" | tr -d ' ')"

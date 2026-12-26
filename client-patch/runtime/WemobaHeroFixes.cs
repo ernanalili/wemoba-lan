@@ -257,6 +257,7 @@ namespace WemobaLan
                 origin.x + (int)(((long)dirD4.x * (long)distD4) / 10000L),
                 origin.y,
                 origin.z + (int)(((long)dirD4.z * (long)distD4) / 10000L));
+            if (LanHooks.ShouldUseAuthoritativeNav()) return LanHooks.WallD4(origin, end);
             UnityEngine.Vector3 dst = end.ToFloat();
             return meshMap.GetCanReachPositionEx(origin.ToFloat(), ref dst);
         }

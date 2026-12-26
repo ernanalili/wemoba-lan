@@ -14,7 +14,7 @@ namespace WemobaLan
     /// and freezes completely during multi-step catch-up (late join / reconnect replay).
     ///
     /// - Logic truth: pure 64-bit integer stepping along quantized LogicVector3 corners computed synchronously
-    ///   via static UnityEngine.NavMesh.CalculatePath inside logic ticks (15 Hz exact 1/15s step budget with
+    ///   via WemobaAuthNavEngine.FindPathD4 inside logic ticks (15 Hz exact 1/15s step budget with
     ///   integer remainder accumulator -> zero drift over any frame count and identical at 1x or 20x catch-up).
     /// - Visual smoothness: optional render-frame interpolation between _prevVisualPos and _currVisualPos
     ///   strictly between logic ticks, and snapped back to exact LogicTransform.position before every
@@ -36,8 +36,8 @@ namespace WemobaLan
         private static readonly Dictionary<int, WemobaLanDeterministicMoveAgent> sAgentByActorId =
             new Dictionary<int, WemobaLanDeterministicMoveAgent>(128);
 
-        // Shared NavMeshPath avoids per-call native allocations; used strictly synchronously on main thread.
-        private static NavMeshPath sReusableNavPath;
+        // Largest validated corridor is bounded by 1145 polygons plus endpoints.
+        private static readonly int[] pathX = new int[1152], pathZ = new int[1152];
 
         private bool _registered;
         private bool _enabled;
@@ -110,7 +110,6 @@ namespace WemobaLan
             }
             sActiveAgents.Clear();
             sAgentByActorId.Clear();
-            sReusableNavPath = null;
         }
 
         internal static bool TryGetActorMoveDiag(
@@ -795,196 +794,37 @@ namespace WemobaLan
                 return true;
             }
 
-            if (sReusableNavPath == null)
+            // Shared scratch is consumed synchronously before any actor callback.
+            WemobaAuthNavEngine nav = LanHooks.Nav;
+            int sx, sz, poly, count;
+            bool partial;
+            if (!nav.NearestPointD4(srcLogic.x, srcLogic.z, 60000, out sx, out sz, out poly) ||
+                !nav.FindPathD4(sx, sz, dstLogic.x, dstLogic.z, pathX, pathZ, pathX.Length,
+                                out count, out partial) || count == 0)
             {
-                sReusableNavPath = new NavMeshPath();
+                _pathCount = _pathIndex = 0;
+                _isStopped = true;
+                return false;
             }
+            EnsureCornerCapacity(count + 2);
+            _pathCorners[0] = srcLogic;
+            _pathCount = 1;
+            for (int i = (sx == srcLogic.x && sz == srcLogic.z) ? 1 : 0; i < count; ++i)
+                _pathCorners[_pathCount++] = new LogicVector3(pathX[i], nav.GroundY, pathZ[i]);
 
-            // Guarantee every Vector3 entering NavMesh.CalculatePath / SamplePosition / Raycast is strictly D4-quantized
-            LogicVector3 srcNavLogic = srcLogic;
-            LogicVector3 dstNavLogic = dstLogic;
-            Vector3 rawSrc = srcNavLogic.ToFloat();
-            Vector3 rawDst = dstNavLogic.ToFloat();
-            Vector3 srcVec = rawSrc;
-            Vector3 dstVec = rawDst;
-
-            bool pathOk = NavMesh.CalculatePath(srcVec, dstVec, -1, sReusableNavPath);
-            Vector3[] corners = pathOk ? sReusableNavPath.corners : null;
-            NavMeshPathStatus resolvedStatus = pathOk ? sReusableNavPath.status : NavMeshPathStatus.PathInvalid;
-
-            if (!pathOk || corners == null || corners.Length < 2 || sReusableNavPath.status != NavMeshPathStatus.PathComplete)
+            // Preserve the short off-mesh bridge for monsters returning to camp.
+            if (partial && (mActor.ActorType == 2 || mActor.ActorType == 3))
             {
-                Battle curBattle = BattleUitls.CurrentBattle;
-                MeshMapMgr meshMap = (curBattle != null) ? curBattle.mMeshMap : null;
-                if (meshMap != null && meshMap.mMapBaseY != null)
-                {
-                    // Quantize MapBaseY via LogicVector3 D4 before NavMesh query (Audit #1 [P1-4] & Audit #2 [P2-2])
-                    bool hadValidPartial = (pathOk && corners != null && corners.Length >= 2);
-                    Vector3 adjSrc = rawSrc;
-                    Vector3 adjDst = rawDst;
-                    adjSrc.y = meshMap.mMapBaseY.GetBaseYAndAdjust(rawSrc);
-                    adjDst.y = meshMap.mMapBaseY.GetBaseYAndAdjust(rawDst);
-                    LogicVector3 candSrcLogic = LogicVector3.FromFloat(adjSrc);
-                    LogicVector3 candDstLogic = LogicVector3.FromFloat(adjDst);
-                    Vector3 candSrcVec = candSrcLogic.ToFloat();
-                    Vector3 candDstVec = candDstLogic.ToFloat();
-                    bool adjOk = NavMesh.CalculatePath(candSrcVec, candDstVec, -1, sReusableNavPath);
-                    Vector3[] adjCorners = adjOk ? sReusableNavPath.corners : null;
-                    if (adjOk && adjCorners != null && adjCorners.Length >= 2 &&
-                        (!hadValidPartial || sReusableNavPath.status == NavMeshPathStatus.PathComplete || adjCorners.Length >= corners.Length))
-                    {
-                        srcNavLogic = candSrcLogic;
-                        dstNavLogic = candDstLogic;
-                        srcVec = candSrcVec;
-                        dstVec = candDstVec;
-                        pathOk = true;
-                        corners = adjCorners;
-                        resolvedStatus = sReusableNavPath.status;
-                    }
-                    else if (!hadValidPartial)
-                    {
-                        srcNavLogic = candSrcLogic;
-                        dstNavLogic = candDstLogic;
-                        srcVec = candSrcVec;
-                        dstVec = candDstVec;
-                        pathOk = adjOk;
-                        corners = adjCorners;
-                        resolvedStatus = adjOk ? sReusableNavPath.status : NavMeshPathStatus.PathInvalid;
-                    }
-                }
+                long dx = (long)dstLogic.x - pathX[count - 1];
+                long dz = (long)dstLogic.z - pathZ[count - 1];
+                if (dx * dx + dz * dz <= 30000L * 30000L)
+                    _pathCorners[_pathCount++] = new LogicVector3(dstLogic.x, nav.GroundY, dstLogic.z);
             }
-
-            if (!pathOk || corners == null || corners.Length < 2)
+            _pathIndex = 1;
+            if (_pathCount < 2)
             {
-                NavMeshHit hitDst;
-                if (NavMesh.SamplePosition(dstVec, out hitDst, 6.0f, -1))
-                {
-                    Vector3 snappedDst = LogicVector3.FromFloat(hitDst.position).ToFloat();
-                    pathOk = NavMesh.CalculatePath(srcVec, snappedDst, -1, sReusableNavPath);
-                    corners = pathOk ? sReusableNavPath.corners : null;
-                    resolvedStatus = pathOk ? sReusableNavPath.status : NavMeshPathStatus.PathInvalid;
-                }
-            }
-
-            bool usedSnappedSrc = false;
-            if (!pathOk || corners == null || corners.Length < 2)
-            {
-                NavMeshHit hitSrc;
-                if (NavMesh.SamplePosition(srcVec, out hitSrc, 6.0f, -1))
-                {
-                    Vector3 snappedSrc = LogicVector3.FromFloat(hitSrc.position).ToFloat();
-                    NavMeshHit hitDst2;
-                    Vector3 useDst = dstVec;
-                    if (NavMesh.SamplePosition(dstVec, out hitDst2, 6.0f, -1))
-                    {
-                        useDst = LogicVector3.FromFloat(hitDst2.position).ToFloat();
-                    }
-                    pathOk = NavMesh.CalculatePath(snappedSrc, useDst, -1, sReusableNavPath);
-                    corners = pathOk ? sReusableNavPath.corners : null;
-                    resolvedStatus = pathOk ? sReusableNavPath.status : NavMeshPathStatus.PathInvalid;
-                    usedSnappedSrc = (pathOk && corners != null && corners.Length >= 2);
-                }
-            }
-
-            if (pathOk && corners != null && corners.Length >= 2)
-            {
-                // Audit #1 [P1-2]: Only append exact dstLogic for non-monsters when path is PathComplete and
-                // unobstructed by NavMesh wall; for jungle monsters returning to off-mesh camp edges, allow <= 3.0m tail.
-                LogicVector3 lastCorner = LogicVector3.FromFloat(corners[corners.Length - 1]);
-                long tailDx = (long)dstLogic.x - (long)lastCorner.x;
-                long tailDz = (long)dstLogic.z - (long)lastCorner.z;
-                long tailDistSq = tailDx * tailDx + tailDz * tailDz;
-                bool isMonster = (mActor.ActorType == 2 || mActor.ActorType == 3);
-                bool appendExactDst = false;
-                if (tailDistSq > 100L * 100L)
-                {
-                    if (isMonster)
-                    {
-                        appendExactDst = (tailDistSq <= 30000L * 30000L);
-                    }
-                    else if (tailDistSq <= 12000L * 12000L && resolvedStatus == NavMeshPathStatus.PathComplete)
-                    {
-                        NavMeshHit tailWall;
-                        appendExactDst = !NavMesh.Raycast(lastCorner.ToFloat(), dstVec, out tailWall, -1);
-                    }
-                }
-
-                LogicVector3 firstCornerLogic = LogicVector3.FromFloat(corners[0]);
-                bool prependOffMeshBridge = usedSnappedSrc &&
-                    (firstCornerLogic.x != srcLogic.x || firstCornerLogic.z != srcLogic.z);
-                int offset = prependOffMeshBridge ? 1 : 0;
-                int totalLen = corners.Length + offset + (appendExactDst ? 1 : 0);
-                EnsureCornerCapacity(totalLen);
-                _pathCorners[0] = srcLogic;
-                if (prependOffMeshBridge)
-                {
-                    for (int i = 0; i < corners.Length; i++)
-                    {
-                        _pathCorners[i + 1] = LogicVector3.FromFloat(corners[i]);
-                    }
-                }
-                else
-                {
-                    for (int i = 1; i < corners.Length; i++)
-                    {
-                        _pathCorners[i] = LogicVector3.FromFloat(corners[i]);
-                    }
-                }
-                if (appendExactDst)
-                {
-                    _pathCorners[corners.Length + offset] = dstLogic;
-                }
-                _pathCount = totalLen;
-                _pathIndex = 1;
-            }
-            else
-            {
-                // Strictly clamp non-monster units on any NavMesh wall hit; for monsters, tolerate 0.6m Y slope
-                // with <= 0.15m XZ check in pure D4 integer units so sloped wall-hugging clamps deterministically.
-                EnsureCornerCapacity(2);
-                _pathCorners[0] = srcLogic;
-                LogicVector3 fallbackEnd = dstLogic;
-                NavMeshHit rayHit;
-                if (NavMesh.Raycast(srcVec, dstVec, out rayHit, -1))
-                {
-                    LogicVector3 hitLogic = LogicVector3.FromFloat(rayHit.position);
-                    long rdx = (long)hitLogic.x - (long)srcLogic.x;
-                    long rdz = (long)hitLogic.z - (long)srcLogic.z;
-                    bool isMonsterActor = (mActor.ActorType == 2 || mActor.ActorType == 3);
-                    if (!isMonsterActor || (rdx * rdx + rdz * rdz) > 2000L * 2000L)
-                    {
-                        fallbackEnd = hitLogic;
-                    }
-                    else
-                    {
-                        NavMeshHit onMeshCheck;
-                        if (NavMesh.SamplePosition(srcVec, out onMeshCheck, 0.6f, -1))
-                        {
-                            LogicVector3 checkLogic = LogicVector3.FromFloat(onMeshCheck.position);
-                            long hdx = (long)checkLogic.x - (long)srcNavLogic.x;
-                            long hdz = (long)checkLogic.z - (long)srcNavLogic.z;
-                            if ((hdx * hdx + hdz * hdz) <= (1500L * 1500L))
-                            {
-                                fallbackEnd = hitLogic;
-                            }
-                        }
-                    }
-                }
-                if (fallbackEnd.x == srcLogic.x && fallbackEnd.z == srcLogic.z)
-                {
-                    NavMeshHit rescueHit;
-                    if (NavMesh.SamplePosition(srcVec, out rescueHit, 6.0f, -1))
-                    {
-                        LogicVector3 rescued = LogicVector3.FromFloat(rescueHit.position);
-                        if (rescued.x != srcLogic.x || rescued.z != srcLogic.z)
-                        {
-                            fallbackEnd = rescued;
-                        }
-                    }
-                }
-                _pathCorners[1] = fallbackEnd;
-                _pathCount = 2;
-                _pathIndex = 1;
+                _isStopped = true;
+                return false;
             }
 
             _minDistD4 = effMinDistD4;

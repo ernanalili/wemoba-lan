@@ -4,7 +4,7 @@
 # 唯一底盘：game-adventure-v55-merged-a16.apk
 #
 # 新增极速开关（全部 5 道静态门禁 100% 等价保留）：
-#   - --dll-only / BUILD_MODE=dll-only : 跑完 [1/7]~[5/7] + 源码门禁后输出 out/staging/ 即退出
+#   - --dll-only / BUILD_MODE=dll-only : 跑完 [1/7]~[5/7] + 源码门禁后输出 out/v20/staging/ 即退出
 #       （配合云端合包或热更，仅改 runtime/*.cs 时耗时 ~0.35 秒！）
 #   - CAS_DIR (默认 <workspace>/.wemoba-build-cas) : 跨多 Worktree 共享的内容寻址缓存
 #       （所有写入均先写 .tmp.$$ 再原子 mv，4 个并发对话零踩踏、零重复解包）
@@ -56,7 +56,7 @@ BASE_APK="${BASE_APK:-${WORKSPACE_ROOT}/game-adventure-v55-merged-a16.apk}"
 V54_APK="${V54_APK:-${WORKSPACE_ROOT}/game-adventure-v54-android15.apk}"
 
 DEV_HOTFIX="${DEV_HOTFIX:-0}"
-HOTFIX_VERSION="${HOTFIX_VERSION:-v15}"
+HOTFIX_VERSION="${HOTFIX_VERSION:-v20}"
 HOTFIX_BASE_URL="${HOTFIX_BASE_URL:-}"
 IOS_LOSSLESS_ASSETS="${IOS_LOSSLESS_ASSETS:-1}"
 IOS_IPA="${IOS_IPA:-/Users/xianjuchuxiawushuiqi/Downloads/全民超神_1.21.1.ipa}"
@@ -137,7 +137,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/out}"
+OUT_DIR="${OUT_DIR:-${SCRIPT_DIR}/out/v20}"
 STAGING_OUT_DIR="${OUT_DIR}/staging"
 if [[ "${DEV_HOTFIX}" == "1" ]]; then
   UNSIGNED_APK="${WORK_DIR}/wemoba-lan-dev-hotfix-${HOTFIX_VERSION}-unsigned.apk"
@@ -260,7 +260,7 @@ fi
 echo "=================================================================="
 echo "[2/7] WemobaPatcher.exe & Assembly-CSharp-public.dll"
 echo "=================================================================="
-PATCHER_SHA="$(sha256_file "${SCRIPT_DIR}/patcher/WemobaPatcher.cs")"
+PATCHER_SHA="$(cat "${SCRIPT_DIR}"/patcher/*.cs | shasum -a 256)"
 PATCHER_KEY="$(sha256_str "${CHASSIS_KEY}|${PATCHER_SHA}" | cut -c1-16)"
 PATCHER_CAS_DIR="${CAS_DIR}/patcher/${PATCHER_KEY}"
 
@@ -275,7 +275,7 @@ else
   "${MCS_BIN}" -warnaserror \
     -r:"${CECIL_GAC}" \
     -out:"${TMP_P}/WemobaPatcher.exe" \
-    "${SCRIPT_DIR}/patcher/WemobaPatcher.cs"
+    "${SCRIPT_DIR}"/patcher/*.cs
   MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${TMP_P}/WemobaPatcher.exe" \
     --prepare "${MANAGED_DIR}" "${TMP_P}/Assembly-CSharp-public.dll"
   touch "${TMP_P}/.complete"
@@ -300,6 +300,11 @@ echo "=================================================================="
   -r:"${MANAGED_DIR}/Assembly-CSharp-firstpass.dll" \
   -r:"${PUBLIC_DLL}" \
   -out:"${WORK_DIR}/staging/WemobaLanRuntime.dll" \
+  -resource:"${SCRIPT_DIR}/data/route-b/bigmap.wmap",bigmap.wmap \
+  -resource:"${SCRIPT_DIR}/data/route-b/classicmap.wmap",classicmap.wmap \
+  -resource:"${SCRIPT_DIR}/data/route-b/map1.wmap",map1.wmap \
+  -resource:"${SCRIPT_DIR}/data/route-b/moba4.wmap",moba4.wmap \
+  -resource:"${SCRIPT_DIR}/data/route-b/touch.bin",touch.bin \
   "${SCRIPT_DIR}"/runtime/*.cs
 
 ls -lh "${WORK_DIR}/staging/WemobaLanRuntime.dll"

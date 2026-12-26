@@ -15,7 +15,7 @@ namespace WemobaLan
     /// STRICT ARCHITECTURE RULE: Keep every method public, static, and NON-GENERIC so Mono.Cecil
     /// and mcs emit zero cross-module generic MethodSpec tokens.
     /// </summary>
-    public static class LanHooks
+    public static partial class LanHooks
     {
         private static bool _vsyncProbed = false;
         private static MethodInfo _setVSyncCountMethod = null;
@@ -136,7 +136,12 @@ namespace WemobaLan
             WemobaGraphicsQuality.SetFrameRateSetting(val);
         }
 
-        public static string ResolveBattleSceneName(string sceneName)
+        public static string ResolveLogicMapFileName(string name)
+        {
+            return WemobaGraphicsQuality.NormalizeMapName(name);
+        }
+
+        public static string ResolveVisualBattleSceneName(string sceneName)
         {
             return WemobaGraphicsQuality.ResolveBattleSceneName(sceneName);
         }
@@ -1634,11 +1639,9 @@ namespace WemobaLan
             public int LastState;
         }
 
-        private static readonly List<OnlineDoorObb> _onlineFountainDoors = new List<OnlineDoorObb>(8);
         private static readonly List<OnlineDynamicObstruct> _activeOnlineObstructs = new List<OnlineDynamicObstruct>(8);
         private static readonly Dictionary<int, bool> _sanitizedObstructInstanceIds = new Dictionary<int, bool>();
         private static bool _onlineDoorOpened = false;
-        private static bool _fountainDoorsScanned = false;
         private static readonly List<Moba.Skill.FlyBackArrow> _activeOnlineFlyBackArrows = new List<Moba.Skill.FlyBackArrow>(8);
         private static readonly Dictionary<Moba.Skill.FlyBackArrow, OnlineFlyBackState> _onlineFlyBackStates = new Dictionary<Moba.Skill.FlyBackArrow, OnlineFlyBackState>();
         private static FingerGestures.Finger _normalFinger;
@@ -1655,194 +1658,6 @@ namespace WemobaLan
         public static void OnOpenDoorEvent()
         {
             _onlineDoorOpened = true;
-        }
-
-        private static bool TryAddOnlineDoorObbFromTransformLocalBox(Transform tr, Vector3 localCenter, Vector3 localHalfSize)
-        {
-            if (tr == null)
-            {
-                return false;
-            }
-            Vector3 wc = tr.TransformPoint(localCenter);
-            Vector3 wu = tr.TransformPoint(localCenter + new Vector3(localHalfSize.x, 0f, 0f)) - wc;
-            Vector3 wv = tr.TransformPoint(localCenter + new Vector3(0f, 0f, localHalfSize.z)) - wc;
-
-            int cx = (int)Math.Round((double)wc.x * 10000.0);
-            int cz = (int)Math.Round((double)wc.z * 10000.0);
-            long ux = (long)Math.Round((double)wu.x * 10000.0);
-            long uz = (long)Math.Round((double)wu.z * 10000.0);
-            long vx = (long)Math.Round((double)wv.x * 10000.0);
-            long vz = (long)Math.Round((double)wv.z * 10000.0);
-
-            long lenU = ISqrt64Hooks(ux * ux + uz * uz);
-            long lenV = ISqrt64Hooks(vx * vx + vz * vz);
-            if (lenU <= 0L && lenV <= 0L)
-            {
-                return false;
-            }
-
-            int axisUX;
-            int axisUZ;
-            if (lenU > 0L)
-            {
-                axisUX = (int)((ux * 10000L) / lenU);
-                axisUZ = (int)((uz * 10000L) / lenU);
-            }
-            else
-            {
-                int rawVX = (int)((vx * 10000L) / lenV);
-                int rawVZ = (int)((vz * 10000L) / lenV);
-                axisUX = rawVZ;
-                axisUZ = -rawVX;
-            }
-            int axisVX = -axisUZ;
-            int axisVZ = axisUX;
-
-            int halfU = (int)lenU;
-            long projV = Math.Abs((vx * (long)axisVX + vz * (long)axisVZ) / 10000L);
-            int halfV = (int)((projV > lenV) ? projV : lenV);
-            if (halfU < 2000) halfU = 2000;
-            if (halfV < 2000) halfV = 2000;
-
-            for (int i = 0; i < _onlineFountainDoors.Count; i++)
-            {
-                OnlineDoorObb ex = _onlineFountainDoors[i];
-                if (Math.Abs(ex.CenterX - cx) < 200 && Math.Abs(ex.CenterZ - cz) < 200 &&
-                    Math.Abs(ex.HalfExtU - halfU) < 200 && Math.Abs(ex.HalfExtV - halfV) < 200)
-                {
-                    return true;
-                }
-            }
-
-            OnlineDoorObb obb;
-            obb.CenterX = cx;
-            obb.CenterZ = cz;
-            obb.AxisUX = axisUX;
-            obb.AxisUZ = axisUZ;
-            obb.AxisVX = axisVX;
-            obb.AxisVZ = axisVZ;
-            obb.HalfExtU = halfU;
-            obb.HalfExtV = halfV;
-            _onlineFountainDoors.Add(obb);
-            return true;
-        }
-
-        public static void RegisterOnlineFountainDoor(CtrlElement ctrl)
-        {
-            if (!WemobaLanSession.IsOnlineGame || ctrl == null)
-            {
-                return;
-            }
-            if ((int)ctrl.behavior != 1)
-            {
-                return;
-            }
-            if (ctrl.eventName != "OpenDoor" || ctrl.target == null)
-            {
-                return;
-            }
-            try
-            {
-                GameObject doorGo = ctrl.target;
-                bool recorded = false;
-                Component[] obs = doorGo.GetComponentsInChildren(typeof(NavMeshObstacle), true);
-                if (obs != null)
-                {
-                    for (int i = 0; i < obs.Length; i++)
-                    {
-                        Behaviour ob = obs[i] as Behaviour;
-                        if (ob != null)
-                        {
-                            // Disable C++ async NavMeshObstacle carving immediately; keep visual door mesh until OpenDoor()
-                            ob.enabled = false;
-                        }
-                    }
-                }
-
-                Component[] boxCols = doorGo.GetComponentsInChildren(typeof(BoxCollider), true);
-                if (boxCols != null)
-                {
-                    for (int i = 0; i < boxCols.Length; i++)
-                    {
-                        BoxCollider bc = boxCols[i] as BoxCollider;
-                        if (bc == null) continue;
-                        if (TryAddOnlineDoorObbFromTransformLocalBox(bc.transform, bc.center, bc.size * 0.5f))
-                        {
-                            recorded = true;
-                        }
-                    }
-                }
-
-                if (!recorded)
-                {
-                    Component[] meshFilters = doorGo.GetComponentsInChildren(typeof(MeshFilter), true);
-                    if (meshFilters != null)
-                    {
-                        for (int i = 0; i < meshFilters.Length; i++)
-                        {
-                            MeshFilter mf = meshFilters[i] as MeshFilter;
-                            if (mf == null || mf.sharedMesh == null) continue;
-                            Bounds lb = mf.sharedMesh.bounds;
-                            if (TryAddOnlineDoorObbFromTransformLocalBox(mf.transform, lb.center, lb.extents))
-                            {
-                                recorded = true;
-                            }
-                        }
-                    }
-                }
-
-                if (!recorded)
-                {
-                    Component[] cols = doorGo.GetComponentsInChildren(typeof(Collider), true);
-                    if (cols != null)
-                    {
-                        for (int i = 0; i < cols.Length; i++)
-                        {
-                            Collider c = cols[i] as Collider;
-                            if (c == null) continue;
-                            Bounds wb = c.bounds;
-                            OnlineDoorObb obb;
-                            obb.CenterX = (int)Math.Round((double)wb.center.x * 10000.0);
-                            obb.CenterZ = (int)Math.Round((double)wb.center.z * 10000.0);
-                            obb.AxisUX = 10000;
-                            obb.AxisUZ = 0;
-                            obb.AxisVX = 0;
-                            obb.AxisVZ = 10000;
-                            obb.HalfExtU = Math.Max(2000, (int)Math.Round((double)wb.extents.x * 10000.0));
-                            obb.HalfExtV = Math.Max(2000, (int)Math.Round((double)wb.extents.z * 10000.0));
-                            _onlineFountainDoors.Add(obb);
-                            recorded = true;
-                        }
-                    }
-                }
-
-                if (!recorded && obs != null)
-                {
-                    // Unity 4.7.1f1 stripped UnityEngine.NavMeshObstacle inherits Behaviour with no managed radius/size properties.
-                    for (int i = 0; i < obs.Length; i++)
-                    {
-                        NavMeshObstacle nmo = obs[i] as NavMeshObstacle;
-                        if (nmo == null) continue;
-                        if (TryAddOnlineDoorObbFromTransformLocalBox(nmo.transform, Vector3.zero, new Vector3(0.5f, 0f, 0.5f)))
-                        {
-                            recorded = true;
-                        }
-                    }
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        public static void ScanAndDisableOnlineFountainDoors()
-        {
-            if (_fountainDoorsScanned || !WemobaLanSession.IsOnlineGame)
-            {
-                return;
-            }
-            _fountainDoorsScanned = true;
-            // CtrlElement extends System.Object and is hooked directly in CtrlElement::RegisterEvent().
         }
 
         private static bool SegmentIntersectsObb2D(
@@ -1998,19 +1813,11 @@ namespace WemobaLan
 
         public static LogicVector3 ClampOnlineFountainDoorMove(BattleActor actor, LogicVector3 prevPos, LogicVector3 nextPos)
         {
-            if (!WemobaLanSession.IsOnlineGame || actor == null || actor.ActorType != 0)
+            if (!ShouldUseAuthoritativeNav() || actor == null || actor.ActorType != 0)
             {
                 return nextPos;
             }
             LogicVector3 curNext = nextPos;
-            if (!_onlineDoorOpened)
-            {
-                int doorCount = _onlineFountainDoors.Count;
-                for (int i = 0; i < doorCount; i++)
-                {
-                    curNext = ClampMoveAgainstObb2D(_onlineFountainDoors[i], prevPos, curNext);
-                }
-            }
             int obsCount = _activeOnlineObstructs.Count;
             for (int i = 0; i < obsCount; i++)
             {
@@ -2162,26 +1969,12 @@ namespace WemobaLan
             out LogicVector3 hitD4)
         {
             hitD4 = dstD4;
-            if (!WemobaLanSession.IsOnlineGame)
+            if (!ShouldUseAuthoritativeNav())
             {
                 return false;
             }
             bool anyHit = false;
             long minTD4 = 10001L;
-
-            if (!_onlineDoorOpened)
-            {
-                int doorCount = _onlineFountainDoors.Count;
-                for (int i = 0; i < doorCount; i++)
-                {
-                    long tD4;
-                    if (RaycastSegmentObb2D(_onlineFountainDoors[i], srcD4, dstD4, out tD4) && tD4 < minTD4)
-                    {
-                        minTD4 = tD4;
-                        anyHit = true;
-                    }
-                }
-            }
 
             int obsCount = _activeOnlineObstructs.Count;
             for (int i = 0; i < obsCount; i++)
@@ -2227,6 +2020,13 @@ namespace WemobaLan
         {
             LogicVector3 srcD4 = LogicVector3.FromFloat(src);
             LogicVector3 dstD4 = LogicVector3.FromFloat(dst);
+            if (ShouldUseAuthoritativeNav())
+            {
+                LogicVector3 result;
+                if (!TraceD4(srcD4, dstD4, out result)) return false;
+                dst = result.ToFloat();
+                return true;
+            }
             Vector3 qSrc = srcD4.ToFloat();
             Vector3 qDst = dstD4.ToFloat();
 
@@ -2364,7 +2164,7 @@ namespace WemobaLan
         // async render-frame DetourTileCache carving caused pos desyncs across phones with different FPS!)
         public static bool ShouldSkipBattleObstructRenderNotify()
         {
-            return WemobaLanSession.IsOnlineGame;
+            return ShouldUseAuthoritativeNav();
         }
 
         private static void DisableObstructNavMeshCarving(BattleObstruct obs)
@@ -2477,7 +2277,7 @@ namespace WemobaLan
         public static void ScanAndSanitizeActiveBattleObstructs(Battle battle)
         {
             _activeOnlineObstructs.Clear();
-            if (!WemobaLanSession.IsOnlineGame || battle == null)
+            if (!ShouldUseAuthoritativeNav() || battle == null)
             {
                 return;
             }
@@ -2487,7 +2287,7 @@ namespace WemobaLan
 
         public static void OnBattleObstructFrameTick(BattleObstruct obs)
         {
-            if (!WemobaLanSession.IsOnlineGame || obs == null)
+            if (!ShouldUseAuthoritativeNav() || obs == null)
             {
                 return;
             }
@@ -3011,14 +2811,9 @@ namespace WemobaLan
             _quadRangeScratch.Clear();
             _actorOwnerTraversalDepth = 0;
             _actorOwnerVisitedScratch.Clear();
-            _onlineFountainDoors.Clear();
             _activeOnlineObstructs.Clear();
             _sanitizedObstructInstanceIds.Clear();
             _onlineDoorOpened = false;
-            _fountainDoorsScanned = false;
-            _onlineGrassZones.Clear();
-            _onlineGrassZonesScanned = false;
-            _onlineActorGrassRadiusCache.Clear();
             _activeOnlineFlyBackArrows.Clear();
             _onlineFlyBackStates.Clear();
             ClearHoldNormalAttackState();
@@ -3035,7 +2830,7 @@ namespace WemobaLan
 
         public static bool IsHumanControlledOperationActor(BattleActor actor)
         {
-            if (!WemobaLanSession.IsOnlineGame)
+            if (!ShouldUseAuthoritativeNav())
             {
                 return BattleUitls.isPlayer(actor);
             }
@@ -3336,7 +3131,7 @@ namespace WemobaLan
 
         public static void TickAuthoritativeBattleTimer(Battle battle, int frameNo)
         {
-            if (!WemobaLanSession.IsOnlineGame || battle == null)
+            if (!ShouldUseAuthoritativeNav() || battle == null)
             {
                 return;
             }
@@ -3359,10 +3154,6 @@ namespace WemobaLan
             if (elapsedSec >= (int)timer._countDown && !timer.gaming)
             {
                 timer.GO();
-            }
-            if (!_fountainDoorsScanned && frameNo >= 0)
-            {
-                ScanAndDisableOnlineFountainDoors();
             }
             TickOnlineFlyBackArrows();
             if (tsec >= (int)timer._openDoorTime && !timer.openDoor)
@@ -3581,7 +3372,6 @@ namespace WemobaLan
         public static void UnregisterMatchingActor(BattleActorManager manager, BattleActor actor)
         {
             if (actor == null || manager == null || !object.ReferenceEquals(manager.GetActorById(actor.ActorId), actor)) return;
-            _onlineActorGrassRadiusCache.Remove(actor.ActorId);
             manager.UnregisterActor(actor.ActorId);
         }
 
@@ -4875,6 +4665,11 @@ namespace WemobaLan
             WemobaBattleRenderGuard.ResetMatch();
             try { WemobaHomeThemeDrawer.CloseDrawerIfOpen(); }
             catch (Exception ex) { CameraModuleError(9, "drawer", ex); }
+            WemobaHdTouchProxy.Clear();
+            engine = null;
+            geometry = null;
+            if (ShouldUseAuthoritativeNav())
+                BindGeometry(ResolveLogicMapFileName(battle.CreationParams.stageParams.stageName));
             WemobaGraphicsQuality.SelectBattleScene(battle);
             WemobaGraphicsQuality.ApplyGraphicsQuality(true);
             EnsureWideBattleCameraViewRange();
@@ -4908,7 +4703,6 @@ namespace WemobaLan
                     battle.m_BattleRand.BeginRandom((long)seed);
                 }
                 WemobaLanDetRandom.SeedAll(seed);
-                EnsureOnlineGrassZonesScanned();
             }
         }
 
@@ -5391,7 +5185,7 @@ namespace WemobaLan
             }
         }
 
-        private static readonly float[] _nextCameraError = new float[10];
+        private static readonly float[] _nextCameraError = new float[11];
 
         private static void CameraModuleError(int index, string module, Exception ex)
         {
@@ -5403,6 +5197,8 @@ namespace WemobaLan
 
         public static void OnBattleCameraPreLateUpdate(BattleCamera cam)
         {
+            try { WemobaHdTouchProxy.Tick(); }
+            catch (Exception ex) { CameraModuleError(10, "touch", ex); }
             try { WemobaBattleRenderGuard.Tick(cam); }
             catch (Exception ex) { CameraModuleError(0, "render", ex); }
             try { WemobaGraphicsQuality.TickBattleVisuals(); }
@@ -5826,6 +5622,7 @@ namespace WemobaLan
 
         public static void OnBattleComplete(Battle battle)
         {
+            WemobaHdTouchProxy.Clear();
             WemobaShopAndGems.ResetInBattlePreOrder();
             ClearHoldNormalAttackState();
             ClearOnlineLocalTargetSwitchCaches(true);
@@ -8713,27 +8510,25 @@ namespace WemobaLan
 
         public static Moba.Move.ActorMoveAgent TryCreateOnlineDeterministicMoveAgent(BattleActor actor)
         {
-            if (!WemobaLanSession.IsOnlineGame || actor == null)
-            {
-                return null;
-            }
             try
             {
-                if (Moba.Move.MoveCtrl.Inst != null && Moba.Move.MoveCtrl.Inst.IsActorNeedNavMesh(actor))
+                if (actor != null && actor.actorInfo != null && Moba.Move.MoveCtrl.Inst != null && Moba.Move.MoveCtrl.Inst.IsActorNeedNavMesh(actor))
                 {
                     return new WemobaLanDeterministicMoveAgent(actor);
                 }
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[WemobaLan] TryCreateOnlineDeterministicMoveAgent error: " + ex.Message);
+                Debug.LogError("[WemobaLan] Navigation disabled for actor: " + ex.Message);
+                WemobaLanDesyncBlackbox.RecordDirectEvent(WemobaLanSession.LastExecutedFrame,
+                    actor == null ? 0 : actor.ActorId, 0, 250, 0, 0, 0);
             }
-            return null;
+            return new Moba.Move.AMAgetnNothing(actor);
         }
 
         public static bool ShouldBlockOnlineNavMeshAgentEnable()
         {
-            return WemobaLanSession.IsOnlineGame;
+            return ShouldUseAuthoritativeNav();
         }
 
         public static Vector3 GetBattleActorPosition(BattleActor actor)
@@ -8742,7 +8537,7 @@ namespace WemobaLan
             {
                 return Vector3.zero;
             }
-            if (WemobaLanSession.IsOnlineGame && WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
+            if (ShouldUseAuthoritativeNav() && WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
             {
                 LogicTransform lt = actor.actorInfo.Transform;
                 if (lt != null)
@@ -8759,7 +8554,7 @@ namespace WemobaLan
                     return t.position;
                 }
             }
-            if (WemobaLanSession.IsOnlineGame && actor.actorInfo.Transform != null)
+            if (ShouldUseAuthoritativeNav() && actor.actorInfo.Transform != null)
             {
                 return actor.actorInfo.Transform.position.ToFloat();
             }
@@ -10401,436 +10196,6 @@ namespace WemobaLan
                 RejectLocalPick(hero, old.ActorId);
         }
 
-        private struct OnlineGrassZone
-        {
-            public int TriggerId;
-            public int ShapeType; // 0 = 2D OBB, 1 = 2D Circle, 2 = 2D Horizontal Capsule
-            public int CenterX;
-            public int CenterZ;
-            public int AxisUX;
-            public int AxisUZ;
-            public int AxisVX;
-            public int AxisVZ;
-            public int HalfExtU;
-            public int HalfExtV;
-            public int RadiusD4;
-            public int SegAX;
-            public int SegAZ;
-            public int SegBX;
-            public int SegBZ;
-        }
-
-        private static readonly List<OnlineGrassZone> _onlineGrassZones = new List<OnlineGrassZone>(128);
-        private static bool _onlineGrassZonesScanned = false;
-        private static readonly Dictionary<int, int> _onlineActorGrassRadiusCache = new Dictionary<int, int>(64);
-
-        private static int CompareOnlineGrassZone(OnlineGrassZone a, OnlineGrassZone b)
-        {
-            if (a.TriggerId != b.TriggerId) return (a.TriggerId < b.TriggerId) ? -1 : 1;
-            if (a.CenterX != b.CenterX) return (a.CenterX < b.CenterX) ? -1 : 1;
-            if (a.CenterZ != b.CenterZ) return (a.CenterZ < b.CenterZ) ? -1 : 1;
-            if (a.ShapeType != b.ShapeType) return (a.ShapeType < b.ShapeType) ? -1 : 1;
-            if (a.HalfExtU != b.HalfExtU) return (a.HalfExtU < b.HalfExtU) ? -1 : 1;
-            if (a.HalfExtV != b.HalfExtV) return (a.HalfExtV < b.HalfExtV) ? -1 : 1;
-            if (a.RadiusD4 != b.RadiusD4) return (a.RadiusD4 < b.RadiusD4) ? -1 : 1;
-            return 0;
-        }
-
-        private static void InsertOnlineGrassZoneSortedUnique(OnlineGrassZone zone)
-        {
-            for (int i = 0; i < _onlineGrassZones.Count; i++)
-            {
-                OnlineGrassZone ex = _onlineGrassZones[i];
-                if (ex.TriggerId == zone.TriggerId &&
-                    ex.ShapeType == zone.ShapeType &&
-                    Math.Abs(ex.CenterX - zone.CenterX) <= 20 &&
-                    Math.Abs(ex.CenterZ - zone.CenterZ) <= 20 &&
-                    Math.Abs(ex.HalfExtU - zone.HalfExtU) <= 20 &&
-                    Math.Abs(ex.HalfExtV - zone.HalfExtV) <= 20 &&
-                    Math.Abs(ex.RadiusD4 - zone.RadiusD4) <= 20)
-                {
-                    return;
-                }
-            }
-            int insertIdx = _onlineGrassZones.Count;
-            for (int i = 0; i < _onlineGrassZones.Count; i++)
-            {
-                if (CompareOnlineGrassZone(zone, _onlineGrassZones[i]) < 0)
-                {
-                    insertIdx = i;
-                    break;
-                }
-            }
-            _onlineGrassZones.Insert(insertIdx, zone);
-        }
-
-        private static void TryAddOnlineGrassZoneFromCollider(int triggerId, Collider col)
-        {
-            if (col == null || triggerId <= 0 || triggerId >= 64)
-            {
-                return;
-            }
-            Transform tr = col.transform;
-            if (tr == null)
-            {
-                return;
-            }
-
-            BoxCollider bc = col as BoxCollider;
-            if (bc != null)
-            {
-                Vector3 localCenter = bc.center;
-                Vector3 localHalf = bc.size * 0.5f;
-                Vector3 wc = tr.TransformPoint(localCenter);
-                Vector3 wu = tr.TransformPoint(localCenter + new Vector3(localHalf.x, 0f, 0f)) - wc;
-                Vector3 wv = tr.TransformPoint(localCenter + new Vector3(0f, 0f, localHalf.z)) - wc;
-
-                int cx = (int)Math.Round((double)wc.x * 10000.0);
-                int cz = (int)Math.Round((double)wc.z * 10000.0);
-                long ux = (long)Math.Round((double)wu.x * 10000.0);
-                long uz = (long)Math.Round((double)wu.z * 10000.0);
-                long vx = (long)Math.Round((double)wv.x * 10000.0);
-                long vz = (long)Math.Round((double)wv.z * 10000.0);
-
-                long lenU = ISqrt64Hooks(ux * ux + uz * uz);
-                long lenV = ISqrt64Hooks(vx * vx + vz * vz);
-                if (lenU <= 0L && lenV <= 0L)
-                {
-                    return;
-                }
-                int axisUX;
-                int axisUZ;
-                if (lenU > 0L)
-                {
-                    axisUX = (int)((ux * 10000L) / lenU);
-                    axisUZ = (int)((uz * 10000L) / lenU);
-                }
-                else
-                {
-                    int rawVX = (int)((vx * 10000L) / lenV);
-                    int rawVZ = (int)((vz * 10000L) / lenV);
-                    axisUX = rawVZ;
-                    axisUZ = -rawVX;
-                }
-                int axisVX = -axisUZ;
-                int axisVZ = axisUX;
-
-                int halfU = (int)lenU;
-                long projV = Math.Abs((vx * (long)axisVX + vz * (long)axisVZ) / 10000L);
-                int halfV = (int)((projV > lenV) ? projV : lenV);
-                if (halfU < 100) halfU = 100;
-                if (halfV < 100) halfV = 100;
-
-                OnlineGrassZone z = default(OnlineGrassZone);
-                z.TriggerId = triggerId;
-                z.ShapeType = 0;
-                z.CenterX = cx;
-                z.CenterZ = cz;
-                z.AxisUX = axisUX;
-                z.AxisUZ = axisUZ;
-                z.AxisVX = axisVX;
-                z.AxisVZ = axisVZ;
-                z.HalfExtU = halfU;
-                z.HalfExtV = halfV;
-                InsertOnlineGrassZoneSortedUnique(z);
-                return;
-            }
-
-            if ((col is SphereCollider) || (col is CapsuleCollider))
-            {
-                Bounds b = col.bounds;
-                float ex = Mathf.Abs(b.extents.x);
-                float ez = Mathf.Abs(b.extents.z);
-                int cx = (int)Math.Round((double)b.center.x * 10000.0);
-                int cz = (int)Math.Round((double)b.center.z * 10000.0);
-                if ((col is SphereCollider) || Mathf.Abs(ex - ez) <= 0.05f)
-                {
-                    int radD4 = (int)Math.Round((double)((ex >= ez) ? ex : ez) * 10000.0);
-                    if (radD4 <= 0) return;
-                    OnlineGrassZone z = default(OnlineGrassZone);
-                    z.TriggerId = triggerId;
-                    z.ShapeType = 1;
-                    z.CenterX = cx;
-                    z.CenterZ = cz;
-                    z.RadiusD4 = radD4;
-                    InsertOnlineGrassZoneSortedUnique(z);
-                    return;
-                }
-                float minExt = (ex < ez) ? ex : ez;
-                float maxExt = (ex >= ez) ? ex : ez;
-                int capRadD4 = (int)Math.Round((double)minExt * 10000.0);
-                int halfSegD4 = (int)Math.Round((double)(maxExt - minExt) * 10000.0);
-                if (capRadD4 <= 0) return;
-                OnlineGrassZone zc = default(OnlineGrassZone);
-                zc.TriggerId = triggerId;
-                zc.ShapeType = 2;
-                zc.CenterX = cx;
-                zc.CenterZ = cz;
-                zc.RadiusD4 = capRadD4;
-                if (ex >= ez)
-                {
-                    zc.SegAX = cx - halfSegD4;
-                    zc.SegAZ = cz;
-                    zc.SegBX = cx + halfSegD4;
-                    zc.SegBZ = cz;
-                }
-                else
-                {
-                    zc.SegAX = cx;
-                    zc.SegAZ = cz - halfSegD4;
-                    zc.SegBX = cx;
-                    zc.SegBZ = cz + halfSegD4;
-                }
-                InsertOnlineGrassZoneSortedUnique(zc);
-            }
-        }
-
-        public static void RegisterOnlineGrassTrigger(GrassTriggerObj trigger)
-        {
-            if (trigger == null || trigger.mTriggerId <= 0 || trigger.mTriggerId >= 64)
-            {
-                return;
-            }
-            try
-            {
-                Component[] cols = trigger.GetComponents(typeof(Collider));
-                if (cols != null && cols.Length > 0)
-                {
-                    for (int i = 0; i < cols.Length; i++)
-                    {
-                        Collider c = cols[i] as Collider;
-                        if (c != null)
-                        {
-                            TryAddOnlineGrassZoneFromCollider(trigger.mTriggerId, c);
-                        }
-                    }
-                }
-                else
-                {
-                    Collider single = trigger.GetComponent(typeof(Collider)) as Collider;
-                    if (single != null)
-                    {
-                        TryAddOnlineGrassZoneFromCollider(trigger.mTriggerId, single);
-                    }
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        public static void EnsureOnlineGrassZonesScanned()
-        {
-            if (_onlineGrassZonesScanned)
-            {
-                return;
-            }
-            try
-            {
-                UnityEngine.Object[] objs = UnityEngine.Object.FindObjectsOfType(typeof(GrassTriggerObj));
-                if (objs != null && objs.Length > 0)
-                {
-                    for (int i = 0; i < objs.Length; i++)
-                    {
-                        GrassTriggerObj gt = objs[i] as GrassTriggerObj;
-                        if (gt != null)
-                        {
-                            RegisterOnlineGrassTrigger(gt);
-                        }
-                    }
-                    if (_onlineGrassZones.Count > 0)
-                    {
-                        _onlineGrassZonesScanned = true;
-                    }
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        private static int ResolveOnlineActorGrassTriggerRadiusD4(BattleActor actor)
-        {
-            if (actor == null || actor.IsInvalid || actor.actorInfo == null || actor.IsBuilding())
-            {
-                return -1;
-            }
-            int actorId = actor.ActorId;
-            int cached;
-            if (actorId > 0 && _onlineActorGrassRadiusCache.TryGetValue(actorId, out cached))
-            {
-                return cached;
-            }
-
-            ActorInfo ai = actor.actorInfo;
-            ActorMovement move = (actor.behavior != null) ? actor.behavior.actorMovement : null;
-            if (move != null && move.IsEmptyObject())
-            {
-                if (actorId > 0) _onlineActorGrassRadiusCache[actorId] = -1;
-                return -1;
-            }
-
-            Collider col = (move != null) ? move.mCollider : null;
-            if (col == null && ai.sceneObj != null)
-            {
-                col = ai.sceneObj.GetComponent(typeof(Collider)) as Collider;
-            }
-            if (col == null)
-            {
-                if (ai.sceneObj != null && actorId > 0)
-                {
-                    _onlineActorGrassRadiusCache[actorId] = -1;
-                }
-                return -1;
-            }
-
-            float rawRadius = 0f;
-            BoxCollider bc = col as BoxCollider;
-            if (bc != null)
-            {
-                rawRadius = 0.5f * Mathf.Max(Mathf.Abs(bc.size.x), Mathf.Abs(bc.size.z));
-            }
-            else
-            {
-                Bounds cb = col.bounds;
-                Transform ctr = col.transform;
-                Vector3 ls = (ctr != null) ? ctr.lossyScale : Vector3.one;
-                float sx = Mathf.Abs(ls.x);
-                float sz = Mathf.Abs(ls.z);
-                float rx = (sx > 1e-4f) ? (Mathf.Abs(cb.extents.x) / sx) : Mathf.Abs(cb.extents.x);
-                float rz = (sz > 1e-4f) ? (Mathf.Abs(cb.extents.z) / sz) : Mathf.Abs(cb.extents.z);
-                rawRadius = 0.5f * (rx + rz);
-            }
-
-            int roleId = ai.iRole;
-            if (Battle.IsCopy(roleId))
-            {
-                roleId = Battle.GetCopySrcRoleId(roleId);
-            }
-            int scaleD4 = 10000;
-            try
-            {
-                int cfgScale = ActorDataBase.GetRoleModelScale(roleId);
-                if (cfgScale > 0)
-                {
-                    scaleD4 = cfgScale;
-                }
-            }
-            catch
-            {
-            }
-
-            long rawD4 = (long)Math.Round((double)rawRadius * 1000.0) * 10L;
-            int radiusD4 = (int)((rawD4 * (long)scaleD4) / 10000L);
-            if (radiusD4 < 0) radiusD4 = 0;
-            if (actorId > 0)
-            {
-                _onlineActorGrassRadiusCache[actorId] = radiusD4;
-            }
-            return radiusD4;
-        }
-
-        private static bool DoesActorHitOnlineGrassZone(OnlineGrassZone z, int px, int pz, int actorRadiusD4)
-        {
-            long rActor = (long)actorRadiusD4;
-            if (z.ShapeType == 1)
-            {
-                long dx = (long)px - (long)z.CenterX;
-                long dz = (long)pz - (long)z.CenterZ;
-                long sumR = (long)z.RadiusD4 + rActor;
-                return (dx * dx + dz * dz) <= (sumR * sumR);
-            }
-            if (z.ShapeType == 2)
-            {
-                long abx = (long)z.SegBX - (long)z.SegAX;
-                long abz = (long)z.SegBZ - (long)z.SegAZ;
-                long apx = (long)px - (long)z.SegAX;
-                long apz = (long)pz - (long)z.SegAZ;
-                long abLenSq = abx * abx + abz * abz;
-                long closestX;
-                long closestZ;
-                if (abLenSq <= 0L)
-                {
-                    closestX = (long)z.SegAX;
-                    closestZ = (long)z.SegAZ;
-                }
-                else
-                {
-                    long dot = apx * abx + apz * abz;
-                    if (dot <= 0L)
-                    {
-                        closestX = (long)z.SegAX;
-                        closestZ = (long)z.SegAZ;
-                    }
-                    else if (dot >= abLenSq)
-                    {
-                        closestX = (long)z.SegBX;
-                        closestZ = (long)z.SegBZ;
-                    }
-                    else
-                    {
-                        // Keep pure 64-bit integer projection without float or overflow (coords ~ 5e6 D4 -> abLenSq ~ 1e12)
-                        long tD4 = (dot * 10000L) / abLenSq;
-                        closestX = (long)z.SegAX + (abx * tD4) / 10000L;
-                        closestZ = (long)z.SegAZ + (abz * tD4) / 10000L;
-                    }
-                }
-                long cdx = (long)px - closestX;
-                long cdz = (long)pz - closestZ;
-                long sumR = (long)z.RadiusD4 + rActor;
-                return (cdx * cdx + cdz * cdz) <= (sumR * sumR);
-            }
-
-            // ShapeType == 0: 2D OBB in D4
-            long rdx = (long)px - (long)z.CenterX;
-            long rdz = (long)pz - (long)z.CenterZ;
-            long localU = Math.Abs((rdx * (long)z.AxisUX + rdz * (long)z.AxisUZ) / 10000L);
-            long localV = Math.Abs((rdx * (long)z.AxisVX + rdz * (long)z.AxisVZ) / 10000L);
-            long overU = localU - (long)z.HalfExtU;
-            if (overU < 0L) overU = 0L;
-            long overV = localV - (long)z.HalfExtV;
-            if (overV < 0L) overV = 0L;
-            return (overU * overU + overV * overV) <= (rActor * rActor);
-        }
-
-        public static int TryGetOnlineActorGrassId(Moba.Grass.ActorGrassInfo info)
-        {
-            if (!WemobaLanSession.IsOnlineGame)
-            {
-                return -1;
-            }
-            if (info == null || info.mActor == null || info.mActor.IsInvalid || info.mActor.actorInfo == null)
-            {
-                return 0;
-            }
-            if (!_onlineGrassZonesScanned)
-            {
-                EnsureOnlineGrassZonesScanned();
-            }
-            if (_onlineGrassZones.Count == 0)
-            {
-                return 0;
-            }
-            int actorRadiusD4 = ResolveOnlineActorGrassTriggerRadiusD4(info.mActor);
-            if (actorRadiusD4 < 0)
-            {
-                return 0;
-            }
-            LogicTransform lt = info.mActor.actorInfo.Transform;
-            LogicVector3 pos = (lt != null) ? lt.position : info.mActor.actorInfo.Position;
-            int px = pos.x;
-            int pz = pos.z;
-            for (int i = 0; i < _onlineGrassZones.Count; i++)
-            {
-                OnlineGrassZone z = _onlineGrassZones[i];
-                if (DoesActorHitOnlineGrassZone(z, px, pz, actorRadiusD4))
-                {
-                    return z.TriggerId;
-                }
-            }
-            return 0;
-        }
-
         // --- Item 2: Seal HideController::updateView Unilateral curAim / mTargetList Mutation ---
         public static void OnHideControllerUpdateViewSetTarget(BattleActor controlActor, ActorInfo targetActor, bool needAiTarget)
         {
@@ -11438,7 +10803,7 @@ namespace WemobaLan
             {
                 return LogicVector3.Zero();
             }
-            if (WemobaLanSession.IsOnlineGame && WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
+            if (ShouldUseAuthoritativeNav() && WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
             {
                 LogicTransform lt = actor.actorInfo.Transform;
                 if (lt != null)
@@ -11465,7 +10830,7 @@ namespace WemobaLan
             {
                 return pos.y;
             }
-            if (!WemobaLanSession.IsOnlineGame)
+            if (!ShouldUseAuthoritativeNav())
             {
                 if (self.bHasBaseY)
                 {
@@ -11474,25 +10839,12 @@ namespace WemobaLan
                 self.CalcBaseY(pos);
                 return self.baseY;
             }
-            LogicVector3 qLv = LogicVector3.FromFloat(pos);
-            Vector3 qPos = new Vector3(DecimalMath.IntD4ToFloatD3(qLv.x), 0f, DecimalMath.IntD4ToFloatD3(qLv.z));
-            NavMeshHit hit;
-            if (NavMesh.SamplePosition(qPos, out hit, 1000f, -1))
-            {
-                float qY = DecimalMath.IntD4ToFloatD3(DecimalMath.FloatD3ToIntD4(hit.position.y));
-                if (WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
-                {
-                    self.baseY = qY;
-                    self.bHasBaseY = true;
-                }
-                return qY;
-            }
-            return self.baseY;
+            return WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame ? GetMapBaseY(self) : GroundFloat;
         }
 
         public static bool InterceptOnlinePathMgrSetPath(Moba.Move.PathMgr mgr, List<LogicVector3> pathList)
         {
-            if (!WemobaLanSession.IsOnlineGame)
+            if (!ShouldUseAuthoritativeNav())
             {
                 return false;
             }
@@ -11501,20 +10853,26 @@ namespace WemobaLan
                 return true;
             }
             mgr.CleanPath();
-            Battle curBattle = BattleUitls.CurrentBattle;
-            for (int i = 0; i < pathList.Count; i++)
+            if (pathList.Count == 0) return true;
+            LogicVector3 actorPos = ActorPoint(mgr.mActor);
+            long best = long.MaxValue;
+            // Original reverse scan keeps the later node on ties, always
+            // includes the final point, and skips earlier nodes within 4.5m.
+            for (int i = pathList.Count - 1; i >= 0; --i)
             {
-                Vector3 pos = pathList[i].ToFloat();
-                if (curBattle != null && curBattle.mMeshMap != null)
+                LogicVector3 point = pathList[i];
+                int x, z, poly;
+                Nav.NearestPointD4(point.x, point.z, 50000, out x, out z, out poly);
+                mgr.mPointList.Add(new LogicVector3(x, Ground, z).ToFloat());
+                long dx = (long)x - actorPos.x, dz = (long)z - actorPos.z;
+                long distance = dx * dx + dz * dz;
+                if (i == pathList.Count - 1 || (distance >= 45000L * 45000 && distance < best))
                 {
-                    curBattle.mMeshMap.GetPositionAround(ref pos, 5f);
+                    best = distance;
+                    mgr.mStartIndex = i;
                 }
-                pos = LogicVector3.FromFloat(pos).ToFloat();
-                mgr.mPointList.Add(pos);
             }
-            Vector3 actorPos = (mgr.mActor != null) ? mgr.mActor.GetActorPosition() : Vector3.zero;
-            actorPos = LogicVector3.FromFloat(actorPos).ToFloat();
-            mgr.mStartIndex = mgr.FindNearestPointIndex(actorPos);
+            mgr.mPointList.Reverse();
             if (mgr.mStartIndex < pathList.Count - 1)
             {
                 mgr.mStartIndex++;
@@ -12812,7 +12170,7 @@ namespace WemobaLan
 
         public static bool ShouldSkipOnlineNavMeshObstructAvoid()
         {
-            return WemobaLanSession.IsOnlineGame;
+            return ShouldUseAuthoritativeNav();
         }
 
         public static bool InterceptSurrenderInit(SurrenderAI ai)
@@ -13125,6 +12483,7 @@ namespace WemobaLan
 
         public static void OnLocalDriverDeInit()
         {
+            WemobaHdTouchProxy.Clear();
             WemobaGraphicsQuality.SetLocalDriverPending(false);
             WemobaPracticeSandbox.ResetOnBattleExit();
             WemobaPveSandbox.OnBattleExit();
@@ -13403,6 +12762,7 @@ namespace WemobaLan
             {
                 return false;
             }
+            if (ShouldUseAuthoritativeNav()) return WallD4(ActorPoint(a), ActorPoint(b));
             try
             {
                 return a.OwnerBattle.mMeshMap.HasObstructBetween(

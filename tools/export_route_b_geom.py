@@ -15,6 +15,7 @@ OUT = ROOT / 'data/route-b'
 APK = ROOT / 'out/wemoba-lan-v19-unified-signed.apk'
 MAPS = [('bigmap', 1902, 'moba3_HD', 80520, 1145, 42, 34),
         ('classicmap', 1901, 'moba_HD', 1090, 438, 27, 14),
+        ('moba4', 1908, 'level20', 190, 154, 8, 8),
         ('map1', 1, 'map1', 28710, 109, 4, 4)]
 CELL = 50000
 
@@ -50,14 +51,16 @@ def heroes(apk):
             stride, count = unpack_from('<II', t, 8)
             tables[name(b)] = {unpack_from('<H', t, p)[0]: t[p:p+stride]
                                for p in range(140, 140+stride*count, stride)}
-    result, cache = {}, {}
-    for hero, row in sorted(tables['HeroDesc'].items()):
-        skin = tables['HeroSkinDesc'][integer(row, 4242)]
-        folder, prefab = skin[66:322].split(b'\0')[0].decode().lower().split('/')[-2:]
+    # This Unity build strips all CapsuleCollider getters. Preserve each
+    # visual skin's actual float dimensions separately from the logic hash.
+    cache, capsules = {}, {}
+    for sid, skin in sorted(tables['HeroSkinDesc'].items()):
+        model = skin[66:322].split(b'\0')[0].decode().lower()
+        if '/' not in model:
+            continue
+        folder, prefab = model.split('/')[-2:]
         path = 'char_' + folder + '.bytes'
-        if hero == 31 and 'assets/Res/' + path not in apk.namelist:
-            check(prefab == 'h_firewizard_pre', prefab)
-            result[hero] = -1
+        if 'assets/Res/' + path not in apk.namelist:
             continue
         if path not in cache:
             caps = {}
@@ -67,12 +70,19 @@ def heroes(apk):
                     if cid == 136:
                         go = data[integer(b, 4)][1]
                         key = name(go, 8+12*integer(go)).lower()
-                        caps[key] = round(unpack_from('<f', b, 20)[0]*1000)*10
+                        caps[key] = b[20:44]  # radius, height, direction, center.xyz
             cache[path] = caps
-        result[hero] = cache[path][prefab]
+        if prefab in cache[path]:
+            capsules[sid] = cache[path][prefab]
+    check(len(capsules) == 213, "incomplete skin capsule table")
+    result = {}
+    for hero, row in sorted(tables['HeroDesc'].items()):
+        sid = integer(row, 4242)
+        check((sid in capsules) == (hero != 31), hero)
+        result[hero] = -1 if hero == 31 else round(unpack_from('<f', capsules[sid])[0]*1000)*10
     check(len(result) == 101 and result[62] == 9800 and result[42] == 8700
           and all(r > 0 or (k, r) == (31, -1) for k, r in result.items()), result)
-    return result
+    return result, b"".join(pack("<i", sid)+cap for sid, cap in capsules.items())
 
 
 def world(data, transform, point):
@@ -142,7 +152,7 @@ def polygons(nav, ground):
         count, nv = unpack_from('<II', tile, 24)
         vertices = []
         for x, y, z in iter_unpack('<fff', tile[104:104+12*nv]):
-            check(int((y+0.0001)*1000)*10 == ground, y)
+            check(int((y+0.0001)*1000)*10 in ((190, 1190) if ground == 190 else (ground,)), y)
             vertices.append((round(x*10000), round(z*10000)))
         base = len(polys)
         for j in range(count):
@@ -190,7 +200,7 @@ def polygons(nav, ground):
 def encode(spec, nav, scene, zones, radii):
     key, mid, source, y, np, ng, nt = spec
     rings, seams = polygons(nav, y)
-    check(seams == {1902: 83, 1901: 2, 1: 0}[mid], ('cross-tile portals', seams))
+    check(seams == {1902: 83, 1901: 2, 1908: 4, 1: 0}[mid], ('cross-tile portals', seams))
     check((len(rings), len(zones), len(set(g[0] for g in zones))) == (np, ng, nt),
           (key, len(rings), len(zones), set(g[0] for g in zones)))
     verts = sorted({a for ring in rings for a, _, _ in ring})
@@ -243,10 +253,10 @@ def encode(spec, nav, scene, zones, radii):
 
 
 def bake(apk):
-    radii = heroes(apk)
+    radii, capsules = heroes(apk)
     hd = {k.lower(): v for k, v in bundle(apk, 'HDScenes.unity3d').items()}
     files, maps, scanned = {}, {}, []
-    for source in ('level12', 'level15', 'level18', 'level21', 'moba_HD', 'moba3_HD', 'moba5_HD'):
+    for source in ('level12', 'level15', 'level18', 'level20', 'level21', 'moba_HD', 'moba3_HD', 'moba5_HD'):
         sd = source.startswith('level')
         raw = apk.read_data_raw(source) if sd else hd['buildplayer-'+source.lower()]
         sf = SerializedFileV9(source, raw)
@@ -270,9 +280,10 @@ def bake(apk):
             key = spec[0]
             files[key+'.wmap'], maps[key] = encode(spec, nav, raw, zones, radii)
     size = sum(map(len, files.values()))
-    check(len(files) == 3 and 100*1024 <= size <= 250*1024, size)
+    check(len(files) == 4 and 100*1024 <= size <= 250*1024, size)
     manifest = dict(version=1, apk=APK.name, maps=maps, zeroDoorScenes=scanned,
                     heroRadiusD4=radii, exceptions={'31': 'h_firewizard_pre absent, v19 excluded'})
+    files['touch.bin'] = capsules
     files['manifest.json'] = (json.dumps(manifest, indent=2)+'\n').encode()
     return files
 
@@ -297,7 +308,7 @@ def main():
             path.write_bytes(raw)
         print(key, len(raw), sha256(raw).hexdigest())
     print('WMAP total bytes', sum(len(b) for k, b in files.items() if k.endswith('.wmap')))
-    print('PASS geometry, adjacency, grid, grass, 101 hero records, 7 zero-door scenes',
+    print('PASS geometry, adjacency, grid, grass, 101 hero records, 8 zero-door scenes',
           'and byte reproducibility' if args.verify else '')
 
 

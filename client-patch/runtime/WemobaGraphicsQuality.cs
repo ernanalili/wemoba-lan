@@ -6,8 +6,6 @@ using UnityEngine;
 
 namespace WemobaLan
 {
-    // Shared HD navigation for LAN and replays. Only a confirmed local PVC
-    // driver may opt into the matching built-in scene before ChangeScene.
     public static class WemobaGraphicsQuality
     {
         private const string PrefPictureToggleKey = "Wemoba_PictureToggle_v1";
@@ -20,7 +18,7 @@ namespace WemobaLan
 
         private static bool _pendingHDSelection;
         private static bool _localDriverPending;
-        private static string _offlineScene;
+        private static string _normalBattleScene;
 
         private static bool _frameRateLoaded = false;
         private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
@@ -205,7 +203,7 @@ namespace WemobaLan
                 // Patched NotifySceneEffect also runs at FinishBattleAll. Never destroy
                 // or deactivate a scene subtree, even during HD flag transitions.
                 Messenger.Broadcast("LodSceneEffect");
-                if ((CoreEntry.m_isInHDScene || _offlineScene != null) && _sceneRoot == null && !_applyingQuality)
+                if ((CoreEntry.m_isInHDScene || _normalBattleScene != null) && _sceneRoot == null && !_applyingQuality)
                 {
                     // FinishBattleAll runs after LoadLevelAsync. Pay the one-time scan
                     // under loading even for HD, so a later UI click just toggles renderers.
@@ -362,65 +360,54 @@ namespace WemobaLan
 
         internal static void SetLocalDriverPending(bool local)
         {
-            _offlineScene = null;
+            _normalBattleScene = null;
             _localDriverPending = local;
+        }
+
+        internal static string NormalizeMapName(string name)
+        {
+            switch (name)
+            {
+                case "moba2_y": case "moba2_s": return "moba2";
+                case "moba_y": return "moba";
+                case "map1_y": case "map1_s": return "map1";
+                case "moba3_s": case "moba3_new_s": case "moba3_new_y": return "moba3_new";
+                case "moba5_s": case "moba5_y": return "moba5";
+                default: return HDSceneController.GetNormalSceneName(name);
+            }
+        }
+
+        private const bool ALLOW_ONLINE_CLASSIC_MAP_SD_MIX = false;
+
+        private static bool CanUseNormal(string normal, bool network)
+        {
+            if (normal == "moba2" && network && !ALLOW_ONLINE_CLASSIC_MAP_SD_MIX) return false;
+            if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "map1")
+                return false;
+            try { return Application.CanStreamedLevelBeLoaded(normal); }
+            catch { return false; }
         }
 
         internal static void SelectBattleScene(Battle battle)
         {
             bool local = _localDriverPending;
             SetLocalDriverPending(false);
-            if (!local || !(battle is PVCMobaBattle) || HasNetworkOrReplayContext() ||
-                GetPictureToggle() == 3) return;
-            try
-            {
-                // InitMap runs before the driver is known. Keep its canonical stage
-                // for MeshMapMgr and spawners, which both normalize HD names.
-                // ChangeScene calls the resolver again after Battle.OnInit.
-                BattleStageCreationParams stage = battle.CreationParams.stageParams;
-                string normal = HDSceneController.GetNormalSceneName(stage.stageName);
-                if (normal != "moba2" && normal != "moba3_new") return;
-                if (stage.stageID == 1913 || !Application.CanStreamedLevelBeLoaded(normal)) return;
-                _offlineScene = normal;
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning("[WemobaGraphics] Local scene unavailable: " + ex.Message);
-            }
+            bool network = LanHooks.ShouldUseAuthoritativeNav() || HasNetworkOrReplayContext();
+            if (!network && (!local || !(battle is PVCMobaBattle))) return;
+            if (GetPictureToggle() == 3 || battle == null) return;
+            string normal = LanHooks.ResolveLogicMapFileName(battle.CreationParams.stageParams.stageName);
+            if (!network && normal != "moba2" && normal != "moba3_new") return;
+            if (CanUseNormal(normal, network)) _normalBattleScene = normal;
         }
 
         public static string ResolveBattleSceneName(string sceneName)
         {
-            if (string.IsNullOrEmpty(sceneName))
-            {
-                return sceneName;
-            }
-
-            string normalized = sceneName;
-            // moba2_y has moba2 grid bounds but its navigation and grass are in big-map space.
-            if (normalized == "moba2_y" || normalized == "moba2_s")
-            {
-                normalized = "moba2";
-            }
-            else if (normalized == "map1_y")
-            {
-                normalized = "map1";
-            }
-            else if (normalized == "moba_y")
-            {
-                normalized = "moba";
-            }
-            else if (normalized == "moba3_s" || normalized == "moba3_new_s")
-            {
-                normalized = "moba3_new";
-            }
-
+            string normalized = LanHooks.ResolveLogicMapFileName(sceneName);
+            if (string.IsNullOrEmpty(normalized)) return sceneName;
             try
             {
-                // Freeze the scene for the entire battle. UI changes only affect the next load.
-                if (_offlineScene != null && !HasNetworkOrReplayContext() &&
-                    HDSceneController.GetNormalSceneName(normalized) == _offlineScene)
-                    return _offlineScene;
+                // The selection is frozen at Battle.OnInit until the next driver.
+                if (_normalBattleScene == normalized) return normalized;
 
                 if (HDSceneController.HDEnabled() && HDSceneController.HDPackageExists())
                 {
@@ -456,6 +443,8 @@ namespace WemobaLan
             {
                 return true;
             }
+            string normal = canonicalMapId == 1901 ? "moba2" : canonicalMapId == 1913 ? "moba5" : "moba3_new";
+            if (GetPictureToggle() != 3 && CanUseNormal(normal, true)) return true;
             bool ready = EnsureEmbeddedHdResources();
             if (!ready)
             {
@@ -576,7 +565,7 @@ namespace WemobaLan
                     ClearTrimmedBattleVisualCaches();
                     ApplyLoadingQuality(pic);
                     Debug.Log("[WemobaGraphics] battle picture=" + pic + " qualityIndex=" + _unityLevel +
-                              " localScene=" + (_offlineScene ?? "default"));
+                              " localScene=" + (_normalBattleScene ?? "default"));
                     // The new scene does not exist yet. Index it from BattleCamera.LateUpdate.
                     _notifyVisuals = false;
                     _pendingVisuals = true;
@@ -655,7 +644,7 @@ namespace WemobaLan
             IndexMeshes(root.transform.Find("Mesh_GPR"));
             Transform grass = root.transform.Find("GrassVertexColor");
             IndexMeshes(grass);
-            if (grass != null && _offlineScene == null)
+            if (grass != null && _normalBattleScene == null)
                 _touchPlants = grass.gameObject.GetComponentsInChildren(typeof(TouchBlend), true);
 
             // moba_HD and moba3_HD place their ambient particles at different depths.
@@ -663,7 +652,7 @@ namespace WemobaLan
             if (fx == null) fx = root.transform.Find("Mesh_GPR/scene_lod0/Effect");
             if (fx != null)
             {
-                if (_offlineScene != null)
+                if (_normalBattleScene != null)
                 {
                     // Baked decorative fire/water planes in the normal maps.
                     Component[] planes = fx.gameObject.GetComponentsInChildren(typeof(MeshRenderer), true);
@@ -698,7 +687,7 @@ namespace WemobaLan
                 int index = DetailIndex(name);
                 // These exact HD mesh nodes contain only Transform/MeshFilter/
                 // MeshRenderer in all three bundles. Leave the trees themselves.
-                if (_offlineScene == null && index < 0)
+                if (_normalBattleScene == null && index < 0)
                 {
                     if (name == "light_grass_06a_pre" || name == "lotus_leaf_001_a_pre") index = 1;
                     else if (name == "Forest_tree_016_leaf2_pre" || name == "Forest_tree_016_leaf_pre") index = 0;
@@ -718,7 +707,7 @@ namespace WemobaLan
                 ApplyRenderSettings(pic, false);
                 bool applied = WemobaBattleRenderGuard.ApplyCameraQuality(BattleCamera.Instance);
                 WemobaBattleRenderGuard.RequestCheck("quality");
-                if (CoreEntry.m_isInHDScene || _offlineScene != null)
+                if (CoreEntry.m_isInHDScene || _normalBattleScene != null)
                 {
                     int tier = pic == 2 ? 0 : (pic == 0 ? 1 : (pic == 1 ? 2 : 3));
                     if (_sceneRoot == null && tier != 3)

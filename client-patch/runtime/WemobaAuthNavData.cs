@@ -27,6 +27,7 @@ namespace WemobaLan
                 name == "moba5" || name == "bigmap" || name == "BigMap") return "bigmap";
             if (name == "1901" || name == "moba2" || name == "classicmap" || name == "ClassicMap")
                 return "classicmap";
+            if (name == "1908" || name == "moba4") return "moba4";
             if (name == "1" || name == "map1" || name == "Map1") return "map1";
             return null;
         }
@@ -36,8 +37,36 @@ namespace WemobaLan
             string key = Resolve(name);
             if (key == "bigmap") return 80520;
             if (key == "classicmap") return 1090;
+            if (key == "moba4") return 190;
             if (key == "map1") return 28710;
             throw new ArgumentException("Unknown WMAP");
+        }
+
+        static readonly System.Collections.Hashtable cache = new System.Collections.Hashtable();
+
+        public static WemobaAuthNavData Load(string name)
+        {
+            string key = Resolve(name);
+            if (key == null) throw new ArgumentException("Unknown WMAP: " + name);
+            lock (cache)
+            {
+                WemobaAuthNavData data = cache[key] as WemobaAuthNavData;
+                if (data != null) return data;
+                using (Stream stream = typeof(WemobaAuthNavData).Assembly.GetManifestResourceStream(key + ".wmap"))
+                {
+                    Require(stream != null && stream.Length <= 262144);
+                    using (BinaryReader reader = new BinaryReader(stream))
+                        data = new WemobaAuthNavData(reader.ReadBytes((int)stream.Length));
+                }
+                Require(data.Name == key);
+                cache[key] = data;
+                return data;
+            }
+        }
+
+        public static string GetGeometryHashHex(int canonicalMapId)
+        {
+            return Load(canonicalMapId.ToString()).GeometryFNV64.ToString("x16");
         }
 
         internal static void Require(bool ok)
@@ -70,6 +99,7 @@ namespace WemobaLan
                 Require(doors == 0 && heroes == 101 && nv > 0 && ne >= np*3);
                 Require((MapId == 1902 && np == 1145 && ng == 42) ||
                         (MapId == 1901 && np == 438 && ng == 27) ||
+                        (MapId == 1908 && np == 154 && ng == 8) ||
                         (MapId == 1 && np == 109 && ng == 4));
                 X0 = r.ReadInt32(); Z0 = r.ReadInt32(); Cell = r.ReadInt32();
                 Width = r.ReadUInt16(); Height = r.ReadUInt16();

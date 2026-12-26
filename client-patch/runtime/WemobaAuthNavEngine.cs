@@ -13,6 +13,9 @@ namespace WemobaLan
         WemobaAuthObb[] obstacles;
         int obstacleCount;
 
+        internal int GroundY { get { return d.GroundY; } }
+        internal WemobaAuthGrassTable Grass { get { return d.Grass; } }
+
         public WemobaAuthNavEngine(WemobaAuthNavData data)
         {
             d = data;

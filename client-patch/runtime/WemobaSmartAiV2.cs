@@ -169,7 +169,7 @@ namespace WemobaLan
             }
 
             // Online lockstep: 100% symmetric across both teams, NEVER reads local player perspective
-            if (WemobaLanSession.IsOnlineGame)
+            if (LanHooks.ShouldUseAuthoritativeNav())
             {
                 if (!WemobaLanSession.ShouldActorUseAutoAI(actor))
                 {
@@ -263,7 +263,7 @@ namespace WemobaLan
         /// </summary>
         private static int GetAsymmetricAdvantage(BattleActor actor)
         {
-            if (WemobaLanSession.IsOnlineGame) return 0;
+            if (LanHooks.ShouldUseAuthoritativeNav()) return 0;
             Battle battle = actor.OwnerBattle;
             BattleTeam opp = battle.GetOppositeTeam(actor.Team);
             int myRoster = CountTeamHeroRoster(actor.Team);
@@ -1076,7 +1076,7 @@ namespace WemobaLan
         private static bool IsOfflineEasyBotHero(BattleActor actor)
         {
             if (actor == null || actor.OwnerBattle == null || actor.actorInfo == null) return false;
-            if (WemobaLanSession.IsOnlineGame) return false;
+            if (LanHooks.ShouldUseAuthoritativeNav()) return false;
             if ((BattleUitls.IsPVEMode() && !actor.OwnerBattle.IsPveMobaMode()) || BattleUitls.IsArenaMode() ||
                 actor.OwnerBattle.IsGuideMode() || actor.OwnerBattle.IsPVEHDMode())
             {

@@ -17,6 +17,21 @@
       "navSHA256": "cfd082592d9a0d53e3ffc9947579dc981ef471bd8c145de07746c446f4ec8644",
       "sceneSHA256": "d6adff2d1150bc5fa6932c6c7a3992c03fadac69c5cdb6a8b7ecd19e93a7348e"
     },
+    "moba4": {
+      "id": 1908,
+      "source": "level20",
+      "groundY": 190,
+      "polygons": 154,
+      "grass": 8,
+      "triggers": 8,
+      "doors": 0,
+      "crossTilePortals": 4,
+      "bytes": 12264,
+      "fnv64": "2f353ef2653b0ac0",
+      "sha256": "c7959f6752b8e28e8e1d1044441b6970c6f1369810f5525f366b3fe0dc6e3a91",
+      "navSHA256": "72ea5121079e259f844bbc4695ceca7a8d366921bb752c5ef45829743c19cb2e",
+      "sceneSHA256": "0c7b8659005574eb0fae4cdccadbbf94dfe18a25ee87f4129719a3575346db37"
+    },
     "classicmap": {
       "id": 1901,
       "source": "moba_HD",
@@ -52,6 +67,7 @@
     "level12",
     "level15",
     "level18",
+    "level20",
     "level21",
     "moba_HD",
     "moba3_HD",

@@ -236,7 +236,15 @@ export interface RoomSnapshot {
   players: PlayerPublicView[];
 }
 
-export interface CreateRoomReq extends HelloReq {
+export interface GeometryHandshake {
+  logic_engine_ver?: number;
+  nav_geom_hash?: string;
+  map_id?: number;
+  // Code-only join/reconnect cannot know the room map before the first snapshot.
+  nav_geom_hashes?: Record<string, string>;
+}
+
+export interface CreateRoomReq extends HelloReq, GeometryHandshake {
   mode?: MatchMode;
   create_secret?: string;
   nickname?: string;
@@ -246,7 +254,6 @@ export interface CreateRoomReq extends HelloReq {
   summoner_skill_id?: number;
   summoner_skill_2?: number;
   stone_ids?: number[];
-  map_id?: number;
   mainland_play_type?: number;
   client_build?: number;
   data_hash?: string;
@@ -264,7 +271,7 @@ export interface CreateRoomResp {
   room: RoomSnapshot;
 }
 
-export interface JoinRoomReq extends HelloReq {
+export interface JoinRoomReq extends HelloReq, GeometryHandshake {
   room_code: string;
   nickname?: string;
   player_id?: string;
@@ -395,7 +402,7 @@ export interface BattleStartPayload {
   forced_by_timeout: boolean;
 }
 
-export interface ReconnectReq {
+export interface ReconnectReq extends GeometryHandshake {
   room_code: string;
   player_id: string;
   last_synced_frame?: number;

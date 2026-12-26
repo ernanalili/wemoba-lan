@@ -8,7 +8,7 @@ using Mono.Cecil.Cil;
 
 namespace WemobaPatcher
 {
-    public static class Program
+    public static partial class Program
     {
         private sealed class DevHotfixOptions
         {
@@ -2412,7 +2412,7 @@ namespace WemobaPatcher
             MethodReference getFrameRateSetting = ImportHook(mod, hooksType, "GetFrameRateSetting", 0);
             MethodReference setFrameRateSetting = ImportHook(mod, hooksType, "SetFrameRateSetting", 1);
             MethodReference applyFpsAndVsync = ImportHook(mod, hooksType, "ApplyFrameRateAndVSync", 0);
-            MethodReference resolveBattleSceneName = ImportHook(mod, hooksType, "ResolveBattleSceneName", 1);
+            MethodReference resolveBattleSceneName = ImportHook(mod, hooksType, "ResolveVisualBattleSceneName", 1);
             MethodReference onDeleteHdBlocked = ImportHook(mod, hooksType, "OnDeleteHDPackageBlocked", 0);
 
             ReplaceBodyWithStaticCall0(RequireMethod(sysSettings, "get_PictureToggle", 0), getPictureToggle);
@@ -2446,7 +2446,7 @@ namespace WemobaPatcher
             // Seal original bug: switching to Low quality (PictureToggle == 2) used to physically delete 54MB HDScenes bundle.
             ReplaceBodyWithStaticCall0(RequireMethod(RequireType(mod, "HDSceneController"), "DeleteHDPackage", 0), onDeleteHdBlocked);
 
-            // Force unified authoritative HD scene geometry across all 4 graphics tiers (eliminates NavMesh & GrassTriggerObj desync).
+            // Select only the visual scene here.
             MethodDefinition highSceneMd = RequireMethod(RequireType(mod, "GodxVisuals"), "HighScene", 1);
             highSceneMd.Body.Variables.Clear();
             highSceneMd.Body.ExceptionHandlers.Clear();
@@ -2459,7 +2459,7 @@ namespace WemobaPatcher
                 hsil.Append(hsil.Create(OpCodes.Ret));
             }
 
-            // Route LevelDataBase::GetMapFileName(int) return value through ResolveBattleSceneName so stageName stays identical across all 4 tiers.
+            // Route LevelDataBase::GetMapFileName(int) return value through ResolveLogicMapFileName so stageName stays identical across all 4 tiers.
             MethodDefinition getMapFileMd = RequireMethod(RequireType(mod, "LevelDataBase"), "GetMapFileName", 1);
             ExpandShortBranches(getMapFileMd.Body);
             List<Instruction> mapRetSites = new List<Instruction>();
@@ -2477,7 +2477,7 @@ namespace WemobaPatcher
             ILProcessor mfil = getMapFileMd.Body.GetILProcessor();
             foreach (Instruction retIns in mapRetSites)
             {
-                Instruction callResolve = mfil.Create(OpCodes.Call, resolveBattleSceneName);
+                Instruction callResolve = mfil.Create(OpCodes.Call, ImportHook(mod, hooksType, "ResolveLogicMapFileName", 1));
                 mfil.InsertBefore(retIns, callResolve);
                 RetargetBranches(getMapFileMd.Body, retIns, callResolve);
             }
@@ -4276,25 +4276,7 @@ namespace WemobaPatcher
 
         private static void ApplyStageAZeroDesyncRootFixes(ModuleDefinition mod, TypeDefinition hooksType)
         {
-            // 1. P0-1: Replace Unity C++ NavMeshAgent (AMAgentByMesh) with WemobaLanDeterministicMoveAgent in online matches
-            MethodDefinition agentCreateMd = RequireMethod(RequireType(mod, "Moba.Move.ActorMoveAgent"), "Create", 1);
-            ExpandShortBranches(agentCreateMd.Body);
-            {
-                MethodReference tryCreateHook = ImportHook(mod, hooksType, "TryCreateOnlineDeterministicMoveAgent", 1);
-                ILProcessor il = agentCreateMd.Body.GetILProcessor();
-                Instruction origFirst = agentCreateMd.Body.Instructions[0];
-                VariableDefinition customVar = new VariableDefinition(agentCreateMd.ReturnType);
-                agentCreateMd.Body.Variables.Add(customVar);
-                agentCreateMd.Body.InitLocals = true;
-
-                il.InsertBefore(origFirst, il.Create(OpCodes.Ldarg_0));
-                il.InsertBefore(origFirst, il.Create(OpCodes.Call, tryCreateHook));
-                il.InsertBefore(origFirst, il.Create(OpCodes.Stloc, customVar));
-                il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, customVar));
-                il.InsertBefore(origFirst, il.Create(OpCodes.Brfalse, origFirst));
-                il.InsertBefore(origFirst, il.Create(OpCodes.Ldloc, customVar));
-                il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
-            }
+            ApplyRouteB(mod, hooksType);
 
             // Never allow ActorMovement::EnableNavAgent() to re-enable C++ NavMeshAgent in online matches
             PrependBoolInterceptVoid(
@@ -5489,16 +5471,6 @@ namespace WemobaPatcher
                 }
             }
 
-            // A.3a: CtrlElement::RegisterEvent() -> RegisterOnlineFountainDoor(this)
-            {
-                MethodDefinition regMd = RequireMethod(RequireType(mod, "CtrlElement"), "RegisterEvent", 0);
-                InsertBeforeEveryRet(
-                    regMd,
-                    ImportHook(mod, hooksType, "RegisterOnlineFountainDoor", 1),
-                    il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
-                );
-            }
-
             // A.3b: BattleObstruct::Update() skip render notify online + FrameTick(int) deterministic notify
             {
                 TypeDefinition obsType = RequireType(mod, "Moba.BattleObstruct");
@@ -6377,13 +6349,8 @@ namespace WemobaPatcher
 
             // Item 1: Pure 64-bit integer 15Hz authoritative grass geometry
             TypeDefinition grassTriggerType = RequireType(mod, "GrassTriggerObj");
-            PrependBoolInterceptVoid(RequireMethod(grassTriggerType, "OnTriggerEnter", 1), isOnlineMatch);
-            PrependBoolInterceptVoid(RequireMethod(grassTriggerType, "OnTriggerExit", 1), isOnlineMatch);
-            InsertBeforeEveryRet(
-                RequireMethod(grassTriggerType, "Awake", 0),
-                ImportHook(mod, hooksType, "RegisterOnlineGrassTrigger", 1),
-                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
-            );
+            PrependBoolInterceptVoid(RequireMethod(grassTriggerType, "OnTriggerEnter", 1), ImportHook(mod, hooksType, "ShouldUseAuthoritativeNav", 0));
+            PrependBoolInterceptVoid(RequireMethod(grassTriggerType, "OnTriggerExit", 1), ImportHook(mod, hooksType, "ShouldUseAuthoritativeNav", 0));
             PrependTriStateIntOverride(
                 mod,
                 RequireMethod(RequireType(mod, "Moba.Grass.ActorGrassInfo"), "GetCurrentGrassId", 0),
