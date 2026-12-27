@@ -580,7 +580,7 @@ namespace WemobaLan
             }
         }
 
-        private static BattleActor FindTeamBase(BattleTeam team)
+        internal static BattleActor FindTeamBase(BattleTeam team)
         {
             if (team == null || team.Members == null) return null;
             List<BattleActor> members = team.Members;

@@ -23,6 +23,9 @@ namespace WemobaLan
         public const int TIER_ENEMY_OPPRESSIVE = 3;
         public const int TIER_NIGHTMARE_FAIR = 4;
 
+        // BevActionTp requires magnitudeD4 > 20m. Its square is truncated to
+        // multiples of 10000 before taking the integer square root.
+        private const long FirstTpCastSq = ((200001L * 200001L + 9999L) / 10000L) * 10000L;
         private static readonly BevNodePrecondition TpPermission = new BevNodePrecondition();
 
         // D4 positions use 10,000 units per metre. Ignore elevation like ActorAIUtils.
@@ -105,10 +108,10 @@ namespace WemobaLan
             public int EscapeLastPosZ;
             public int EscapeLastMoveMs;
             public int EscapeReissueMs;
+            public int FountainHealStartMs;
             public int FountainStallStartMs;
-            public int FountainLastPosX;
-            public int FountainLastPosZ;
-            public int FountainKickMs;
+            public int FountainLane;
+            public int FountainBestDistance;
         }
 
         private static readonly HeroTacticalSlot[] _slots = new HeroTacticalSlot[32];
@@ -1238,16 +1241,12 @@ namespace WemobaLan
                 return 1;
             }
 
-            // Already near fountain & healed enough -> stop camping fountain
-            LogicVector3 spawnPos = ActorAIUtils.GetActorSpawnPos(owner);
+            // 5v5 creates springs from PVCSpawnMgr. There is no scene HeroPoint1,
+            // so ActorAIUtils.GetActorSpawnPos returns the world origin there.
+            // Use the same personal spawn as BevActionTp and BattleHero.Respawn.
+            LogicVector3 spawnPos = owner.actorInfo.m_SpawnPos;
             long fountainSq = DistanceSq(owner.actorInfo.Position, spawnPos);
-            if (fountainSq <= RangeSq(120000))
-            {
-                if (myHpPct >= 9200 && (!hasManaBar || myMpPct >= 8000))
-                {
-                    return 0;
-                }
-            }
+            if (fountainSq <= RangeSq(10000)) return 0; // BevActionTp arrival tolerance
 
             int macroTpDir;
             LogicVector3 macroTpPos;
@@ -1262,31 +1261,11 @@ namespace WemobaLan
 
             // Vanilla BevActionTp::DoUseTpSkill skips casting 9990201 when dist <= 20m (200000),
             // leaving stateId=Running -> CheckDeBuffFinished(BevActionTp.cs:154) aborts on Frame 1
-            // in a 15Hz thrash loop. Walk home cleanly via BevActionEscape for 11.5m~20m instead.
-            // BevActionTp._DoEnter uses the individual hero spawn, not the building centre.
-            long castSq = DistanceSq(owner.actorInfo.Position, owner.actorInfo.m_SpawnPos);
-            // magnitudeD4 discards the low four decimal digits of the square, then
-            // truncates the length. The first castable integer length is 200001.
-            const long firstCastSq = ((200001L * 200001L + 9999L) / 10000L) * 10000L;
-            if (castSq < firstCastSq)
+            // in a 15Hz thrash loop. Let BevActionEscape own the final walk home and its callback.
+            if (fountainSq < FirstTpCastSq)
             {
-                if (fountainSq > RangeSq(115000))
-                {
-                    // Walk directly into own fountain instead of BEVESCAPE_LINE trapping bot at m_BirdFindPath[0] (12~19m outside fountain)
-                    if (owner.behavior != null && owner.behavior.logicMovement != null &&
-                        owner.m_BuffCtrlEffect != null && owner.m_BuffCtrlEffect.IsCanMove())
-                    {
-                        _kitePathBuf.Clear();
-                        _kitePathBuf.Add(owner.actorInfo.Position);
-                        _kitePathBuf.Add(spawnPos);
-                        owner.behavior.logicMovement.MoveByPath(_kitePathBuf, null);
-                    }
-                    if (input.escapeParam != null)
-                    {
-                        input.escapeParam.bTrigger = true;
-                        input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
-                    }
-                }
+                input.escapeParam.bTrigger = true;
+                input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
                 return 0;
             }
 
@@ -1392,10 +1371,11 @@ namespace WemobaLan
             // If escaping hero already reached its own fountain safely with no immediate enemy nearby,
             // finish BevActionEscape immediately so vanilla OnCheckLineFinished (requiring tower<=8m or 2 minions<=6m)
             // can NEVER trap the bot inside the fountain forever with EnableVisual(false)!
-            LogicVector3 ownSpawn = ActorAIUtils.GetActorSpawnPos(owner);
-            long fdx = (long)myPos.x - (long)ownSpawn.x;
-            long fdz = (long)myPos.z - (long)ownSpawn.z;
-            if (HorizontalSq(fdx, fdz) <= 115000L * 115000L)
+            LogicVector3 ownSpawn = owner.actorInfo.m_SpawnPos;
+            long fDistSq = DistanceSq(myPos, ownSpawn);
+            bool walkHome = fDistSq < FirstTpCastSq && input.escapeParam.bTrigger &&
+                GetHpPctD4(owner) <= 4500 && !owner.OwnerBattle.IsPveMobaMode() && BattleServerLogicCtrl.iMapID != 1908;
+            if (fDistSq <= RangeSq(walkHome ? 10000 : 115000))
             {
                 BattleTeam oppForFountain = owner.OwnerBattle.GetOppositeTeam(owner.Team);
                 if (CountNearbyHeroes(owner, oppForFountain, 100000) == 0)
@@ -1412,6 +1392,16 @@ namespace WemobaLan
                 _slots[slotIdx].EscapeLastPosZ = myPos.z;
                 _slots[slotIdx].EscapeLastMoveMs = nowMs;
                 _slots[slotIdx].EscapeReissueMs = 0;
+            }
+
+            // _DoEnter installs the reversed lane, which ends outside healing range.
+            // Finish the short walk home with the escape node's own callback.
+            if (walkHome && _slots[slotIdx].EscapeReissueMs == 0 && owner.BuffCtrl.IsCanMove())
+            {
+                _kitePathBuf.Clear();
+                _kitePathBuf.Add(ownSpawn);
+                owner.behavior.logicMovement.MoveByPath(_kitePathBuf, node.OnLeaveFinished);
+                _slots[slotIdx].EscapeReissueMs = nowMs;
                 return;
             }
 
@@ -1438,7 +1428,6 @@ namespace WemobaLan
 
             // Low-HP bot stalled outside fountain (>11.5m, e.g. at m_BirdFindPath[0] or under own tower after
             // OnCheckLineFinished/path-end) -> keep walking straight into fountain instead of standing still.
-            long fDistSq = HorizontalSq(fdx, fdz);
             if (stallMs < 1400 && fDistSq > 115000L * 115000L && GetHpPctD4(owner) <= 3600 &&
                 (notRunning || stallMs >= 600) && (nowMs - _slots[slotIdx].EscapeReissueMs >= 400))
             {
@@ -1488,7 +1477,7 @@ namespace WemobaLan
                     }
                 }
 
-                LogicVector3 toHome = ActorAIUtils.GetActorSpawnPos(owner) - myPos;
+                LogicVector3 toHome = ownSpawn - myPos;
                 bool hasTower = NormalizeXZ(ref awayTower);
                 bool hasHome = NormalizeXZ(ref toHome);
                 LogicVector3 dir;
@@ -1616,7 +1605,8 @@ namespace WemobaLan
             EnsureBattleFresh(owner.OwnerBattle);
             int nowMs = owner.OwnerBattle.AccuTime;
             int slotIdx = GetSlotIndex(owner);
-            if (tier != TIER_VANILLA && !owner.actorInfo.IsDead()) GuardLane(owner, ref _slots[slotIdx]);
+            if ((tier != TIER_VANILLA || _slots[slotIdx].HeldSeekPath) && !owner.actorInfo.IsDead())
+                GuardLane(owner, ref _slots[slotIdx]);
             if (owner.actorInfo.IsDead() || owner.BuffCtrl == null ||
                 owner.BuffCtrl.IsInDebuff() || owner.BuffCtrl.IsInSoftCtrl())
             {
@@ -1628,15 +1618,11 @@ namespace WemobaLan
                 !(owner.m_AISystem.m_BevRootNode.GetActiveNode() is BevActionEscape)))
                 _slots[slotIdx].TowerOnlyEscape = false;
             if (_slots[slotIdx].InTowerRetreat || _slots[slotIdx].TowerOnlyEscape) return true;
+            // A sideways detour can keep resetting a displacement-based stall timer.
+            // Give the lane walk exclusive recovery while leaving a safe fountain.
+            if (TickFountainDeparture(owner, ref _slots[slotIdx], nowMs)) return true;
             if (RecoverBlockedRun(owner, nowMs, ref _slots[slotIdx])) return true;
             if (tier == TIER_VANILLA) return false;
-
-            // Deterministic Fountain-AFK Self-Healing Guard (pure D4 integers, 0 floats, symmetric online & offline):
-            // Prevents any healthy AI hero from getting stuck motionless inside its own fountain after respawn/recall/escape.
-            if (TickFountainAfkRecovery(owner, slotIdx, nowMs))
-            {
-                return true;
-            }
 
             bool isEscaping = IsHeroInEscapeNode(owner);
 
@@ -1807,9 +1793,11 @@ namespace WemobaLan
                 }
             }
 
-            int[] fallbackIds = (owner.Team.m_TeamType == BattleTeamType.TeamType_Red)
-                ? new int[] { 8, 3, 4, 2 }
-                : new int[] { 7, 6, 1, 5 };
+            bool red = owner.Team.m_TeamType == BattleTeamType.TeamType_Red;
+            int map = BattleServerLogicCtrl.iMapID;
+            int[] fallbackIds = (map == 1 || map == 3)
+                ? (red ? new int[] { 3, 4 } : new int[] { 1, 2 })
+                : (red ? new int[] { 8, 3, 4 } : new int[] { 7, 6, 1 });
             int startOff = Math.Abs(owner.ActorId) % fallbackIds.Length;
             for (int i = 0; i < fallbackIds.Length; i++)
             {
@@ -1824,106 +1812,113 @@ namespace WemobaLan
             return null;
         }
 
-        private static bool TickFountainAfkRecovery(BattleActor owner, int slotIdx, int nowMs)
+        private static bool TickFountainDeparture(BattleActor owner, ref HeroTacticalSlot slot, int now)
         {
-            // Wait until after the 8s opening fountain gate (12s safety margin)
-            if (nowMs < 12000 || owner.OwnerBattle == null || owner.actorInfo == null || owner.m_AISystem == null)
+            LogicVector3 here = owner.actorInfo.Position;
+            AISystem ai = owner.m_AISystem;
+            long homeSq = DistanceSq(here, owner.actorInfo.m_SpawnPos);
+            if (homeSq > RangeSq(125000) || owner.OwnerBattle.IsPveMobaMode() ||
+                ai.m_BevRootNode == null || owner.IsCmdMoving() || !owner.BuffCtrl.IsCanMove() ||
+                WemobaHeroFixes.IsActorInProtectedSkillCast(owner) ||
+                CountNearbyHeroes(owner, owner.OwnerBattle.GetOppositeTeam(owner.Team), 140000) > 0 ||
+                (owner.AIActorAIVisual.IsTargetValid() && owner.AIActorAIVisual.IsTargetInVisual(owner.AIActorAIVisual.GetTarget())))
             {
-                _slots[slotIdx].FountainStallStartMs = 0;
-                return false;
-            }
-            if (owner.m_BuffCtrlEffect == null || !owner.m_BuffCtrlEffect.IsCanMove())
-            {
-                _slots[slotIdx].FountainStallStartMs = 0;
-                return false;
-            }
-
-            LogicVector3 myPos = owner.actorInfo.Position;
-            LogicVector3 spawnPos = ActorAIUtils.GetActorSpawnPos(owner);
-            long dx = (long)myPos.x - (long)spawnPos.x;
-            long dz = (long)myPos.z - (long)spawnPos.z;
-            if (HorizontalSq(dx, dz) > 125000L * 125000L) // > 12.5m from fountain: already out in map
-            {
-                _slots[slotIdx].FountainStallStartMs = 0;
+                slot.FountainHealStartMs = slot.FountainStallStartMs = slot.FountainLane = 0;
                 return false;
             }
 
-            int myHpPct = GetHpPctD4(owner);
-            int maxMp = owner.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_MP);
-            int myMpPct = (maxMp > 0) ? GetMpPctD4(owner) : 10000;
-            if (myHpPct < 9000 || (maxMp > 0 && myMpPct < 7500))
+            // Hold only at the actual arrival point, for at most the stock TP wait.
+            // MP can represent a non-regenerating resource and must never pin a bot.
+            if (GetHpPctD4(owner) < 9000)
             {
-                // Still healing in fountain
-                _slots[slotIdx].FountainStallStartMs = 0;
-                return false;
-            }
-
-            BattleTeam oppTeam = owner.OwnerBattle.GetOppositeTeam(owner.Team);
-            if (CountNearbyHeroes(owner, oppTeam, 140000) > 0)
-            {
-                // Enemy hero attacking base/fountain: let normal combat AI fight
-                _slots[slotIdx].FountainStallStartMs = 0;
-                return false;
-            }
-
-            if (_slots[slotIdx].FountainStallStartMs == 0)
-            {
-                _slots[slotIdx].FountainStallStartMs = nowMs;
-                _slots[slotIdx].FountainLastPosX = myPos.x;
-                _slots[slotIdx].FountainLastPosZ = myPos.z;
-                return false;
-            }
-
-            long mdx = (long)myPos.x - (long)_slots[slotIdx].FountainLastPosX;
-            long mdz = (long)myPos.z - (long)_slots[slotIdx].FountainLastPosZ;
-            if (HorizontalSq(mdx, mdz) >= 10000L * 10000L) // Moved >= 1.0m: actively leaving
-            {
-                _slots[slotIdx].FountainStallStartMs = nowMs;
-                _slots[slotIdx].FountainLastPosX = myPos.x;
-                _slots[slotIdx].FountainLastPosZ = myPos.z;
-                return false;
-            }
-
-            if (nowMs - _slots[slotIdx].FountainStallStartMs < 3500 || nowMs - _slots[slotIdx].FountainKickMs < 2000)
-            {
-                return false;
-            }
-
-            // Healthy AI hero has been stuck motionless inside its own fountain >= 3.5s -> self-heal & march out!
-            _slots[slotIdx].FountainKickMs = nowMs;
-            _slots[slotIdx].FountainStallStartMs = nowMs;
-            _slots[slotIdx].InRetreatHysteresis = false;
-
-            if (owner.m_AISystem.m_BevTreeInputData != null)
-            {
-                if (owner.m_AISystem.m_BevTreeInputData.escapeParam != null)
+                if (homeSq > RangeSq(10000) || BattleServerLogicCtrl.iMapID == 1908)
                 {
-                    owner.m_AISystem.m_BevTreeInputData.escapeParam.bTrigger = false;
+                    slot.FountainHealStartMs = slot.FountainStallStartMs = slot.FountainLane = 0;
+                    return false;
                 }
-                if (owner.m_AISystem.m_BevTreeInputData.cmdRescueBaseParam != null)
+                if (slot.FountainHealStartMs == 0) slot.FountainHealStartMs = now;
+                if (now - slot.FountainHealStartMs < 5000)
                 {
-                    owner.m_AISystem.m_BevTreeInputData.cmdRescueBaseParam.bTrigger = false;
+                    HoldLane(owner, ref slot, true);
+                    StopRun(owner);
+                    return true;
                 }
             }
+            else slot.FountainHealStartMs = 0;
 
-            owner.m_AISystem.EnableVisual(true);
-            owner.m_AISystem.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKPATH, true);
-            owner.m_AISystem.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, true);
-            owner.m_AISystem.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL, true);
-
-            if (owner.m_AISystem.m_BevRootNode != null)
+            slot.RunSinceMs = slot.DetourUntilMs = 0;
+            if (now < 8000) return true; // opening gate
+            BevActionSeekPath lane = ai.m_BevRootNode.GetActiveNode() as BevActionSeekPath;
+            if (lane == null)
             {
-                owner.m_AISystem.m_BevRootNode.Reset();
-            }
+                slot.FountainLane = 0;
+                if (slot.FountainStallStartMs == 0) slot.FountainStallStartMs = now;
+                if (now - slot.FountainStallStartMs < 1200) return true;
 
-            List<LogicVector3> seekPath = EnsureValidHeroSeekPath(owner);
-            if (seekPath != null && seekPath.Count >= 2 && owner.behavior != null && owner.behavior.logicMovement != null)
-            {
-                owner.behavior.logicMovement.MoveByPath(seekPath, null);
-                _slots[slotIdx].LastKiteMs = nowMs;
+                // Foundation runs BEFORE Evaluate/Tick. Exit stale nodes normally (including
+                // TP's lane restoration) and let SeekPath enter with its own finish callback.
+                ai.m_BevRootNode.Transition(ai.m_BevTreeInputData);
+                ai.SetBevCmdEscapeFinished();
+                ai.SetBevCmdRescueBaseFinished();
+                slot.InRetreatHysteresis = false;
+                ai.EnableVisual(true);
+                owner.AIActorAIVisual.UnLockTarget();
+                ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKPATH, true);
+                ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, true);
+                ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL, true);
+                EnsureValidHeroSeekPath(owner);
+                slot.FountainStallStartMs = now;
                 return true;
             }
-            return false;
+
+            List<LogicVector3> path = EnsureValidHeroSeekPath(owner);
+            if (path == null) return false;
+            int pid = owner.GetMobaPathID();
+            // On three-lane maps 7/8 already have a short approach before the
+            // crystal. Side lanes start directly at the turn out of the fountain.
+            int first = (pid == 7 || pid == 8) ? 1 : 0;
+            LogicVector3 corner = path[first];
+            int map = BattleServerLogicCtrl.iMapID;
+            if (map == 1 || map == 3)
+            {
+                // Map1's first points are BEYOND the crystal. Pass on the lane side.
+                BattleActor homeBase = WemobaAiMacroAndBuild.FindTeamBase(owner.Team);
+                if (homeBase == null) return false;
+                LogicVector3 crystal = homeBase.actorInfo.Position;
+                corner.x = crystal.x;
+                corner.z = crystal.z + (corner.z < crystal.z ? -60000 : 60000);
+                first = -1;
+            }
+
+            int distance = IntSqrt64(DistanceSq(here, corner));
+            if (slot.FountainLane == pid)
+            {
+                // Only a new best approach counts. Pacing back over the same metre cannot defer a retry.
+                if (distance <= slot.FountainBestDistance - 6500)
+                {
+                    slot.FountainBestDistance = distance;
+                    slot.FountainStallStartMs = now;
+                }
+                if (now - slot.FountainStallStartMs < 1200) return true;
+                StopRun(owner);
+            }
+            slot.FountainLane = pid;
+            slot.FountainBestDistance = distance;
+            slot.FountainStallStartMs = now;
+
+            // Both PathMgr implementations skip the nearest point, ignoring points
+            // closer than 4.5m. Put a midpoint before the turn so it survives that
+            // skip. At short range send the turn alone (the final point is never skipped).
+            _kitePathBuf.Clear();
+            if (distance >= 100000)
+            {
+                _kitePathBuf.Add(here + (corner - here) / 2);
+                _kitePathBuf.Add(corner);
+                for (int i = first + 1; i < path.Count; ++i) _kitePathBuf.Add(path[i]);
+            }
+            else _kitePathBuf.Add(corner);
+            owner.behavior.logicMovement.MoveByPath(_kitePathBuf, lane.OnLeaveFinished);
+            return true;
         }
 
         public static bool InterceptChangePvcSeekPathID(AIMapPathSystem pathSys, BattleActor actor)
@@ -2630,7 +2625,7 @@ namespace WemobaLan
             LogicVector3 away = myPos - target.actorInfo.Position;
             if (!NormalizeXZ(ref away)) return;
 
-            LogicVector3 toHome = ActorAIUtils.GetActorSpawnPos(owner) - myPos;
+            LogicVector3 toHome = owner.actorInfo.m_SpawnPos - myPos;
             LogicVector3 dir;
             if (NormalizeXZ(ref toHome))
             {

@@ -502,24 +502,6 @@ namespace WemobaLan
             return 200;
         }
 
-        private static LogicVector3 GetAllySpringPos(BattleActor owner)
-        {
-            if (owner != null && owner.Team != null && owner.Team.Members != null)
-            {
-                List<BattleActor> allies = owner.Team.Members;
-                int count = allies.Count;
-                for (int i = 0; i < count; i++)
-                {
-                    BattleActor a = allies[i];
-                    if (a != null && !a.IsInvalid && a.actorInfo != null && (a.ActorType == 7 || a.ActorType == 6))
-                    {
-                        return a.actorInfo.Position;
-                    }
-                }
-            }
-            return GetActorPos(owner);
-        }
-
         private static bool TryFindMinionShieldPos(
             BattleActor owner,
             LogicVector3 ownerPos,
@@ -769,7 +751,7 @@ namespace WemobaLan
             int reactionMs = GetReactionDelayMs(tier);
             long reactionD4 = (long)reactionMs * 10L;
             LogicVector3 ownerPos = GetActorPos(owner);
-            LogicVector3 springPos = GetAllySpringPos(owner);
+            LogicVector3 springPos = owner.actorInfo.m_SpawnPos;
             bool lowHp = GetHpPctD4(owner) <= 3500;
             // Always classify lethal cores. Defer shield search and escape geometry for grazing hits.
             bool coreOnly = !lowHp && ((owner.OwnerBattle.FrameCount + owner.ActorId) & 1) == 0;
