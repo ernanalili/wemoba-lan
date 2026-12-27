@@ -132,6 +132,7 @@ namespace WemobaLan
         private static float _lastNotFoundRoomTime = -10f;
         private static bool _triedJoinFallbackReconnect = false;
         private static bool _awaitingRoomJoinResp = false;
+        private static bool _offlineMode;
 
         private static string _pendingActionAfterConnect = "";
         private static string _pendingJoinCode = "";
@@ -647,6 +648,7 @@ namespace WemobaLan
 
         public static void RequestCreateRoom(string mode, int mapId)
         {
+            _offlineMode = false;
             _pendingIdleDisconnectAt = 0f;
             _reconnectBlockedByVersionMismatch = false;
             _ignoringRoomCode = "";
@@ -781,6 +783,7 @@ namespace WemobaLan
                 WemobaLanNativeRoomUI.ShowToast("操作太快，请稍候 1 秒再试", 1.2f);
                 return;
             }
+            _offlineMode = false;
             _lastJoinRequestTime = nowJoin;
             _lastJoinAttemptRoomCode = trimmed;
 
@@ -999,6 +1002,23 @@ namespace WemobaLan
             leaveReq.SetJsonType(JsonType.Object);
             Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
             ScheduleIdleDisconnect(0.35f);
+        }
+
+        internal static void EnterOfflineMode()
+        {
+            _offlineMode = true;
+            PendingAutoRejoinRoomCode = "";
+            _pendingAutoRejoinReadyAt = 0f;
+            if (_hasPendingEndMatch)
+            {
+                // ResetOnlineState preserves the outstanding settlement and its reconnect deadline.
+                ResetOnlineState("MATCH SETTLED (PENDING SYNC)");
+                return;
+            }
+            if (IsOnlineRoom || IsOnlineGame || MatchEndReported || LastMatchWinningTeam != 0 ||
+                _awaitingRoomJoinResp || !string.IsNullOrEmpty(_pendingActionAfterConnect) ||
+                Socket.IsConnecting || (Socket.IsConnected && _pendingIdleDisconnectAt <= 0f))
+                RequestLeaveRoom();
         }
 
         public static void RequestLeaveRoom()
@@ -2049,6 +2069,11 @@ namespace WemobaLan
 
         private static void DispatchPacket(RawWirePacket pkt)
         {
+            // Leave is asynchronous. A late LEAVE_ROOM_RESP would clear the new local
+            // owner, and MATCH_INIT / RECONNECT_RESP would switch drivers mid-load.
+            if (_offlineMode && pkt.MsgType != MsgType.PONG &&
+                !(_hasPendingEndMatch && (pkt.MsgType == MsgType.RECONNECT_RESP || pkt.MsgType == MsgType.ERROR)))
+                return;
             try
             {
                 switch (pkt.MsgType)

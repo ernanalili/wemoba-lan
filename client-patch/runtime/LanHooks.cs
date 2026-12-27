@@ -601,17 +601,11 @@ namespace WemobaLan
                 BattleServerLogicCtrl.PVPResult = null;
                 BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
                 BattleServerLogicCtrl.iMapID = 0;
-                if (WemobaLanSession.IsOnlineRoom ||
-                    WemobaLanSession.IsOnlineGame ||
-                    WemobaLanSession.MatchEndReported ||
-                    WemobaLanSession.LastMatchWinningTeam != 0)
-                {
-                    WemobaLanSession.RequestLeaveRoom();
-                }
             }
             catch
             {
             }
+            WemobaLanSession.EnterOfflineMode();
         }
 
         public static bool OnClickCreateRoom1v1()
@@ -1431,6 +1425,7 @@ namespace WemobaLan
 
         public static void OnHeroSelectShow(PVPHeroSelectCtrl ctrl)
         {
+            WemobaHiddenSkinsAndAudio.BindSelectionVoice(ctrl);
             if (WemobaOfflineCustomRoom.IsActive && WemobaOfflineCustomRoom.IsPickingHero)
             {
                 WemobaOfflineCustomRoom.OnHeroSelectShown(ctrl);
@@ -1446,6 +1441,7 @@ namespace WemobaLan
 
         public static void OnHeroSelectHide(PVPHeroSelectCtrl ctrl)
         {
+            WemobaHiddenSkinsAndAudio.UnbindSelectionVoice(ctrl);
             WemobaOfflineCustomRoom.OnHeroSelectHidden(ctrl);
             WemobaLanNativeRoomUI.OnHeroSelectHidden(ctrl);
         }
@@ -1493,6 +1489,8 @@ namespace WemobaLan
 
         public static BattleDriver CreateBattleDriver()
         {
+            // Scene teardown can call UIInterface.DestroyImmediate without OnHide.
+            WemobaHiddenSkinsAndAudio.UnbindSelectionVoice(null);
             DisarmPostBattleExitWatchdog();
             WemobaHomeBgSwitcher.TrimCacheOnBattleEnter();
             WemobaHeroFixes.ResetMatchTransientState();
@@ -6026,12 +6024,27 @@ namespace WemobaLan
 
         // ---------------- Auto-Buy & Auto-Skill-Point Filtering ----------------
 
+        // Both drivers use SINGLE. Only the lockstep driver consumes BUY_ARM / UPGRADE_SKILL.
+        private static bool IsLocalPvcBattle()
+        {
+            return BattleDriver.Instance is LocalBattleDriver && BattleUitls.CurrentBattle is PVCMobaBattle;
+        }
+
         public static bool InterceptOnlineEquipSystemRun(BattleEquipSystem equipSys)
         {
-            if (!WemobaLanSession.IsOnlineGame)
+            if (IsLocalPvcBattle())
             {
-                return false;
+                // Enable(0) buys synchronously. Exclude the controlled hero before the first purchase.
+                equipSys.m_bRunning = true;
+                if (equipSys.aiArmShopServerDict != null)
+                {
+                    int ownerId = BattleUitls.GetOwnerControlledActor().ActorId;
+                    foreach (KeyValuePair<int, AIPVPArm> entry in equipSys.aiArmShopServerDict)
+                        if (entry.Key != ownerId) entry.Value.Enable(0u);
+                }
+                return true;
             }
+            if (!WemobaLanSession.IsOnlineGame) return false;
             if (equipSys == null)
             {
                 return true;
@@ -6076,32 +6089,7 @@ namespace WemobaLan
             {
                 return;
             }
-            if (WemobaOfflineCustomRoom.IsInBattle && !WemobaLanSession.IsOnlineGame)
-            {
-                Battle bOff = BattleUitls.CurrentBattle;
-                if (bOff != null)
-                {
-                    bool isRedHuman = (WemobaOfflineCustomRoom.PlayerTeam == 2);
-                    if (bOff.BlueTeam != null && bOff.BlueTeam.Members != null && bOff.BlueTeam.Members.Count > 0)
-                    {
-                        BattleActor blue0 = bOff.BlueTeam.Members[0];
-                        if (blue0 != null)
-                        {
-                            SyncSingleActorArmAI(equipSys, blue0.ActorId, isRedHuman);
-                        }
-                    }
-                    if (bOff.RedTeam != null && bOff.RedTeam.Members != null && bOff.RedTeam.Members.Count > 0)
-                    {
-                        BattleActor red0 = bOff.RedTeam.Members[0];
-                        if (red0 != null)
-                        {
-                            SyncSingleActorArmAI(equipSys, red0.ActorId, !isRedHuman);
-                        }
-                    }
-                }
-                return;
-            }
-            if (!WemobaLanSession.IsOnlineGame)
+            if (!WemobaLanSession.IsOnlineGame || IsLocalPvcBattle())
             {
                 BattleActor localOwner = BattleUitls.GetOwnerControlledActor();
                 if (localOwner != null)
@@ -6147,11 +6135,10 @@ namespace WemobaLan
 
         public static bool ShouldBlockAISkillPoint(ActorInfo actorInfo)
         {
-            if (!WemobaLanSession.IsOnlineGame || actorInfo == null || actorInfo.battleActor == null)
-            {
-                return false;
-            }
-            return !WemobaLanSession.ShouldActorUseAutoAI(actorInfo.battleActor);
+            if (actorInfo == null || actorInfo.battleActor == null) return false;
+            if (IsLocalPvcBattle())
+                return object.ReferenceEquals(actorInfo.battleActor, BattleUitls.GetOwnerControlledActor());
+            return WemobaLanSession.IsOnlineGame && !WemobaLanSession.ShouldActorUseAutoAI(actorInfo.battleActor);
         }
 
                 // ---------------- Side-Channel Lockstep Interceptors (16..21) ----------------
@@ -6335,7 +6322,7 @@ namespace WemobaLan
 
                 public static bool InterceptQuickBuyArm(uint armId)
                 {
-                    if (!WemobaLanSession.IsOnlineGame)
+                    if (!WemobaLanSession.IsOnlineGame || IsLocalPvcBattle())
                     {
                         if (WemobaSurrenderAndModeRules.IsAramMode() &&
                             !WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor()))
@@ -6383,7 +6370,7 @@ namespace WemobaLan
 
                 public static bool InterceptShopBuy(GameShopingPanelCtrl shop)
                 {
-                    if (!WemobaLanSession.IsOnlineGame)
+                    if (!WemobaLanSession.IsOnlineGame || IsLocalPvcBattle())
                     {
                         if (WemobaSurrenderAndModeRules.IsAramMode() &&
                             !WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor()))
@@ -6479,7 +6466,7 @@ namespace WemobaLan
 
                 public static bool InterceptShopBuyAttr(GameShopingPanelCtrl shop)
                 {
-                    if (!WemobaLanSession.IsOnlineGame)
+                    if (!WemobaLanSession.IsOnlineGame || IsLocalPvcBattle())
                     {
                         if (WemobaSurrenderAndModeRules.IsAramMode() &&
                             !WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor()))
@@ -6536,7 +6523,7 @@ namespace WemobaLan
 
         public static bool InterceptSkillUpgrade(PlaySkill playSkill)
         {
-            if (!WemobaLanSession.IsOnlineGame || WemobaLanSession.IsExecutingFrameCmd)
+            if (!WemobaLanSession.IsOnlineGame || IsLocalPvcBattle() || WemobaLanSession.IsExecutingFrameCmd)
             {
                 return false;
             }
@@ -11962,6 +11949,9 @@ namespace WemobaLan
             {
                 return false;
             }
+            // Match ActorInfo.LevelUp even if the lobby owner ID / team is stale.
+            if (IsLocalPvcBattle())
+                player = object.ReferenceEquals(actorInfo.battleActor, BattleUitls.GetOwnerControlledActor());
             uint pts = (spellPoint > 0u) ? spellPoint : 1u;
             sys.AddSpellPoint(actorInfo, pts, player);
             if (!player)

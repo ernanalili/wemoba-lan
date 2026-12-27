@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using MAMI;
 using MobaResDBMeta;
 using UnityEngine;
 
@@ -278,6 +279,57 @@ namespace WemobaLan
                 return "H_T_" + heroId + "_" + (1000 + heroId);
             }
             return orig;
+        }
+
+        // PVPHeroSelectCtrl shares the model loader with non-selection previews.
+        private static PVPHeroSelectCtrl _selection;
+        private static GameObject _voicedModel;
+
+        internal static void BindSelectionVoice(PVPHeroSelectCtrl ctrl)
+        {
+            if (object.ReferenceEquals(_selection, ctrl)) return;
+            if (object.ReferenceEquals(_selection, null))
+                Messenger.AddListener("UI_AwardHeroMgr_HeroLoaded", OnSelectionModelLoaded);
+            _selection = ctrl;
+            _voicedModel = null;
+        }
+
+        internal static void UnbindSelectionVoice(PVPHeroSelectCtrl ctrl)
+        {
+            if (object.ReferenceEquals(_selection, null)) return;
+            if (!object.ReferenceEquals(ctrl, null) && !object.ReferenceEquals(_selection, ctrl)) return;
+            Messenger.RemoveListener("UI_AwardHeroMgr_HeroLoaded", OnSelectionModelLoaded);
+            _selection = null;
+            _voicedModel = null;
+        }
+
+        private static void OnSelectionModelLoaded()
+        {
+            // LoadHero broadcasts after ChangeAct. Other previews share this event.
+            if (_selection == null || !_selection.gameObject.activeInHierarchy) return;
+            UIHeroModelCtrl model = _selection.heroModel;
+            if (model.m_Hero == null || !model.m_Hero.activeInHierarchy ||
+                model.m_Hero == _voicedModel || model.m_duAction != 0) return;
+            _voicedModel = model.m_Hero;
+            if (!RoleSystemMgr.AudioPlay || AudioManager.IsClosed()) return;
+
+            AudioManager audio = AudioManager.Inst();
+            string action = model.GetAnimAudioName(model.m_CurrentAction);
+            AudioPlayer playing = audio.GetPlayingAudioPlayer(action);
+            if (playing != null && playing.asset.GetDefault() != null) return;
+
+            // OneSoundPlay only reads the preload cache. The selection line is
+            // a Resources event and need not have a matching animation clip.
+            string path = model.GetAnimAudioName("select");
+            AudioEventAsset voice = audio.GetAndLoadAudioAsset(path);
+            // Some shipped packs (e.g. moli) contain empty enter01 AND select events.
+            if (voice == null || voice.GetDefault() == null)
+            {
+                path = model.GetAnimAudioName("standby01");
+                voice = audio.GetAndLoadAudioAsset(path);
+            }
+            if (voice != null && voice.GetDefault() != null)
+                CoreEntry.shoutMgr.OneSoundPlay(path);
         }
 
         // ------------------------------------------------------------------
