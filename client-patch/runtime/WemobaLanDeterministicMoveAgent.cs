@@ -5,6 +5,7 @@ using MAMI_Logic;
 using Moba;
 using Moba.Move;
 using Moba.MeshMap;
+using Moba.Skill;
 
 namespace WemobaLan
 {
@@ -43,6 +44,7 @@ namespace WemobaLan
         private bool _enabled;
         private int _disableRefCount;
         private bool _forcedMoveThisTick;
+        private int _trackGuid = -1, _trackSpeed, _trackMax, _trackAccel, _trackStop;
         private bool _isStopped;
 
         private bool _hasPendingSpeed;
@@ -226,17 +228,98 @@ namespace WemobaLan
                     // TurnToDir hook. Do not sweep recalls or respawns as dashes.
                     bool blocked = ag._forcedMoveThisTick && ag._hasPreTickLogicPos &&
                         LanHooks.Nav.ClipBuildingD4(ag._preTickLogicPos.x, ag._preTickLogicPos.z, ref pos.x, ref pos.z);
-                    // A wall-crossing HeroTimeMove may still be in flight.
-                    if (blocked || !actor.mSkillState.bInSkillMove)
+                    bool flying = (ag._forcedMoveThisTick || actor.mSkillState.bInSkillMove) &&
+                                  ag.ResolveSkillMoves();
+                    if (blocked || !flying)
                         pos = LanHooks.ProjectHeroD4(pos);
                     if (pos.x != lt.position.x || pos.z != lt.position.z)
                     {
                         lt.position = pos;
-                        ag._hasPathAnchorPos = false;
+                        // Keep the funnel cursor when rounding a walking corner.
+                        // Replanning to that same vertex each tick can pin the hero.
+                        if (ag._forcedMoveThisTick || ag._isStopped) ag._hasPathAnchorPos = false;
                     }
                 }
                 ag.CommitVisualAfterTick(isCatchingUp);
             }
+        }
+
+        private bool ResolveSkillMoves()
+        {
+            bool timed = false, flying = false;
+            List<SkillFlow> flows = BattleDriver.Instance.skillFlowMgr.playingFlow;
+            for (int i = 0; i < flows.Count; ++i)
+            {
+                SkillFlow flow = flows[i];
+                if (flow.actor != mActor.actorInfo || flow.state != SkillFlowState.Running) continue;
+                for (int j = 0; j < flow.runningNode.Count; ++j)
+                {
+                    SkillNode node = flow.runningNode[j];
+                    if (node.bIsEnd || node.CurrState != NodeState.Running) continue;
+                    // LocalRequestHandle fills responses AFTER node updates. Fix
+                    // them before next tick's DoTeleport/StartFlyGoOut, including
+                    // setRot=false teleports that never call TurnToDir.
+                    TeleportNode blink = node as TeleportNode;
+                    if (blink != null && blink.mActor.battleActor == mActor &&
+                        blink.mReqStart.state == RequestState.Finishing)
+                    {
+                        SkillFlashResponse rsp = (SkillFlashResponse)blink.mReqStart.response;
+                        rsp.mPoint = LanHooks.SkillLandingD4(mActor.actorInfo.Transform.position,rsp.mPoint);
+                    }
+                    HeroTimeMove dash = node as HeroTimeMove;
+                    if (dash != null && dash.mActor.battleActor == mActor)
+                    {
+                        timed = true;
+                        if (dash.logicTransform != mActor.actorInfo.Transform) continue;
+                        if (dash.mState == HeroTimeMove.HState.WaitStartRsp &&
+                            dash.mReqStart.state == RequestState.Finishing)
+                        {
+                            SkillMoveResponse rsp = (SkillMoveResponse)dash.mReqStart.response;
+                            rsp.mPoint = LanHooks.SkillLandingD4(dash.posFrom,rsp.mPoint);
+                        }
+                        // HState.Fly only. WaitStartRsp and EndWait still protect
+                        // the cast from input but must never suspend recovery.
+                        if (dash.mState == HeroTimeMove.HState.Fly && dash.timePass < dash.mMovingTime) flying = true;
+                    }
+                    HeroTrackMove track = node as HeroTrackMove;
+                    if (track != null && track.mActor == mActor) flying = true;
+                }
+            }
+            if (!timed) mActor.mSkillState.bInSkillMove = false;
+            return flying;
+        }
+
+        internal static void TickTrackMove(HeroTrackMove node, long delta)
+        {
+            WemobaLanDeterministicMoveAgent ag = sAgentByActorId[node.mActor.ActorId];
+            if (ag._trackGuid != node.owner.iGuid)
+            {
+                // Quantize the four serialized skill parameters once per cast.
+                ag._trackGuid = node.owner.iGuid;
+                ag._trackSpeed = DecimalMath.FloatD3ToIntD4(node.mSpeedBegin);
+                ag._trackMax = DecimalMath.FloatD3ToIntD4(node.mSpeedMax);
+                ag._trackAccel = DecimalMath.FloatD3ToIntD4(node.mSpeedAcc);
+                ag._trackStop = DecimalMath.FloatD3ToIntD4(node.mStopDistance);
+            }
+            ag._trackSpeed = Math.Min(ag._trackMax,ag._trackSpeed+(int)(ag._trackAccel*delta/10000));
+            LogicVector3 src = node.mActor.actorInfo.Transform.position;
+            LogicVector3 dir = node.mTargetTrans.position-src;
+            int distance = (int)ISqrt64(dir.magnitudeSq);
+            long remaining = Math.Max(0,distance-ag._trackStop);
+            long step = Math.Min(remaining,ag._trackSpeed*delta/10000);
+            LogicVector3 next = src;
+            if (step > 0)
+            {
+                next.x += (int)(dir.x*step/distance);
+                next.y += (int)(dir.y*step/distance);
+                next.z += (int)(dir.z*step/distance);
+            }
+            bool blocked = LanHooks.Nav.ClipBuildingD4(src.x,src.z,ref next.x,ref next.z);
+            if (blocked || step == remaining) next = LanHooks.ProjectHeroD4(next);
+            node.mActor.SetActorPosition(next);
+            // The target-lost branch ends the charge without a remote hit.
+            if (blocked) node.OnTargetDead();
+            else if (step == remaining) node.OnArriveTarget();
         }
 
         private void EnsureRegistered()
@@ -295,6 +378,7 @@ namespace WemobaLan
         {
             _disableRefCount = 0;
             _forcedMoveThisTick = false;
+            _trackGuid = -1;
             _hasPendingSpeed = false;
             _lastSpeed = -1f;
             _isStopped = true;

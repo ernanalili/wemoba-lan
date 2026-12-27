@@ -8838,30 +8838,19 @@ namespace WemobaLan
 
         public static bool InterceptOnlineHeroTrackMoveGraphicUpdate(Moba.Skill.HeroTrackMove node)
         {
-            return WemobaLanSession.IsOnlineGame;
+            return ShouldUseAuthoritativeNav();
         }
 
         public static void OnOnlineHeroTrackMoveFrameUpdate(Moba.Skill.HeroTrackMove node, long lLogicDeltaTime)
         {
-            if (!WemobaLanSession.IsOnlineGame || node == null || node.mActor == null || node.mActor.IsInvalid)
+            if (!ShouldUseAuthoritativeNav() || lLogicDeltaTime <= 0) return;
+            if (!node.CheckTargetLive())
             {
+                node.mActor.SetActorPosition(ProjectHeroD4(node.mActor.actorInfo.Transform.position));
+                node.OnTargetDead();
                 return;
             }
-            float dt = (float)lLogicDeltaTime / 10000.0f;
-            if (dt <= 0f)
-            {
-                int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
-                dt = 1.0f / (float)fps;
-            }
-            if (node.CheckTargetLive())
-            {
-                node.DoMoveUpdate(dt);
-                node.DoSyncPosition(dt);
-            }
-            else
-            {
-                node.OnTargetDead();
-            }
+            WemobaLanDeterministicMoveAgent.TickTrackMove(node,lLogicDeltaTime);
         }
 
         // Pick(0) is a wire command. Every peer, including classic controls, must replay it.
@@ -11446,6 +11435,14 @@ namespace WemobaLan
 
         public static void OnPostGetPositionRoleToward(Moba.Skill.GetPositionRoleToward node, LogicTransform targetTrans, LogicTransform outTrans)
         {
+            // Flash's 4 m SamplePosition can snap an in-wall aim to the far
+            // bank, beyond its range. Resolve the original D4 aim first.
+            if (ShouldUseAuthoritativeNav() && node.owner.skill != null && node.owner.skillData.iSkillId == 9000004)
+            {
+                LogicVector3 dir = targetTrans.faceToD4;
+                outTrans.position = SkillLandingD4(targetTrans.position,
+                    targetTrans.position + dir.ProductD4(node.deltaDist));
+            }
             WemobaHeroFixes.OnPostGetPositionRoleToward(node, targetTrans, outTrans);
         }
 

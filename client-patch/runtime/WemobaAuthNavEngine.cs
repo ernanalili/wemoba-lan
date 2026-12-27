@@ -127,6 +127,49 @@ namespace WemobaLan
             return false;
         }
 
+        // A portal may be arbitrarily close to a real wall in another polygon.
+        // Check the whole disk via the WMAP grid, including both ends of each
+        // finite wall. Normals point OUT of the clockwise walkable polygons.
+        internal bool NearWallD4(int x, int z, int radius, out int pushX, out int pushZ)
+        {
+            pushX = pushZ = 0;
+            int u = x-d.X0, v = z-d.Z0;
+            int right = Math.Min(d.Width-1,(u+radius)/d.Cell);
+            int top = Math.Min(d.Height-1,(v+radius)/d.Cell);
+            for (int row = Math.Max(0,(v-radius)/d.Cell); row <= top; ++row)
+                for (int col = Math.Max(0,(u-radius)/d.Cell); col <= right; ++col)
+                {
+                    int[] cell = d.Grid[row*d.Width+col];
+                    for (int j = 0; j < cell.Length; ++j)
+                    {
+                        int p = cell[j];
+                        if (!connected[p]) continue;
+                        for (int i = d.Start[p]; i < d.Start[p+1]; ++i)
+                        {
+                            Edge e = d.Edges[i];
+                            if (e.Next >= 0) continue;
+                            int a = d.X[e.A], b = d.Z[e.A], c = d.X[e.B], f = d.Z[e.B];
+                            if (x+radius < Math.Min(a,c) || x-radius > Math.Max(a,c) ||
+                                z+radius < Math.Min(b,f) || z-radius > Math.Max(b,f)) continue;
+                            long dot = (long)(x-a)*(c-a)+(long)(z-b)*(f-b);
+                            long length = Sq(c-a,f-b), r2 = (long)radius*radius;
+                            long side = Side(e,x,z);
+                            int len = Root(length)+1;
+                            if (Math.Abs(side) >= (long)radius*len ||
+                                (dot <= 0 && Sq(x-a,z-b) >= r2) ||
+                                (dot >= length && Sq(x-c,z-f) >= r2)) continue;
+                            // Correct only the missing clearance. Leave four
+                            // units for rounding and the stock Vector3 bridge.
+                            int push = radius+4+(int)(Math.Min(0L,side)/len);
+                            pushX = -e.NX*push/10000;
+                            pushZ = -e.NZ*push/10000;
+                            return true;
+                        }
+                    }
+                }
+            return false;
+        }
+
         struct Projection
         {
             public int X, Z, Poly, Edge;

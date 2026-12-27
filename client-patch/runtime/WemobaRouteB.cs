@@ -75,8 +75,17 @@ namespace WemobaLan
             return FindFreePoint(p.x, p.z, -10000, -10000, 10000, 10000, true, ref limit, ref p);
         }
 
-        // N02 needs only existence. Recovery needs the closest free lattice
-        // point, even where a dynamic wall overlaps a static hole or another wall.
+        // 5 cm is well below half the smallest portal on all four maps (2400 D4).
+        private const int HeroInset = 500;
+
+        private static bool ClearForHero(int x, int z)
+        {
+            int dx, dz;
+            return !Nav.NearWallD4(x,z,HeroInset,out dx,out dz) && !Covered(x,z,0,0,HeroInset);
+        }
+
+        // Keep N02's exact existence query. For corner/obstacle recovery sample
+        // cell centers down to half the inset instead of enumerating D4 units.
         private static bool FindFreePoint(int x, int z, int l, int b, int r, int t,
             bool any, ref long limit, ref LogicVector3 best)
         {
@@ -88,14 +97,14 @@ namespace WemobaLan
             if (!Nav.NearestPointD4(x+mx, z+mz, hx+hz, out px, out pz, out poly)) return false;
             long dx = px-x, dz = pz-z;
             long dist = dx*dx + dz*dz;
-            bool found = dist <= limit && !Covered(px, pz, 0, 0);
+            bool found = dist <= limit && (any ? !Covered(px,pz,0,0) : ClearForHero(px,pz));
             if (found)
             {
                 limit = dist-1;
                 best.x = px; best.z = pz;
                 if (any || limit < u*u + v*v) return true;
             }
-            if (r == l && t == b) return found;
+            if (any ? r == l && t == b : r-l <= HeroInset/2 && t-b <= HeroInset/2) return found;
             // Visit the half nearer the source first to tighten the distance bound.
             for (int i = 0; i < 2; ++i)
             {
@@ -120,13 +129,24 @@ namespace WemobaLan
             if (!Nav.NearestPointD4(pos.x,pos.z,geometry.Cell,out x,out z,out poly) &&
                 !Nav.NearestPointD4(pos.x,pos.z,int.MaxValue,out x,out z,out poly))
                 throw new InvalidOperationException("No WMAP surface for hero");
-            if (!Covered(x,z,0,0))
+            int dx, dz;
+            bool near = Nav.NearWallD4(x,z,HeroInset,out dx,out dz);
+            if (!near && !Covered(x,z,0,0,HeroInset))
                 return new LogicVector3(x,pos.y,z);
 
-            // Minimize distance to the original point, not the covered projection.
-            int l = geometry.X0-pos.x, b = geometry.Z0-pos.z;
+            if (near)
+            {
+                int u = x+dx, v = z+dz;
+                if (Nav.ContainsPointD4(u,v,out poly) && ClearForHero(u,v))
+                    return new LogicVector3(u,pos.y,v);
+            }
+            // At a concave corner one normal can push into the other wall.
+            // Search around the mesh contact, even for a far off-map source.
             long limit = long.MaxValue;
-            if (!FindFreePoint(pos.x,pos.z,l,b,l+geometry.Width*geometry.Cell-1,
+            const int local = 4*HeroInset;
+            if (FindFreePoint(x,z,-local,-local,local,local,false,ref limit,ref pos)) return pos;
+            int l = geometry.X0-x, b = geometry.Z0-z;
+            if (!FindFreePoint(x,z,l,b,l+geometry.Width*geometry.Cell-1,
                 b+geometry.Height*geometry.Cell-1,false,ref limit,ref pos))
                 throw new InvalidOperationException("No uncovered hero position");
             return pos;
@@ -136,7 +156,8 @@ namespace WemobaLan
         {
             int poly;
             LogicVector3 hit;
-            if (!Nav.ContainsPointD4(src.x,src.z,out poly)) src = ProjectHeroD4(src);
+            if (!Nav.ContainsPointD4(src.x,src.z,out poly) || Covered(src.x,src.z,0,0))
+                src = ProjectHeroD4(src);
             if (!Nav.ContainsPointD4(dst.x,dst.z,out poly) || Covered(dst.x,dst.z,0,0))
             {
                 // The stock 1 m reachability probe never adjusts the input point.
@@ -148,7 +169,7 @@ namespace WemobaLan
             return ProjectHeroD4(dst);
         }
 
-        private static bool Covered(int x, int z, int hx, int hz)
+        private static bool Covered(int x, int z, int hx, int hz, int margin = 0)
         {
             for (int i = 0; i < _activeOnlineObstructs.Count; ++i)
             {
@@ -157,15 +178,16 @@ namespace WemobaLan
                 {
                     long ax = Math.Abs((long)x-wall.CenterX), az = Math.Abs((long)z-wall.CenterZ);
                     long ux = Math.Max(0L, ax-hx), uz = Math.Max(0L, az-hz);
-                    if (ux*ux+uz*uz >= (long)wall.InnerR*wall.InnerR &&
-                        (ax+hx)*(ax+hx)+(az+hz)*(az+hz) <= (long)wall.OuterR*wall.OuterR) return true;
+                    long inner = Math.Max(0,wall.InnerR-margin), outer = wall.OuterR+margin;
+                    if (ux*ux+uz*uz >= inner*inner &&
+                        (ax+hx)*(ax+hx)+(az+hz)*(az+hz) <= outer*outer) return true;
                     continue;
                 }
                 OnlineDoorObb box = wall.Obb;
                 long dx = x-box.CenterX, dz = z-box.CenterZ;
                 long u = Math.Abs(dx*box.AxisUX + dz*box.AxisUZ) + hx*Math.Abs(box.AxisUX) + hz*Math.Abs(box.AxisUZ);
                 long v = Math.Abs(dx*box.AxisVX + dz*box.AxisVZ) + hx*Math.Abs(box.AxisVX) + hz*Math.Abs(box.AxisVZ);
-                if (u/10000 <= box.HalfExtU && v/10000 <= box.HalfExtV) return true;
+                if (u/10000 <= box.HalfExtU+margin && v/10000 <= box.HalfExtV+margin) return true;
             }
             return false;
         }
@@ -251,13 +273,58 @@ namespace WemobaLan
 
         public static LogicVector3 DoMeshAdjust(LogicVector3 src, LogicVector3 dst)
         {
+            src = ProjectHeroD4(src);
+            src.y = Ground;
             int x, z, nx, nz, dist;
-            if (!Nav.Raycast2DD4(src.x, src.z, dst.x, dst.z, out x, out z, out nx, out nz, out dist))
-                return dst;
+            bool wall = Nav.Raycast2DD4(src.x,src.z,dst.x,dst.z,out x,out z,out nx,out nz,out dist);
+            LogicVector3 hit;
+            if (RaycastOnlineDynamicObstructs(src,new LogicVector3(x,Ground,z),out hit))
+            {
+                nx = nz = 0;
+                dist = (int)ISqrt64Hooks((hit-src).magnitudeSq);
+            }
+            else if (!wall) return ProjectHeroD4(dst);
+            if (dist > 10000) return ProjectHeroD4(hit);
+
+            // A 4 m tangent can run straight through the next corner. Clip it
+            // before pathfinding, so the funnel never detours around that wall.
+            long dx = dst.x-src.x, dz = dst.z-src.z;
             long len = ISqrt64Hooks((long)nx * nx + (long)nz * nz);
-            if (dist > 10000 || len == 0) return new LogicVector3(x, Ground, z);
-            long step = (long)nx * (dst.z - src.z) < (long)nz * (dst.x - src.x) ? -40000L : 40000L;
-            return new LogicVector3(src.x - (int)(nz * step / len), Ground, src.z + (int)(nx * step / len));
+            LogicVector3 end;
+            if (len != 0)
+            {
+                long step = nx*dz < nz*dx ? -40000L : 40000L;
+                if (TrySlide(src,(int)(-nz*step/len),(int)(nx*step/len),out end)) return end;
+            }
+
+            // No usable tangent (vertex tie, second wall or dynamic obstacle).
+            // Probe both sides of the stick at 22.5 degree intervals. Never
+            // reverse input or alternate between two zero-length contacts.
+            len = ISqrt64Hooks(dx*dx+dz*dz);
+            if (len == 0) return src;
+            for (int i = 1; i <= 4; ++i)
+            {
+                long forward = SlideOffsets[i], side = SlideOffsets[4-i];
+                if (TrySlide(src,(int)((dx*forward-dz*side)/len),(int)((dz*forward+dx*side)/len),out end) ||
+                    TrySlide(src,(int)((dx*forward+dz*side)/len),(int)((dz*forward-dx*side)/len),out end))
+                    return end;
+            }
+            return ProjectHeroD4(hit);
+        }
+
+        private static readonly int[] SlideOffsets = { 40000, 36955, 28284, 15307, 0 };
+
+        private static bool TrySlide(LogicVector3 src, int dx, int dz, out LogicVector3 end)
+        {
+            TraceD4(src,new LogicVector3(src.x+dx,Ground,src.z+dz),out end);
+            long x = end.x-src.x, z = end.z-src.z;
+            // RunByPath completes targets within 0.5 m without another step.
+            if (x*x+z*z <= 5000L*5000) return false;
+            LogicVector3 contact = end;
+            end = ProjectHeroD4(end);
+            x = end.x-src.x; z = end.z-src.z;
+            return x*x+z*z > 5000L*5000 &&
+                   ((end.x == contact.x && end.z == contact.z) || !WallD4(src,end));
         }
     }
 }
