@@ -56,6 +56,7 @@ namespace WemobaLan
         public static void ResetMatchTransientState()
         {
             RestoreEmission();
+            WemobaVfxBudget.ResetMatch();
             Players.Clear();
             _cameraFrame = -1;
             _battleCamera = null;
@@ -127,6 +128,7 @@ namespace WemobaLan
 
         internal static void RestoreEmission()
         {
+            WemobaVfxBudget.OnQualityRestoreCheck(WemobaGraphicsQuality.GetPictureToggle());
             if (Rates.Count == 0) return;
             foreach (KeyValuePair<ParticleSystem, float> pair in Rates)
                 if (pair.Key != null) pair.Key.emissionRate = pair.Value;
@@ -223,7 +225,7 @@ namespace WemobaLan
             {
                 EffectPlayer ep = item.effectPlayer;
                 PlayerState state = Cached(ep);
-                if (ep.ClipGroup == 3 && WemobaGraphicsQuality.GetPictureToggle() == 2)
+                if (!WemobaVfxBudget.OnPostReplayEffect(item, ep, parent) && ep.ClipGroup == 3 && WemobaGraphicsQuality.GetPictureToggle() == 2)
                     ReduceEmission(ep.particleSys);
                 Transform tr = item.obj.transform;
                 if (parent != null && tr.position.y < -500f)
@@ -304,6 +306,7 @@ namespace WemobaLan
                 if (state.Systems != null) state.Systems.Clear();
                 if (state.PendingTrails != null) state.PendingTrails.Clear();
 
+                WemobaVfxBudget.OnPostEffectPlayerRecycle(ep);
                 // 3. Stop/clear particles and zero TrailRenderer (caching original time for next replay)
                 if (ep.particleSys != null)
                 {
