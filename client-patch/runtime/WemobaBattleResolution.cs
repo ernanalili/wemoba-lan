@@ -16,7 +16,7 @@ namespace WemobaLan
         internal static int Dimension(int pixels, int pic)
         {
             if (!Low(pic)) return pixels;
-            if (Math.Min(Screen.width, Screen.height) <= 1080) return 0;
+            // Scale the battle camera even on 720p/1080p screens. NGUI stays native.
             return Mathf.RoundToInt(pixels * (pic == 2 ? 0.65f : 0.75f));
         }
 
@@ -112,8 +112,7 @@ namespace WemobaLan
             if (ready && main != forced && w > 0 && h > 0 && (low || chain.postProcessingMaterial != null))
                 next = old != null && old.width == w && old.height == h ? old : Allocate(w, h, low ? 16 : 24);
 
-            // Commit only a complete main -> RT -> final pair. Size zero is
-            // the direct mode sentinel and allocates neither RT nor material.
+            // Commit only a complete main -> RT -> final pair, otherwise keep direct output.
             if (final != null && final.camera != null && final.camera != main)
             {
                 final.ppc = chain;
@@ -142,10 +141,11 @@ namespace WemobaLan
                 chain.OnEnable();
                 return;
             }
+            PostProcessChainInternal final = chain._cameraInternal;
+            Camera output = final == null ? null : final.camera;
             if (chain._width != Dimension(Screen.width, pic) || chain._height != Dimension(Screen.height, pic) ||
-                (chain._originRenderTexture != null && (chain._cameraInternal == null ||
-                 !chain._cameraInternal.enabled || !chain._cameraInternal.camera.enabled ||
-                 !chain._cameraInternal.gameObject.activeInHierarchy)))
+                (chain._originRenderTexture != null && (output == null || !final.enabled ||
+                 !output.isActiveAndEnabled || output.targetTexture != null)))
                 Configure(chain);
         }
 
@@ -235,15 +235,17 @@ namespace WemobaLan
         internal static void TickPlain(Camera main)
         {
             int pic = WemobaGraphicsQuality.GetPictureToggle();
-            if (!Low(pic) || main == null || main == forced || Math.Min(Screen.width, Screen.height) <= 1080)
+            if (!Low(pic) || main == null || main == forced || !main.isActiveAndEnabled ||
+                Screen.width <= 0 || Screen.height <= 0)
             {
                 if (plainPic >= 0) ClearPlain();
                 return;
             }
             if (plainOwner == main && plainWidth == Screen.width && plainHeight == Screen.height && plainPic == pic &&
-                main.targetTexture == plainTarget && (plainTarget == null || (plainFinal != null && plainFinal.enabled))) return;
+                main.targetTexture == plainTarget && (plainTarget == null ||
+                (plainFinal != null && plainFinal.isActiveAndEnabled && plainFinal.targetTexture == null))) return;
             ClearPlain();
-            if (main.targetTexture != null || !main.enabled || !main.gameObject.activeInHierarchy) return;
+            if (main.targetTexture != null) return;
             plainOwner = main;
             plainPic = pic;
             plainWidth = Screen.width;

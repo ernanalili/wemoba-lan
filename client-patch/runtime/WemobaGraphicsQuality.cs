@@ -26,7 +26,6 @@ namespace WemobaLan
         private static bool _applyingQuality = false;
         // v19 mainData starts on Fantastic. Reapplying it rebuilds Android's surface.
         private static int _unityLevel = 1;
-        private static bool _bootQualityApplied;
         private static bool _pendingVisuals;
         private static bool _notifyVisuals;
         private static GameObject _sceneRoot;
@@ -496,11 +495,10 @@ namespace WemobaLan
             }
         }
 
-        // Battle.OnInit precedes BattleCreator.BeginCreateBattleStage / ChangeScene.
-        // Commit expensive settings here, before scene textures and cameras are created.
-        private static void ApplyLoadingQuality(int pic)
+        // Use the same preset for lobby selection, battle load and live tier changes.
+        private static void ApplyUnityQuality(bool reduced)
         {
-            string target = pic == 2 || pic == 0 ? "Fastest" : "Fantastic";
+            string target = reduced ? "Fastest" : "Fantastic";
             try
             {
                 string[] names = QualitySettings.names;
@@ -519,13 +517,14 @@ namespace WemobaLan
             }
             catch (Exception ex)
             {
-                Debug.LogWarning("[WemobaGraphics] Loading quality failed: " + ex.Message);
+                Debug.LogWarning("[WemobaGraphics] Quality preset failed: " + ex.Message);
             }
         }
 
         private static void ApplyRenderSettings(int pic, bool loading)
         {
-            bool reduced = pic == 2 || pic == 0;
+            bool reduced = WemobaBattleResolution.Low(pic);
+            ApplyUnityQuality(reduced);
             LOD_STATE state = reduced ? LOD_STATE.DISABLE : LOD_STATE.ENABLE;
             // HD terrain needs LOD >= 200. Match the two original shader ceilings.
             Shader.globalMaximumLOD = reduced ? 210 : 310;
@@ -561,24 +560,18 @@ namespace WemobaLan
             try
             {
                 int pic = GetPictureToggle();
-                if (!_bootQualityApplied)
-                {
-                    _bootQualityApplied = true;
-                    if (!inBattleScene && (pic == 0 || pic == 2) && !IsInBattleScene())
-                        ApplyLoadingQuality(pic);
-                }
                 if (inBattleScene)
                 {
                     ResetUnits();
                     ClearTrimmedBattleVisualCaches();
-                    ApplyLoadingQuality(pic);
-                    Debug.Log("[WemobaGraphics] battle picture=" + pic + " qualityIndex=" + _unityLevel +
-                              " localScene=" + (_normalBattleScene ?? "default"));
                     // The new scene does not exist yet. Index it from BattleCamera.LateUpdate.
                     _notifyVisuals = false;
                     _pendingVisuals = true;
                 }
                 ApplyRenderSettings(pic, inBattleScene);
+                if (inBattleScene)
+                    Debug.Log("[WemobaGraphics] battle picture=" + pic + " qualityIndex=" + _unityLevel +
+                              " localScene=" + (_normalBattleScene ?? "default"));
             }
             catch (Exception ex)
             {

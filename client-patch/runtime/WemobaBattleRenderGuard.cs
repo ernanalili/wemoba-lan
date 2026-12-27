@@ -275,11 +275,13 @@ namespace WemobaLan
             if (manual || result != _lastResult)
             {
                 _lastResult = result;
+                RenderTexture target = _main.targetTexture;
                 Debug.Log("[WemobaRender] " + reason + " pic=" + pic + " " + Screen.width + "x" + Screen.height +
                     " pipe=" + (_hd != null ? "hd" : _fx != null ? "fx" : _legacy != null ? "legacy" : "plain") +
                     (_hd == null ? (_fx == null ? "" : " distort=" + (_fx.enabled && _fx.enableDistort)) : " blurPasses=" + (_hd.fastBloom ? 2 * _hd.bloomBlurIterations : 0) +
                         " tone=" + _hd.toneMapping) +
-                    " result=" + result + " screen=" + (_main.targetTexture == null));
+                    " result=" + result + " screen=" + (target == null) +
+                    (target == null ? "" : " rt=" + target.width + "x" + target.height));
             }
             return _main.enabled && _main.targetTexture == null;
         }
