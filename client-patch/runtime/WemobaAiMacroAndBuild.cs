@@ -79,7 +79,10 @@ namespace WemobaLan
         private static readonly int[] _lastItemSwapMs = new int[32];
         private static readonly int[] _lastGankEvalMsByTeam = new int[2];
         private static int _lastMacroTickMs = -10000;
-        private static int _lastBattleStamp = 0;
+        private static Battle _lastBattle;
+        private static readonly int[][] LaneIds = { new int[] { 7, 6, 1 }, new int[] { 8, 3, 4 } };
+        private static readonly List<int>[] _lanes = { new List<int>(3), new List<int>(3) };
+        private static readonly Dictionary<int, int> _homeLane = new Dictionary<int, int>(10);
         private static bool _inAutoBuyGuard = false;
         private static readonly List<int> _candidatePathBuf = new List<int>(8);
 
@@ -88,6 +91,7 @@ namespace WemobaLan
             for (int i = 0; i < _teamMacro.Length; i++)
             {
                 _teamMacro[i] = default(TeamMacroState);
+                _lanes[i].Clear();
             }
             for (int i = 0; i < _teamSignals.Length; i++)
             {
@@ -100,18 +104,18 @@ namespace WemobaLan
             _lastGankEvalMsByTeam[0] = -10000;
             _lastGankEvalMsByTeam[1] = -10000;
             _lastMacroTickMs = -10000;
-            _lastBattleStamp = 0;
+            _lastBattle = null;
+            _homeLane.Clear();
             _inAutoBuyGuard = false;
         }
 
         private static void EnsureBattleFresh(Battle battle)
         {
             if (battle == null) return;
-            int stamp = battle.GetHashCode();
-            if (stamp != _lastBattleStamp)
+            if (!object.ReferenceEquals(battle, _lastBattle))
             {
                 ResetMatchState();
-                _lastBattleStamp = stamp;
+                _lastBattle = battle;
             }
         }
 
@@ -552,6 +556,28 @@ namespace WemobaLan
 
             TickTeamMacro(battle, BattleTeamType.TeamType_Blue, nowMs);
             TickTeamMacro(battle, BattleTeamType.TeamType_Red, nowMs);
+            if (ThreeLaneMap(battle))
+            {
+                ApplyTeamLanes(battle.BlueTeam, nowMs);
+                ApplyTeamLanes(battle.RedTeam, nowMs);
+            }
+        }
+
+        private static void ApplyTeamLanes(BattleTeam team, int now)
+        {
+            if (team == null || team.Members == null) return;
+            int idx = TeamToIndex(team.m_TeamType);
+            bool push = _teamMacro[idx].DirectiveType == DIRECTIVE_GATHER_PUSH &&
+                _teamMacro[idx].ExpireMs > now && PushAllowed(idx, now) && _lanes[idx].Count > 1;
+            for (int i = 0; i < team.Members.Count; ++i)
+            {
+                BattleActor a = team.Members[i];
+                int home;
+                if (a == null || a.ActorType != 0 || !_homeLane.TryGetValue(a.ActorId, out home) ||
+                    WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA) continue;
+                bool join = push && IsAliveActor(a) && !WemobaSmartAiV2.IsHeroInEscapeNode(a);
+                SetLane(a, join ? _teamMacro[idx].BestPushPathId : home);
+            }
         }
 
         private static BattleActor FindTeamBase(BattleTeam team)
@@ -569,12 +595,96 @@ namespace WemobaLan
             return null;
         }
 
+        internal static bool ThreeLaneMap(Battle battle)
+        {
+            int id = BattleServerLogicCtrl.iMapID;
+            return (id == 1901 || id == 1902 || id == 1913 || id == 1914) && !battle.IsPveMobaMode();
+        }
+
+        internal static bool WonTeamFight(int allyAlive, int allyDead, int enemyRoster, int enemyDead)
+        {
+            int combatAdvantage = enemyDead - allyDead;
+            bool wonTeamFight = enemyDead >= 2 || (combatAdvantage >= 2 && allyAlive >= 2);
+            return enemyRoster == 1 ? enemyDead == 1 : wonTeamFight;
+        }
+
+        // Use the spawn table's lane IDs even with sparse teams or after a temporary push.
+        private static List<int> CacheLanes(Battle battle, BattleTeam team)
+        {
+            int idx = TeamToIndex(team.m_TeamType);
+            AIMapPathSystem sys = battle.m_AIMapPathSystem;
+            if (idx < 0 || sys == null || sys.m_MobaPathList == null) return null;
+            List<int> paths = _lanes[idx];
+            if (paths.Count < LaneIds[idx].Length)
+            {
+                paths.Clear();
+                for (int i = 0; i < LaneIds[idx].Length; ++i)
+                {
+                    int pid = LaneIds[idx][i];
+                    List<LogicVector3> points = sys.GetMobaSeekPath(pid);
+                    if (points != null && points.Count >= 2) paths.Add(pid);
+                }
+            }
+            if (paths.Count == 0 || team.Members == null) return paths;
+            for (int i = 0; i < team.Members.Count; ++i)
+            {
+                BattleActor a = team.Members[i];
+                if (a == null || a.ActorType != 0 || _homeLane.ContainsKey(a.ActorId)) continue;
+                int pid = a.GetMobaPathID();
+                _homeLane[a.ActorId] = paths.Contains(pid) ? pid : paths[(a.ActorId & int.MaxValue) % paths.Count];
+            }
+            return paths;
+        }
+
+        private static void SetLane(BattleActor hero, int pid)
+        {
+            if (pid < 0 || hero.GetMobaPathID() == pid) return;
+            hero.SetMobaPathID(pid);
+            // SetMobaPathID only writes an integer. End a cached lane walk once, never a combat/escape node.
+            if (hero.m_AISystem == null || hero.m_AISystem.m_BevRootNode == null) return;
+            BevActionSeekPath walk = hero.m_AISystem.m_BevRootNode.GetActiveNode() as BevActionSeekPath;
+            if (walk != null) walk.OnLeaveFinished();
+        }
+
+        private static bool PushAllowed(int idx, int now)
+        {
+            return _teamSignals[idx].ExpireMs <= now &&
+                (_teamMacro[idx].DirectiveType != DIRECTIVE_DEFEND_BASE_RECALL || _teamMacro[idx].ExpireMs <= now);
+        }
+
+        internal static void RestoreOrPush(BattleActor actor, bool powerPlay)
+        {
+            Battle battle = actor.OwnerBattle;
+            EnsureBattleFresh(battle);
+            BattleTeam team = actor.Team;
+            List<int> paths = CacheLanes(battle, team);
+            int pid;
+            if (paths == null || !_homeLane.TryGetValue(actor.ActorId, out pid)) return;
+            int idx = TeamToIndex(team.m_TeamType);
+            if (powerPlay && paths.Count > 1 && PushAllowed(idx, battle.AccuTime) &&
+                !WemobaSmartAiV2.IsHeroInEscapeNode(actor))
+            {
+                LogicVector3 pos;
+                int push = _teamMacro[idx].DirectiveType == DIRECTIVE_GATHER_PUSH && _teamMacro[idx].ExpireMs > battle.AccuTime
+                    ? _teamMacro[idx].BestPushPathId : SelectWeakestPushPath(battle, team, battle.GetOppositeTeam(team), out pos);
+                if (paths.Contains(push)) pid = push;
+            }
+            SetLane(actor, pid);
+        }
+
         private static int CollectValidTeamPaths(Battle battle, BattleTeam myTeam, List<int> outPaths)
         {
             outPaths.Clear();
             if (battle == null || myTeam == null) return 0;
             AIMapPathSystem pathSys = battle.m_AIMapPathSystem;
             if (pathSys == null || pathSys.m_MobaPathList == null) return 0;
+
+            if (ThreeLaneMap(battle))
+            {
+                List<int> stable = CacheLanes(battle, myTeam);
+                if (stable != null) outPaths.AddRange(stable);
+                return outPaths.Count;
+            }
 
             if (pathSys.m_PvcSeekPathCache != null)
             {
@@ -609,6 +719,17 @@ namespace WemobaLan
                 }
             }
             return outPaths.Count;
+        }
+
+        private static long LaneDistanceSq(LogicVector3 point, List<LogicVector3> path)
+        {
+            long best = DistSqXZ(point, path[0]);
+            for (int k = 1; k < path.Count; ++k)
+            {
+                long d = DistPointToSegmentSqXZ(point, path[k - 1], path[k]);
+                if (d < best) best = d;
+            }
+            return best;
         }
 
         private static int SelectWeakestPushPath(Battle battle, BattleTeam myTeam, BattleTeam enemyTeam, out LogicVector3 pushTargetPos)
@@ -657,26 +778,23 @@ namespace WemobaLan
                     if (!IsAliveActor(t) || t.ActorType != 5) continue;
                     LogicVector3 tPos = t.GetPosition();
 
-                    // Check distance to every waypoint AND every path segment (within 22.0m) so mid-segment towers are NEVER missed
-                    bool onLane = false;
-                    for (int k = 0; k < pts.Count; k++)
+                    long distance = LaneDistanceSq(tPos, pts);
+                    bool onLane = distance <= 220000L * 220000L;
+                    if (onLane && BattleServerLogicCtrl.iMapID == 1901 && !battle.IsPveMobaMode())
                     {
-                        if (DistSqXZ(tPos, pts[k]) <= 220000L * 220000L)
+                        // Highland lanes overlap the old 22m disk. Assign each tower once, ties by lane order.
+                        for (int q = 0; q < pathCount; ++q)
                         {
-                            onLane = true;
-                            break;
-                        }
-                        if (k + 1 < pts.Count && DistPointToSegmentSqXZ(tPos, pts[k], pts[k + 1]) <= 220000L * 220000L)
-                        {
-                            onLane = true;
-                            break;
+                            if (p == q) continue;
+                            long other = LaneDistanceSq(tPos, pathSys.GetMobaSeekPath(_candidatePathBuf[q]));
+                            if (other < distance || (other == distance && q < p)) { onLane = false; break; }
                         }
                     }
                     if (onLane)
                     {
                         laneTowers++;
                         long dStart = DistSqXZ(tPos, startPt);
-                        if (dStart < frontDistSq)
+                        if (dStart < frontDistSq || (dStart == frontDistSq && frontTower != null && t.ActorId < frontTower.ActorId))
                         {
                             frontDistSq = dStart;
                             frontTower = t;
@@ -718,7 +836,7 @@ namespace WemobaLan
                     if (!IsAliveActor(t) || t.ActorType != 5) continue;
                     if (t.mKBNode != null && t.mKBNode.HasBefore()) continue;
                     long d = DistSqXZ(t.GetPosition(), myHomeRef);
-                    if (d < nearestDistSq)
+                    if (d < nearestDistSq || (d == nearestDistSq && nearestDamageableTower != null && t.ActorId < nearestDamageableTower.ActorId))
                     {
                         nearestDistSq = d;
                         nearestDamageableTower = t;
@@ -785,6 +903,9 @@ namespace WemobaLan
                 return;
             }
 
+            bool threeLanes = ThreeLaneMap(battle);
+            if (threeLanes) CacheLanes(battle, myTeam);
+
             // Reset expired directive
             if (_teamMacro[idx].ExpireMs <= nowMs)
             {
@@ -794,7 +915,7 @@ namespace WemobaLan
             }
 
             // Count alive/dead heroes
-            int allyAlive = 0;
+            int allyAlive = 0, allyDead = 0;
             int enemyAlive = 0;
             int enemyDead = 0;
             List<BattleActor> allies = myTeam.Members;
@@ -803,9 +924,10 @@ namespace WemobaLan
             for (int i = 0; i < allies.Count; i++)
             {
                 BattleActor a = allies[i];
-                if (a != null && a.ActorType == 0 && a.actorInfo != null && !a.actorInfo.IsDead())
+                if (a != null && a.ActorType == 0 && a.actorInfo != null)
                 {
-                    allyAlive++;
+                    if (a.actorInfo.IsDead()) allyDead++;
+                    else allyAlive++;
                 }
             }
             for (int i = 0; i < enemies.Count; i++)
@@ -875,41 +997,35 @@ namespace WemobaLan
                 }
             }
 
-            // Priority 2: Teamfight Won / Numerical Advantage -> Live lane-swap & group push
-            if (enemyDead >= 2 || (allyAlive - enemyAlive >= 2 && allyAlive >= 2))
+            // Only losses, never a larger starting roster, can trigger the push.
+            int enemyRoster = enemyAlive + enemyDead;
+            bool won = WonTeamFight(allyAlive, allyDead, enemyRoster, enemyDead);
+            if (won && (threeLanes || enemyRoster > 1) && (!threeLanes || PushAllowed(idx, nowMs)))
             {
                 LogicVector3 pushPos;
                 int bestPathId = SelectWeakestPushPath(battle, myTeam, enemyTeam, out pushPos);
-                if (bestPathId < 0)
+                if (bestPathId >= 0)
                 {
+                    _teamMacro[idx].DirectiveType = DIRECTIVE_GATHER_PUSH;
+                    _teamMacro[idx].TargetPos = pushPos;
+                    _teamMacro[idx].BestPushPathId = bestPathId;
+                    _teamMacro[idx].ExpireMs = nowMs + 5000;
+                    if (!threeLanes && _candidatePathBuf.Count > 1 &&
+                        BattleServerLogicCtrl.iMapID != 1908 && !battle.IsPveMobaMode())
+                    {
+                        for (int i = 0; i < allies.Count; i++)
+                        {
+                            BattleActor a = allies[i];
+                            if (!IsAliveActor(a) || a.ActorType != 0 || WemobaSmartAiV2.IsHeroInEscapeNode(a) ||
+                                WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA) continue;
+                            if (a.GetMobaPathID() != bestPathId) a.SetMobaPathID(bestPathId);
+                        }
+                    }
                     return;
                 }
-                _teamMacro[idx].DirectiveType = DIRECTIVE_GATHER_PUSH;
-                _teamMacro[idx].TargetPos = pushPos;
-                _teamMacro[idx].BestPushPathId = bestPathId;
-                _teamMacro[idx].ExpireMs = nowMs + 5000;
-
-                // Live-update alive AI heroes' m_BevAISeekPathData.m_MobaPathID only on multi-lane non-1908/non-PveMoba maps
-                bool allowLaneSwap = (_candidatePathBuf.Count > 1 && bestPathId >= 0 &&
-                                      BattleServerLogicCtrl.iMapID != 1908 && !battle.IsPveMobaMode());
-                if (allowLaneSwap)
-                {
-                    BattleActor localOwner = LanHooks.ShouldUseAuthoritativeNav() ? null : BattleUitls.GetOwnerControlledActor();
-                    for (int i = 0; i < allies.Count; i++)
-                    {
-                        BattleActor a = allies[i];
-                        if (!IsAliveActor(a) || a.ActorType != 0) continue;
-                        if (LanHooks.ShouldSkipGankGroupMember(localOwner, a) ||
-                            WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA ||
-                            WemobaSmartAiV2.IsHeroInEscapeNode(a))
-                        {
-                            continue;
-                        }
-                        a.SetMobaPathID(bestPathId);
-                    }
-                }
-                return;
             }
+            if (threeLanes && _teamMacro[idx].DirectiveType == DIRECTIVE_GATHER_PUSH)
+                _teamMacro[idx] = default(TeamMacroState);
 
             // Priority 3: Dragon / Baron Contest (mid-late game advantage or enemy spotted on dragon)
             if (nowMs >= 120000)

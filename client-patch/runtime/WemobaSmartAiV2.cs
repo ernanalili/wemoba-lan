@@ -1931,6 +1931,18 @@ namespace WemobaLan
             if (tier == TIER_VANILLA) return false;
 
             BattleTeam team = actor.Team;
+            Battle battle = actor.OwnerBattle;
+            EnsureBattleFresh(battle);
+            BattleTeam oppTeam = battle.GetOppositeTeam(team);
+            int oppDead = CountDeadHeroes(oppTeam);
+            int myAlive = CountAliveHeroes(team);
+            int enemyRoster = CountTeamHeroRoster(oppTeam);
+            bool powerPlay = WemobaAiMacroAndBuild.WonTeamFight(myAlive, CountDeadHeroes(team), enemyRoster, oppDead);
+            if (WemobaAiMacroAndBuild.ThreeLaneMap(battle))
+            {
+                WemobaAiMacroAndBuild.RestoreOrPush(actor, powerPlay);
+                return true;
+            }
             List<int> paths = null;
             if (pathSys.m_PvcSeekPathCache == null || !pathSys.m_PvcSeekPathCache.TryGetValue(team.m_TeamType, out paths))
             {
@@ -1974,33 +1986,12 @@ namespace WemobaLan
             }
             if (paths.Count <= 1) return true;
 
-            Battle battle = actor.OwnerBattle;
-            BattleTeam oppTeam = battle.GetOppositeTeam(team);
-            int oppDead = CountDeadHeroes(oppTeam);
-            int myAlive = CountAliveHeroes(team);
-            int oppAlive = CountAliveHeroes(oppTeam);
-            int adv = GetAsymmetricAdvantage(actor);
-
-            // Power-Play Push: group up on enemy's weakest lane (fewest remaining towers) to push & end!
-            bool powerPlay = false;
-            if (tier != TIER_ALLY_BALANCED)
-            {
-                if (tier == TIER_ENEMY_OPPRESSIVE && adv >= 4)
-                {
-                    powerPlay = (oppDead >= 1);
-                }
-                else
-                {
-                    powerPlay = (oppDead >= 2) || (battle.AccuTime >= 210000 && (myAlive - oppAlive >= 2));
-                }
-            }
-
-            if (powerPlay)
+            if (powerPlay && enemyRoster > 1 && tier != TIER_ALLY_BALANCED)
             {
                 int bestPushPath = FindWeakestEnemyTowerLane(pathSys, oppTeam, paths);
                 if (bestPushPath >= 0)
                 {
-                    actor.SetMobaPathID(bestPushPath);
+                    if (actor.GetMobaPathID() != bestPushPath) actor.SetMobaPathID(bestPushPath);
                     return true;
                 }
             }
@@ -2024,7 +2015,7 @@ namespace WemobaLan
                     }
                     if (!occupied)
                     {
-                        actor.SetMobaPathID(candidatePath);
+                        if (actor.GetMobaPathID() != candidatePath) actor.SetMobaPathID(candidatePath);
                         return true;
                     }
                 }
@@ -2032,7 +2023,7 @@ namespace WemobaLan
 
             uint h = WemobaLanDetRandom.Mix32((uint)battle.AccuTime ^ ((uint)actor.ActorId * 0x9E3779B9u));
             int pickIdx = (int)(h % (uint)paths.Count);
-            actor.SetMobaPathID(paths[pickIdx]);
+            if (actor.GetMobaPathID() != paths[pickIdx]) actor.SetMobaPathID(paths[pickIdx]);
             return true;
         }
 
