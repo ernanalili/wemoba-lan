@@ -71,25 +71,81 @@ namespace WemobaLan
             int x, z, poly;
             if (!Nav.NearestPointD4(p.x, p.z, 10000, out x, out z, out poly)) return false;
             if (!Covered(x, z, 0, 0)) return true;
-            return HasFreePoint(p.x, p.z, -10000, -10000, 10000, 10000);
+            long limit = 100000000;
+            return FindFreePoint(p.x, p.z, -10000, -10000, 10000, 10000, true, ref limit, ref p);
         }
 
-        // Only N02 asks for existence when the nearest static point is covered.
-        // Reject whole rectangles inside a wall, outside the disk or off mesh.
-        private static bool HasFreePoint(int x, int z, int l, int b, int r, int t)
+        // N02 needs only existence. Recovery needs the closest free lattice
+        // point, even where a dynamic wall overlaps a static hole or another wall.
+        private static bool FindFreePoint(int x, int z, int l, int b, int r, int t,
+            bool any, ref long limit, ref LogicVector3 best)
         {
-            int u = Math.Max(l, Math.Max(-r, 0)), v = Math.Max(b, Math.Max(-t, 0));
-            if (u*u + v*v > 100000000) return false;
+            long u = Math.Max(l, Math.Max(-r, 0)), v = Math.Max(b, Math.Max(-t, 0));
+            if (u*u + v*v > limit) return false;
             int mx = (l+r) >> 1, mz = (b+t) >> 1, hx = r-mx, hz = t-mz;
             if (Covered(x+mx, z+mz, hx, hz)) return false;
             int px, pz, poly;
             if (!Nav.NearestPointD4(x+mx, z+mz, hx+hz, out px, out pz, out poly)) return false;
             long dx = px-x, dz = pz-z;
-            if (dx*dx + dz*dz <= 100000000 && !Covered(px, pz, 0, 0)) return true;
-            if (r == l && t == b) return false;
-            if (r-l >= t-b)
-                return HasFreePoint(x,z,l,b,mx,t) || HasFreePoint(x,z,mx+1,b,r,t);
-            return HasFreePoint(x,z,l,b,r,mz) || HasFreePoint(x,z,l,mz+1,r,t);
+            long dist = dx*dx + dz*dz;
+            bool found = dist <= limit && !Covered(px, pz, 0, 0);
+            if (found)
+            {
+                limit = dist-1;
+                best.x = px; best.z = pz;
+                if (any || limit < u*u + v*v) return true;
+            }
+            if (r == l && t == b) return found;
+            // Visit the half nearer the source first to tighten the distance bound.
+            for (int i = 0; i < 2; ++i)
+            {
+                if (r-l >= t-b)
+                {
+                    bool left = (mx >= 0) == (i == 0);
+                    found |= FindFreePoint(x,z,left ? l : mx+1,b,left ? mx : r,t,any,ref limit,ref best);
+                }
+                else
+                {
+                    bool lower = (mz >= 0) == (i == 0);
+                    found |= FindFreePoint(x,z,l,lower ? b : mz+1,r,lower ? mz : t,any,ref limit,ref best);
+                }
+                if (found && any) return true;
+            }
+            return found;
+        }
+
+        internal static LogicVector3 ProjectHeroD4(LogicVector3 pos)
+        {
+            int x, z, poly;
+            if (!Nav.NearestPointD4(pos.x,pos.z,geometry.Cell,out x,out z,out poly) &&
+                !Nav.NearestPointD4(pos.x,pos.z,int.MaxValue,out x,out z,out poly))
+                throw new InvalidOperationException("No WMAP surface for hero");
+            if (!Covered(x,z,0,0))
+                return new LogicVector3(x,pos.y,z);
+
+            // Minimize distance to the original point, not the covered projection.
+            int l = geometry.X0-pos.x, b = geometry.Z0-pos.z;
+            long limit = long.MaxValue;
+            if (!FindFreePoint(pos.x,pos.z,l,b,l+geometry.Width*geometry.Cell-1,
+                b+geometry.Height*geometry.Cell-1,false,ref limit,ref pos))
+                throw new InvalidOperationException("No uncovered hero position");
+            return pos;
+        }
+
+        internal static LogicVector3 SkillLandingD4(LogicVector3 src, LogicVector3 dst)
+        {
+            int poly;
+            LogicVector3 hit;
+            if (!Nav.ContainsPointD4(src.x,src.z,out poly)) src = ProjectHeroD4(src);
+            if (!Nav.ContainsPointD4(dst.x,dst.z,out poly) || Covered(dst.x,dst.z,0,0))
+            {
+                // The stock 1 m reachability probe never adjusts the input point.
+                TraceD4(src,dst,out hit);
+                dst.x = hit.x; dst.z = hit.z;
+            }
+            else
+                Nav.ClipBuildingD4(src.x,src.z,ref dst.x,ref dst.z);
+            return ProjectHeroD4(dst);
         }
 
         private static bool Covered(int x, int z, int hx, int hz)

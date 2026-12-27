@@ -42,6 +42,7 @@ namespace WemobaLan
         private bool _registered;
         private bool _enabled;
         private int _disableRefCount;
+        private bool _forcedMoveThisTick;
         private bool _isStopped;
 
         private bool _hasPendingSpeed;
@@ -213,6 +214,27 @@ namespace WemobaLan
                     sActiveAgents.RemoveAt(i);
                     continue;
                 }
+                // After all skill writes and the new obstacle snapshot, before
+                // visual interpolation. Also runs for stationary/disabled heroes.
+                BattleActor actor = ag.mActor;
+                if (actor.ActorType == 0 && actor.actorInfo != null && !actor.actorInfo.IsDead() &&
+                    LanHooks.ShouldUseAuthoritativeNav())
+                {
+                    LogicTransform lt = actor.actorInfo.Transform;
+                    LogicVector3 pos = lt.position;
+                    // Non-turning blinks, pulls and tracking moves bypass the
+                    // TurnToDir hook. Do not sweep recalls or respawns as dashes.
+                    bool blocked = ag._forcedMoveThisTick && ag._hasPreTickLogicPos &&
+                        LanHooks.Nav.ClipBuildingD4(ag._preTickLogicPos.x, ag._preTickLogicPos.z, ref pos.x, ref pos.z);
+                    // A wall-crossing HeroTimeMove may still be in flight.
+                    if (blocked || !actor.mSkillState.bInSkillMove)
+                        pos = LanHooks.ProjectHeroD4(pos);
+                    if (pos.x != lt.position.x || pos.z != lt.position.z)
+                    {
+                        lt.position = pos;
+                        ag._hasPathAnchorPos = false;
+                    }
+                }
                 ag.CommitVisualAfterTick(isCatchingUp);
             }
         }
@@ -272,6 +294,7 @@ namespace WemobaLan
         private void ClearVar()
         {
             _disableRefCount = 0;
+            _forcedMoveThisTick = false;
             _hasPendingSpeed = false;
             _lastSpeed = -1f;
             _isStopped = true;
@@ -322,10 +345,11 @@ namespace WemobaLan
 
         private void SnapVisualBeforeTick()
         {
+            _forcedMoveThisTick = _disableRefCount > 0;
             _steppedDxD4 = 0L;
             _steppedDzD4 = 0L;
             _hasSavedVisualYBeforeTick = false;
-            if (mActor == null || mActor.IsInvalid || mActor.actorInfo == null || mActor.actorInfo.Transform == null)
+            if (mActor == null || mActor.actorInfo == null || mActor.actorInfo.Transform == null)
             {
                 _hasPreTickLogicPos = false;
                 return;
@@ -333,7 +357,8 @@ namespace WemobaLan
             LogicTransform lt = mActor.actorInfo.Transform;
             _preTickLogicPos = lt.position;
             _hasPreTickLogicPos = true;
-            if (mActor.actorInfo.IsDead())
+            // IsInvalid also inspects the Unity scene object. Only gate visuals on it.
+            if (mActor.IsInvalid || mActor.actorInfo.IsDead())
             {
                 return;
             }
@@ -599,6 +624,7 @@ namespace WemobaLan
 
         public override void AddDisableRefCount()
         {
+            _forcedMoveThisTick = true;
             if (_disableRefCount < 0)
             {
                 _disableRefCount = 0;

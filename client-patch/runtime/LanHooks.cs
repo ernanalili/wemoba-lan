@@ -2202,10 +2202,13 @@ namespace WemobaLan
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor a = members[i];
-                if (a == null || a.IsInvalid || a.ActorType != 17)
+                if (a == null) continue;
+                if ((a.ActorType == 5 || a.ActorType == 6) && a.actorInfo != null) // BattleTower / BattleBase
                 {
-                    continue;
+                    LogicVector3 center = a.actorInfo.Transform.position;
+                    Nav.RegisterBuilding(a.ActorId, center.x, center.z);
                 }
+                if (a.ActorType != 17 || a.IsInvalid) continue;
                 BattleObstruct obs = a as BattleObstruct;
                 if (obs == null || obs.actorInfo == null || obs.actorInfo.IsDead())
                 {
@@ -10611,6 +10614,9 @@ namespace WemobaLan
 
         public static bool InterceptOnlineHeroTimeMoveFlyFrameUpdate(Moba.Skill.HeroTimeMove node, long lLogicDeltaTime)
         {
+            if (ShouldUseAuthoritativeNav() && node != null && node.timePass == 0 &&
+                node.logicTransform != null && node.owner.actor != null && node.logicTransform == node.owner.actor.Transform)
+                node.posTo = SkillLandingD4(node.posFrom, node.posTo);
             if (!WemobaLanSession.IsOnlineGame || node == null || node.logicTransform != null)
             {
                 return false;
@@ -10647,6 +10653,14 @@ namespace WemobaLan
 
         public static bool InterceptOnlineMoveP2PFrameUpdate(Moba.Skill.MoveP2PNode node, long lLogicDeltaTime)
         {
+            if (ShouldUseAuthoritativeNav() && node != null && node.logicTransform != null &&
+                node.owner.actor != null && node.logicTransform == node.owner.actor.Transform)
+            {
+                if (node.timePass == 0) node.posTo = SkillLandingD4(node.posFrom, node.posTo);
+                // MoveP2PNode.GetPos extrapolates beyond posTo on the final partial tick.
+                if (node.timePass + lLogicDeltaTime > node.movingTimeLen)
+                    node.timePass = node.movingTimeLen - lLogicDeltaTime;
+            }
             if (!WemobaLanSession.IsOnlineGame || node == null || node.logicTransform != null)
             {
                 return false;
@@ -11854,6 +11868,9 @@ namespace WemobaLan
 
         public static LogicVector3 ResolveTeleportTurnDir(LogicVector3 defaultDirD, Moba.Skill.TeleportNode node)
         {
+            // DoTeleport reads mPos again after TurnToDir, before SetActorPosition and GoOut.
+            if (ShouldUseAuthoritativeNav() && node.mActor.battleActor.ActorType == 0)
+                node.mPos = SkillLandingD4(node.mActor.battleActor.actorInfo.Transform.position, node.mPos);
             return WemobaHeroFixes.ResolveTeleportTurnDir(defaultDirD, node);
         }
 

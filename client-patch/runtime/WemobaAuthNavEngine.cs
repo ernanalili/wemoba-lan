@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Edge = WemobaLan.WemobaAuthNavData.Edge;
 
 namespace WemobaLan
@@ -9,6 +10,10 @@ namespace WemobaLan
     {
         readonly WemobaAuthNavData d;
         readonly int[] seen, queue;
+        readonly bool[] connected;
+        readonly int[] wallFrom;
+        readonly List<int> buildingEdges = new List<int>();
+        readonly Dictionary<int, bool> buildings = new Dictionary<int, bool>();
         int stamp;
         WemobaAuthObb[] obstacles;
         int obstacleCount;
@@ -21,6 +26,21 @@ namespace WemobaLan
             d = data;
             int n = d.CX.Length;
             seen = new int[n]; queue = new int[n];
+            // The four shipped maps have one connected surface plus a single
+            // portal-less fragment on bigmap. It cannot be a movement anchor.
+            connected = new bool[n];
+            wallFrom = new int[d.X.Length];
+            for (int p = 0; p < n; ++p)
+                for (int i = d.Start[p]; i < d.Start[p+1]; ++i)
+                {
+                    Edge e = d.Edges[i];
+                    if (e.Next >= 0) connected[p] = true;
+                    else
+                    {
+                        WemobaAuthNavData.Require(wallFrom[e.A] == 0);
+                        wallFrom[e.A] = i+1;
+                    }
+                }
             heap = new int[n]; slot = new int[n]; parent = new int[n];
             via = new int[n]; visit = new int[n]; corridor = new int[n+1];
             cost = new long[n]; heuristic = new long[n];
@@ -103,7 +123,7 @@ namespace WemobaLan
             if (u < 0 || v < 0 || u >= d.Width*d.Cell || v >= d.Height*d.Cell) return false;
             int[] cell = d.Grid[(int)(v/d.Cell)*d.Width+(int)(u/d.Cell)];
             for (int i = 0; i < cell.Length; ++i)
-                if (Inside(cell[i], x, z)) { polyId = cell[i]; return true; }
+                if (connected[cell[i]] && Inside(cell[i], x, z)) { polyId = cell[i]; return true; }
             return false;
         }
 
@@ -189,7 +209,7 @@ namespace WemobaLan
                     for (int j = 0; j < cell.Length; ++j)
                     {
                         int p = cell[j];
-                        if (seen[p] == stamp) continue;
+                        if (!connected[p] || seen[p] == stamp) continue;
                         seen[p] = stamp;
                         Project(p, x, z, ref best);
                     }
@@ -224,6 +244,57 @@ namespace WemobaLan
         {
             public long N, D;
             public int X, Z;
+        }
+
+        // Tower/base centers are inside baked holes. The first eastward exit
+        // identifies the contour. The pedestal remains even after tower death.
+        internal void RegisterBuilding(int id, int x, int z)
+        {
+            if (buildings.ContainsKey(id)) return;
+            buildings.Add(id, true);
+            int first = -1;
+            long num = 0, den = 1;
+            for (int i = 0; i < d.Edges.Length; ++i)
+            {
+                Edge e = d.Edges[i];
+                if (e.Next >= 0 || d.Z[e.A] > z || d.Z[e.B] <= z) continue;
+                long a = Side(e, x, z), b = d.Z[e.B]-d.Z[e.A];
+                if (a <= 0 || (first >= 0 && Compare(a,b,num,den) >= 0)) continue;
+                first = i; num = a; den = b;
+            }
+            if (first < 0) return;
+            int edge = first, winding = 0, start = buildingEdges.Count;
+            do
+            {
+                Edge e = d.Edges[edge];
+                if (d.Z[e.A] <= z && z < d.Z[e.B] && Side(e,x,z) > 0) ++winding;
+                if (d.Z[e.B] <= z && z < d.Z[e.A] && Side(e,x,z) < 0) --winding;
+                buildingEdges.Add(edge);
+                edge = wallFrom[e.B]-1;
+            } while (edge != first);
+            if (winding != 1) buildingEdges.RemoveRange(start, buildingEdges.Count-start);
+        }
+
+        // Unlike a walking ray, a blink can leave and re-enter the surface
+        // across terrain. Only intersect the tagged contours, in segment order.
+        internal bool ClipBuildingD4(int sx, int sz, ref int tx, ref int tz)
+        {
+            if (sx == tx && sz == tz) return false;
+            long num = 1, den = 1;
+            for (int i = 0; i < buildingEdges.Count; ++i)
+            {
+                Edge e = d.Edges[buildingEdges[i]];
+                long a = -Side(e,sx,sz), b = Side(e,tx,tz);
+                if (a < 0 || b <= 0 || Compare(a,a+b,num,den) >= 0) continue;
+                long l = Cross(sx,sz,tx,tz,d.X[e.A],d.Z[e.A]);
+                long r = Cross(sx,sz,tx,tz,d.X[e.B],d.Z[e.B]);
+                if (l < 0 || r > 0) continue;
+                num = a; den = a+b;
+            }
+            if (num == den) return false;
+            tx = sx+Scale(tx-sx,num,den);
+            tz = sz+Scale(tz-sz,num,den);
+            return true;
         }
 
         static bool Slab(long start, long delta, long half, int x, int z, ref Hit enter, ref Hit exit)
