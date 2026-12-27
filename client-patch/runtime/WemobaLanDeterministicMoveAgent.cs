@@ -61,7 +61,9 @@ namespace WemobaLan
         private int _minDistD4;
 
         private bool _hasLastTarget;
-        private LogicVector3 _lastRequestedTarget;
+        private LogicVector3 _lastRequestedTarget, _plannedTarget;
+        private int _plannedFrame;
+        private bool _exactPath, _adjustedTail;
         private int _lastRequestedMinDistD4;
         private int _lastDoVersion;
         private bool _hasPathAnchorPos;
@@ -759,15 +761,17 @@ namespace WemobaLan
             long anchorDz = _hasPathAnchorPos ? ((long)srcLogic.z - (long)_lastPathAnchorPos.z) : 0L;
             bool anchorValid = _hasPathAnchorPos && ((anchorDx * anchorDx + anchorDz * anchorDz) <= jumpLimitReuse * jumpLimitReuse);
 
-            // Reuse existing valid path only if target, stoppingDistance, DO version, and actor anchor position are unchanged
-            if (!_isStopped &&
+            Battle battle = mActor.OwnerBattle;
+            int frame = battle == null ? 0 : battle.FrameCount;
+            int age = frame - _plannedFrame;
+            bool reusable = !_isStopped &&
                 _hasLastTarget &&
                 anchorValid &&
                 _pathCount >= 2 &&
                 _pathIndex < _pathCount &&
                 _lastDoVersion == doVer &&
-                _lastRequestedMinDistD4 == minDistD4 &&
-                _lastRequestedTarget.x == dstLogic.x &&
+                _lastRequestedMinDistD4 == minDistD4;
+            if (reusable && !_adjustedTail && _lastRequestedTarget.x == dstLogic.x &&
                 _lastRequestedTarget.z == dstLogic.z)
             {
                 return true;
@@ -796,6 +800,24 @@ namespace WemobaLan
 
             // Shared scratch is consumed synchronously before any actor callback.
             WemobaAuthNavEngine nav = LanHooks.Nav;
+            LogicVector3 anchor = reusable && _pathIndex == _pathCount - 1
+                ? srcLogic : (reusable ? _pathCorners[_pathCount - 2] : srcLogic);
+            int hx, hz, nx, nz, dist;
+            // Anchor the dead zone to the last real plan, never to the previous nudge.
+            // Never move a partial, clamped or rescued endpoint across its NavMesh boundary.
+            if (reusable && battle != null && battle.AccuTimeOn && _exactPath && age >= 0 && age < 2 &&
+                dstLogic.y == _plannedTarget.y &&
+                System.Math.Abs((long)dstLogic.x - _plannedTarget.x) +
+                System.Math.Abs((long)dstLogic.z - _plannedTarget.z) < 1500L &&
+                !nav.Raycast2DD4(anchor.x, anchor.z, dstLogic.x, dstLogic.z,
+                                  out hx, out hz, out nx, out nz, out dist))
+            {
+                _pathCorners[_pathCount - 1] = new LogicVector3(dstLogic.x, nav.GroundY, dstLogic.z);
+                _lastRequestedTarget = dstLogic;
+                _adjustedTail = true;
+                return true;
+            }
+
             int sx, sz, poly, count;
             bool partial;
             if (!nav.NearestPointD4(srcLogic.x, srcLogic.z, 60000, out sx, out sz, out poly) ||
@@ -831,6 +853,12 @@ namespace WemobaLan
             _lastRequestedTarget = dstLogic;
             _lastRequestedMinDistD4 = minDistD4;
             _lastDoVersion = doVer;
+            _plannedFrame = frame;
+            _plannedTarget = dstLogic;
+            _adjustedTail = false;
+            LogicVector3 tail = _pathCorners[_pathCount - 1];
+            _exactPath = !partial &&
+                tail.x == dstLogic.x && tail.z == dstLogic.z;
             _lastPathAnchorPos = srcLogic;
             _hasPathAnchorPos = true;
             _hasLastTarget = true;
@@ -926,7 +954,9 @@ namespace WemobaLan
             }
 
             // Re-plan path mid-walk if dynamic obstacle version changed OR actor was externally displaced (flash/pull)
-            if (_hasLastTarget && (jumpedExternally || _lastDoVersion != GetGlobalDoVersion()))
+            bool tailExpired = _adjustedTail && mActor.OwnerBattle != null &&
+                mActor.OwnerBattle.FrameCount - _plannedFrame >= 2;
+            if (_hasLastTarget && (jumpedExternally || tailExpired || _lastDoVersion != GetGlobalDoVersion()))
             {
                 _hasPathAnchorPos = false;
                 TrySetTargetLogic(_lastRequestedTarget, _lastRequestedMinDistD4);

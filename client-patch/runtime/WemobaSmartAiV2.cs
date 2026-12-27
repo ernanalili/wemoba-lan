@@ -106,7 +106,7 @@ namespace WemobaLan
         }
 
         private static readonly HeroTacticalSlot[] _slots = new HeroTacticalSlot[32];
-        private static int _lastBattleStamp = 0;
+        private static Battle _lastBattle;
         private static readonly List<LogicVector3> _kitePathBuf = new List<LogicVector3>(2);
         private static readonly SkillTriggerParam _skillCheckParam = new SkillTriggerParam();
 
@@ -118,7 +118,7 @@ namespace WemobaLan
             }
             _kitePathBuf.Clear();
             _skillCheckParam.Clean();
-            _lastBattleStamp = 0;
+            _lastBattle = null;
             WemobaAiVisionAndDodge.ResetMatchState();
             WemobaAiSkillAndSummoner.ResetMatchState();
             WemobaAiMacroAndBuild.ResetMatchState();
@@ -127,8 +127,7 @@ namespace WemobaLan
         private static void EnsureBattleFresh(Battle battle)
         {
             if (battle == null) return;
-            int stamp = battle.GetHashCode();
-            if (stamp != _lastBattleStamp)
+            if (!object.ReferenceEquals(battle, _lastBattle))
             {
                 for (int i = 0; i < _slots.Length; i++)
                 {
@@ -136,7 +135,7 @@ namespace WemobaLan
                 }
                 _kitePathBuf.Clear();
                 _skillCheckParam.Clean();
-                _lastBattleStamp = stamp;
+                _lastBattle = battle;
                 WemobaAiVisionAndDodge.ResetMatchState();
                 WemobaAiSkillAndSummoner.ResetMatchState();
                 WemobaAiMacroAndBuild.ResetMatchState();
@@ -215,14 +214,7 @@ namespace WemobaLan
         private static int CountTeamHeroRoster(BattleTeam team)
         {
             if (team == null || team.Members == null) return 0;
-            int cnt = 0;
-            List<BattleActor> members = team.Members;
-            for (int i = 0; i < members.Count; i++)
-            {
-                BattleActor m = members[i];
-                if (m != null && m.ActorType == 0) cnt++;
-            }
-            return cnt;
+            return team.GetMembersNumByType(BattleActorType.BattleActorTypeHero);
         }
 
         private static int CountDeadHeroes(BattleTeam team)
@@ -245,7 +237,7 @@ namespace WemobaLan
         {
             if (team == null || team.Members == null) return 0;
             int alive = 0;
-            List<BattleActor> members = team.Members;
+            List<BattleActor> members = WemobaAiVisionAndDodge.Alive(team, 0);
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor m = members[i];
@@ -414,10 +406,21 @@ namespace WemobaLan
                 return true;
             }
 
+            // Use the actual simulation counter (no 66 ms rounding drift).
+            int elapsed = nowMs - _slots[slotIdx].LastVisionEvalMs;
+            // LocalBattleDriver may advance multiple frames at once. Bound skipped phases.
+            if ((battle.FrameCount & 3) != (owner.ActorId & 3) && elapsed < 460)
+            {
+                // LastTargetValid includes normal attack range. Keep a valid chase outside it.
+                if (visual.m_Target != null && (!visual.IsTargetValid(visual.m_Target) ||
+                    !visual.IsTargetInVisual(visual.m_Target))) visual.m_Target = null;
+                visual.OnCheckTargetChange();
+                return true;
+            }
             int adv = GetAsymmetricAdvantage(owner);
-            int reevalMs = GetVisionReevalIntervalMs(tier, adv);
-            bool curValid = visual.LastTargetValid(visual.m_Target);
-            if (curValid && (nowMs - _slots[slotIdx].LastVisionEvalMs < reevalMs))
+            bool curValid = visual.m_Target != null && visual.m_Target.actorInfo != null &&
+                visual.LastTargetValid(visual.m_Target);
+            if (curValid && elapsed < GetVisionReevalIntervalMs(tier, adv))
             {
                 visual.OnCheckTargetChange();
                 return true;
@@ -687,7 +690,7 @@ namespace WemobaLan
         {
             if (owner.Team == null || owner.Team.Members == null) return 0;
             int cnt = 0;
-            List<BattleActor> allies = owner.Team.Members;
+            List<BattleActor> allies = WemobaAiVisionAndDodge.Alive(owner.Team, 0);
             for (int i = 0; i < allies.Count; i++)
             {
                 BattleActor a = allies[i];
@@ -719,8 +722,7 @@ namespace WemobaLan
         private static bool HasFriendlyMinionsUnderTower(BattleActor owner, BattleActor tower, int rangeD4)
         {
             if (owner.Team == null || owner.Team.Members == null) return false;
-            int cnt = 0;
-            List<BattleActor> allies = owner.Team.Members;
+            List<BattleActor> allies = WemobaAiVisionAndDodge.Alive(owner.Team, 1);
             for (int i = 0; i < allies.Count; i++)
             {
                 BattleActor m = allies[i];
@@ -728,11 +730,11 @@ namespace WemobaLan
                 {
                     if (DistanceSq(m, tower) <= RangeSq(rangeD4))
                     {
-                        cnt++;
+                        return true;
                     }
                 }
             }
-            return cnt > 0;
+            return false;
         }
 
         internal static int GetSpecificTowerRangeD4(BattleActor tower, BattleActor victim)
@@ -802,7 +804,7 @@ namespace WemobaLan
         {
             BattleTeam oppTeam = owner.OwnerBattle.GetOppositeTeam(owner.Team);
             if (oppTeam == null || oppTeam.Members == null) return false;
-            List<BattleActor> members = oppTeam.Members;
+            List<BattleActor> members = WemobaAiVisionAndDodge.Alive(oppTeam, 5);
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor t = members[i];
@@ -907,7 +909,7 @@ namespace WemobaLan
             BattleActor threateningTower = null;
             int towerRange = 115000;
             long nearestTowerDistSq = long.MaxValue;
-            List<BattleActor> oppMembers = oppTeam.Members;
+            List<BattleActor> oppMembers = WemobaAiVisionAndDodge.Alive(oppTeam, 5);
             for (int i = 0; i < oppMembers.Count; i++)
             {
                 BattleActor t = oppMembers[i];
@@ -1272,7 +1274,7 @@ namespace WemobaLan
                 return WemobaAiVisionAndDodge.CountPerceivedEnemiesNear(center, center.actorInfo.Position, radiusD4, 1500);
             }
             int cnt = 0;
-            List<BattleActor> members = team.Members;
+            List<BattleActor> members = WemobaAiVisionAndDodge.Alive(team, 0);
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor m = members[i];
@@ -1384,7 +1386,7 @@ namespace WemobaLan
                 {
                     BattleActor nearestTower = null;
                     long bestTowerSq = RangeSq(150000);
-                    List<BattleActor> enemies = oppTeam.Members;
+                    List<BattleActor> enemies = WemobaAiVisionAndDodge.Alive(oppTeam, 5);
                     for (int i = 0; i < enemies.Count; i++)
                     {
                         BattleActor t = enemies[i];
@@ -1571,7 +1573,8 @@ namespace WemobaLan
 
             // 1. Armor-mitigated last-hit + 340ms hold-AA freeze window for impending last-hits
             BattleTeam oppTeam = owner.OwnerBattle.GetOppositeTeam(owner.Team);
-            if (oppTeam != null && oppTeam.Members != null && owner.AIActorAIVisual != null)
+            if (((owner.OwnerBattle.FrameCount + owner.ActorId) & 1) == 0 &&
+                oppTeam != null && oppTeam.Members != null && owner.AIActorAIVisual != null)
             {
                 int lastHitRadius = owner.GetAIBattleConfig().Get_AILastHitRadius();
                 int atkRange = owner.AIActorAIVisual.GetNormalAttackRange(null);
@@ -1581,7 +1584,7 @@ namespace WemobaLan
                 int lowestHp = int.MaxValue;
                 bool hasSoonKillableMinion = false;
 
-                List<BattleActor> members = oppTeam.Members;
+                List<BattleActor> members = WemobaAiVisionAndDodge.Alive(oppTeam, 1);
                 for (int i = 0; i < members.Count; i++)
                 {
                     BattleActor m = members[i];
@@ -2239,7 +2242,7 @@ namespace WemobaLan
             BattleTeam oppTeam = owner.OwnerBattle.GetOppositeTeam(owner.Team);
             BattleActor rescueAlly = null;
             int lowestPct = 4501;
-            List<BattleActor> allies = owner.Team.Members;
+            List<BattleActor> allies = WemobaAiVisionAndDodge.Alive(owner.Team, 0);
             for (int i = 0; i < allies.Count; i++)
             {
                 BattleActor a = allies[i];
@@ -2427,7 +2430,7 @@ namespace WemobaLan
             if (owner.Team == null || owner.Team.Members == null) return null;
             BattleActor lowest = null;
             int lowestPct = hpGateD4 + 1;
-            List<BattleActor> members = owner.Team.Members;
+            List<BattleActor> members = WemobaAiVisionAndDodge.Alive(owner.Team, 0);
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor a = members[i];
@@ -2446,7 +2449,7 @@ namespace WemobaLan
         {
             if (team == null || team.Members == null) return 0;
             int cnt = 0;
-            List<BattleActor> members = team.Members;
+            List<BattleActor> members = WemobaAiVisionAndDodge.Alive(team, 1);
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor m = members[i];

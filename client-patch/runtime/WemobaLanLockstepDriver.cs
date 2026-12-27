@@ -370,6 +370,9 @@ namespace WemobaLan
 
             if (!isStaleMatchDriver)
             {
+                WemobaSmartAiV2.ResetMatchState();
+                try { WemobaGraphicsQuality.EndBattleVisuals(); }
+                catch (Exception ex) { Debug.LogWarning("[WemobaGraphics] exit " + ex.Message); }
                 LanHooks.ResetOnlineBattleHooksState();
                 WemobaLanDesyncBlackbox.Reset();
                 WemobaSuperCreepSystem.Reset();
@@ -1754,7 +1757,9 @@ namespace WemobaLan
         private static void EnforceTeamHumanHeroesNoAutoAI(BattleTeam team)
         {
             if (team == null || team.Members == null) return;
-            List<BattleActor> members = team.Members;
+            List<BattleActor> members = null;
+            team.GetMembersByType(BattleActorType.BattleActorTypeHero, ref members);
+            if (members == null) return;
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor actor = members[i];
