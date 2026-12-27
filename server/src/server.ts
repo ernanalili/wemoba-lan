@@ -205,6 +205,7 @@ export class WeMobaLanServer {
     const remoteAddr = `${clientIp}:${maybeNet.remotePort ?? 0}`;
     const currentConns = this.ipConnCounts.get(clientIp) ?? 0;
     if (currentConns >= this.config.maxConnsPerIp) {
+      this.roomManager.opsMetrics.recordGateRejection(clientIp, null, 'RATE_LIMITED');
       logger.warn('CONN', 'tcp_rejected_ip_limit', {
         remoteAddr,
         ip: clientIp,
@@ -294,7 +295,7 @@ export class WeMobaLanServer {
 
       decoder.reset();
       session.close(effectiveReason);
-      this.roomManager.handleDisconnect(session, effectiveReason);
+      this.roomManager.handleDisconnect(session, effectiveReason, effectiveErrCode);
 
       const isAbnormal =
         effectiveReason === 'socket_error' ||
@@ -466,6 +467,7 @@ export class WeMobaLanServer {
           required_hotfix_version: this.roomManager.requiredHotfixVersion(),
           create_secret_enabled: this.roomManager.isCreateRoomSecretEnabled(),
           connected_clients: this.roomManager.getConnectedSessionCount(),
+          ...this.roomManager.getOpsHealth(),
           memory_rss_mb: Number((mem.rss / (1024 * 1024)).toFixed(2)),
           memory_heap_used_mb: Number((mem.heapUsed / (1024 * 1024)).toFixed(2)),
           timestamp: Date.now(),
@@ -487,11 +489,26 @@ export class WeMobaLanServer {
       };
     }
 
+    const endpoints = ['GET /healthz', 'GET /rooms'];
+    if (this.config.opsDiagnosticsEnabled !== false) {
+      endpoints.push('GET /diagnostics');
+      if (pathname === '/diagnostics') {
+        const now = Date.now();
+        return {
+          status: 200,
+          body: {
+            uptime_sec: Number(((now - this.startedAtMs) / 1000).toFixed(2)),
+            ...this.roomManager.getDiagnostics(),
+            timestamp: now,
+          },
+        };
+      }
+    }
     return {
       status: 404,
       body: {
         error: 'Not Found',
-        endpoints: ['GET /healthz', 'GET /rooms'],
+        endpoints,
       },
     };
   }

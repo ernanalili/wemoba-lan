@@ -11,6 +11,7 @@ export type ReplaySaveMode = 'desync_only' | 'all' | 'off';
 export interface ServerConfig {
   tcpAddr: ListenEndpoint;
   httpAddr: ListenEndpoint;
+  opsDiagnosticsEnabled?: boolean;
   tickMs: number;
   loadTimeoutMs: number;
   heartbeatTimeoutMs: number;
@@ -131,6 +132,7 @@ export function loadConfigFromEnv(
   return {
     tcpAddr: parseListenAddr(env.TCP_ADDR, '0.0.0.0', 19100, 'TCP_ADDR'),
     httpAddr: parseListenAddr(env.HTTP_ADDR, '0.0.0.0', 19101, 'HTTP_ADDR'),
+    opsDiagnosticsEnabled: !/^(0|false)$/i.test(env.OPS_DIAGNOSTICS_ENABLED?.trim() ?? ''),
     tickMs: parseIntInRange(env.TICK_MS, 66, 10, 1000),
     loadTimeoutMs: parseIntInRange(env.LOAD_TIMEOUT_MS, 105000, 500, 300000),
     heartbeatTimeoutMs: parseIntInRange(

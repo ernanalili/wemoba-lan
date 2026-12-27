@@ -21,6 +21,7 @@ import {
   logger,
   sanitizeLogString,
 } from './logger.ts';
+import { OpsMetrics, rttStats } from './ops_metrics.ts';
 import {
   type BattleLoadedReq,
   type BattleStartPayload,
@@ -152,6 +153,8 @@ const CHAT_RATE_LIMIT = 5;
 const LOBBY_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes max idle for zombie LOBBY rooms
 const DETACHED_IDLE_TTL_MS = 10 * 60 * 1000; // 10 minutes max idle for detached keep-alive sessions
 const FRAME_INPUT_LOG_THROTTLE_MS = 5000;
+const HASH_HISTORY_FRAMES = 600;
+const HASH_LOOKAHEAD_FRAMES = 15;
 const HERO_BROWSE_LOG_THROTTLE_MS = 1000;
 const DATA_HASH_RE = /^[0-9a-f]{0,64}$/i;
 
@@ -342,6 +345,9 @@ export class ClientSession {
   lastSeenMs: number;
   detachedAtMs: number | null = null;
   rttMs = 0;
+  hasRtt = false;
+  clientBuild: number | null = null;
+  opsMetrics?: OpsMetrics;
   hotfixVersion = '';
   roomCode: string | null = null;
   playerId: string | null = null;
@@ -427,6 +433,9 @@ export class ClientSession {
     reqMsgType?: number,
     extraPayload?: Record<string, unknown>,
   ): void {
+    if (reqMsgType !== undefined) {
+      this.opsMetrics?.recordGateRejection(this.clientIp, reqMsgType, code, this);
+    }
     this.sendJson(MsgType.ERROR, {
       code,
       message,
@@ -472,6 +481,8 @@ interface RoomPlayer {
   disconnectGraceDeadlineMs: number | null;
   lobbyGraceTimer: NodeJS.Timeout | null;
   lastClientIp: string;
+  // Preserve admitted versions across disconnects without retaining the session.
+  clientVersion?: Pick<ClientSession, 'clientBuild' | 'hotfixVersion'>;
   autoAiHosted: boolean;
   pendingAutoAiRestore: boolean;
   voteExcluded: boolean;
@@ -522,7 +533,7 @@ interface BpRuntimeState {
   rng: () => number;
 }
 
-interface Room {
+export interface Room {
   readonly roomCode: string;
   readonly mode: MatchMode;
   readonly teamSize: number;
@@ -594,12 +605,18 @@ export interface RoomObservabilitySummary {
   earliest_buffered_frame: number;
   human_count: number;
   online_human_count: number;
+  disconnected_humans: number;
+  desync_report_count: number;
+  geometry_hash: string;
+  avg_rtt_ms: number;
+  max_rtt_ms: number;
   ai_count: number;
   created_at: number;
 }
 
 export class RoomManager {
   private readonly config: ServerConfig;
+  readonly opsMetrics = new OpsMetrics();
   readonly replayStore: ReplayStore;
   readonly replayRunner: ReplayRunner;
   private readonly rooms = new Map<string, Room>();
@@ -656,6 +673,7 @@ export class RoomManager {
       session.close('server_shutdown');
       return;
     }
+    session.opsMetrics = this.opsMetrics;
     this.sessions.add(session);
   }
 
@@ -675,12 +693,21 @@ export class RoomManager {
     return this.authFailuresByIp.size;
   }
 
+  getOpsHealth() {
+    return this.opsMetrics.health(this.sessions);
+  }
+
+  getDiagnostics() {
+    return this.opsMetrics.diagnostics(this.sessions, this.rooms);
+  }
+
   getRoomsSummary(): RoomObservabilitySummary[] {
     const out: RoomObservabilitySummary[] = [];
     for (const room of this.rooms.values()) {
       let humanCount = 0;
       let onlineHumanCount = 0;
       let aiCount = 0;
+      const samples: number[] = [];
       for (const p of room.slots.values()) {
         if (p.isAi) {
           aiCount += 1;
@@ -688,10 +715,12 @@ export class RoomManager {
           humanCount += 1;
           if (p.connected) {
             onlineHumanCount += 1;
+            if (p.session?.hasRtt && !p.session.closed) samples.push(p.session.rttMs);
           }
         }
       }
-      // Redact room_code, host_player_id, match_id, and player identities from HTTP observability
+      const rtt = rttStats(samples);
+      // Keep /rooms free of room codes, match IDs and player identities.
       out.push({
         mode: room.mode,
         state: room.state,
@@ -703,6 +732,11 @@ export class RoomManager {
         earliest_buffered_frame: room.earliestBufferedFrame,
         human_count: humanCount,
         online_human_count: onlineHumanCount,
+        disconnected_humans: humanCount - onlineHumanCount,
+        desync_report_count: room.desyncReportCount,
+        geometry_hash: room.navGeomHash,
+        avg_rtt_ms: rtt.avg_ms,
+        max_rtt_ms: rtt.max_ms,
         ai_count: aiCount,
         created_at: room.createdAtMs,
       });
@@ -905,10 +939,13 @@ export class RoomManager {
   handleDisconnect(
     session: ClientSession,
     reason = 'socket_close',
+    errCode?: string,
   ): void {
     this.sessions.delete(session);
     const roomCode = session.roomCode;
     const playerId = session.playerId;
+    const room = roomCode ? this.rooms.get(roomCode) : undefined;
+    this.opsMetrics.recordDisconnect(session, reason, room?.state ?? null, errCode);
     if (roomCode && this.replayRunner.hasVirtualRoom(roomCode)) {
       this.replayRunner.handleVirtualDisconnect(session, reason);
       session.roomCode = null;
@@ -921,7 +958,6 @@ export class RoomManager {
     if (!roomCode || !playerId) {
       return;
     }
-    const room = this.rooms.get(roomCode);
     if (!room) {
       return;
     }
@@ -1116,6 +1152,7 @@ export class RoomManager {
       req.last_rtt_ms < 60000
     ) {
       session.rttMs = Math.round(req.last_rtt_ms);
+      session.hasRtt = true;
     }
     const resp: PongPayload = {
       client_ts: clientTs,
@@ -1314,8 +1351,9 @@ export class RoomManager {
     }
 
     const req = parseJsonPayload<CreateRoomReq>(payload);
-    if (!this.checkHotfix(session, MsgType.CREATE_ROOM_REQ, payload.length, req.hotfix_version)) return;
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
+    session.clientBuild = clientBuild;
+    if (!this.checkHotfix(session, MsgType.CREATE_ROOM_REQ, payload.length, req.hotfix_version)) return;
     if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
       this.rejectWithLog(
         session,
@@ -1455,6 +1493,7 @@ export class RoomManager {
       disconnectGraceDeadlineMs: null,
       lobbyGraceTimer: null,
       lastClientIp: session.clientIp,
+      clientVersion: { clientBuild, hotfixVersion: session.hotfixVersion },
       autoAiHosted: false,
       pendingAutoAiRestore: false,
       voteExcluded: false,
@@ -1567,8 +1606,9 @@ export class RoomManager {
 
     // Never check create_secret here: friends join zero-friction with 6-digit room_code only
     const req = parseJsonPayload<JoinRoomReq>(payload);
-    if (!this.checkHotfix(session, MsgType.JOIN_ROOM_REQ, payload.length, req.hotfix_version)) return;
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
+    session.clientBuild = clientBuild;
+    if (!this.checkHotfix(session, MsgType.JOIN_ROOM_REQ, payload.length, req.hotfix_version)) return;
     if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
       this.rejectWithLog(
         session,
@@ -1826,6 +1866,7 @@ export class RoomManager {
       disconnectGraceDeadlineMs: null,
       lobbyGraceTimer: null,
       lastClientIp: session.clientIp,
+      clientVersion: { clientBuild, hotfixVersion: session.hotfixVersion },
       autoAiHosted: false,
       pendingAutoAiRestore: false,
       voteExcluded: false,
@@ -3026,6 +3067,7 @@ export class RoomManager {
   private handleReconnect(session: ClientSession, payload: Buffer): void {
     const req = parseJsonPayload<ReconnectReq>(payload);
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
+    session.clientBuild = clientBuild;
     if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
       this.rejectWithLog(
         session,
@@ -3648,6 +3690,7 @@ export class RoomManager {
       room.loadingStartedAtMs !== null ? nowMs - room.loadingStartedAtMs : 0;
 
     room.state = 'IN_BATTLE';
+    this.opsMetrics.matchesStarted++;
     room.battleStartedAtMs = nowMs;
     room.lastActivityAtMs = nowMs;
     room.currentFrame = 0;
@@ -3927,6 +3970,7 @@ export class RoomManager {
 
     const remainingConnected = this.countConnectedHumans(room);
     const totalHumans = this.countHumans(room);
+    if (room.state === 'IN_BATTLE') this.opsMetrics.matchesCompleted++;
     logger.info('MATCH', 'match_ended', {
       roomCode: room.roomCode,
       matchId: endedMatchId,
@@ -4027,6 +4071,10 @@ export class RoomManager {
     this.clearPlayerLobbyGraceTimer(player);
     player.session = newSession;
     player.lastClientIp = newSession.clientIp;
+    player.clientVersion = {
+      clientBuild: newSession.clientBuild,
+      hotfixVersion: newSession.hotfixVersion,
+    };
     player.connected = true;
     player.leftExplicitly = false;
     player.disconnectedAtMs = null;
@@ -5502,8 +5550,8 @@ export class RoomManager {
     const decoded = decodeFrameStateHashPayload(payload);
     const frameNo = decoded.frameNo;
     // Reject invalid/stale/future client frameNo so spoofed or old replay hashes cannot corrupt live buckets
-    const minAcceptedFrame = Math.max(1, room.currentFrame - 600);
-    if (frameNo < minAcceptedFrame || frameNo > room.currentFrame + 15) {
+    const minAcceptedFrame = Math.max(1, room.currentFrame - HASH_HISTORY_FRAMES);
+    if (frameNo < minAcceptedFrame || frameNo > room.currentFrame + HASH_LOOKAHEAD_FRAMES) {
       return;
     }
 
@@ -5634,6 +5682,11 @@ export class RoomManager {
         }
       }
 
+      if (!allMatch && baseline) {
+        this.opsMetrics.recordDesync(
+          room, frameNo, baseline, bucket, HASH_HISTORY_FRAMES + HASH_LOOKAHEAD_FRAMES + 1,
+        );
+      }
       if (
         allMatch &&
         room.firstDesyncFrame === null &&
@@ -5652,7 +5705,7 @@ export class RoomManager {
 
     // Prune stale buckets using authoritative room.currentFrame + evict smallest frameNo when over 64-bucket cap
     if (room.frameHashBuckets.size > 64) {
-      const cutoff = room.currentFrame - 600;
+      const cutoff = room.currentFrame - HASH_HISTORY_FRAMES;
       for (const oldFrame of room.frameHashBuckets.keys()) {
         if (oldFrame < cutoff) {
           room.frameHashBuckets.delete(oldFrame);
