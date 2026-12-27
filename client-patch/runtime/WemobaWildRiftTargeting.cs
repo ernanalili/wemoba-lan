@@ -39,11 +39,13 @@ namespace WemobaLan
             get { return "手游锁敌:" + (Style == 0 ? "原版" : Style == 1 ? "头像" : "拖拽"); }
         }
 
-        internal static bool Enabled
+        internal static bool Enabled { get { return Style != 0 && InBattle; } }
+
+        internal static bool InBattle
         {
             get
             {
-                if (Style == 0 || BattleUitls.IsArenaMode()) return false;
+                if (BattleUitls.IsArenaMode()) return false;
                 Battle battle = BattleUitls.CurrentBattle;
                 return battle != null && !battle.IsGuideMode() &&
                     (WemobaLanSession.IsOnlineGame || WemobaOfflineCustomRoom.IsInBattle ||
@@ -219,11 +221,36 @@ namespace WemobaLan
         {
             if (!object.ReferenceEquals(list, _list)) return;
             if (_laidOut) Restore();
+            if (_buffPanel != null) _buffPanel.localPosition = Vector3.zero;
+            _buffPanel = null;
+            _buffRoot = null;
             _list = null;
         }
 
+        private static Transform _buffPanel;
+        private static UIRoot _buffRoot;
+
         internal static void Tick()
         {
+            // BuffListCtrl lays out the local player's five slots from (100,-165)
+            // leftwards. Dock the row just left of Recall, outside the portrait links.
+            if (_list != null && InBattle)
+            {
+                if (_buffPanel == null && UIManager.Instance != null)
+                {
+                    GameObject buffs = UIManager.Instance.GetInterface("BuffList");
+                    if (buffs != null)
+                    {
+                        _buffPanel = ((BuffListCtrl)buffs.GetComponent(typeof(BuffListCtrl))).BuffItemRoot.transform;
+                        _buffRoot = LanHooks.FindParentUIRoot(_buffPanel);
+                    }
+                }
+                if (_buffPanel != null && _buffRoot != null)
+                {
+                    Vector3 dock = new Vector3(-60f - 100f, 64f + 165f - _buffRoot.activeHeight * .5f, 0f);
+                    if (_buffPanel.localPosition != dock) _buffPanel.localPosition = dock;
+                }
+            }
             if (_list == null || !Enabled)
             {
                 if (_laidOut) Restore();
@@ -231,9 +258,12 @@ namespace WemobaLan
             }
             if (!_laidOut) Layout(_list);
             BattleActor owner = BattleUitls.GetOwnerControlledActor();
-            if (!_laidOut || owner == null || owner.IsInvalid || owner.Team == null || owner.OwnerBattle == null) return;
-            if (_list.enemyHeroCount < 5 && Time.realtimeSinceStartup >= _nextScan)
+            if (!_laidOut) return;
+            bool alive = WemobaLanLockstepDriver.IsAliveForTargeting(owner) &&
+                owner.Team != null && owner.OwnerBattle != null && !owner.OwnerBattle.CheckRunningComplete();
+            if (alive && _list.enemyHeroCount < 5 && Time.realtimeSinceStartup >= _nextScan)
             {
+                int before = _list.enemyHeroCount;
                 _nextScan = Time.realtimeSinceStartup + .5f;
                 BattleTeam team = owner.OwnerBattle.GetOppositeTeam(owner.Team);
                 if (team != null && team.Members != null)
@@ -243,14 +273,15 @@ namespace WemobaLan
                         if (a != null && !a.IsInvalid && a.ActorType == 0 && a.actorInfo != null)
                             _list.InitMapObj(a.actorInfo);
                     }
+                if (_list.enemyHeroCount != before) RefreshSkillOverlapGuard();
             }
             for (int i = 0; i < 5 && i < _list.enemies.Count; ++i)
             {
                 if (_hits[i] != null)
                 {
                     EnemyItem item = _list.enemies[i];
-                    bool selectable = !_overlapsSkill[i] &&
-                        item != null && item.actorInfo != null && owner.actorInfo != null && item.CanbeSelect();
+                    bool selectable = alive && !_overlapsSkill[i] && item != null && item.actorInfo != null &&
+                        item.CanbeSelect() && WemobaLanLockstepDriver.CanPick(owner, item.actorInfo.battleActor);
                     if (_hits[i].enabled != selectable) _hits[i].enabled = selectable;
                 }
             }
@@ -318,7 +349,8 @@ namespace WemobaLan
 
             BattleActor owner = BattleUitls.GetOwnerControlledActor();
             Camera cam = WemobaEffectSanitizer.FrameBattleCamera();
-            if (cam == null || !WemobaLanLockstepDriver.CanUnlock(owner) || owner.OwnerBattle == null || owner.Team == null)
+            if (cam == null || !WemobaLanLockstepDriver.CanUnlock(owner) || owner.OwnerBattle == null ||
+                owner.Team == null || owner.actorInfo.sceneObj == null)
             {
                 _candidate = null;
                 if (_panel != null) _panel.SetActive(false);
@@ -355,18 +387,18 @@ namespace WemobaLan
 
         private static Vector3 Feet(BattleActor a)
         {
-            return a.actorInfo.sceneObj != null ? a.actorInfo.sceneObj.transform.position : a.actorInfo.Position.ToFloat();
+            return a.actorInfo.sceneObj.transform.position;
         }
 
         private static void Scan(BattleTeam team, BattleActor owner, BattleActor previous, Camera cam,
             Vector3 origin, Vector2 direction, float reach, ref float best)
         {
             if (team == null || team.Members == null) return;
-            float pad = 0.04f * Screen.height;
             for (int i = 0; i < team.Members.Count; ++i)
             {
                 BattleActor a = team.Members[i];
-                if (a == null || !WemobaLanLockstepDriver.CanPick(owner, a)) continue;
+                if (!WemobaLanLockstepDriver.CanPick(owner, a) || a.actorInfo.sceneObj == null ||
+                    !a.actorInfo.sceneObj.activeInHierarchy) continue;
 
                 int type = a.ActorType;
                 bool hero = (type == 0 || type == 11 || type == 12);
@@ -375,8 +407,8 @@ namespace WemobaLan
                 if (!hero && !building && !unit) continue;
 
                 Vector3 screen = WemobaBattleResolution.WorldToScreenPoint(cam, Feet(a));
-                if (screen.z <= 0f || screen.x < -pad || screen.x > Screen.width + pad ||
-                    screen.y < -pad || screen.y > Screen.height + pad) continue;
+                if (screen.z <= 0f || screen.x < 0f || screen.x > Screen.width ||
+                    screen.y < 0f || screen.y > Screen.height) continue;
 
                 Vector2 offset = screen - origin;
                 if (offset.sqrMagnitude < 9f) continue;
@@ -422,11 +454,18 @@ namespace WemobaLan
 
         private static void Draw(Vector3 start, Vector3 end)
         {
-            if (_list == null || _list.EnemyHeros == null) return;
+            if (_list == null || _list.EnemyHeros == null)
+            {
+                if (_panel != null) _panel.SetActive(false);
+                return;
+            }
             GameObject root = _list.EnemyHeros;
             Camera ui = LanHooks.UiCameraForLayer(root.layer);
-            if (ui == null) ui = UICamera.mainCamera;
-            if (ui == null) return;
+            if (ui == null)
+            {
+                if (_panel != null) _panel.SetActive(false);
+                return;
+            }
             if (_panel == null)
             {
                 _panel = new GameObject("__WemobaDragAim__");

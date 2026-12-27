@@ -68,40 +68,32 @@ namespace WemobaLan
             }
         }
 
-        private static void BroadcastSelectTargetZeroSpec(ActorInfo ownerInfo, ActorInfo targetInfo)
+        internal static void BroadcastSelectTargetZeroSpec(ActorInfo ownerInfo, ActorInfo targetInfo)
         {
             if (ownerInfo == null)
             {
                 return;
             }
-            try
+            if (!_broadcastSelectTargetProbed)
             {
-                if (!_broadcastSelectTargetProbed)
+                MethodInfo[] methods = typeof(Messenger).GetMethods(BindingFlags.Public | BindingFlags.Static);
+                for (int i = 0; i < methods.Length; i++)
                 {
-                    _broadcastSelectTargetProbed = true;
-                    MethodInfo[] methods = typeof(Messenger).GetMethods(BindingFlags.Public | BindingFlags.Static);
-                    for (int i = 0; i < methods.Length; i++)
+                    MethodInfo mi = methods[i];
+                    if (mi.Name == "Broadcast" && mi.IsGenericMethodDefinition &&
+                        mi.GetGenericArguments().Length == 2 && mi.GetParameters().Length == 3)
                     {
-                        MethodInfo mi = methods[i];
-                        if (mi.Name == "Broadcast" && mi.IsGenericMethodDefinition &&
-                            mi.GetGenericArguments().Length == 2 && mi.GetParameters().Length == 3)
-                        {
-                            _closedBroadcastSelectTarget = mi.MakeGenericMethod(new Type[] { typeof(ActorInfo), typeof(ActorInfo) });
-                            break;
-                        }
+                        _closedBroadcastSelectTarget = mi.MakeGenericMethod(new Type[] { typeof(ActorInfo), typeof(ActorInfo) });
+                        break;
                     }
                 }
-                if (_closedBroadcastSelectTarget != null)
-                {
-                    _selectTargetBroadcastArgs[0] = "SelectTarget";
-                    _selectTargetBroadcastArgs[1] = ownerInfo;
-                    _selectTargetBroadcastArgs[2] = targetInfo;
-                    _closedBroadcastSelectTarget.Invoke(null, _selectTargetBroadcastArgs);
-                }
+                _broadcastSelectTargetProbed = true;
             }
-            catch
-            {
-            }
+            _selectTargetBroadcastArgs[0] = "SelectTarget";
+            _selectTargetBroadcastArgs[1] = ownerInfo;
+            _selectTargetBroadcastArgs[2] = targetInfo;
+            try { _closedBroadcastSelectTarget.Invoke(null, _selectTargetBroadcastArgs); }
+            finally { _selectTargetBroadcastArgs[1] = _selectTargetBroadcastArgs[2] = null; }
         }
 
         // ---------------- Bootstrap, Graphics Quality, 30/60fps & Native Room UI Entry ----------------
@@ -1536,9 +1528,8 @@ namespace WemobaLan
         private static int _lastSkillUpgradeId = 0;
         private static float _lastOnlineJiaXueTime = -10f;
         private static int _lastRequestedOnlineLockTargetId = 0;
-        private static float _lastRequestedOnlineLockTime = -10f;
         private static int _explicitUserLockedTargetId = 0;
-        private static int _localVisualPreviewTargetId = 0;
+        private static int _engagedTargetId;
         private static readonly List<int> _onlineVisitedHeroIds = new List<int>(16);
         private static readonly List<float> _onlineVisitedHeroTimes = new List<float>(16);
         private static readonly List<int> _onlineVisitedDogfaceIds = new List<int>(32);
@@ -1562,13 +1553,10 @@ namespace WemobaLan
             if (resetExplicitLock)
             {
                 _explicitUserLockedTargetId = 0;
+                _engagedTargetId = 0;
                 _lastRequestedOnlineLockTargetId = 0;
-                _lastRequestedOnlineLockTime = -10f;
-                _localVisualPreviewTargetId = 0;
                 _lastOnlinePickInputTargetId = 0;
                 _lastOnlinePickInputTime = -10f;
-                _lastThreeBtnTapType = -1;
-                _lastThreeBtnTapTime = -10f;
             }
         }
 
@@ -1579,25 +1567,10 @@ namespace WemobaLan
                 ClearOnlineLocalTargetSwitchCaches(true);
                 return;
             }
-            if (clearedTargetId > 0)
-            {
-                if (_explicitUserLockedTargetId == clearedTargetId &&
-                    !WemobaLanLockstepDriver.HasInFlightExplicitPick(clearedTargetId))
-                {
-                    _explicitUserLockedTargetId = 0;
-                }
-                if (_lastRequestedOnlineLockTargetId == clearedTargetId &&
-                    !WemobaLanLockstepDriver.HasInFlightExplicitPick(clearedTargetId))
-                {
-                    _lastRequestedOnlineLockTargetId = 0;
-                    _lastRequestedOnlineLockTime = -10f;
-                }
-                if (_localVisualPreviewTargetId == clearedTargetId &&
-                    !WemobaLanLockstepDriver.HasInFlightExplicitPick(clearedTargetId))
-                {
-                    _localVisualPreviewTargetId = 0;
-                }
-            }
+            if (clearedTargetId <= 0 || WemobaLanLockstepDriver.HasInFlightExplicitPick(clearedTargetId)) return;
+            if (_explicitUserLockedTargetId == clearedTargetId) _explicitUserLockedTargetId = 0;
+            if (_engagedTargetId == clearedTargetId) _engagedTargetId = 0;
+            if (_lastRequestedOnlineLockTargetId == clearedTargetId) _lastRequestedOnlineLockTargetId = 0;
         }
 
         // ---------------- v6 P0/P1 Determinism, Async Doors/Obstruct/Arrows & Vision Hooks ----------------
@@ -3425,15 +3398,7 @@ namespace WemobaLan
         {
             if (id <= 0) return;
             WemobaLanLockstepDriver.CancelLocalPick(id);
-            bool preview = _localVisualPreviewTargetId == id;
             if (_lastOnlinePickInputTargetId == id) _lastOnlinePickInputTargetId = 0;
-            if (preview && owner != null && !owner.IsInvalid)
-            {
-                BattleActor aim = owner.curAim;
-                ApplyLocalTargetVisualPreviewOnly(owner,
-                    WemobaLanLockstepDriver.IsValidEnemyAimTarget(owner, aim) ? aim.actorInfo : null);
-                _localVisualPreviewTargetId = 0;
-            }
             NotifyOnlineLocalAimCleared(id, false);
         }
 
@@ -3455,16 +3420,7 @@ namespace WemobaLan
 
         public static bool ShouldRejectSetTarget(BattleActor controlActor, ActorInfo targetInfo)
         {
-            // Always allow targetInfo == null so curAim & target halo can be cleared cleanly!
-            if (targetInfo == null)
-            {
-                if (WemobaLanSession.IsOnlineGame && controlActor != null && BattleUitls.isPlayer(controlActor) &&
-                    !WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId))
-                {
-                    _localVisualPreviewTargetId = 0;
-                }
-                return false;
-            }
+            if (targetInfo == null) return false;
             BattleActor target = targetInfo.battleActor;
             if (target == null || target.IsInvalid)
             {
@@ -3490,39 +3446,10 @@ namespace WemobaLan
                 // or silent hijack back to stale target). Reject non-null SetTarget symmetrically on all clients.
                 if (controlActor.mTomatoMgr != null && !controlActor.mTomatoMgr.CanAISwitchTarget())
                 {
-                    if (WemobaLanSession.IsOnlineGame &&
-                        BattleUitls.isPlayer(controlActor) &&
-                        _localVisualPreviewTargetId == target.ActorId)
-                    {
-                        ActorInfo authAimInfo = (controlActor.curAim != null && !controlActor.curAim.IsInvalid)
-                            ? controlActor.curAim.actorInfo
-                            : null;
-                        ApplyLocalTargetVisualPreviewOnly(controlActor, authAimInfo);
-                    }
                     return true;
                 }
                 if (WemobaLanSession.IsOnlineGame)
-                {
                     WemobaLanDesyncBlackbox.NotifyHookContext(controlActor.ActorId, 4, target.ActorId, 0);
-                    if (BattleUitls.isPlayer(controlActor))
-                    {
-                        if (_localVisualPreviewTargetId == target.ActorId)
-                        {
-                            _localVisualPreviewTargetId = 0;
-                        }
-                        else if (_localVisualPreviewTargetId > 0 &&
-                                 !WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId))
-                        {
-                            Battle battle = (controlActor.OwnerBattle != null) ? controlActor.OwnerBattle : BattleUitls.CurrentBattle;
-                            BattleActor prevPreview = FindBattleActorByIdInBattle(battle, _localVisualPreviewTargetId);
-                            if (prevPreview != null && prevPreview != target && prevPreview.actorInfo != null)
-                            {
-                                try { BattleActorPicker.HighLightTarget(prevPreview.actorInfo, false); } catch { }
-                            }
-                            _localVisualPreviewTargetId = 0;
-                        }
-                    }
-                }
             }
             return false;
         }
@@ -3553,7 +3480,7 @@ namespace WemobaLan
             {
                 return int.MaxValue;
             }
-            int hp = actor.actorInfo.attrib.GetAttrValue((AttrType)1);
+            int hp = actor.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
             return (hp > 0) ? hp : int.MaxValue;
         }
 
@@ -3563,34 +3490,11 @@ namespace WemobaLan
             {
                 return int.MaxValue;
             }
-            int hp = actor.actorInfo.attrib.GetAttrValue((AttrType)1);
-            int maxHp = actor.actorInfo.attrib.GetAttrValue((AttrType)0);
+            int hp = actor.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
+            int maxHp = actor.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_HP);
             if (hp <= 0) return int.MaxValue;
             if (maxHp <= 0) return hp;
             return (int)(((long)hp * 10000L) / (long)maxHp);
-        }
-
-        private static int GetNormalAttackRangeD4(BattleActor actor)
-        {
-            try
-            {
-                if (actor != null && actor.actorInfo != null && actor.actorInfo.behavior != null)
-                {
-                    List<Moba.Skill.MobaSkill> skills = actor.actorInfo.behavior.mobaSkills;
-                    if (skills != null && skills.Count > 0 && skills[0] != null && skills[0].skillData != null)
-                    {
-                        int dist = skills[0].skillData.iDist;
-                        if (dist > 0)
-                        {
-                            return dist;
-                        }
-                    }
-                }
-            }
-            catch
-            {
-            }
-            return 60000;
         }
 
         public static void OnPostResetTargetList(BattleActor controlActor, int area)
@@ -3677,71 +3581,6 @@ namespace WemobaLan
                 }
             }
             list.Add(actor);
-        }
-
-        private static void ApplyLocalTargetVisualPreviewOnly(BattleActor myActor, ActorInfo targetInfo)
-        {
-            // STRICT DETERMINISM RULE: Pure local UI visual preview ONLY.
-            // NEVER read/write mTargetList or write curAim / LastSelAim / AIActorAIVisual!
-            if (!WemobaLanSession.IsOnlineGame || myActor == null || myActor.IsInvalid || myActor.actorInfo == null)
-            {
-                return;
-            }
-            if (!BattleUitls.isPlayer(myActor))
-            {
-                return;
-            }
-            try
-            {
-                BattleActor nextTarget = (targetInfo != null) ? targetInfo.battleActor : null;
-                bool hasValidNext = (nextTarget != null && !nextTarget.IsInvalid);
-                int nextTargetId = hasValidNext ? nextTarget.ActorId : 0;
-
-                BattleActor authLastSel = myActor.LastSelAim;
-                if (authLastSel != null && (!hasValidNext || authLastSel != nextTarget) && authLastSel.actorInfo != null)
-                {
-                    BattleActorPicker.HighLightTarget(authLastSel.actorInfo, false);
-                }
-
-                if (_localVisualPreviewTargetId > 0 && _localVisualPreviewTargetId != nextTargetId)
-                {
-                    Battle battle = (myActor.OwnerBattle != null) ? myActor.OwnerBattle : BattleUitls.CurrentBattle;
-                    BattleActor prevPreview = FindBattleActorByIdInBattle(battle, _localVisualPreviewTargetId);
-                    if (prevPreview != null && prevPreview != authLastSel && prevPreview.actorInfo != null)
-                    {
-                        BattleActorPicker.HighLightTarget(prevPreview.actorInfo, false);
-                    }
-                }
-
-                _localVisualPreviewTargetId = nextTargetId;
-
-                if (hasValidNext)
-                {
-                    BattleIndicator.HaloType haloType =
-                        (myActor.Team != null && myActor.Team.IsActorInTeam(targetInfo))
-                            ? BattleIndicator.HaloType.HT_FRIEND
-                            : BattleIndicator.HaloType.HT_ENEMY;
-                    BattleIndicator.InitHalo(targetInfo, haloType);
-                    BattleActorPicker.HighLightTarget(targetInfo, true);
-                    if (BattleActor.IsHeroActorType(nextTarget.ActorType))
-                    {
-                        BattleIndicator.ShowHeroIndication(nextTarget);
-                    }
-                    else
-                    {
-                        BattleIndicator.HideHeroIndication();
-                    }
-                }
-                else
-                {
-                    BattleIndicator.HideHeroIndication();
-                }
-
-                BroadcastSelectTargetZeroSpec(myActor.actorInfo, hasValidNext ? targetInfo : null);
-            }
-            catch
-            {
-            }
         }
 
         private static void SortCandidatesOriginalRule(List<BattleActor> list, BattleActor self, int attackRangeD4, bool byDist)
@@ -3932,25 +3771,23 @@ namespace WemobaLan
 
         private static float _lastOnlinePickInputTime = -10f;
         private static int _lastOnlinePickInputTargetId = 0;
-        private static float _lastThreeBtnTapTime = -10f;
-        private static int _lastThreeBtnTapType = -1;
 
-        private static int ResolveCurrentLocalSwitchAnchorId(BattleActor myActor)
+        // Only a queued Pick outranks curAim. An unlock, failed send or expired Pick
+        // must not leave a second, time-based target for the next tap.
+        private static BattleActor LocalTarget(BattleActor owner)
         {
-            int anchorId = (myActor != null && myActor.curAim != null && !myActor.curAim.IsInvalid)
-                ? myActor.curAim.ActorId
-                : 0;
-            if (_lastRequestedOnlineLockTargetId > 0)
+            if (owner == null || owner.IsInvalid || owner.OwnerBattle == null ||
+                owner.OwnerBattle.CheckRunningComplete()) return null;
+            BattleActor target = owner.curAim;
+            if (!WemobaWildRiftTargeting.InBattle) return target;
+            if (WemobaLanSession.IsOnlineGame)
             {
-                float dt = Time.realtimeSinceStartup - _lastRequestedOnlineLockTime;
-                if (dt >= 0f &&
-                    (dt < 0.12f ||
-                     (dt < 1.2f && WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId))))
-                {
-                    anchorId = _lastRequestedOnlineLockTargetId;
-                }
+                if (WemobaLanLockstepDriver.UnlockInFlight || WemobaLanSession.MatchEndReported) return null;
+                if (WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId))
+                    target = owner.OwnerBattle.ActorManager.GetActorById(_lastRequestedOnlineLockTargetId);
             }
-            return anchorId;
+            return WemobaLanLockstepDriver.IsRetainableAim(owner, target) &&
+                target.actorInfo.sceneObj.activeInHierarchy ? target : null;
         }
 
         private static Moba.Skill.MobaSkill GetBasicAttack(BattleActor owner)
@@ -4067,6 +3904,11 @@ namespace WemobaLan
             input.Init(7, driver.GetCurrentFrame(), playerId, args);
             driver.CurrentInputCollection.Append(input);
             driver.ControllerFramTick();
+            if (WemobaLanLockstepDriver.UnlockInFlight)
+            {
+                ClearHoldNormalAttackState();
+                ClearOnlineLocalTargetSwitchCaches(true);
+            }
         }
 
         public static bool InterceptOnlineCreatePickInput(Mediator mediator, int actorId)
@@ -4075,7 +3917,7 @@ namespace WemobaLan
             {
                 return false;
             }
-            if (mediator == null || actorId < 0 || WemobaLanSession.MatchEndReported)
+            if (mediator == null || actorId < 0 || WemobaLanSession.MatchEndReported || WemobaLanSession.IsReplayMode)
             {
                 return true;
             }
@@ -4115,15 +3957,12 @@ namespace WemobaLan
                                           nowPick - _lastOnlinePickInputTime <= 0.35f &&
                 (myActor.m_BuffCtrlEffect == null || !myActor.m_BuffCtrlEffect.IsNoNormalAttInDebuff()) &&
                 CanBasicAttackSeek(myActor, target) &&
-                (object.ReferenceEquals(myActor.curAim, target) ||
-                 WemobaLanLockstepDriver.HasInFlightExplicitPick(actorId)));
+                object.ReferenceEquals(LocalTarget(myActor), target));
             _lastOnlinePickInputTargetId = actorId;
             _lastOnlinePickInputTime = nowPick;
 
             _explicitUserLockedTargetId = actorId;
             _lastRequestedOnlineLockTargetId = actorId;
-            _lastRequestedOnlineLockTime = nowPick;
-            ApplyLocalTargetVisualPreviewOnly(myActor, target.actorInfo);
 
             int curFrame = drv.GetCurrentFrame();
             if (!isSecondTapSameTarget)
@@ -4157,12 +3996,11 @@ namespace WemobaLan
 
         public static bool InterceptOnlineCreateLockInput(Mediator mediator, BattleInputArgs_Lock.LockType lockType)
         {
-            if (!WemobaLanSession.IsOnlineGame)
+            bool online = WemobaLanSession.IsOnlineGame;
+            if (!online && lockType != BattleInputArgs_Lock.LockType.LockAny &&
+                (!WemobaWildRiftTargeting.InBattle || BattleUitls.CurrentBattle.IsAutoBattle())) return false;
+            if (!online && lockType == BattleInputArgs_Lock.LockType.LockAny)
             {
-                if (lockType != BattleInputArgs_Lock.LockType.LockAny)
-                {
-                    return false;
-                }
                 Battle offBattle = BattleUitls.CurrentBattle;
                 if (offBattle == null || IsOfflineNonPvpMode(offBattle) ||
                     BattleUitls.IsArenaMode() || offBattle.IsAutoBattle())
@@ -4173,6 +4011,9 @@ namespace WemobaLan
                 if (!WemobaLanLockstepDriver.CanUnlock(offActor)) return true;
                 if (offActor.m_BuffCtrlEffect != null && offActor.m_BuffCtrlEffect.IsNoNormalAttInDebuff()) return true;
 
+                BattleActor locked = LocalTarget(offActor);
+                if (locked != null && locked.ActorId == _explicitUserLockedTargetId && !CanBasicAttackSeek(offActor, locked))
+                    return true;
                 BattleActor offNext = ResolveBasicAttackTarget(offActor);
                 if (offNext == null)
                 {
@@ -4189,7 +4030,7 @@ namespace WemobaLan
                 if (!object.ReferenceEquals(offActor.curAim, offNext)) return true;
                 return false;
             }
-            if (mediator == null || WemobaLanSession.MatchEndReported)
+            if (mediator == null || (online && (WemobaLanSession.MatchEndReported || WemobaLanSession.IsReplayMode)))
             {
                 return true;
             }
@@ -4200,7 +4041,7 @@ namespace WemobaLan
                 return true;
             }
 
-            int myPid = WemobaLanSession.MySlot + 1;
+            int myPid = online ? WemobaLanSession.MySlot + 1 : battle.PlayerManager.GetControlPlayerId();
             Moba.BattlePlayer bp = battle.PlayerManager.GetPlayerById(myPid);
             BattleActor myActor = (bp != null) ? bp.GetControlledActor() : null;
             if (myActor == null || myActor.IsInvalid || myActor.actorInfo == null || myActor.actorInfo.IsDead())
@@ -4236,7 +4077,8 @@ namespace WemobaLan
 
             int visRange = BattleActorPicker.visualRange;
             if (visRange < 110000) visRange = 110000;
-            int atkRange = GetNormalAttackRangeD4(myActor);
+            Moba.Skill.MobaSkill basic = GetBasicAttack(myActor);
+            int atkRange = basic != null ? basic.GetAttackDistance() : 0;
             int whiteLimit = (BattleActorPicker.whiteDis > 0) ? Mathf.Min(visRange, BattleActorPicker.whiteDis) : visRange;
             bool byDist = (SkillHandlerMgr.Instance != null && SkillHandlerMgr.Instance.isSwitchByDist);
             BattleTeamType myTeamType = (myActor.Team != null) ? myActor.Team.m_TeamType : BattleTeamType.TeamType_Blue;
@@ -4262,6 +4104,8 @@ namespace WemobaLan
                                     SkillHandlerMgr.Instance.btnSwitchStyle == 1);
             int atkRangeTolGlobal = atkRange + 5000;
 
+            BattleActor active = LocalTarget(myActor);
+            int anchorId = active != null ? active.ActorId : 0;
             if (lt == 1)
             {
                 // LockHero (1): Clear dogface visited table; collect all alive selectable ENEMY HEROES within visRange
@@ -4275,7 +4119,7 @@ namespace WemobaLan
                     {
                         BattleActor cand = em[i];
                         if (cand != null && IsHeroCandidateType(cand.ActorType) &&
-                            WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand) &&
+                            WemobaLanLockstepDriver.CanPick(myActor, cand) &&
                             GetEdgeDistanceD4(myActor, cand) <= visRange)
                         {
                             AddUniqueCandidate(_lockCandidateScratch, cand);
@@ -4287,43 +4131,14 @@ namespace WemobaLan
                     ActorInfo ai = _quadRangeScratch[i];
                     BattleActor cand = (ai != null) ? ai.battleActor : null;
                     if (cand != null && IsHeroCandidateType(cand.ActorType) &&
-                        WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand) &&
+                        WemobaLanLockstepDriver.CanPick(myActor, cand) &&
                         GetEdgeDistanceD4(myActor, cand) <= visRange)
                     {
                         AddUniqueCandidate(_lockCandidateScratch, cand);
                     }
                 }
                 SortCandidatesOriginalRule(_lockCandidateScratch, myActor, atkRange, byDist);
-                int anchorHeroId = ResolveCurrentLocalSwitchAnchorId(myActor);
-                float nowTap1 = Time.realtimeSinceStartup;
-                // Bugfix #2A: Only reuse anchor on rapid 3-btn taps when <=1 candidate exists; >=2 candidates ALWAYS cycle
-                bool keepRapidThreeBtnHero = isThreeBtnStyle &&
-                    _lockCandidateScratch.Count <= 1 &&
-                    _lastThreeBtnTapType == 1 && (nowTap1 - _lastThreeBtnTapTime) <= 0.55f &&
-                    anchorHeroId > 0;
-                if (keepRapidThreeBtnHero)
-                {
-                    BattleActor anchorHero = FindBattleActorByIdInBattle(battle, anchorHeroId);
-                    if (anchorHero != null && IsHeroCandidateType(anchorHero.ActorType) &&
-                        WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, anchorHero) &&
-                        GetEdgeDistanceD4(myActor, anchorHero) <= atkRangeTolGlobal)
-                    {
-                        chosen = anchorHero;
-                    }
-                }
-                if (chosen == null)
-                {
-                    chosen = PickNextUnvisitedTarget(
-                        _lockCandidateScratch,
-                        _onlineVisitedHeroIds,
-                        _onlineVisitedHeroTimes,
-                        anchorHeroId);
-                }
-                if (isThreeBtnStyle)
-                {
-                    _lastThreeBtnTapType = 1;
-                    _lastThreeBtnTapTime = nowTap1;
-                }
+                chosen = PickNextUnvisitedTarget(_lockCandidateScratch, _onlineVisitedHeroIds, _onlineVisitedHeroTimes, anchorId);
             }
             else if (lt == 2)
             {
@@ -4340,7 +4155,7 @@ namespace WemobaLan
                     for (int i = 0; i < em.Count; i++)
                     {
                         BattleActor cand = em[i];
-                        if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
+                        if (cand == null || !WemobaLanLockstepDriver.CanPick(myActor, cand)) continue;
                         if (GetEdgeDistanceD4(myActor, cand) > visRange) continue;
                         if (IsTowerOrBaseType(cand.ActorType))
                         {
@@ -4356,7 +4171,7 @@ namespace WemobaLan
                 {
                     ActorInfo ai = _quadRangeScratch[i];
                     BattleActor cand = (ai != null) ? ai.battleActor : null;
-                    if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
+                    if (cand == null || !WemobaLanLockstepDriver.CanPick(myActor, cand)) continue;
                     bool isNeutral = (cand.Team != null && cand.Team.m_TeamType == BattleTeamType.TeamType_White);
                     int maxR = isNeutral ? whiteLimit : visRange;
                     if (GetEdgeDistanceD4(myActor, cand) > maxR) continue;
@@ -4375,7 +4190,7 @@ namespace WemobaLan
                     for (int i = 0; i < wm.Count; i++)
                     {
                         BattleActor cand = wm[i];
-                        if (cand == null || !WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, cand)) continue;
+                        if (cand == null || !WemobaLanLockstepDriver.CanPick(myActor, cand)) continue;
                         if (GetEdgeDistanceD4(myActor, cand) > whiteLimit) continue;
                         if (IsMinionOrMonsterType(cand.ActorType))
                         {
@@ -4409,56 +4224,20 @@ namespace WemobaLan
                         AddUniqueCandidate(_lockCandidateScratch, _lockBuildingScratch[i]);
                 }
 
-                int anchorDfId = ResolveCurrentLocalSwitchAnchorId(myActor);
-                float nowTap2 = Time.realtimeSinceStartup;
-                // Bugfix #2A: Only reuse anchor on rapid 3-btn taps when <=1 candidate exists; >=2 candidates ALWAYS cycle
-                bool keepRapidThreeBtnDf = isThreeBtnStyle &&
-                    _lockCandidateScratch.Count <= 1 &&
-                    _lastThreeBtnTapType == 2 && (nowTap2 - _lastThreeBtnTapTime) <= 0.55f &&
-                    anchorDfId > 0;
-                if (keepRapidThreeBtnDf)
-                {
-                    BattleActor anchorDf = FindBattleActorByIdInBattle(battle, anchorDfId);
-                    if (anchorDf != null &&
-                        (IsMinionOrMonsterType(anchorDf.ActorType) || IsTowerOrBaseType(anchorDf.ActorType)) &&
-                        WemobaLanLockstepDriver.IsValidEnemyAimTarget(myActor, anchorDf) &&
-                        GetEdgeDistanceD4(myActor, anchorDf) <= atkRangeTolGlobal)
-                    {
-                        chosen = anchorDf;
-                    }
-                }
-                if (chosen == null)
-                {
-                    chosen = PickNextUnvisitedTarget(
-                        _lockCandidateScratch,
-                        _onlineVisitedDogfaceIds,
-                        _onlineVisitedDogfaceTimes,
-                        anchorDfId);
-                }
-                if (isThreeBtnStyle)
-                {
-                    _lastThreeBtnTapType = 2;
-                    _lastThreeBtnTapTime = nowTap2;
-                }
+                chosen = PickNextUnvisitedTarget(_lockCandidateScratch, _onlineVisitedDogfaceIds, _onlineVisitedDogfaceTimes, anchorId);
             }
             else if (lt == 0)
             {
-                BattleActor pending = null;
-                if (_lastRequestedOnlineLockTargetId > 0 &&
-                    WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId))
+                // Holding attack must not queue a second Pick for the previous aim.
+                preserveRecentPendingLock = WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId);
+                if (preserveRecentPendingLock || (active != null && anchorId == _explicitUserLockedTargetId))
                 {
-                    pending = FindBattleActorByIdInBattle(battle, _lastRequestedOnlineLockTargetId);
-                }
-
-                if (CanBasicAttackSeek(myActor, pending))
-                {
-                    chosen = pending;
-                    preserveRecentPendingLock = true;
+                    if (!CanBasicAttackSeek(myActor, active)) return true;
+                    chosen = active;
                 }
                 else
                 {
                     chosen = ResolveBasicAttackTarget(myActor);
-                    preserveRecentPendingLock = false;
                 }
 
                 // A failed attack search is not a Pick(0). Invalid aims are retired
@@ -4471,81 +4250,40 @@ namespace WemobaLan
                 }
             }
 
-            int curFrame = drv.GetCurrentFrame();
-            if (chosen != null && !WemobaLanLockstepDriver.CanPick(myActor, chosen))
+            if (chosen == null)
             {
-                RejectLocalPick(myActor, chosen.ActorId);
+                string message = CoreEntry.dataMgr.GetString("1016");
+                if (string.IsNullOrEmpty(message))
+                    message = lt == 1 ? "附近没有可攻击的敌方英雄" : "附近没有可攻击的小兵或防御塔";
+                TipsMgr.ShowTransParentTips(message, new Color(0.99607843f, 0.99607843f, 0.99607843f),
+                    new Vector3(0f, -180f, 0f), 1.0f, string.Empty);
                 return true;
             }
-            bool hasLockedTarget = preserveRecentPendingLock;
-            if (!preserveRecentPendingLock)
+            if (lt != 0)
             {
-                if (chosen != null)
-                {
-                    hasLockedTarget = true;
-                    if (lt == 1 || lt == 2)
-                    {
-                        _explicitUserLockedTargetId = chosen.ActorId;
-                        ApplyLocalTargetVisualPreviewOnly(myActor, chosen.actorInfo);
-                    }
-                    else if (lt == 0 && chosen != myActor.curAim)
-                    {
-                        if (_explicitUserLockedTargetId > 0 && _explicitUserLockedTargetId != chosen.ActorId)
-                        {
-                            _explicitUserLockedTargetId = 0;
-                        }
-                        ApplyLocalTargetVisualPreviewOnly(myActor, chosen.actorInfo);
-                    }
-                    if (lt != 0 || chosen != myActor.curAim ||
-                        (_lastRequestedOnlineLockTargetId > 0 &&
-                         _lastRequestedOnlineLockTargetId != chosen.ActorId &&
-                         WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId)))
-                    {
-                        _lastRequestedOnlineLockTargetId = chosen.ActorId;
-                        _lastRequestedOnlineLockTime = Time.realtimeSinceStartup;
-
-                        BattleInputArgs_Pick pickArgs = new BattleInputArgs_Pick();
-                        pickArgs.Init(chosen.ActorId);
-                        BattleInput pickInput = new BattleInput();
-                        pickInput.Init(7, curFrame, myPid, pickArgs);
-                        drv.CurrentInputCollection.Append(pickInput);
-                    }
-                }
-                else if (lt == 1 || lt == 2)
-                {
-                    // No selectable target of the requested category in range: show owner-only hint without empty air-swing
-                    try
-                    {
-                        string noTargetMsg = (CoreEntry.dataMgr != null) ? CoreEntry.dataMgr.GetString("1016") : null;
-                        if (string.IsNullOrEmpty(noTargetMsg))
-                        {
-                            noTargetMsg = (lt == 1) ? "附近没有可攻击的敌方英雄" : "附近没有可攻击的小兵或防御塔";
-                        }
-                        TipsMgr.ShowTransParentTips(
-                            noTargetMsg,
-                            new Color(0.99607843f, 0.99607843f, 0.99607843f),
-                            new Vector3(0f, -180f, 0f),
-                            1.0f,
-                            string.Empty);
-                    }
-                    catch
-                    {
-                    }
-                    return true;
-                }
+                _explicitUserLockedTargetId = chosen.ActorId;
+                _lastOnlinePickInputTargetId = 0;
+            }
+            if (!online)
+            {
+                BattleActorPicker.SetTarget(myActor, chosen.actorInfo, true);
+                if (isThreeBtnStyle && !blockedAttack && object.ReferenceEquals(myActor.curAim, chosen) &&
+                    CanBasicAttackSeek(myActor, chosen))
+                    mediator.CreateLockInput(BattleInputArgs_Lock.LockType.LockAny);
+                return true;
             }
 
-            // Match official BattleInputHander::HandleLock:
-            //   - LockAny (0)     : main Attack button -> casts Normal Attack
-            //   - 3-Button Mode (SkillHandlerMgr.isBtnSwitch && btnSwitchStyle == 1): tapping Hero (1) or
-            //     Minion/Tower (2) locks target AND immediately swings Normal Attack (push tower in 1 tap!)
-            //   - 1-Button Switch Mode: LockHero (1) / LockDogFace (2) switches/locks target without forced swing
-            bool threeBtnInstantAttack =
-                (lt == 1 || lt == 2) &&
-                hasLockedTarget &&
-                SkillHandlerMgr.Instance != null &&
-                SkillHandlerMgr.Instance.isBtnSwitch &&
-                SkillHandlerMgr.Instance.btnSwitchStyle == 1;
+            int curFrame = drv.GetCurrentFrame();
+            if (!preserveRecentPendingLock && (lt != 0 || chosen != myActor.curAim))
+            {
+                _lastRequestedOnlineLockTargetId = chosen.ActorId;
+                BattleInputArgs_Pick pickArgs = new BattleInputArgs_Pick();
+                pickArgs.Init(chosen.ActorId);
+                BattleInput pickInput = new BattleInput();
+                pickInput.Init(7, curFrame, myPid, pickArgs);
+                drv.CurrentInputCollection.Append(pickInput);
+            }
+            bool threeBtnInstantAttack = lt != 0 && isThreeBtnStyle;
             if (!blockedAttack && (lt == 0 || threeBtnInstantAttack) && CanBasicAttackSeek(myActor, chosen))
             {
                 int normalSkillId = (myActor.behavior != null) ? myActor.behavior.GetNormalSkillID() : 0;
@@ -5139,27 +4877,6 @@ namespace WemobaLan
             }
         }
 
-        private static BattleActor ResolveLocalOverlayTarget()
-        {
-            Battle battle = BattleUitls.CurrentBattle;
-            if (battle == null || battle.CheckRunningComplete()) return null;
-            BattleActor owner = BattleUitls.GetOwnerControlledActor();
-            if (owner == null || owner.IsInvalid) return null;
-
-            if (WemobaLanSession.IsOnlineGame &&
-                _localVisualPreviewTargetId > 0 &&
-                WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId))
-            {
-                BattleActor preview = FindBattleActorByIdInBattle(battle, _localVisualPreviewTargetId);
-                if (preview != null && !preview.IsInvalid && preview.actorInfo != null && !preview.actorInfo.IsDead())
-                {
-                    return preview;
-                }
-            }
-
-            return owner.curAim;
-        }
-
         private static void EnsureWideBattleCameraViewRange()
         {
             EnsureBattleEffectPoolCaps();
@@ -5206,7 +4923,11 @@ namespace WemobaLan
             try { WemobaSkillCancelFix.TickInBattle(); }
             catch (Exception ex) { CameraModuleError(4, "cancel", ex); }
             WemobaInputBuffer.TickInBattle();
-            try { WemobaTargetRingOverlay.Tick(ResolveLocalOverlayTarget()); }
+            try
+            {
+                BattleActor owner = BattleUitls.GetOwnerControlledActor();
+                WemobaTargetRingOverlay.Tick(owner, LocalTarget(owner));
+            }
             catch (Exception ex) { CameraModuleError(6, "ring", ex); }
             if (cam == null) return;
             try { EnsureWideBattleCameraViewRange(); }
@@ -7506,7 +7227,7 @@ namespace WemobaLan
             return WemobaHomeBgSwitcher.ResolveSavedBgKey(fallbackKey);
         }
 
-        private static UIRoot FindParentUIRoot(Transform tr)
+        internal static UIRoot FindParentUIRoot(Transform tr)
         {
             while (tr != null)
             {
@@ -8955,7 +8676,10 @@ namespace WemobaLan
 
         public static bool ShouldSkipNonLocalSetTargetVisual(BattleActor controlActor)
         {
-            return WemobaLanSession.IsOnlineGame && controlActor != null && !BattleUitls.isPlayer(controlActor);
+            // The existing IL guards skip only ClickSelectedActor, halo/highlight and
+            // SelectTarget. Render those together once per frame, after all Pick echoes.
+            return WemobaWildRiftTargeting.InBattle ||
+                (WemobaLanSession.IsOnlineGame && controlActor != null && !BattleUitls.isPlayer(controlActor));
         }
 
         public static bool InterceptOnlineRemoteSetTarget(BattleActor controlActor, ActorInfo targetActor, bool bLock)
@@ -8966,7 +8690,7 @@ namespace WemobaLan
             }
             if (BattleUitls.isPlayer(controlActor))
             {
-                // Local controlled hero runs full native SetTarget (halo + highlight + top target HUD)
+                // Keep the native SetTarget logic for the controlled hero.
                 return false;
             }
 
@@ -9160,9 +8884,9 @@ namespace WemobaLan
             }
             ClearActorAim(hero, false, true);
             if (object.ReferenceEquals(hero, BattleUitls.GetOwnerControlledActor()) &&
-                !WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId))
+                !WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId))
             {
-                ApplyLocalTargetVisualPreviewOnly(hero, null);
+                if (!WemobaLanSession.IsOnlineGame) ClearHoldNormalAttackState();
                 ClearOnlineLocalTargetSwitchCaches(true);
             }
             return true;
@@ -9178,12 +8902,12 @@ namespace WemobaLan
 
         public static bool InterceptOnlineEnemyItemSelect(Moba.EnemyItem item)
         {
-            bool portraits = WemobaWildRiftTargeting.Enabled;
-            if (!portraits && !WemobaLanSession.IsOnlineGame)
+            bool toggle = WemobaWildRiftTargeting.InBattle;
+            if (!toggle && !WemobaLanSession.IsOnlineGame)
             {
                 return false;
             }
-            if ((WemobaLanSession.IsOnlineGame && WemobaLanSession.MatchEndReported) ||
+            if ((WemobaLanSession.IsOnlineGame && (WemobaLanSession.MatchEndReported || WemobaLanSession.IsReplayMode)) ||
                 item == null || item.blood == null || item.actorInfo == null || item.actorInfo.battleActor == null)
             {
                 return true;
@@ -9204,57 +8928,16 @@ namespace WemobaLan
                 return true;
             }
             _lastOnlinePickInputTargetId = 0;
-            bool pendingSame = _localVisualPreviewTargetId == target.ActorId &&
-                               WemobaLanLockstepDriver.HasInFlightExplicitPick(target.ActorId);
-            bool confirmedSame = object.ReferenceEquals(myActor.curAim, target) &&
-                                 !WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId);
-            bool unlock = portraits && (pendingSame || confirmedSame);
-            if (unlock)
+            if (toggle && object.ReferenceEquals(LocalTarget(myActor), target))
             {
-                if (WemobaLanSession.IsOnlineGame)
-                {
-                    QueueLocalUnlock(BattleDriver.Instance, myActor, WemobaLanSession.MySlot + 1);
-                    ApplyLocalTargetVisualPreviewOnly(myActor, null);
-                    ClearOnlineLocalTargetSwitchCaches(true);
-                }
-                else
-                {
-                    ClearActorAim(myActor, false, true);
-                }
+                V.M.CreatePickInput(0);
             }
             else
             {
+                if (!WemobaLanSession.IsOnlineGame) _explicitUserLockedTargetId = target.ActorId;
                 V.M.CreatePickInput(target.ActorId);
             }
             return true;
-        }
-
-        private static ActorInfo ResolveEnemyItemActiveTargetInfo(BattleActor owner)
-        {
-            if (WemobaLanSession.IsOnlineGame && WemobaLanLockstepDriver.UnlockInFlight)
-            {
-                return null;
-            }
-            if (owner == null || owner.IsInvalid || owner.actorInfo == null || owner.actorInfo.IsDead())
-            {
-                return null;
-            }
-            if (WemobaLanSession.IsOnlineGame &&
-                _localVisualPreviewTargetId > 0 &&
-                WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId))
-            {
-                Battle battle = (owner.OwnerBattle != null) ? owner.OwnerBattle : BattleUitls.CurrentBattle;
-                BattleActor preview = FindBattleActorByIdInBattle(battle, _localVisualPreviewTargetId);
-                if (preview != null && !preview.IsInvalid && preview.actorInfo != null && !preview.actorInfo.IsDead())
-                {
-                    return preview.actorInfo;
-                }
-            }
-            if (owner.curAim != null && !owner.curAim.IsInvalid && owner.curAim.actorInfo != null && !owner.curAim.actorInfo.IsDead())
-            {
-                return owner.curAim.actorInfo;
-            }
-            return null;
         }
 
         private static readonly Camera[] _uiCameras = new Camera[32];
@@ -9269,168 +8952,58 @@ namespace WemobaLan
 
         public static void OnPreEnemyItemLateUpdate(Moba.EnemyItem item)
         {
-            if (item == null || item.actorInfo == null)
+            if (item == null) return;
+            BattleActor target = LocalTarget(BattleUitls.GetOwnerControlledActor());
+            bool selected = target != null && !target.IsInvalid && item.actorInfo == target.actorInfo && item.CanbeSelect();
+            if (WemobaWildRiftTargeting.Enabled && item.transform.localScale != Vector3.one)
+                item.transform.localScale = Vector3.one;
+            item.bSelected = selected;
+            if (item.highlight != null && item.highlight.enabled != selected) item.highlight.enabled = selected;
+            if (!selected || item.Mode != 0)
             {
-                return;
-            }
-            try
-            {
-                BattleActor owner = BattleUitls.GetOwnerControlledActor();
-                ActorInfo activeInfo = ResolveEnemyItemActiveTargetInfo(owner);
-                bool shouldSelect = (activeInfo != null && item.actorInfo == activeInfo);
-                if (WemobaWildRiftTargeting.Enabled)
-                {
-                    if (shouldSelect && !item.CanbeSelect())
-                    {
-                        activeInfo = null;
-                        shouldSelect = false;
-                    }
-                    // Keep root scale at 1.0 so portrait BoxCollider never shifts/expands on select; use highlight child only.
-                    if (item.transform.localScale != Vector3.one) item.transform.localScale = Vector3.one;
-                    if (item.highlight != null && item.highlight.enabled != shouldSelect) item.highlight.enabled = shouldSelect;
-                }
-                if (item.bSelected != shouldSelect)
-                {
-                    bool canSafelyCallNative =
-                        item.actorInfo.behavior == null ||
-                        (item.actorInfo.behavior.actorMovement != null &&
-                         item.actorInfo.behavior.actorMovement.ActorEff != null);
-                    if (canSafelyCallNative)
-                    {
-                        item.TargetChanged(activeInfo);
-                    }
-                    else
-                    {
-                        // Safe fallback when ActorEff/actorMovement is temporarily null during respawn/reborn/morph:
-                        // update selection visuals without throwing NRE before RefreshStatus()!
-                        item.targetSpineTrans = null;
-                        item.bSelected = shouldSelect;
-                        if (item.highlight != null && item.highlight.enabled != shouldSelect) item.highlight.enabled = shouldSelect;
-                        if (item.Mode == 0)
-                        {
-                            if (item.dir != null) item.dir.enabled = shouldSelect;
-                            if (item.icon != null && !item.icon.enabled && shouldSelect) item.icon.enabled = true;
-                            if (item.line != null) item.line.enabled = shouldSelect;
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // Never allow visual sync to abort EnemyItem.LateUpdate() before RefreshStatus()!
+                item.targetSpineTrans = null;
+                if (item.dir != null && item.dir.enabled) item.dir.enabled = false;
+                if (item.line != null && item.line.enabled) item.line.enabled = false;
             }
         }
 
         public static bool InterceptEnemyItemUpdateLinkTarget(Moba.EnemyItem item)
         {
-            if (item == null)
-            {
-                return true;
-            }
-            if (item.Mode != 0)
-            {
-                return true;
-            }
-            if (WemobaWildRiftTargeting.Enabled && !item.CanbeSelect())
-            {
-                item.DisableLinkTarget();
-                return true;
-            }
-            BattleActor owner = BattleUitls.GetOwnerControlledActor();
-            ActorInfo activeInfo = ResolveEnemyItemActiveTargetInfo(owner);
-            BattleActor itemTarget = (item.actorInfo != null) ? item.actorInfo.battleActor : null;
-
-            bool lost = (owner == null || owner.IsInvalid || activeInfo == null ||
-                         itemTarget == null || itemTarget.IsInvalid ||
-                         item.actorInfo != activeInfo ||
-                         itemTarget.actorInfo == null || itemTarget.actorInfo.IsDead());
-            if (!lost && itemTarget.m_HideController != null &&
-                itemTarget.m_HideController.GetHideState(owner) == HiddinState.Hiddin)
-            {
-                lost = true;
-            }
-            if (lost)
-            {
-                item.DisableLinkTarget();
-                return true;
-            }
-
-            item.EnableLinkTarget();
-
-            Transform anchor = item.targetSpineTrans;
-            bool fallbackToRoot = false;
-            if (anchor == null)
-            {
-                if (item.actorInfo.behavior != null &&
-                    item.actorInfo.behavior.actorMovement != null &&
-                    item.actorInfo.behavior.actorMovement.ActorEff != null)
-                {
-                    anchor = item.actorInfo.behavior.actorMovement.ActorEff.GetAnchor("e_spine[pos]");
-                }
-                if (anchor != null)
-                {
-                    item.targetSpineTrans = anchor;
-                }
-                else if (item.actorInfo.sceneObj != null)
-                {
-                    anchor = item.actorInfo.sceneObj.transform;
-                    fallbackToRoot = true;
-                }
-            }
-
+            if (item == null || item.Mode != 0) return true;
+            Transform anchor = WemobaTargetRingOverlay.Spine(item.actorInfo);
             Camera mainCam = WemobaEffectSanitizer.FrameBattleCamera();
             Camera uiCam = UiCameraForLayer(item.gameObject.layer);
-            if (uiCam == null) uiCam = UICamera.currentCamera;
-            if (uiCam == null) uiCam = UICamera.mainCamera;
-
-            if (mainCam == null || uiCam == null || anchor == null || item.cachedTransform == null)
-            {
-                return true;
-            }
-
-            Vector3 worldPos = fallbackToRoot ? (anchor.position + new Vector3(0f, 1.0f, 0f)) : anchor.position;
-            Vector3 vp = mainCam.WorldToViewportPoint(worldPos);
-            if (vp.z <= 0.01f)
+            if (anchor == null || mainCam == null || uiCam == null || item.dir == null || item.line == null)
             {
                 item.DisableLinkTarget();
                 return true;
             }
 
-            Vector3 endPos = uiCam.ViewportToScreenPoint(vp);
-            Vector3 startPos = uiCam.WorldToScreenPoint(item.cachedTransform.position);
-            Vector3 toDir = endPos - startPos;
-            toDir.z = 0f;
-            float mag = toDir.magnitude;
-            if (mag <= 45f)
+            Vector3 end = WemobaBattleResolution.WorldToScreenPoint(mainCam, anchor.position);
+            if (end.z <= 0f || end.x < 0f || end.x > Screen.width || end.y < 0f || end.y > Screen.height)
             {
-                if (item.line != null && item.line.enabled)
-                {
-                    item.line.enabled = false;
-                }
+                item.DisableLinkTarget();
                 return true;
             }
 
-            if (item.line != null)
+            // EnemyItem/dir/line starts 45 local units up from the portrait pivot.
+            // Project onto that UI plane before measuring or rotating the line.
+            Transform basis = item.cachedTransform;
+            end.z = uiCam.WorldToScreenPoint(basis.position).z;
+            Vector3 delta = basis.InverseTransformPoint(uiCam.ScreenToWorldPoint(end));
+            delta.z = 0f;
+            float width = delta.magnitude - item.line.cachedTransform.localPosition.y;
+            if (width < 1f)
             {
-                if (!item.line.enabled)
-                {
-                    item.line.enabled = true;
-                }
-                Rect uv = item.line.uvRect;
-                uv.width = mag * (1f / 12f);
-                item.line.uvRect = uv;
-                float rootScale = (UIKeepScale.RootScale > 0.05f)
-                    ? UIKeepScale.RootScale
-                    : ((Screen.height > 0) ? (720f / (float)Screen.height) : 1f);
-                int dimW = Mathf.RoundToInt((mag - 45f) * rootScale);
-                if (dimW < 4) dimW = 4;
-                item.line.SetDimensions(dimW, item.line.height);
+                item.DisableLinkTarget();
+                return true;
             }
-            if (item.dir != null)
-            {
-                toDir.Normalize();
-                item.dir.cachedTransform.localRotation = Quaternion.FromToRotation(Vector3.up, toDir);
-            }
+            item.dir.cachedTransform.localRotation = Quaternion.FromToRotation(Vector3.up, delta);
+            Rect uv = item.line.uvRect;
+            uv.width = width / 12f;
+            item.line.uvRect = uv;
+            item.line.SetDimensions(Mathf.RoundToInt(width), item.line.height);
+            item.EnableLinkTarget();
             return true;
         }
 
@@ -9776,6 +9349,7 @@ namespace WemobaLan
 
             if (!WemobaLanSession.IsOnlineGame)
             {
+                _explicitUserLockedTargetId = target.ActorId;
                 if (!attack && !object.ReferenceEquals(owner.curAim, target) && !IsActorCastingNonNormalSkill(owner))
                     StopBasicAttackIntent(owner);
                 BattleActorPicker.SetTarget(owner, target.actorInfo, true);
@@ -9791,12 +9365,9 @@ namespace WemobaLan
 
             int pid = WemobaLanSession.MySlot + 1;
             int frame = driver.GetCurrentFrame();
-            float now = Time.realtimeSinceStartup;
 
             _explicitUserLockedTargetId = target.ActorId;
             _lastRequestedOnlineLockTargetId = target.ActorId;
-            _lastRequestedOnlineLockTime = now;
-            ApplyLocalTargetVisualPreviewOnly(owner, target.actorInfo);
 
             BattleInputArgs_Pick args = new BattleInputArgs_Pick();
             args.Init(target.ActorId);
@@ -9872,6 +9443,23 @@ namespace WemobaLan
 
         public static void TickHoldNormalAttack()
         {
+            // Only an observed combat exit ends a manual lock. A hero selected for
+            // observation can be idle. Online, use the same Pick(0) as a second tap.
+            if (_explicitUserLockedTargetId != 0 && !WemobaLanSession.IsReplayMode && WemobaWildRiftTargeting.InBattle)
+            {
+                BattleActor owner = BattleUitls.GetOwnerControlledActor();
+                BattleActor locked = LocalTarget(owner);
+                if (locked == null || locked.ActorId != _explicitUserLockedTargetId || locked.m_AISystem == null)
+                    _engagedTargetId = 0;
+                else if (locked.m_AISystem.IsInBattle())
+                    _engagedTargetId = locked.ActorId;
+                else if (_engagedTargetId == locked.ActorId && WemobaLanLockstepDriver.CanUnlock(owner) &&
+                    V.M != null && !WemobaLanLockstepDriver.HasInFlightExplicitPick(locked.ActorId))
+                {
+                    _engagedTargetId = 0;
+                    V.M.CreatePickInput(0);
+                }
+            }
             if (_normalFinger == null) return;
             if (WemobaSkillCancelFix.OwnsSkillFinger(_normalFinger.Index))
             {
@@ -10110,8 +9698,7 @@ namespace WemobaLan
             }
             else if (owner != null &&
                      (_explicitUserLockedTargetId == changed.ActorId ||
-                      _lastRequestedOnlineLockTargetId == changed.ActorId ||
-                      _localVisualPreviewTargetId == changed.ActorId))
+                      _lastRequestedOnlineLockTargetId == changed.ActorId))
             {
                 RejectLocalPick(owner, changed.ActorId);
             }
@@ -10155,7 +9742,6 @@ namespace WemobaLan
             ActorAIVisual visual = hero.AIActorAIVisual;
             BattleActor old = hero.curAim ?? hero.LastSelAim;
             bool local = object.ReferenceEquals(hero, BattleUitls.GetOwnerControlledActor());
-            if (ownerDead && local && _localVisualPreviewTargetId > 0) ApplyLocalTargetVisualPreviewOnly(hero, null);
             if (old != null)
             {
                 try { BattleActorPicker.SetTarget(hero, null, false); }
@@ -10208,7 +9794,11 @@ namespace WemobaLan
             {
                 return;
             }
-            BattleActorPicker.SetTarget(controlActor, targetActor, needAiTarget);
+            if (targetActor == null && WemobaWildRiftTargeting.InBattle &&
+                object.ReferenceEquals(controlActor, BattleUitls.GetOwnerControlledActor()))
+                ClearActorAim(controlActor, false, true);
+            else
+                BattleActorPicker.SetTarget(controlActor, targetActor, needAiTarget);
         }
 
         public static void OnHideControllerUpdateViewClearSelectedFlag(BattleActor controlActor, BattleActor actor)
@@ -11169,11 +10759,14 @@ namespace WemobaLan
 
         public static bool InterceptOnlineUpdateHalo()
         {
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
             if (!WemobaLanSession.IsOnlineGame)
             {
+                if (WemobaWildRiftTargeting.InBattle && owner != null && !owner.IsInvalid && owner.curAim != null &&
+                    !WemobaLanLockstepDriver.IsRetainableAim(owner, owner.curAim))
+                    ClearActorAim(owner, owner.actorInfo.IsDead(), true);
                 return false;
             }
-            BattleActor owner = BattleUitls.GetOwnerControlledActor();
             if (owner == null || owner.IsInvalid || owner.actorInfo == null)
             {
                 return true;
@@ -11206,28 +10799,6 @@ namespace WemobaLan
                 }
                 BattleIndicator.HideAllIndicator();
                 return true;
-            }
-            if (owner.IsCurAimUnavailable())
-            {
-                // Target-Switch D7: Do NOT extinguish local preview halo on the next render frame while explicit Pick is in flight!
-                bool hasPendingPreview = _localVisualPreviewTargetId > 0 &&
-                    WemobaLanLockstepDriver.HasInFlightExplicitPick(_localVisualPreviewTargetId);
-                if (!hasPendingPreview)
-                {
-                    if (BattleIndicator.mFriendHalo != null && BattleIndicator.mFriendHalo.activeSelf)
-                    {
-                        BattleIndicator.mFriendHalo.SetActive(false);
-                    }
-                    if (BattleIndicator.mTargetHalo != null && BattleIndicator.mTargetHalo.activeSelf)
-                    {
-                        BattleIndicator.mTargetHalo.SetActive(false);
-                    }
-                    if (BattleIndicator.mTargetHeroHalo != null)
-                    {
-                        BattleIndicator.mTargetHeroHalo.SetActive(false);
-                    }
-                    BattleIndicator.HideHeroIndication();
-                }
             }
             return true;
         }
@@ -11718,7 +11289,7 @@ namespace WemobaLan
             if (picked != null)
             {
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
-                if (owner != null && !owner.IsInvalid && owner.curAim == picked)
+                if (object.ReferenceEquals(LocalTarget(owner), picked))
                 {
                     V.M.CreateLockInput(BattleInputArgs_Lock.LockType.LockAny);
                 }

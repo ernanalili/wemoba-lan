@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using MAMI_Logic;
 using Moba;
 using UnityEngine;
 
@@ -42,8 +43,14 @@ namespace WemobaLan
 
         private static readonly Dictionary<int, int> _bodyRadii = new Dictionary<int, int>();
 
+        private static ActorInfo _hudOwner;
+        private static ActorInfo _hudTarget;
+        private static GameObject _hudModel;
+
         internal static void Reset()
         {
+            if (_hudOwner != null) SyncSelection(null, null);
+            Hide();
             _bodyRadii.Clear();
             _activeCategory = TargetCategory.None;
             if (_quadGo != null)
@@ -84,25 +91,77 @@ namespace WemobaLan
             }
         }
 
-        internal static void Tick(BattleActor resolvedLocalTarget)
+        // The native [pos] proxy is a detached object updated by ActorEffectCtrl.
+        // Resolve the actual bone on the current model, including after a model swap.
+        internal static Transform Spine(ActorInfo info)
         {
-            Battle battle = BattleUitls.CurrentBattle;
-            if (battle == null || battle.CheckRunningComplete())
+            if (info == null || info.sceneObj == null || !info.sceneObj.activeInHierarchy ||
+                info.behavior == null || info.behavior.actorMovement == null) return null;
+            ActorEffectCtrl effect = info.behavior.actorMovement.ActorEff;
+            Transform bone = effect != null ? effect.GetAnchor("e_spine") : null;
+            return bone != null && bone.IsChildOf(info.sceneObj.transform) ? bone : null;
+        }
+
+        private static void SyncSelection(ActorInfo owner, ActorInfo target)
+        {
+            GameObject model = target != null ? target.sceneObj : null;
+            if (target != _hudTarget || model != _hudModel || (target != null && owner != _hudOwner))
             {
-                Hide();
-                return;
+                if (_hudTarget != null && _hudTarget.battleActor != null && !_hudTarget.battleActor.IsInvalid)
+                    BattleActorPicker.HighLightTarget(_hudTarget, false);
+                if (target == null || BattleActorPicker.ClickSelectedActor != target.battleActor)
+                    BattleActorPicker.ClickSelectedActor = null;
+                if (target != null)
+                {
+                    BattleIndicator.InitHalo(target, BattleIndicator.HaloType.HT_ENEMY);
+                    BattleActorPicker.HighLightTarget(target, true);
+                }
+                else
+                {
+                    if (BattleIndicator.mTargetHeroHalo != null) BattleIndicator.mTargetHeroHalo.SetActive(false);
+                    if (BattleIndicator.mTargetHalo != null) BattleIndicator.mTargetHalo.SetActive(false);
+                }
+                LanHooks.BroadcastSelectTargetZeroSpec(owner ?? _hudOwner, target);
+                _hudOwner = target != null ? owner : null;
+                _hudTarget = target;
+                _hudModel = model;
             }
 
-            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            GameObject arc = BattleIndicator.LockHeroIndication;
+            if (arc == null) return;
+            Transform bone = target != null && BattleActor.IsHeroActorType(target.battleActor.ActorType)
+                ? Spine(target) : null;
+            if (bone == null)
+            {
+                if (arc.activeSelf) BattleIndicator.HideHeroIndication();
+                return;
+            }
+            // HeroSelect10 has its own billboards. Never inherit bone scale or rotation.
+            Transform tr = arc.transform;
+            if (tr.parent != null) tr.parent = null;
+            tr.position = bone.position;
+            tr.localRotation = Quaternion.identity;
+            // Both Rune meshes are four units wide before the native pulse.
+            tr.localScale = Vector3.one * .7f;
+            if (!arc.activeSelf) arc.SetActive(true);
+        }
+
+        internal static void Tick(BattleActor owner, BattleActor target)
+        {
+            bool managed = WemobaWildRiftTargeting.InBattle;
+            if (managed || _hudOwner != null)
+            {
+                ActorInfo info = managed && owner != null && !owner.IsInvalid ? owner.actorInfo : null;
+                SyncSelection(info, info != null && target != null ? target.actorInfo : null);
+            }
             if (owner == null || owner.IsInvalid || owner.actorInfo == null || owner.actorInfo.IsDead())
             {
                 Hide();
                 return;
             }
 
-            BattleActor target = resolvedLocalTarget;
             if (target == null || target.IsInvalid || target.actorInfo == null ||
-                target.actorInfo.IsDead() || target.actorInfo.sceneObj == null)
+                target.actorInfo.IsDead() || target.actorInfo.sceneObj == null || !target.actorInfo.sceneObj.activeInHierarchy)
             {
                 Hide();
                 return;
@@ -142,21 +201,11 @@ namespace WemobaLan
             float yLift = (cat == TargetCategory.Tower) ? 0.22f : 0.14f;
             _quadGo.transform.position = new Vector3(pos.x, pos.y + yLift, pos.z);
 
-            float bodyR = 0.85f;
-            try
-            {
-                int role = target.actorInfo.iRole;
-                int rawR;
-                if (!_bodyRadii.TryGetValue(role, out rawR))
-                    _bodyRadii[role] = rawR = ActorDataBase.GetBodyRadius(role);
-                if (rawR > 0)
-                {
-                    bodyR = (float)rawR / 10000f;
-                }
-            }
-            catch
-            {
-            }
+            int role = target.actorInfo.iRole;
+            int rawR;
+            if (!_bodyRadii.TryGetValue(role, out rawR))
+                _bodyRadii[role] = rawR = ActorDataBase.GetBodyRadius(role);
+            float bodyR = rawR > 0 ? (float)rawR / 10000f : 0.85f;
 
             float diameter = ComputeDiameter(cat, target.ActorType, bodyR);
             float now = Time.realtimeSinceStartup;
