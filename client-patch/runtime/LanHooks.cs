@@ -3821,12 +3821,24 @@ namespace WemobaLan
             return normal != null && GetCenterDistanceD4(owner, target) < normal.GetAttackDistance(target);
         }
 
-        private static int BasicSeekRangeD4(Moba.Skill.MobaSkill normal, int atkDist)
+        private static bool IsNeutralMonster(BattleActor target)
+        {
+            return target.Team.m_TeamType == BattleTeamType.TeamType_White &&
+                (target.ActorType == (int)BattleActorType.BattleActorTypeMonster ||
+                 target.ActorType == (int)BattleActorType.BattleActorTypeBoss);
+        }
+
+        private static int BasicSeekRangeD4(Moba.Skill.MobaSkill normal, BattleActor target, int atkDist)
         {
             if (atkDist <= 0) return 0;
-            // GetAttackDistance(target) already includes target.radius. Never add it twice.
-            int range = atkDist + (normal.GetAttackDistance() <= 20000 ? 65000 : 40000);
-            if (range > BasicSeekCapD4) range = BasicSeekCapD4;
+            bool melee = normal.GetAttackDistance() <= 20000;
+            int range = atkDist + (melee ? 65000 : 40000);
+            // LockDogFace measures whiteDis to the edge. Convert only the seek cap
+            // to center distance; GetAttackDistance(target) already includes radius.
+            int cap = BasicSeekCapD4;
+            if (!melee && IsNeutralMonster(target))
+                cap = Math.Max(cap, BattleActorPicker.whiteDis + (int)target.radius);
+            if (range > cap) range = cap;
             return range < atkDist ? atkDist : range;
         }
 
@@ -3835,7 +3847,7 @@ namespace WemobaLan
             if (!BasicTargetEligible(owner, target)) return false;
             Moba.Skill.MobaSkill normal = GetBasicAttack(owner);
             if (normal == null) return false;
-            int range = BasicSeekRangeD4(normal, normal.GetAttackDistance(target));
+            int range = BasicSeekRangeD4(normal, target, normal.GetAttackDistance(target));
             if (range <= 0) return false;
             // A directed attack on a lane unit (including pooled cannon/upgraded
             // soldiers) gets the full leash. Passive acquisition uses the shorter range.
@@ -3855,7 +3867,7 @@ namespace WemobaLan
                 int distance = GetCenterDistanceD4(owner, candidate);
                 int atkDist = normal.GetAttackDistance(candidate);
                 bool inRange = distance < atkDist;
-                if (!inRange && (bestInRange || atkDist <= 0 || distance > BasicSeekRangeD4(normal, atkDist))) continue;
+                if (!inRange && (bestInRange || atkDist <= 0 || distance > BasicSeekRangeD4(normal, candidate, atkDist))) continue;
                 if (best == null || (inRange && !bestInRange) || distance < bestDistance ||
                     (distance == bestDistance && candidate.ActorId < best.ActorId))
                 {
@@ -12396,17 +12408,29 @@ namespace WemobaLan
                                    (commands.HasCurFrameCmd(Bev_Command.BEVCMD_CASTSKILL) ||
                                     commands.HasDelayFrameCmd(Bev_Command.BEVCMD_CASTSKILL));
                     bool nonNormal = hasCast && cast != null && cast.mobaSkill != null && !cast.mobaSkill.IsNormalSkill();
-                    bool basic = ai.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL) ||
-                                 (hasCast && cast != null && cast.mobaSkill != null && cast.mobaSkill.IsNormalSkill());
+                    bool autoNormal = ai.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL);
+                    bool basic = autoNormal || (hasCast && cast != null && cast.mobaSkill != null && cast.mobaSkill.IsNormalSkill());
                     if (basic && !nonNormal)
                     {
                         if (owner.IsCmdMoving() || (commands != null &&
                             (commands.HasCurFrameCmd(Bev_Command.BEVCMD_MOVEPOS) ||
                              commands.HasDelayFrameCmd(Bev_Command.BEVCMD_MOVEPOS)))) return 0;
-                        if (!CanBasicAttackSeek(owner, owner.AIActorAIVisual.GetTarget()))
+                        BattleActor target = owner.AIActorAIVisual.GetTarget();
+                        if (!CanBasicAttackSeek(owner, target))
                         {
                             StopBasicAttackIntent(owner);
                             return 0;
+                        }
+                        // MoveEnd after CmdSkill clears SEEK but leaves NORMAL armed.
+                        // Resume only the pending opener; a new MoveForward clears NORMAL.
+                        if (autoNormal && owner.skillInMove && IsNeutralMonster(target) &&
+                            !ai.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET) &&
+                            cast != null && cast.castState == Bev_SkillCastState.BEVSKILL_CAST_START &&
+                            object.ReferenceEquals(cast.lockTarget, target) && object.ReferenceEquals(owner.curAim, target) &&
+                            cast.mobaSkill.IsNormalSkill() && cast.mobaSkill.GetAttackDistance() > 20000 &&
+                            !owner.AIActorAIVisual.IsTargetInNormalAttackRange(target))
+                        {
+                            ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, true);
                         }
                         return -1;
                     }
