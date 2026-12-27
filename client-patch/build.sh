@@ -70,6 +70,10 @@ if [[ "${DEV_HOTFIX}" == "1" ]]; then
     echo "[ERROR] Invalid HOTFIX_VERSION='${HOTFIX_VERSION}': must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" >&2
     exit 1
   fi
+  if [[ "${BUILD_MODE}" != "dll-only" && -z "${HOTFIX_BASE_URL}" && "${ALLOW_EMPTY_HOTFIX_URL:-0}" != "1" ]]; then
+    echo "[ERROR] DEV_HOTFIX=1 full APK build requires non-empty HOTFIX_BASE_URL (or ALLOW_EMPTY_HOTFIX_URL=1 for offline-only testing)." >&2
+    exit 1
+  fi
 fi
 
 HD_MAP_MODE="${HD_MAP_MODE:-orig}"
