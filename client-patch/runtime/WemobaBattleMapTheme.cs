@@ -112,10 +112,10 @@ namespace WemobaLan
             catch (InvalidOperationException e) { Warn("lightmaps", e); RestoreLightmaps(); }
             try
             {
-                Shader.SetGlobalColor("_HeightFogColor", snow ? new Color(.84f,.90f,.97f,1) : new Color(.075f,.095f,.225f,1));
-                Shader.SetGlobalColor("_DistanceFogColor", snow ? new Color(.86f,.92f,.98f,1) : new Color(.105f,.145f,.32f,1));
-                Shader.SetGlobalVector("_FogParam", snow ? new Vector4(ground+4.5f, ground-12, 18, 68)
-                                                        : new Vector4(ground+3, ground-15, 20, 76));
+                Shader.SetGlobalColor("_HeightFogColor", snow ? new Color(.76f,.87f,.98f,1) : new Color(.055f,.085f,.22f,1));
+                Shader.SetGlobalColor("_DistanceFogColor", snow ? new Color(.80f,.90f,.99f,1) : new Color(.08f,.12f,.28f,1));
+                Shader.SetGlobalVector("_FogParam", new Vector4(ground-.25f, ground-16f,
+                                                               snow ? 36f : 34f, snow ? 115f : 105f));
                 Shader.DisableKeyword("_FOG_OFF");
                 Shader.EnableKeyword("_FOG_ON");
                 fog = true;
@@ -163,7 +163,8 @@ namespace WemobaLan
             // Built-in moba5 has one populated slot followed by four empty slots.
             int count = scene == "moba_HD" ? 4 : scene == "moba3_HD" || scene == "moba5_HD" ? 2 : 1;
             int slots = scene == "moba5" ? 5 : count;
-            int size = scene == "moba2" || scene == "moba3_new" || scene == "moba5" ? 512 : 1024;
+            int size = scene == "moba4" || scene == "map1" || scene == "map1_y" ||
+                       scene == "moba2_s" || scene == "moba3_new_s" ? 512 : 1024;
             bool hd = count > 1;
             Object[] all = Resources.FindObjectsOfTypeAll(typeof(Texture2D));
             LightmapData[] original = new LightmapData[slots], next = new LightmapData[slots];
@@ -192,26 +193,20 @@ namespace WemobaLan
         {
             float r = pixel.r / 255f, g = pixel.g / 255f, b = pixel.b / 255f;
             float lum = .299f*r + .587f*g + .114f*b;
-            float desat = snow ? .88f : .22f;
-            r += (lum-r)*desat;
-            g += (lum-g)*desat;
-            b += (lum-b)*desat;
             if (snow)
             {
-                r = Mathf.Clamp01(r*.85f+.16f);
-                g = Mathf.Clamp01(g*.88f+.18f);
-                b = Mathf.Clamp01(b*1.02f+.25f);
-                float peak = Mathf.Max(r, Mathf.Max(g,b));
-                if (peak > .92f)
-                {
-                    float scale = .92f/peak;
-                    r *= scale;
-                    g *= scale;
-                    b *= scale;
-                }
+                // The shader doubles the lightmap. Compress highlights before tinting
+                // so the blue channel retains detail and the albedo supplies the hue.
+                float frost = lum - .60f*Mathf.Max(0f, lum-.55f);
+                r = frost*.86f+.07f;
+                g = frost*.91f+.09f;
+                b = frost*1.06f+.14f;
             }
             else
             {
+                r += (lum-r)*.22f;
+                g += (lum-g)*.22f;
+                b += (lum-b)*.22f;
                 float hi = Mathf.Clamp01((lum-.62f)/.38f);
                 r = r*(.26f+.55f*hi)+.012f;
                 g = g*(.34f+.39f*hi)+.020f;
@@ -298,6 +293,8 @@ namespace WemobaLan
             }
         }
 
+        private const int MaxFlakes = 96;
+        private const float SnowHeight = 11.5f;
         private static GameObject flakes;
         private static ParticleSystem system;
         private static Material snowMaterial;
@@ -311,7 +308,7 @@ namespace WemobaLan
         {
             if (filter != 2 || appliedRoot == null || pic == quality) return;
             quality = pic;
-            cap = pic == 2 ? 18 : pic == 0 ? 28 : pic == 1 ? 45 : 55;
+            cap = pic == 2 ? 28 : pic == 0 ? 48 : pic == 1 ? 72 : MaxFlakes;
             if (system != null) { live = Math.Min(live, cap); return; }
             try { CreateSnow(); }
             catch (UnityException e) { Warn("snow", e); ClearSnow(); }
@@ -339,8 +336,8 @@ namespace WemobaLan
                 float rr = x*x + y*y;
                 // Distance to the closest of three axes spaced 60 degrees apart.
                 float d = Mathf.Min(x, Mathf.Abs(.5f*x - .8660254f*y));
-                float halo = .58f * Mathf.Pow(2.7182818f, -rr / 190f);
-                float rays = .48f * Mathf.Pow(2.7182818f, -rr / 290f - d*d / 3.5f);
+                float halo = .55f * Mathf.Pow(2.7182818f, -rr / 220f);
+                float rays = .43f * Mathf.Pow(2.7182818f, -rr / 390f - d*d / 6f);
                 float edge = Mathf.Clamp01((29.5f*29.5f - rr) / 300f);
                 texels[i] = new Color32(255, 255, 255, Channel((halo + rays)*edge*edge));
             }
@@ -378,14 +375,14 @@ namespace WemobaLan
             system.enableEmission = false;
             system.startSpeed = 0;
             system.startLifetime = 4.8f;
-            system.startSize = .16f;
+            system.startSize = .38f;
             system.Pause(false);
             system.Clear(false);
             flakes.renderer.sharedMaterial = snowMaterial;
             // Unity 4 stripped set_simulationSpace and set_maxParticles. Keep
             // positions in world space, projecting to emitter-local only at upload.
-            particles = new ParticleSystem.Particle[55];
-            world = new Vector3[55];
+            particles = new ParticleSystem.Particle[MaxFlakes];
+            world = new Vector3[MaxFlakes];
             system.Emit(1);
             if (system.GetParticles(particles) != 1) throw new InvalidOperationException("No snow particle");
             // v55 strips Particle.color. Prepare the four vertex alpha levels once.
@@ -395,7 +392,7 @@ namespace WemobaLan
             object seed = particles[0];
             for (int i = 0; i < seeds.Length; ++i)
             {
-                color.SetValue(seed, new Color32(255, 255, 255, Channel(.48f + .09f*i)));
+                color.SetValue(seed, new Color32(255, 255, 255, Channel(.62f + .28f*i/3f)));
                 seeds[i] = (ParticleSystem.Particle)seed;
             }
             system.Clear(false);
@@ -404,8 +401,13 @@ namespace WemobaLan
         internal static void TickSnow(Camera camera)
         {
             if (system == null || camera == null || cap == 0) return;
-            Vector3 center = camera.transform.position + camera.transform.forward * 12;
-            center.y = ground + 11;
+            Transform view = camera.transform;
+            Vector3 center = view.position + view.forward * 11f;
+            center.y = ground + SnowHeight;
+            Vector3 right = view.right;
+            right.y = 0;
+            right = right.normalized;
+            Vector3 forward = new Vector3(-right.z, 0, right.x);
             flakes.transform.position = center;
             flakes.layer = (camera.cullingMask & 1) != 0 ? 0 : 12;
             float dt = Mathf.Min(.1f, Time.deltaTime);
@@ -427,17 +429,21 @@ namespace WemobaLan
                 if (live >= cap) continue;
                 // Visual-only sequence. No game RNG or UnityEngine.Random.
                 int n = ++serial;
-                world[live] = center + new Vector3((n*73%101-50)*.28f, 0, (n*41%103-51)*.18f);
+                float depth = (n*41%103)/102f;
+                world[live] = center + right*((n*73%101-50)*.23f) + forward*(depth*15f-7.5f);
                 particles[live] = seeds[n % 4];
-                particles[live].size = .10f + (n*19%13)*.01f;
-                particles[live].lifetime = 10.5f / (1.85f + 4.5f*particles[live].size);
+                particles[live].size = .50f - .24f*depth;
+                particles[live].lifetime = SnowHeight / (2f + 1.8f*particles[live].size);
                 ++live;
             }
             for (int i = 0; i < live; ++i)
             {
                 float size = particles[i].size;
-                float drift = .18f * (particles[i].lifetime - 2f);
-                world[i] += new Vector3(-.38f + drift, -1.85f - 4.5f*size, .12f - size - drift)*dt;
+                // Vary lateral velocity with a triangle wave, keeping each flake in world space.
+                float phase = .65f*particles[i].lifetime + 5f*size;
+                float sway = 2.2f*(Mathf.Abs(phase - (int)phase - .5f) - .25f);
+                world[i] += (right*(sway-.36f) + forward*.14f)*dt;
+                world[i].y = ground + particles[i].lifetime*(2f + 1.8f*size);
                 particles[i].position = local ? world[i]-center : world[i];
             }
             system.SetParticles(particles, live);

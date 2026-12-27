@@ -186,6 +186,8 @@ namespace WemobaLan
             panel.UpdateSelf();
         }
 
+        private static readonly Vector3 OffscreenHeadPos = new Vector3(-10000f, -10000f, 0f);
+
         public static void HeadPosition(UnitHeadInfo h)
         {
             if (HUDRoot.gameCamera == null) HUDRoot.gameCamera = Camera.main;
@@ -214,6 +216,13 @@ namespace WemobaLan
                     if (h.wordDialogTrans != null) h.wordDialogTrans.localPosition = pos + h.heights.offsetPoptext;
                     if (h.fastChatTrans != null) h.fastChatTrans.localPosition = pos + h.heights.offsetFastchat;
                 }
+            }
+            // PopupTextEmitter attaches HUDText directly to the head, outside topHeadRoot.
+            if (!h.bInRange && h.trans.localPosition.x > -9000f)
+            {
+                h.trans.localPosition = OffscreenHeadPos;
+                if (h.wordDialogTrans != null) h.wordDialogTrans.localPosition = OffscreenHeadPos;
+                if (h.fastChatTrans != null) h.fastChatTrans.localPosition = OffscreenHeadPos;
             }
             h.UpdateVisible();
         }
