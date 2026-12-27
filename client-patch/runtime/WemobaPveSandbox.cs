@@ -35,8 +35,7 @@ namespace WemobaLan
         private static bool _paused = false;
 
         // ==================== 单局运行态（每层/每局独立重置） ====================
-        private static readonly Dictionary<int, int> _appliedHpBp = new Dictionary<int, int>();
-        private static readonly Dictionary<int, int> _appliedAtkBp = new Dictionary<int, int>();
+        private static readonly List<MultiplierHook> _multipliers = new List<MultiplierHook>();
         private static readonly Dictionary<int, float> _deadAtRealtime = new Dictionary<int, float>();
         private static int _tickCounter = 0;
         private static bool _skillRebindDirty = false;
@@ -120,8 +119,7 @@ namespace WemobaLan
 
         public static void OnBattleExit()
         {
-            _appliedHpBp.Clear();
-            _appliedAtkBp.Clear();
+            ClearMultipliers();
             _deadAtRealtime.Clear();
             _tickCounter = 0;
             _skillRebindDirty = false;
@@ -160,8 +158,7 @@ namespace WemobaLan
             _autoReviveMode = 0;
             _paused = false;
             _drawerOpen = false;
-            _appliedHpBp.Clear();
-            _appliedAtkBp.Clear();
+            ClearMultipliers();
             _deadAtRealtime.Clear();
             Time.timeScale = 1f;
         }
@@ -213,12 +210,9 @@ namespace WemobaLan
 
             _tickCounter++;
 
-            if (_hpMultIdx > 0 || _atkMultIdx > 0 || _appliedHpBp.Count > 0 || _appliedAtkBp.Count > 0)
+            if (_hpMultIdx > 0 || _atkMultIdx > 0 || _multipliers.Count > 0)
             {
-                if ((_tickCounter % 5) == 1)
-                {
-                    ApplyMultipliersToAllies(battle);
-                }
+                ApplyMultipliersToAllies(battle);
             }
 
             if (_godMode)
@@ -272,51 +266,161 @@ namespace WemobaLan
             }
         }
 
+        private static long SafeMultTotal(long cleanSum, long curMul, int targetMult)
+        {
+            if (targetMult <= 1 || cleanSum <= 0) return cleanSum;
+
+            long desiredTotal = cleanSum * targetMult;
+            if (desiredTotal > 99999999L) desiredTotal = 99999999L;
+            // CAttr.GetValue 先用 int 乘万分比再除以 10000，取绝对值前先扩展到 long。
+            if (curMul != 0)
+            {
+                long safeTotal = int.MaxValue / (curMul < 0 ? -curMul : curMul);
+                if (desiredTotal > safeTotal) desiredTotal = safeTotal;
+            }
+            return desiredTotal;
+        }
+
+        // ChangeAttrEffect 在 IncAttrMul 后立即 GetAttr 并按比例调血，等下一帧才限幅已太晚。
+        // 每个离线英雄仅包装自己的属性读取，保留原公式和技能节点。增量随属性实例而非槽位存活。
+        private sealed class MultiplierHook : Attr.Hook.AttrHooker
+        {
+            private readonly ActorAttribute _attrib;
+            private readonly Attr.Hook.AttrHooker _inner;
+            private int _hpMult = 1, _atkMult = 1;
+            private int _hpAdd, _atkAdd, _magAdd;
+            private int _lastMax;
+
+            public MultiplierHook(ActorAttribute attrib) : base(null)
+            {
+                _attrib = attrib;
+                _inner = attrib.AttrMgr.mHook;
+                attrib.AttrMgr.mHook = this;
+                _multipliers.Add(this);
+            }
+
+            private void RefreshAdd(AttrType type, int mult, ref int applied)
+            {
+                if (mult == 1 && applied == 0) return;
+                Attr.CAttr node = _attrib.AttrMgr.GetDBAttri(type);
+                long cleanSum = (long)node.mBase + node.mAddVal + node.mSubVal - applied;
+                int next = (int)(SafeMultTotal(cleanSum, node.mMulVal, mult) - cleanSum);
+                if (next == applied) return;
+                _attrib.IncAttrAdd(type, next - applied);
+                applied = next;
+            }
+
+            // SameMaxHPAttr.UnDoAdjust 用「撤销后的上限 + 施加时的 delta」还原旧上限。
+            // 切档或叠加限幅后，按当前倍率重算每个存续效果移除时的差值。
+            private void SyncBuffDeltas()
+            {
+                ActorInfo info = _attrib.mActor;
+                if (info == null || info.behavior == null || info.behavior.mBuffMgr == null) return;
+                List<Buff> buffs = info.behavior.lstBuff;
+                if (buffs == null || buffs.Count == 0) return;
+                Attr.CAttr node = _attrib.AttrMgr.GetDBAttri(AttrType.EN_ATTR_MAX_HP);
+                long cleanSum = (long)node.mBase + node.mAddVal + node.mSubVal - _hpAdd;
+                for (int i = 0; i < buffs.Count; i++)
+                {
+                    if (buffs[i] == null || buffs[i].lstEffects == null) continue;
+                    List<BuffEffect> effects = buffs[i].lstEffects;
+                    for (int j = 0; j < effects.Count; j++)
+                    {
+                        ChangeAttrEffect e = effects[j] as ChangeAttrEffect;
+                        if (e == null || e.mType != AttrType.EN_ATTR_MAX_HP || !e.bIsDoBuff || e.bIsUnDoBuff ||
+                            !e.resotreChangeValue || e.mSetValue != 0 || (e.bIsAimGiver ? e.giver : e.owner) != info) continue;
+                        long mul = (long)node.mMulVal - e.mMulValue;
+                        long sum = SafeMultTotal(cleanSum - e.mAddValue - e.mSubValue, mul, _hpMult);
+                        long without = sum + sum * mul / 10000L;
+                        if (without < 1) without = 1;
+                        if (without > 99999999L) without = 99999999L;
+                        e.mSameMaxHpAttr.delta = _lastMax - (int)without;
+                    }
+                }
+            }
+
+            private int RefreshMaxHp(int mult)
+            {
+                int oldMax = _lastMax;
+                bool switched = _hpMult != mult;
+                _hpMult = mult;
+                RefreshAdd(AttrType.EN_ATTR_MAX_HP, mult, ref _hpAdd);
+                _lastMax = _inner.GetAttr(AttrType.EN_ATTR_MAX_HP);
+                if (switched || (mult > 1 && oldMax != _lastMax)) SyncBuffDeltas();
+                return _lastMax;
+            }
+
+            public override int GetAttr(AttrType type)
+            {
+                if (type == AttrType.EN_ATTR_MAX_HP) return RefreshMaxHp(_hpMult);
+                if (type == AttrType.EN_ATTR_ATK) RefreshAdd(type, _atkMult, ref _atkAdd);
+                if (type == AttrType.EN_ATTR_MAGIC) RefreshAdd(type, _atkMult, ref _magAdd);
+                return _inner.GetAttr(type);
+            }
+
+            public void Apply(int hpMult, int atkMult)
+            {
+                _atkMult = atkMult;
+                RefreshAdd(AttrType.EN_ATTR_ATK, atkMult, ref _atkAdd);
+                RefreshAdd(AttrType.EN_ATTR_MAGIC, atkMult, ref _magAdd);
+                if (_hpMult == 1 && hpMult == 1) return;
+
+                // 技能读过新上限时已自行调血，不能二次缩放。未读时沿用上次安全值。
+                int oldMax = _hpMult == 1 ? _inner.GetAttr(AttrType.EN_ATTR_MAX_HP) : _lastMax;
+                int newMax = RefreshMaxHp(hpMult);
+                ActorInfo info = _attrib.mActor;
+                if (oldMax == newMax || oldMax <= 0 || newMax <= 0 || info == null || info.IsDead()) return;
+                int cur = _attrib.GetAttr(AttrType.EN_ATTR_HP);
+                long scaled = ((long)cur * newMax + oldMax / 2) / oldMax;
+                _attrib.SetAttrBase(AttrType.EN_ATTR_HP, scaled < 1 ? 1 : scaled > newMax ? newMax : (int)scaled);
+                BroadcastBloodChanged(info);
+            }
+
+            public void Restore()
+            {
+                _multipliers.Remove(this);
+                if (_attrib.AttrMgr == null || _attrib.AttrMgr.mHook != this) return;
+                Apply(1, 1);
+                _attrib.AttrMgr.mHook = _inner;
+            }
+
+            public override void AddNode(Attr.Hook.HookNode node) { _inner.AddNode(node); }
+            public override void DelNode(Attr.Hook.HookNode node) { _inner.DelNode(node); }
+
+            public override void OnDeInit()
+            {
+                // CAttrMgr 在这里已经释放了属性表。
+                _multipliers.Remove(this);
+                _inner.OnDeInit();
+            }
+        }
+
+        private static void ClearMultipliers()
+        {
+            while (_multipliers.Count > 0) _multipliers[_multipliers.Count - 1].Restore();
+        }
+
         private static void ApplyMultipliersToAllies(Battle battle)
         {
+            if (WemobaLanSession.IsOnlineGame) return;
+            int hpMult = HpMultOptions[_hpMultIdx];
+            int atkMult = AtkMultOptions[_atkMultIdx];
+            if (hpMult == 1 && atkMult == 1)
+            {
+                ClearMultipliers();
+                return;
+            }
             if (battle == null || battle.BlueTeam == null || battle.BlueTeam.Members == null) return;
-            int targetHpBp = (HpMultOptions[_hpMultIdx] - 1) * 10000;
-            int targetAtkBp = (AtkMultOptions[_atkMultIdx] - 1) * 10000;
-
             List<BattleActor> members = battle.BlueTeam.Members;
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor a = members[i];
-                if (a == null || !a.IsHero() || a.actorInfo == null || a.actorInfo.attrib == null) continue;
-
-                int aid = a.ActorId;
+                if (a == null || !a.IsHero() || a.actorInfo == null) continue;
                 ActorAttribute attrib = a.actorInfo.attrib;
-
-                int prevHpBp = 0;
-                _appliedHpBp.TryGetValue(aid, out prevHpBp);
-                if (prevHpBp != targetHpBp)
-                {
-                    int oldMax = attrib.GetAttr(AttrType.EN_ATTR_MAX_HP);
-                    int oldCur = attrib.GetAttr(AttrType.EN_ATTR_HP);
-                    float ratio = (oldMax > 0) ? Mathf.Clamp01((float)oldCur / (float)oldMax) : 1f;
-
-                    int deltaHpBp = targetHpBp - prevHpBp;
-                    attrib.IncAttrMul(AttrType.EN_ATTR_MAX_HP, deltaHpBp);
-                    _appliedHpBp[aid] = targetHpBp;
-
-                    int newMax = attrib.GetAttr(AttrType.EN_ATTR_MAX_HP);
-                    if (!a.actorInfo.IsDead() && newMax > 0)
-                    {
-                        int newCur = Mathf.Clamp(Mathf.RoundToInt(newMax * ratio), 1, newMax);
-                        attrib.SetAttrBase(AttrType.EN_ATTR_HP, newCur);
-                        BroadcastBloodChanged(a.actorInfo);
-                    }
-                }
-
-                int prevAtkBp = 0;
-                _appliedAtkBp.TryGetValue(aid, out prevAtkBp);
-                if (prevAtkBp != targetAtkBp)
-                {
-                    int deltaAtkBp = targetAtkBp - prevAtkBp;
-                    attrib.IncAttrMul(AttrType.EN_ATTR_ATK, deltaAtkBp);
-                    attrib.IncAttrMul(AttrType.EN_ATTR_MAGIC, deltaAtkBp);
-                    _appliedAtkBp[aid] = targetAtkBp;
-                }
+                if (attrib == null || attrib.AttrMgr == null || attrib.AttrMgr.mHook == null) continue;
+                MultiplierHook hook = attrib.AttrMgr.mHook as MultiplierHook;
+                if (hook == null) hook = new MultiplierHook(attrib);
+                hook.Apply(hpMult, atkMult);
             }
         }
 
@@ -1027,7 +1131,7 @@ namespace WemobaLan
                 _autoReviveMode = 0;
                 _paused = false;
                 ApplyTimeScale();
-                if (battle != null) ApplyMultipliersToAllies(battle);
+                ClearMultipliers();
                 ShowToast("已重置 PVE 沙盒设置");
             }
 
