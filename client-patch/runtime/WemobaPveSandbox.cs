@@ -42,6 +42,7 @@ namespace WemobaLan
         private static PVEHeroSelecetCtrl _activeSelectCtrl = null;
 
         // ==================== NGUI 沙盒面板引用 ====================
+        private const int DrawerWidth = 368;
         private static GameObject _toggleRoot;
         private static UILabel _toggleBtnLabel;
         private static GameObject _drawerRoot;
@@ -950,8 +951,7 @@ namespace WemobaLan
             Color btnAction = new Color(0.16f, 0.38f, 0.25f, 0.95f);
             Color btnDanger = new Color(0.48f, 0.16f, 0.17f, 0.95f);
 
-            // 1. 顶部入口按钮：独立 UIPanel(depth=590) + UIAnchor(Side.Top, pixelOffset=(230, -34))
-            // 避开左上 PVEInfo/HDInfo/ChallengeScore (X<=-196)、正中 PVETargetHead/HeroTargetHead (X:[-123,+178])、右上 BigSkillButton/PVETeamInfo (X>=+301)
+            // 1. 用 HUD 面板坐标定位在目标血条与右侧大招之间，避免屏幕像素偏移随分辨率漂移。
             if (_toggleRoot == null)
             {
                 _toggleRoot = new GameObject("__WemobaPveSandboxToggleRoot__");
@@ -970,15 +970,16 @@ namespace WemobaLan
                 UIAnchor anchor = _toggleRoot.AddComponent(typeof(UIAnchor)) as UIAnchor;
                 if (anchor != null)
                 {
+                    anchor.container = parentGo;
                     anchor.side = UIAnchor.Side.Top;
-                    anchor.pixelOffset = new Vector2(230f, -34f);
+                    anchor.pixelOffset = new Vector2(224f, -26f);
                     anchor.runOnlyOnce = false;
                 }
 
                 _toggleBtnLabel = CreateFlatButton(
-                    _toggleRoot, "Btn_ToggleDrawer", 0f, 0f, 96, 38,
+                    _toggleRoot, "Btn_ToggleDrawer", 0f, 0f, 76, 38,
                     new Color(0.10f, 0.16f, 0.24f, 0.92f), borderGold,
-                    _drawerOpen ? "收起沙盒" : "沙盒", 18, 10, uiLayer,
+                    _drawerOpen ? "收起沙盒" : "沙盒", 17, 10, uiLayer,
                     new UIEventListener.VoidDelegate(OnSandboxHudButtonClick));
             }
 
@@ -988,9 +989,7 @@ namespace WemobaLan
                 _drawerRoot = new GameObject("__WemobaPveSandboxDrawer__");
                 _drawerRoot.layer = uiLayer;
                 _drawerRoot.transform.parent = parentGo.transform;
-                _drawerRoot.transform.localPosition = new Vector3(0f, 16f, 0f);
                 _drawerRoot.transform.localRotation = Quaternion.identity;
-                _drawerRoot.transform.localScale = Vector3.one;
 
                 UIPanel drawerPanel = _drawerRoot.AddComponent(typeof(UIPanel)) as UIPanel;
                 if (drawerPanel != null)
@@ -998,7 +997,7 @@ namespace WemobaLan
                     drawerPanel.depth = 600;
                 }
 
-                const int panelW = 368;
+                const int panelW = DrawerWidth;
                 const int panelH = 344;
 
                 CreateSolidRect(_drawerRoot, "OuterBorder", 0f, 0f, panelW + 4, panelH + 4, borderGold, 1, uiLayer);
@@ -1039,7 +1038,7 @@ namespace WemobaLan
                 CreateFlatButton(_drawerRoot,                  "Btn_ClearWave",   colL, row0 - stepY * 4, 162, 44, btnDanger, borderSlate, "一键清当前波", 18, 10, uiLayer, clickCb);
                 CreateFlatButton(_drawerRoot,                  "Btn_ResetAll",    colR, row0 - stepY * 4, 162, 44, btnNormal, borderSlate, "重置沙盒",    18, 10, uiLayer, clickCb);
 
-                _drawerRoot.SetActive(_drawerOpen);
+                SetDrawerOpen(_drawerOpen);
             }
         }
 
@@ -1048,6 +1047,8 @@ namespace WemobaLan
             _drawerOpen = open;
             if (_drawerRoot != null)
             {
+                // 左侧星级目标延伸至 376，右侧集火按钮切换施法布局后延伸至 388。
+                if (open) WemobaPracticeSandbox.FitSandboxPanel(_drawerRoot, DrawerWidth + 4, 384f, 396f);
                 _drawerRoot.SetActive(_drawerOpen);
             }
             if (_toggleBtnLabel != null)

@@ -55,6 +55,8 @@ namespace WemobaLan
 
         // Native NGUI references (pure UITexture + harvested dynamic font; never clones gp.setting gear sprite)
         private static Texture2D _solidWhiteTex = null;
+        private const int DrawerWidth = 460;
+        private const int PickerWidth = 540;
         private static GameObject _toggleRoot = null;
         private static UILabel _toggleBtnLabel = null;
         private static GameObject _drawerRoot = null;
@@ -509,6 +511,20 @@ namespace WemobaLan
             return CreateHudLabel(btnGo, "Label", 0f, 0f, width - 8, height - 4, fontSize, text, Color.white, baseDepth + 2, layer, ttf, bmFont, NGUIText.Alignment.Center);
         }
 
+        // Reserve the minimap/signal and skill columns, including user-adjusted HUD insets.
+        internal static void FitSandboxPanel(GameObject panel, int outerWidth, float leftReserve, float rightReserve)
+        {
+            float width = Screen.width * UIRoot.GetPixelSizeAdjustment(panel);
+            float left = width * (WidescreenSafe55.GetSafeInsetRatio() - 0.5f) + leftReserve;
+            float right = width * (0.5f - WemobaSkillMargin.GetBattleRightInsetRatio()) - rightReserve;
+            float scale = Mathf.Clamp((right - left) / outerWidth, 0.45f, 1f);
+            float x = (left + right) * 0.5f;
+            if (right - left >= outerWidth)
+                x = Mathf.Clamp(0f, left + outerWidth * 0.5f, right - outerWidth * 0.5f);
+            panel.transform.localPosition = new Vector3(x, 16f, 0f);
+            panel.transform.localScale = new Vector3(scale, scale, 1f);
+        }
+
         private static void EnsureSandboxUi(GamePlay gp)
         {
             if (gp == null) return;
@@ -525,7 +541,7 @@ namespace WemobaLan
             Color btnLevelUp = new Color(0.13f, 0.26f, 0.20f, 0.95f);
             Color btnAccent = new Color(0.18f, 0.24f, 0.36f, 0.95f);
 
-            // 1. Keep the toggle to the right of the minimap and left of the centered target panel.
+            // 1. Target bar ends at +178. Lantern quick-buy starts at +232 even at 16:9 with 8% inset.
             if (_toggleRoot == null)
             {
                 _toggleRoot = new GameObject("__WemobaPracticeToggleRoot__");
@@ -546,13 +562,13 @@ namespace WemobaLan
                 {
                     // Panel coordinates scale with UIRoot and include the widescreen safe inset.
                     anchor.container = gp.gameObject;
-                    anchor.side = UIAnchor.Side.TopLeft;
-                    anchor.pixelOffset = new Vector2(400f, -25f);
+                    anchor.side = UIAnchor.Side.Top;
+                    anchor.pixelOffset = new Vector2(206f, -26f);
                     anchor.runOnlyOnce = false;
                 }
 
                 _toggleBtnLabel = CreateFlatButton(
-                    _toggleRoot, "BtnToggleSandbox", 0f, 0f, 52, 34,
+                    _toggleRoot, "BtnToggleSandbox", 0f, 0f, 44, 38,
                     new Color(0.10f, 0.16f, 0.24f, 0.92f), borderGold,
                     "沙盒", 18, 10, uiLayer, hudTtf, hudBitmap,
                     new UIEventListener.VoidDelegate(OnToggleDrawerClicked));
@@ -564,9 +580,7 @@ namespace WemobaLan
                 _drawerRoot = new GameObject("__WemobaPracticeDrawer__");
                 _drawerRoot.layer = uiLayer;
                 _drawerRoot.transform.parent = gp.transform;
-                _drawerRoot.transform.localPosition = new Vector3(0f, 24f, 0f);
                 _drawerRoot.transform.localRotation = Quaternion.identity;
-                _drawerRoot.transform.localScale = Vector3.one;
 
                 UIPanel drawerPanel = _drawerRoot.AddComponent(typeof(UIPanel)) as UIPanel;
                 if (drawerPanel != null)
@@ -574,7 +588,7 @@ namespace WemobaLan
                     drawerPanel.depth = 600;
                 }
 
-                const int panelW = 460;
+                const int panelW = DrawerWidth;
                 const int panelH = 412;
 
                 CreateSolidRect(_drawerRoot, "OuterBorder", 0f, 0f, panelW + 4, panelH + 4, borderGold, 1, uiLayer);
@@ -638,8 +652,10 @@ namespace WemobaLan
         private static void SetDrawerOpen(bool open)
         {
             _drawerOpen = open;
+            if (_pickerRoot != null) _pickerRoot.SetActive(false);
             if (_drawerRoot != null)
             {
+                if (open) FitSandboxPanel(_drawerRoot, DrawerWidth + 4, 340f, 360f);
                 _drawerRoot.SetActive(_drawerOpen);
             }
             if (_toggleBtnLabel != null)
@@ -1483,6 +1499,8 @@ namespace WemobaLan
             RefreshHeroPickerUi();
             if (_pickerRoot != null)
             {
+                FitSandboxPanel(_pickerRoot, PickerWidth + 4, 340f, 360f);
+                _drawerRoot.SetActive(false);
                 _pickerRoot.SetActive(true);
             }
         }
@@ -1505,14 +1523,12 @@ namespace WemobaLan
             _pickerRoot = new GameObject("__WemobaSandboxHeroPicker__");
             _pickerRoot.layer = uiLayer;
             _pickerRoot.transform.parent = gpRoot.transform;
-            _pickerRoot.transform.localPosition = new Vector3(0f, 16f, 0f);
             _pickerRoot.transform.localRotation = Quaternion.identity;
-            _pickerRoot.transform.localScale = Vector3.one;
 
             UIPanel panel = _pickerRoot.AddComponent(typeof(UIPanel)) as UIPanel;
             if (panel != null) panel.depth = 620;
 
-            const int w = 540;
+            const int w = PickerWidth;
             const int h = 388;
 
             CreateSolidRect(_pickerRoot, "OuterBorder", 0f, 0f, w + 4, h + 4, borderGold, 1, uiLayer);
@@ -1628,7 +1644,7 @@ namespace WemobaLan
 
         private static void OnPickerCloseClicked(GameObject go)
         {
-            if (_pickerRoot != null) _pickerRoot.SetActive(false);
+            SetDrawerOpen(true);
         }
 
         private static void OnPickerHeroCellClicked(GameObject go)
@@ -1645,7 +1661,7 @@ namespace WemobaLan
             int pickedHeroId = _pickerCellHeroIds[slotIdx];
             if (pickedHeroId <= 0) return;
 
-            if (_pickerRoot != null) _pickerRoot.SetActive(false);
+            SetDrawerOpen(true);
             ReloadOfflineSandboxWithHero(pickedHeroId, _pickerTargetEnemy);
         }
 
