@@ -88,6 +88,12 @@ namespace WemobaLan
             public int RecentBurstLossPctD4;
             public bool InRetreatHysteresis;
             public int TowerAggroStartMs;
+            public int DeathCount;
+            public int RetreatTowerActorId;
+            public int NoReengageUntilMs;
+            public bool InTowerRetreat;
+            public bool TowerOnlyEscape;
+            public bool HeldSeekPath;
             public int HoldAaUntilMs;
             public int LastKiteMs;
             public int RunSinceMs;
@@ -124,7 +130,7 @@ namespace WemobaLan
             WemobaAiMacroAndBuild.ResetMatchState();
         }
 
-        private static void EnsureBattleFresh(Battle battle)
+        internal static void EnsureBattleFresh(Battle battle)
         {
             if (battle == null) return;
             if (!object.ReferenceEquals(battle, _lastBattle))
@@ -145,11 +151,17 @@ namespace WemobaLan
         private static int GetSlotIndex(BattleActor actor)
         {
             int id = actor.ActorId;
-            int idx = (id & 31);
-            if (_slots[idx].ActorId != id)
+            int idx = id & 31;
+            // Distinct heroes can share the low five bits. Never lose a held lane flag.
+            for (int n = 0; n < _slots.Length && _slots[idx].ActorId != 0 && _slots[idx].ActorId != id; ++n)
+                idx = (idx + 1) & 31;
+            int deaths = actor.actorInfo.RoleData == null ? 0 : (int)actor.actorInfo.RoleData.DeathNum;
+            if (_slots[idx].ActorId != id || _slots[idx].DeathCount != deaths || actor.actorInfo.IsDead())
             {
+                if (_slots[idx].ActorId == id) HoldLane(actor, ref _slots[idx], false);
                 _slots[idx] = default(HeroTacticalSlot);
                 _slots[idx].ActorId = id;
+                _slots[idx].DeathCount = deaths;
             }
             return idx;
         }
@@ -368,6 +380,7 @@ namespace WemobaLan
             }
             if (owner.actorInfo.IsDead())
             {
+                GetSlotIndex(owner);
                 visual.m_Target = null;
                 visual.OnCheckTargetChange();
                 return true;
@@ -516,7 +529,7 @@ namespace WemobaLan
                     {
                         continue;
                     }
-                    if (HasFriendlyMinionsUnderTower(owner, cand, 90000))
+                    if (HasFriendlyMinionsUnderTower(owner, cand, GetSpecificTowerRangeD4(cand, owner)))
                     {
                         exposedBase = cand;
                     }
@@ -533,7 +546,7 @@ namespace WemobaLan
                     {
                         continue;
                     }
-                    if (HasFriendlyMinionsUnderTower(owner, cand, 85000) && distSq < bestBuildingDistSq)
+                    if (HasFriendlyMinionsUnderTower(owner, cand, GetSpecificTowerRangeD4(cand, owner)) && distSq < bestBuildingDistSq)
                     {
                         bestBuildingDistSq = distSq;
                         pushBuilding = cand;
@@ -719,22 +732,27 @@ namespace WemobaLan
             return bldg.CanBeDoHurt(owner);
         }
 
-        private static bool HasFriendlyMinionsUnderTower(BattleActor owner, BattleActor tower, int rangeD4)
+        private static bool HasFriendlyMinionsUnderTower(BattleActor owner, BattleActor tower, int towerRange)
         {
             if (owner.Team == null || owner.Team.Members == null) return false;
+            int totalMinions = 0, healthyMinions = 0;
+            long radiusSq = RangeSq((long)towerRange + 5000);
             List<BattleActor> allies = WemobaAiVisionAndDodge.Alive(owner.Team, 1);
             for (int i = 0; i < allies.Count; i++)
             {
                 BattleActor m = allies[i];
-                if (m != null && m.ActorType == 1 && m.actorInfo != null && !m.actorInfo.IsDead())
+                if (m == null || m.ActorType != 1 || m.actorInfo == null || m.actorInfo.IsDead() ||
+                    DistanceSq(m, tower) > radiusSq) continue;
+                totalMinions++;
+                if (m.actorInfo.attrib != null)
                 {
-                    if (DistanceSq(m, tower) <= RangeSq(rangeD4))
-                    {
-                        return true;
-                    }
+                    int hp = m.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
+                    int maxHp = m.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_HP);
+                    if (maxHp > 0 && (long)hp * 100 > (long)maxHp * 35) healthyMinions++;
                 }
+                if (totalMinions >= 2) break;
             }
-            return false;
+            return totalMinions >= 2 || (totalMinions == 1 && healthyMinions >= 1);
         }
 
         internal static int GetSpecificTowerRangeD4(BattleActor tower, BattleActor victim)
@@ -810,10 +828,10 @@ namespace WemobaLan
                 BattleActor t = members[i];
                 if (t == null || (t.ActorType != 5 && t.ActorType != 6)) continue;
                 if (t.actorInfo == null || t.actorInfo.IsDead()) continue;
-                int tRange = GetSpecificTowerRangeD4(t, target);
+                int tRange = GetSpecificTowerRangeD4(t, owner);
                 if (DistanceSq(target, t) <= RangeSq((long)tRange + 8000))
                 {
-                    if (!HasFriendlyMinionsUnderTower(owner, t, tRange + 5000))
+                    if (!HasFriendlyMinionsUnderTower(owner, t, tRange))
                     {
                         return true;
                     }
@@ -891,108 +909,161 @@ namespace WemobaLan
             }
         }
 
+        private static BattleActor RetreatBuilding(BattleActor owner, ref HeroTacticalSlot slot)
+        {
+            if (slot.RetreatTowerActorId == 0 || owner.OwnerBattle.ActorManager == null) return null;
+            BattleActor t = owner.OwnerBattle.ActorManager.GetActorById(slot.RetreatTowerActorId);
+            if (t == null || t.IsInvalid || t.Team == owner.Team || t.actorInfo == null) return null;
+            if (t.ActorType == 7) return t;
+            return (t.ActorType == 5 || t.ActorType == 6) && !t.actorInfo.IsDead() ? t : null;
+        }
+
+        private static bool UpdateRetreat(BattleActor owner, ref HeroTacticalSlot slot)
+        {
+            BattleActor t = RetreatBuilding(owner, ref slot);
+            if (t == null)
+            {
+                slot.RetreatTowerActorId = slot.NoReengageUntilMs = 0;
+                slot.InTowerRetreat = false;
+                return false;
+            }
+            int now = owner.OwnerBattle.AccuTime;
+            int range = t.ActorType == 7 ? 110000 : GetSpecificTowerRangeD4(t, owner) + 8000;
+            long distance = DistanceSq(owner, t);
+            if (slot.InTowerRetreat)
+            {
+                if (distance < RangeSq(range + (t.ActorType == 7 ? 20000 : 12000))) return true;
+                slot.InTowerRetreat = false;
+                slot.NoReengageUntilMs = now + 1100;
+                slot.TowerAggroStartMs = 0;
+            }
+            // After cooldown keep waiting at an uncovered tower until the wave arrives.
+            if (now >= slot.NoReengageUntilMs && (distance > RangeSq(range + 60000) ||
+                (t.ActorType != 7 && HasFriendlyMinionsUnderTower(owner, t, range - 8000))))
+            {
+                slot.RetreatTowerActorId = slot.NoReengageUntilMs = 0;
+            }
+            return false;
+        }
+
+        // Reject crossing the protected disk even if both endpoints are outside it.
+        internal static bool BlocksAdvance(BattleActor owner, LogicVector3 dest)
+        {
+            int idx = GetSlotIndex(owner);
+            if (_slots[idx].InTowerRetreat) return true;
+            BattleActor t = RetreatBuilding(owner, ref _slots[idx]);
+            if (t == null) return false;
+            int range = t.ActorType == 7 ? 110000 : GetSpecificTowerRangeD4(t, owner) + 8000;
+            return WemobaAiMacroAndBuild.DistPointToSegmentSqXZ(t.actorInfo.Position,
+                owner.actorInfo.Position, dest) <= RangeSq(range);
+        }
+
+        private static void HoldLane(BattleActor owner, ref HeroTacticalSlot slot, bool hold)
+        {
+            AISystem ai = owner.m_AISystem;
+            if (ai == null) return;
+            const Bev_AIAutoControlType lane = Bev_AIAutoControlType.BEV_AUTO_SEEKPATH;
+            if (hold && ai.GetAutoFlag(lane))
+            {
+                ai.SetAutoFlag(lane, false);
+                slot.HeldSeekPath = true;
+            }
+            else if (!hold && slot.HeldSeekPath)
+            {
+                ai.SetAutoFlag(lane, true);
+                slot.HeldSeekPath = false;
+            }
+        }
+
+        private static void StopRun(BattleActor owner)
+        {
+            if (owner.behavior != null && owner.behavior.logicMovement != null &&
+                owner.behavior.logicMovement.state != null &&
+                owner.behavior.logicMovement.state.stateId == ActorStateId.Running && !owner.IsCmdMoving() &&
+                !WemobaHeroFixes.IsActorInProtectedSkillCast(owner)) owner.behavior.logicMovement.SetStand();
+        }
+
+        private static void GuardLane(BattleActor owner, ref HeroTacticalSlot slot)
+        {
+            if (owner.m_AISystem == null || (slot.RetreatTowerActorId == 0 && !slot.HeldSeekPath)) return;
+            bool retreat = UpdateRetreat(owner, ref slot);
+            bool hold = retreat;
+            if (!retreat && slot.RetreatTowerActorId != 0)
+            {
+                AIMapPathSystem sys = owner.OwnerBattle.GetAIMapPathSystem();
+                List<LogicVector3> path = sys == null ? null : sys.GetMobaSeekPath(owner.GetMobaPathID());
+                if (path != null && path.Count >= 2)
+                {
+                    int nearest = 0;
+                    long best = long.MaxValue;
+                    for (int i = 0; i < path.Count; ++i)
+                    {
+                        long d = DistanceSq(owner.actorInfo.Position, path[i]);
+                        if (d <= best) { best = d; nearest = i; }
+                    }
+                    hold = BlocksAdvance(owner, path[Math.Min(nearest + 1, path.Count - 1)]);
+                }
+            }
+            HoldLane(owner, ref slot, hold);
+            BevNode active = owner.m_AISystem.m_BevRootNode == null ? null : owner.m_AISystem.m_BevRootNode.GetActiveNode();
+            if (hold && (active is BevActionSeekPath || active is BevActionPvp5v5SeekPath)) StopRun(owner);
+            if (active is BevActionSeekTarget && owner.AIActorAIVisual != null)
+            {
+                BattleActor target = owner.AIActorAIVisual.GetTarget();
+                if (retreat || (target != null && BlocksAdvance(owner, target.GetPosition()))) StopRun(owner);
+            }
+        }
+
         public static int OverrideCheckUnderTowerEscape(BattleActor actor)
         {
-            int tier = ResolveHeroAiTier(actor);
-            if (tier == TIER_VANILLA) return -1;
-            if (WemobaAiMacroAndBuild.IsNearEnemyFountainDanger(actor)) return 1;
-
+            if (ResolveHeroAiTier(actor) == TIER_VANILLA) return -1;
             Battle battle = actor.OwnerBattle;
             EnsureBattleFresh(battle);
+            int idx = GetSlotIndex(actor);
+            if (actor.actorInfo.IsDead()) return 0;
+            if (_slots[idx].InTowerRetreat && UpdateRetreat(actor, ref _slots[idx])) return 1;
             BattleTeam oppTeam = battle.GetOppositeTeam(actor.Team);
             if (oppTeam == null || oppTeam.Members == null) return 0;
 
+            BattleActor danger = WemobaAiMacroAndBuild.EnemyFountainThreat(actor);
             int nowMs = battle.AccuTime;
-            int slotIdx = GetSlotIndex(actor);
-            int myHpPct = GetHpPctD4(actor);
-
-            BattleActor threateningTower = null;
-            int towerRange = 115000;
-            long nearestTowerDistSq = long.MaxValue;
-            List<BattleActor> oppMembers = WemobaAiVisionAndDodge.Alive(oppTeam, 5);
-            for (int i = 0; i < oppMembers.Count; i++)
+            bool aggro = false;
+            if (danger == null)
             {
-                BattleActor t = oppMembers[i];
-                if (t == null || (t.ActorType != 5 && t.ActorType != 6)) continue;
-                if (t.actorInfo == null || t.actorInfo.IsDead()) continue;
-                int tr = GetSpecificTowerRangeD4(t, actor);
-                long towerSq = DistanceSq(actor, t);
-                if (towerSq <= RangeSq((long)tr + 8000))
+                List<BattleActor> towers = WemobaAiVisionAndDodge.Alive(oppTeam, 5);
+                long nearest = long.MaxValue;
+                for (int i = 0; i < towers.Count; i++)
                 {
-                    bool targetingMe = (t.AIActorAIVisual != null && t.AIActorAIVisual.GetTarget() == actor);
-                    if (targetingMe)
+                    BattleActor t = towers[i];
+                    if (t == null || (t.ActorType != 5 && t.ActorType != 6) ||
+                        t.actorInfo == null || t.actorInfo.IsDead()) continue;
+                    int range = GetSpecificTowerRangeD4(t, actor);
+                    long distance = DistanceSq(actor, t);
+                    if (distance > RangeSq((long)range + 8000)) continue;
+                    bool targeting = t.AIActorAIVisual != null && t.AIActorAIVisual.GetTarget() == actor;
+                    bool covered = HasFriendlyMinionsUnderTower(actor, t, range);
+                    if (targeting)
                     {
-                        threateningTower = t;
-                        towerRange = tr;
-                        break;
+                        aggro = true;
+                        if (_slots[idx].TowerAggroStartMs == 0) _slots[idx].TowerAggroStartMs = nowMs;
+                        BattleActor target = actor.AIActorAIVisual == null ? null : actor.AIActorAIVisual.GetTarget();
+                        if (covered && GetHpPctD4(actor) >= 6500 && nowMs - _slots[idx].TowerAggroStartMs <= 900 &&
+                            target != null && target.ActorType == 0 && GetHpPctD4(target) <= 1600) continue;
                     }
-                    if (towerSq < nearestTowerDistSq)
+                    else if (covered) continue;
+                    if (danger == null || distance < nearest || (distance == nearest && t.ActorId < danger.ActorId))
                     {
-                        nearestTowerDistSq = towerSq;
-                        threateningTower = t;
-                        towerRange = tr;
-                    }
-                }
-            }
-
-            if (threateningTower == null)
-            {
-                _slots[slotIdx].TowerAggroStartMs = 0;
-                return 0;
-            }
-
-            // 1. Direct tower aggro check: is the tower actively targeting ME?
-            bool towerTargetingMe = (threateningTower.AIActorAIVisual != null &&
-                                     threateningTower.AIActorAIVisual.GetTarget() == actor);
-            if (towerTargetingMe)
-            {
-                if (_slots[slotIdx].TowerAggroStartMs == 0)
-                {
-                    _slots[slotIdx].TowerAggroStartMs = nowMs;
-                }
-                int aggroDur = nowMs - _slots[slotIdx].TowerAggroStartMs;
-                // Allow brief finish-off dive ONLY if healthy (>=65%), chasing <=16% HP target, and <=900ms aggro
-                BattleActor curTarget = (actor.AIActorAIVisual != null) ? actor.AIActorAIVisual.GetTarget() : null;
-                bool allowShortDive = (myHpPct >= 6500 && aggroDur <= 900 &&
-                    curTarget != null && curTarget.ActorType == 0 && GetHpPctD4(curTarget) <= 1600);
-                if (!allowShortDive)
-                {
-                    return 1;
-                }
-            }
-            else
-            {
-                _slots[slotIdx].TowerAggroStartMs = 0;
-            }
-
-            // 2. Pre-retreat before last friendly minion dies under tower (<= 1 minion with <= 35% HP)
-            int healthyMinions = 0;
-            int totalMinions = 0;
-            if (actor.Team != null && actor.Team.Members != null)
-            {
-                List<BattleActor> allies = actor.Team.Members;
-                for (int i = 0; i < allies.Count; i++)
-                {
-                    BattleActor m = allies[i];
-                    if (m != null && m.ActorType == 1 && m.actorInfo != null && !m.actorInfo.IsDead())
-                    {
-                        if (DistanceSq(m, threateningTower) <= RangeSq((long)towerRange + 5000))
-                        {
-                            totalMinions++;
-                            if (GetHpPctD4(m) > 3500)
-                            {
-                                healthyMinions++;
-                            }
-                        }
+                        nearest = distance;
+                        danger = t;
                     }
                 }
             }
-
-            if (totalMinions == 0 || (totalMinions == 1 && healthyMinions == 0))
-            {
-                return 1;
-            }
-            return 0;
+            if (!aggro) _slots[idx].TowerAggroStartMs = 0;
+            if (danger == null) return 0;
+            _slots[idx].InTowerRetreat = true;
+            _slots[idx].RetreatTowerActorId = danger.ActorId;
+            _slots[idx].NoReengageUntilMs = 0;
+            return 1;
         }
 
         public static int OverrideHeroCondEscape(BevNodeInputParam input)
@@ -1009,12 +1080,8 @@ namespace WemobaLan
             int slotIdx = GetSlotIndex(owner);
             UpdateBurstHpTracker(ref _slots[slotIdx], owner, nowMs);
 
-            if (OverrideCheckUnderTowerEscape(owner) == 1)
-            {
-                input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
-                _slots[slotIdx].InRetreatHysteresis = true;
-                return 1;
-            }
+            bool building = OverrideCheckUnderTowerEscape(owner) == 1;
+            _slots[slotIdx].TowerOnlyEscape = false;
 
             int atkRange = (owner.AIActorAIVisual != null) ? owner.AIActorAIVisual.GetNormalAttackRange(null) : 25000;
             bool isRanged = (atkRange >= 43000);
@@ -1025,7 +1092,7 @@ namespace WemobaLan
             int nearAllies = CountNearbyHeroes(owner, owner.Team, 85000);
             int macroDirType;
             LogicVector3 macroDirPos;
-            if (WemobaAiMacroAndBuild.TryGetMacroDirective(owner, out macroDirType, out macroDirPos) && macroDirType == 4)
+            if (!building && WemobaAiMacroAndBuild.TryGetMacroDirective(owner, out macroDirType, out macroDirPos) && macroDirType == 4)
             {
                 input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
                 _slots[slotIdx].InRetreatHysteresis = true;
@@ -1068,6 +1135,12 @@ namespace WemobaLan
                 return 1;
             }
 
+            if (building)
+            {
+                _slots[slotIdx].TowerOnlyEscape = !input.escapeParam.bTrigger;
+                input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
+                return 1;
+            }
             if (input.escapeParam != null && input.escapeParam.bTrigger)
             {
                 return 1;
@@ -1305,6 +1378,17 @@ namespace WemobaLan
             int slotIdx = GetSlotIndex(owner);
             LogicVector3 myPos = owner.actorInfo.Position;
 
+            if (_slots[slotIdx].TowerOnlyEscape && OverrideCheckUnderTowerEscape(owner) != 1)
+            {
+                _slots[slotIdx].TowerOnlyEscape = false;
+                if (!_slots[slotIdx].InRetreatHysteresis && !input.escapeParam.bTrigger)
+                {
+                    StopRun(owner);
+                    node.m_RunningStatus = BevRunningStatus.k_BRS_Finish;
+                    return;
+                }
+            }
+
             // If escaping hero already reached its own fountain safely with no immediate enemy nearby,
             // finish BevActionEscape immediately so vanilla OnCheckLineFinished (requiring tower<=8m or 2 minions<=6m)
             // can NEVER trap the bot inside the fountain forever with EnableVisual(false)!
@@ -1478,6 +1562,7 @@ namespace WemobaLan
             if (attempt == 1) side = -side;
             LogicVector3 step = attempt == 2 ? new LogicVector3(-dir.x, 0, -dir.z)
                 : new LogicVector3(dir.z * side, 0, -dir.x * side);
+            if (BlocksAdvance(owner, here + step * 2)) return false;
             owner.behavior.logicMovement.SetStand();
             _kitePathBuf.Clear();
             _kitePathBuf.Add(here);
@@ -1504,6 +1589,7 @@ namespace WemobaLan
 
             if (owner.AIActorAIVisual == null || !owner.AIActorAIVisual.IsTargetValid()) return -1;
             BattleActor target = owner.AIActorAIVisual.GetTarget();
+            if (target != null && BlocksAdvance(owner, target.GetPosition())) return 0;
             if (target == null || (target.ActorType != 2 && target.ActorType != 3))
             {
                 return -1;
@@ -1530,12 +1616,16 @@ namespace WemobaLan
             EnsureBattleFresh(owner.OwnerBattle);
             int nowMs = owner.OwnerBattle.AccuTime;
             int slotIdx = GetSlotIndex(owner);
+            if (tier != TIER_VANILLA && !owner.actorInfo.IsDead()) GuardLane(owner, ref _slots[slotIdx]);
             if (owner.actorInfo.IsDead() || owner.BuffCtrl == null ||
                 owner.BuffCtrl.IsInDebuff() || owner.BuffCtrl.IsInSoftCtrl())
             {
                 _slots[slotIdx].RunSinceMs = _slots[slotIdx].DetourUntilMs = 0;
                 return tier != TIER_VANILLA;
             }
+            if (_slots[slotIdx].TowerOnlyEscape && !IsHeroInEscapeNode(owner))
+                _slots[slotIdx].TowerOnlyEscape = false;
+            if (_slots[slotIdx].InTowerRetreat || _slots[slotIdx].TowerOnlyEscape) return true;
             if (RecoverBlockedRun(owner, nowMs, ref _slots[slotIdx])) return true;
             if (tier == TIER_VANILLA) return false;
 
@@ -1561,7 +1651,8 @@ namespace WemobaLan
             bool isLethalThreat;
             // NEVER overwrite BevActionEscape's MoveByPath(..., OnLeaveFinished) with a null-callback dodge!
             if (!isEscaping && owner.behavior != null && owner.behavior.logicMovement != null &&
-                WemobaAiVisionAndDodge.TryComputeSkillshotDodge(owner, tier, out dodgeDest, out isLethalThreat))
+                WemobaAiVisionAndDodge.TryComputeSkillshotDodge(owner, tier, out dodgeDest, out isLethalThreat) &&
+                !BlocksAdvance(owner, dodgeDest))
             {
                 _kitePathBuf.Clear();
                 _kitePathBuf.Add(owner.actorInfo.Position);
@@ -1654,7 +1745,8 @@ namespace WemobaLan
                     // and only step toward macroPos when already within 18m AND not marching past an unbroken enemy tower!
                     int macroDir;
                     LogicVector3 macroPos;
-                    if (WemobaAiMacroAndBuild.TryGetMacroDirective(owner, out macroDir, out macroPos))
+                    if (WemobaAiMacroAndBuild.TryGetMacroDirective(owner, out macroDir, out macroPos) &&
+                        !BlocksAdvance(owner, macroPos))
                     {
                         if (macroDir == WemobaAiMacroAndBuild.DIRECTIVE_CONTEST_DRAGON)
                         {
@@ -2056,7 +2148,8 @@ namespace WemobaLan
             if (input.gankParam == null || !input.gankParam.bTrigger) return 0;
 
             // Never let Gank preempt Escape while taking enemy tower aggro / danger
-            if (OverrideCheckUnderTowerEscape(owner) == 1)
+            if (OverrideCheckUnderTowerEscape(owner) == 1 || IsHeroInEscapeNode(owner) ||
+                (input.gankParam.target != null && BlocksAdvance(owner, input.gankParam.target.GetPosition())))
             {
                 owner.m_AISystem.SetGankFinished();
                 return 0;
@@ -2559,6 +2652,7 @@ namespace WemobaLan
             int stepD4 = (tier == TIER_ALLY_BALANCED || (tier == TIER_ENEMY_OPPRESSIVE && adv >= 4)) ? 20000 : 22000;
             LogicVector3 dest = myPos + (dir * stepD4 / 10000);
             dest.y = myPos.y;
+            if (BlocksAdvance(owner, dest)) return;
 
             _kitePathBuf.Clear();
             _kitePathBuf.Add(myPos);

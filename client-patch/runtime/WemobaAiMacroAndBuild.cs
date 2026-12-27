@@ -150,7 +150,7 @@ namespace WemobaLan
         }
 
         // Pure 64-bit integer point-to-segment squared distance in XZ (scaled down by >>8 before dot product to prevent overflow)
-        private static long DistPointToSegmentSqXZ(LogicVector3 p, LogicVector3 a, LogicVector3 b)
+        internal static long DistPointToSegmentSqXZ(LogicVector3 p, LogicVector3 a, LogicVector3 b)
         {
             long abx = (long)b.x - (long)a.x;
             long abz = (long)b.z - (long)a.z;
@@ -233,27 +233,23 @@ namespace WemobaLan
 
         public static bool IsNearEnemyFountainDanger(BattleActor owner)
         {
-            if (!IsAliveActor(owner) || owner.OwnerBattle == null || owner.Team == null)
-            {
-                return false;
-            }
-            BattleTeam enemyTeam = GetEnemyTeam(owner.OwnerBattle, owner.Team.m_TeamType);
-            if (enemyTeam == null || enemyTeam.Members == null) return false;
+            return EnemyFountainThreat(owner) != null;
+        }
 
-            LogicVector3 myPos = owner.GetPosition();
-            List<BattleActor> enemies = enemyTeam.Members;
-            for (int i = 0; i < enemies.Count; i++)
+        internal static BattleActor EnemyFountainThreat(BattleActor owner)
+        {
+            if (!IsAliveActor(owner) || owner.OwnerBattle == null || owner.Team == null) return null;
+            BattleTeam team = GetEnemyTeam(owner.OwnerBattle, owner.Team.m_TeamType);
+            if (team == null || team.Members == null) return null;
+            BattleActor result = null;
+            for (int i = 0; i < team.Members.Count; ++i)
             {
-                BattleActor e = enemies[i];
-                if (e != null && e.ActorType == 7 && !e.IsInvalid)
-                {
-                    if (DistSqXZ(myPos, e.GetPosition()) <= DIST_FOUNTAIN_DANGER_SQ)
-                    {
-                        return true;
-                    }
-                }
+                BattleActor e = team.Members[i];
+                if (e != null && e.ActorType == 7 && !e.IsInvalid && e.actorInfo != null &&
+                    DistSqXZ(owner.GetPosition(), e.GetPosition()) <= DIST_FOUNTAIN_DANGER_SQ &&
+                    (result == null || e.ActorId < result.ActorId)) result = e;
             }
-            return false;
+            return result;
         }
 
         private static long ComputeHeroEffectiveHp(BattleActor hero)
@@ -473,7 +469,7 @@ namespace WemobaLan
             {
                 return;
             }
-            BattleActor localOwner = BattleUitls.GetOwnerControlledActor();
+            BattleActor localOwner = LanHooks.ShouldUseAuthoritativeNav() ? null : BattleUitls.GetOwnerControlledActor();
             List<BattleActor> allies = myTeam.Members;
             List<BattleActor> enemies = enemyTeam.Members;
             for (int i = 0; i < allies.Count; i++)
@@ -489,17 +485,9 @@ namespace WemobaLan
                     continue;
                 }
 
-                // Fountain danger => immediate retreat
-                if (IsNearEnemyFountainDanger(hero))
-                {
-                    EscapeParam esc = hero.m_AISystem.GetBevCmdEscapeParam();
-                    if (esc != null)
-                    {
-                        esc.bTrigger = true;
-                        esc.escapeType = Bev_HeroEscapeType.BEVESCAPE_GANK;
-                    }
-                    continue;
-                }
+                // The escape node owns building retreats. Do not latch a second Gank escape.
+                if (WemobaSmartAiV2.IsHeroInEscapeNode(hero) ||
+                    WemobaSmartAiV2.OverrideCheckUnderTowerEscape(hero) == 1) continue;
 
                 // Find nearest fair-visible enemy hero within 14.0m
                 BattleActor bestTarget = null;
@@ -510,13 +498,13 @@ namespace WemobaLan
                     BattleActor e = enemies[j];
                     if (e == null || e.ActorType != 0 || !IsEnemyFairVisible(hero, e)) continue;
                     long dsq = DistSqXZ(myPos, e.GetPosition());
-                    if (dsq > DIST_COMBAT_SCAN_SQ) continue;
+                    if (dsq > DIST_COMBAT_SCAN_SQ || WemobaSmartAiV2.BlocksAdvance(hero, e.GetPosition())) continue;
                     int eHp = e.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
                     int eMaxHp = e.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_HP);
                     if (eMaxHp <= 0) eMaxHp = 1;
                     long missingPct = ((long)(eMaxHp - eHp) * 10000L) / (long)eMaxHp;
                     long score = 10000L + missingPct - (dsq / 10000000L);
-                    if (score > bestScore)
+                    if (score > bestScore || (score == bestScore && bestTarget != null && e.ActorId < bestTarget.ActorId))
                     {
                         bestScore = score;
                         bestTarget = e;
@@ -552,6 +540,7 @@ namespace WemobaLan
         public static void TickMacroCommander(Battle battle)
         {
             if (battle == null) return;
+            WemobaSmartAiV2.EnsureBattleFresh(battle);
             EnsureBattleFresh(battle);
 
             int nowMs = battle.AccuTime;
@@ -860,7 +849,7 @@ namespace WemobaLan
                     _teamMacro[idx].RecallActorId1 = 0;
                     _teamMacro[idx].RecallActorId2 = 0;
 
-                    BattleActor localOwner = BattleUitls.GetOwnerControlledActor();
+                    BattleActor localOwner = LanHooks.ShouldUseAuthoritativeNav() ? null : BattleUitls.GetOwnerControlledActor();
                     int assigned = 0;
                     for (int i = 0; i < allies.Count && assigned < 2; i++)
                     {
@@ -905,7 +894,7 @@ namespace WemobaLan
                                       BattleServerLogicCtrl.iMapID != 1908 && !battle.IsPveMobaMode());
                 if (allowLaneSwap)
                 {
-                    BattleActor localOwner = BattleUitls.GetOwnerControlledActor();
+                    BattleActor localOwner = LanHooks.ShouldUseAuthoritativeNav() ? null : BattleUitls.GetOwnerControlledActor();
                     for (int i = 0; i < allies.Count; i++)
                     {
                         BattleActor a = allies[i];
