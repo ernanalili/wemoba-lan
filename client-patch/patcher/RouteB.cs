@@ -12,6 +12,8 @@ namespace WemobaPatcher
             MethodReference gate = ImportHook(mod, hooks, "ShouldUseAuthoritativeNav", 0);
             // The stock click-to-move demo is the only caller of PortalManager.
             PrependBoolInterceptVoid(RequireMethod(RequireType(mod, "AgentController"), "Update", 0), gate);
+            // The demo animator also reads native agent velocities independently of Update.
+            PrependBoolInterceptVoid(RequireMethod(RequireType(mod, "NavMeshExtension.AgentAnimator"), "OnAnimatorMove", 0), gate);
             string[] entries = {
                 "Moba.MeshMap.MeshMapMgr HasObstructBetween 2",
                 "Moba.MeshMap.MeshMapMgr IsPostionCanReach 1",

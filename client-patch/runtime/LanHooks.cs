@@ -8584,7 +8584,7 @@ namespace WemobaLan
 
         public static bool InterceptOnlineLockMoveDirFrameUpdate(Moba.Skill.LockMoveDir node, long lLogicDeltaTime)
         {
-            if (!WemobaLanSession.IsOnlineGame || node == null)
+            if (!ShouldUseAuthoritativeNav() || node == null)
             {
                 return false;
             }
