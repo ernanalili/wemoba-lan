@@ -627,6 +627,10 @@ namespace WemobaLan
                 ApplySpeedFloat(pendingSpeedVal);
             }
             SyncVisualBaselineFromLogic();
+            // The next forced move can start on the respawn tick. Its sweep
+            // must start here, never at the previous life's death position.
+            _preTickLogicPos = mActor.actorInfo.Transform.position;
+            _hasPreTickLogicPos = true;
         }
 
         public override void SetEnable(bool bEnable)

@@ -112,6 +112,8 @@ namespace WemobaLan
             public int FountainStallStartMs;
             public int FountainLane;
             public int FountainBestDistance;
+            public int FountainWaypoint;
+            public bool AtSpawn;
         }
 
         private static readonly HeroTacticalSlot[] _slots = new HeroTacticalSlot[32];
@@ -1216,6 +1218,10 @@ namespace WemobaLan
             int myMpPct = GetMpPctD4(owner);
             bool hasManaBar = (owner.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_MAX_MP) > 0);
 
+            // BevActionTp uses the personal spawn, not the scene HeroPoint1.
+            long fountainSq = DistanceSq(owner.actorInfo.Position, owner.actorInfo.m_SpawnPos);
+            if (fountainSq <= RangeSq(10000)) return 0;
+
             // Preserve an active recall channel (ActorStateId.Spell inside BevActionTp) against
             // passive HP regen crossing tpHpGate mid-5s-channel, unless immediate danger appears.
             bool isChannelingTp =
@@ -1226,7 +1232,8 @@ namespace WemobaLan
                  owner.actorInfo.behavior != null &&
                  owner.actorInfo.behavior.logicMovement != null &&
                  owner.actorInfo.behavior.logicMovement.state != null &&
-                 owner.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Spell);
+                 owner.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Spell &&
+                 owner.actorInfo.behavior.logicMovement.state.GetSkillLSMethod().IsSkillFlowValid());
             if (isChannelingTp)
             {
                 if (IsInDangerForRecall(owner))
@@ -1240,13 +1247,6 @@ namespace WemobaLan
                 }
                 return 1;
             }
-
-            // 5v5 creates springs from PVCSpawnMgr. There is no scene HeroPoint1,
-            // so ActorAIUtils.GetActorSpawnPos returns the world origin there.
-            // Use the same personal spawn as BevActionTp and BattleHero.Respawn.
-            LogicVector3 spawnPos = owner.actorInfo.m_SpawnPos;
-            long fountainSq = DistanceSq(owner.actorInfo.Position, spawnPos);
-            if (fountainSq <= RangeSq(10000)) return 0; // BevActionTp arrival tolerance
 
             int macroTpDir;
             LogicVector3 macroTpPos;
@@ -1558,6 +1558,8 @@ namespace WemobaLan
             _kitePathBuf.Add(here + step * 2);
             if (lane != null)
                 owner.behavior.logicMovement.MoveByPath(_kitePathBuf, lane.OnLeaveFinished);
+            else if (active is BevActionPvp5v5SeekPath)
+                owner.behavior.logicMovement.MoveByPath(_kitePathBuf, ((BevActionPvp5v5SeekPath)active).OnLeaveFinished);
             else
                 owner.behavior.logicMovement.MoveByPath(_kitePathBuf, null);
             slot.RunSinceMs = 0;
@@ -1605,6 +1607,16 @@ namespace WemobaLan
             EnsureBattleFresh(owner.OwnerBattle);
             int nowMs = owner.OwnerBattle.AccuTime;
             int slotIdx = GetSlotIndex(owner);
+            // Recall does not increment DeathNum. Drop field retreat/escape
+            // state on arrival, before GuardLane can suppress the lane again.
+            bool atSpawn = !owner.actorInfo.IsDead() &&
+                DistanceSq(owner.actorInfo.Position, owner.actorInfo.m_SpawnPos) <= RangeSq(10000);
+            if (atSpawn && !_slots[slotIdx].AtSpawn)
+            {
+                HoldLane(owner, ref _slots[slotIdx], false);
+                _slots[slotIdx] = new HeroTacticalSlot { ActorId = owner.ActorId, DeathCount = _slots[slotIdx].DeathCount };
+            }
+            _slots[slotIdx].AtSpawn = atSpawn;
             if ((tier != TIER_VANILLA || _slots[slotIdx].HeldSeekPath) && !owner.actorInfo.IsDead())
                 GuardLane(owner, ref _slots[slotIdx]);
             if (owner.actorInfo.IsDead() || owner.BuffCtrl == null ||
@@ -1819,6 +1831,7 @@ namespace WemobaLan
             long homeSq = DistanceSq(here, owner.actorInfo.m_SpawnPos);
             if (homeSq > RangeSq(125000) || owner.OwnerBattle.IsPveMobaMode() ||
                 ai.m_BevRootNode == null || owner.IsCmdMoving() || !owner.BuffCtrl.IsCanMove() ||
+                (owner.behavior.logicMovement.state != null && owner.behavior.logicMovement.state.stateId == ActorStateId.Spell) ||
                 WemobaHeroFixes.IsActorInProtectedSkillCast(owner) ||
                 CountNearbyHeroes(owner, owner.OwnerBattle.GetOppositeTeam(owner.Team), 140000) > 0 ||
                 (owner.AIActorAIVisual.IsTargetValid() && owner.AIActorAIVisual.IsTargetInVisual(owner.AIActorAIVisual.GetTarget())))
@@ -1848,10 +1861,14 @@ namespace WemobaLan
 
             slot.RunSinceMs = slot.DetourUntilMs = 0;
             if (now < 8000) return true; // opening gate
-            BevActionSeekPath lane = ai.m_BevRootNode.GetActiveNode() as BevActionSeekPath;
-            if (lane == null)
+            HoldLane(owner, ref slot, false);
+            BevNode active = ai.m_BevRootNode.GetActiveNode();
+            BevActionSeekPath lane = active as BevActionSeekPath;
+            BevActionPvp5v5SeekPath middle = active as BevActionPvp5v5SeekPath;
+            if (lane == null && middle == null)
             {
-                slot.FountainLane = 0;
+                // The terminal is null for a tick between two path callbacks.
+                // Retain the last reached waypoint across that handoff.
                 if (slot.FountainStallStartMs == 0) slot.FountainStallStartMs = now;
                 if (now - slot.FountainStallStartMs < 1200) return true;
 
@@ -1871,9 +1888,11 @@ namespace WemobaLan
                 return true;
             }
 
-            List<LogicVector3> path = EnsureValidHeroSeekPath(owner);
-            if (path == null) return false;
-            int pid = owner.GetMobaPathID();
+            int mid = owner.Team.m_TeamType == BattleTeamType.TeamType_Red ? 8 : 7;
+            List<LogicVector3> path = middle == null ? EnsureValidHeroSeekPath(owner) :
+                owner.OwnerBattle.GetAIMapPathSystem().GetMobaSeekPath(mid);
+            if (path == null || path.Count < 2) return false;
+            int pid = middle == null ? owner.GetMobaPathID() : mid;
             // On three-lane maps 7/8 already have a short approach before the
             // crystal. Side lanes start directly at the turn out of the fountain.
             int first = (pid == 7 || pid == 8) ? 1 : 0;
@@ -1890,8 +1909,18 @@ namespace WemobaLan
                 first = -1;
             }
 
+            // RunByPath advances intermediate nodes at 3m. Never reissue
+            // a completed short leg as the final (0.5m) target on every retry.
+            if (slot.FountainLane == pid && slot.FountainWaypoint > first && slot.FountainWaypoint < path.Count)
+            {
+                first = slot.FountainWaypoint;
+                corner = path[first];
+            }
+            while (first + 1 < path.Count && DistanceSq(here, corner) < RangeSq(30000))
+                corner = path[++first];
+
             int distance = IntSqrt64(DistanceSq(here, corner));
-            if (slot.FountainLane == pid)
+            if (slot.FountainLane == pid && slot.FountainWaypoint == first)
             {
                 // Only a new best approach counts. Pacing back over the same metre cannot defer a retry.
                 if (distance <= slot.FountainBestDistance - 6500)
@@ -1903,6 +1932,7 @@ namespace WemobaLan
                 StopRun(owner);
             }
             slot.FountainLane = pid;
+            slot.FountainWaypoint = first;
             slot.FountainBestDistance = distance;
             slot.FountainStallStartMs = now;
 
@@ -1917,7 +1947,10 @@ namespace WemobaLan
                 for (int i = first + 1; i < path.Count; ++i) _kitePathBuf.Add(path[i]);
             }
             else _kitePathBuf.Add(corner);
-            owner.behavior.logicMovement.MoveByPath(_kitePathBuf, lane.OnLeaveFinished);
+            if (middle != null)
+                owner.behavior.logicMovement.MoveByPath(_kitePathBuf, middle.OnLeaveFinished);
+            else
+                owner.behavior.logicMovement.MoveByPath(_kitePathBuf, lane.OnLeaveFinished);
             return true;
         }
 

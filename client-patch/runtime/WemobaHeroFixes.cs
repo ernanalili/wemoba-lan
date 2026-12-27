@@ -503,7 +503,7 @@ namespace WemobaLan
                 owner.actorInfo.behavior.logicMovement.state != null &&
                 owner.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Spell)
             {
-                return true;
+                return owner.actorInfo.behavior.logicMovement.state.GetSkillLSMethod().IsSkillFlowValid();
             }
             return false;
         }
@@ -1230,6 +1230,11 @@ namespace WemobaLan
             }
             int sid = data.iSkillId;
 
+            if (sid == 1902000 || sid == 1902001)
+            {
+                data.description = FlowerTip;
+                return;
+            }
             // 1. #40 功夫之神 (阿宝) 大招 天罡地裂 (1400300..1400302):
             // 2nd & 3rd palms had 72%+84% AD (PVE 99%+115.5% AD) mis-entered in iMagicCoe instead of iPhyCoe!
             if (sid >= 1400300 && sid <= 1400302)
@@ -1460,6 +1465,35 @@ namespace WemobaLan
             }
         }
 
+        internal const string FlowerTip = "每4次普通攻击给目标添加1层印记，持续10秒，最多叠加3层。";
+
+        private static System.Reflection.FieldInfo _doomHandlers;
+        private static Delegate _doomBreak;
+
+        // MySpellLS raises this before stopping the flow. Keep PUSH and its
+        // single MP charge: unlike #44, all three waves start from onStart.
+        private static void OnDoomBreak(ActorInfo sender, ActorEventArgs args)
+        {
+            MobaSkill skill = args.mobaSkill;
+            int id = skill.skillData.iSkillId;
+            if (id < 1750300 || id > 1750302 || skill.playingFlows.Count == 0) return;
+            SkillFlowHandle cast = skill.playingFlows[skill.playingFlows.Count - 1];
+            if (!cast.IsValid() || !cast.flow.IsPlaying() || cast.flow.actor != sender) return;
+            // Delay 24 (5000) -> delay 51 (3000) -> first RangeHit 12.
+            // Neither delay is running once the strike is released, even on a miss.
+            List<SkillNode> nodes = cast.flow.runningNode;
+            for (int i = 0; i < nodes.Count; ++i)
+            {
+                SkillNode node = nodes[i];
+                if (node is DelayNode && (node.iId == 24 || node.iId == 51) &&
+                    node.CurrState == NodeState.Running && !node.bIsEnd)
+                {
+                    skill.ClearCoolDown();
+                    return;
+                }
+            }
+        }
+
         // Bugfix #5A: Set mCommCD BEFORE ParseAndPlaySkillFlowByLowerName so QianYao==0 skills
         // (e.g. Clown #98 Skill2) clear mCommCD synchronously inside OnStart instead of getting locked for 3.0s.
         // Skip Clown #98 puppet despawn sub-skill (1980500, iCapIndex=300, H_Default_Skilla) so it never locks AA/Skill1.
@@ -1473,6 +1507,22 @@ namespace WemobaLan
             if (skill.skillData.iSkillId == 1980500)
             {
                 return;
+            }
+            int id = skill.skillData.iSkillId;
+            if (id >= 1750300 && id <= 1750302)
+            {
+                // Action<T1,T2> lives in the game's System.Core. Bind the
+                // existing list's delegate type without importing that assembly.
+                object evt = skill.owner.behavior.OnSkillBreak;
+                if (_doomHandlers == null)
+                {
+                    _doomHandlers = evt.GetType().GetField("m_Handlers");
+                    _doomBreak = Delegate.CreateDelegate(_doomHandlers.FieldType.GetGenericArguments()[0],
+                        null, typeof(WemobaHeroFixes).GetMethod("OnDoomBreak",
+                            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static));
+                }
+                System.Collections.IList handlers = (System.Collections.IList)_doomHandlers.GetValue(evt);
+                if (!handlers.Contains(_doomBreak)) handlers.Add(_doomBreak);
             }
             AlignGeminiCone(skill);
             skill.owner.battleActor.mCommCD.SetCD(skill.skillData.iCapIndex);

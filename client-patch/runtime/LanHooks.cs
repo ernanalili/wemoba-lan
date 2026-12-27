@@ -2990,6 +2990,17 @@ namespace WemobaLan
             {
                 return false;
             }
+            // A terminal already running bypasses its precondition. SpellLS
+            // has no tick exit once its flow is retired, so release an orphan
+            // before evaluating TP or filtering human-controlled heroes.
+            LogicMovement movement = aiFound.m_Owner.behavior.logicMovement;
+            if (movement.state != null && movement.state.stateId == ActorStateId.Spell &&
+                !movement.state.GetSkillLSMethod().IsSkillFlowValid() &&
+                !IsOfflineNonPvpMode(aiFound.m_Owner.OwnerBattle))
+            {
+                aiFound.m_Owner.LeaveSkillState();
+                movement.SetStand();
+            }
             if (WemobaLanSession.IsOnlineGame)
             {
                 BattleActor owner = aiFound.m_Owner;
@@ -5228,7 +5239,15 @@ namespace WemobaLan
 
         public static void OnActorRespawnAI(BattleActor actor)
         {
-            if (!WemobaLanSession.IsOnlineGame || actor == null)
+            if (actor == null) return;
+            // Respawn and Reborn both reset AISystem (including move capture),
+            // but BattleActor keeps the previous life's command flags.
+            if (actor.ActorType == 0 && !IsOfflineNonPvpMode(actor.OwnerBattle))
+            {
+                actor.LeaveSkillState();
+                actor.mSkillState.bInSkillMove = false;
+            }
+            if (!WemobaLanSession.IsOnlineGame)
             {
                 return;
             }

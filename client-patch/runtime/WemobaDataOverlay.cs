@@ -571,6 +571,32 @@ namespace WemobaLan
                 return;
             }
             _backportedTdrInjected = true;
+            // #90: keep the native AttackCount target, icon and 190001 lifetime.
+            // Unequal thresholds fire twice, so change both ends of the cycle.
+            object table;
+            BuffDescCompress flower;
+            if (dm.gameTables.TryGetValue(typeof(BuffDescCompress).GetHashCode(), out table) &&
+                ((GameData<DataKey1, BuffDescCompress>)table).dataTable.TryGetValue(DataKey1.Key(190000), out flower))
+            {
+                BuffEffectDescCompress count = flower.astEffects[0];
+                if (count.bTrigger == (byte)BuffEffectTriggerType.BETT_AttackCount && count.iIntParam1 == 190001)
+                    count.iTriggerParam1 = count.iTriggerParam2 = 4;
+            }
+            // 190300 resets cap 30 first, then decrements tar.assassincoe.
+            // Buff.OnExit special-cases type 67 and skips ReleaseHandler on
+            // replacement. NEW runs the same trigger-7 RPN via normal OnExit.
+            if (dm.gameTables.TryGetValue(typeof(BuffDescCompress).GetHashCode(), out table) &&
+                ((GameData<DataKey1, BuffDescCompress>)table).dataTable.TryGetValue(DataKey1.Key(190300), out flower))
+            {
+                BuffEffectDescCompress consume = flower.astEffects[1];
+                if (consume.bType == 67 && consume.bTrigger == 7 && consume.iTriggerParam2 == 30)
+                    consume.bType = (byte)BuffEffectType.BET_SET_VAR_EFFECT_NEW;
+            }
+            SkillTipsDesc tip;
+            if (dm.gameTables.TryGetValue(typeof(SkillTipsDesc).GetHashCode(), out table) &&
+                ((GameData<DataKey1, SkillTipsDesc>)table).dataTable.TryGetValue(DataKey1.Key(1902001), out tip))
+                GameDataMgr.StringToDBBytes(tip.szSkillTips, WemobaHeroFixes.FlowerTip);
+
             try
             {
                 object rawTable;
