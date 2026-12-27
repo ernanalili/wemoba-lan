@@ -874,7 +874,6 @@ namespace WemobaPatcher
 
                 // v12 Unified Fixes: LineEffect P0, NavMesh Seal, 32-bit DBT C# Sanitization, Surrender Plan 1, ARAM 1908, BigMap/MiniMap/Growth/#102
                 ApplyV12UnifiedFixesAndDbtSanitization(mod, hooksType);
-                DisableApolloServices(mod);
 
                 // Stage C [Pkg 3 Merged & Audited]: SmartAiV3, Practice Sandbox, PVE Campaign Revival, Lobby Cleanup & Career
                 ApplyStageCPkg3Hooks(mod, hooksType);
@@ -2577,76 +2576,6 @@ namespace WemobaPatcher
             il.Append(il.Create(OpCodes.Ldarg_1));
             il.Append(il.Create(OpCodes.Call, target));
             il.Append(il.Create(OpCodes.Ret));
-        }
-
-        private static MethodDefinition IteratorMoveNext(TypeDefinition owner, string name)
-        {
-            // Keep the factory returning a real IEnumerator for Unity's StartCoroutine.
-            foreach (Instruction ins in RequireMethod(owner, name, 0).Body.Instructions)
-            {
-                if (ins.OpCode != OpCodes.Newobj) continue;
-                TypeDefinition iterator = ((MethodReference)ins.Operand).DeclaringType.Resolve();
-                if (iterator.DeclaringType == owner && iterator.Name.StartsWith("<" + name + ">", StringComparison.Ordinal))
-                    return RequireMethod(iterator, "MoveNext", 0);
-            }
-            throw new InvalidOperationException("Missing iterator for " + owner.FullName + "::" + name);
-        }
-
-        private static void DisableApolloServices(ModuleDefinition mod)
-        {
-            TypeDefinition voice = RequireType(mod, "VoiceManager");
-            SetReturnVoid(RequireMethod(voice, "Awake", 0));
-            SetReturnVoid(RequireMethod(voice, "CreateVoice", 0));
-            // Keep the original 90–180s fake call timer even with the native voice switch off.
-            MethodDefinition start = RequireMethod(voice, "Start", 0);
-            var code = start.Body.Instructions;
-            if (code[2].OpCode != OpCodes.Brtrue || ((MethodReference)code[1].Operand).Name != "get_VOICE_MODE_SWITCH")
-                throw new InvalidOperationException("Unexpected VoiceManager.Start timer gate");
-            Instruction timer = (Instruction)code[2].Operand;
-            while (code[0] != timer) code.RemoveAt(0);
-
-            TypeDefinition update = RequireType(mod, "IIPSVersionUpdate");
-            SetReturnVoid(RequireMethod(update, "LoadDetailFromCDN", 0));
-            SetReturnVoid(RequireMethod(update, "LoadGrayDetailFromCDN", 0));
-            foreach (string name in new string[] { "appUpdate", "resourceUpdate", "hdResUpdate", "grayUpdate" })
-                SetReturnConstInt(IteratorMoveNext(update, name), 0);
-
-            // Leave Start/EnsureEmbeddedHdResources and PlayCGMove intact. Jump from
-            // apkUpdateVersionWrite to the existing local SetCurrentVersion/OnSuccess
-            // path (CoreEntry.VerUpdateFinish loads game tables). reset clears both flags.
-            MethodDefinition version = IteratorMoveNext(update, "versionUpdate");
-            TypeDefinition globals = RequireType(mod, "GlobalVariables");
-            MethodDefinition writeVersion = RequireMethod(update, "apkUpdateVersionWrite", 0);
-            MethodDefinition resetGlobals = RequireMethod(globals, "reset", 0);
-            Instruction write = null, reset = null;
-            foreach (Instruction ins in version.Body.Instructions)
-            {
-                if (ins.Operand == writeVersion) write = ins;
-                if (ins.Operand == resetGlobals) reset = ins;
-            }
-            if (write == null || reset == null) throw new InvalidOperationException("Missing IIPS local version path");
-            ILProcessor il = version.Body.GetILProcessor();
-            il.InsertAfter(write, il.Create(OpCodes.Br, reset));
-            Instruction next = reset.Next;
-            foreach (string flag in new string[] { "m_apkUpdateFinish", "m_resUpdateFinish" })
-            {
-                il.InsertBefore(next, il.Create(OpCodes.Ldc_I4_1));
-                il.InsertBefore(next, il.Create(OpCodes.Stsfld, RequireField(globals, flag)));
-            }
-
-            TypeDefinition login = RequireType(mod, "LoginDataCache");
-            MethodDefinition query = IteratorMoveNext(login, "queryTdirAsync");
-            SetReturnConstInt(query, 0);
-            il = query.Body.GetILProcessor();
-            Instruction done = query.Body.Instructions[0];
-            il.InsertBefore(done, il.Create(OpCodes.Ldc_I4_1));
-            il.InsertBefore(done, il.Create(OpCodes.Stsfld, RequireField(login, "s_tdirQueryFinish")));
-
-            // InternalConnectToServer treats only an empty string as permission to call api.Start.
-            MethodDefinition init = RequireMethod(RequireType(mod, "GCPConnect"), "InitGCPAPI", 0);
-            SetReturnVoid(init);
-            il = init.Body.GetILProcessor();
-            il.InsertBefore(init.Body.Instructions[0], il.Create(OpCodes.Ldstr, "Apollo offline"));
         }
 
         private static void SetReturnConstInt(MethodDefinition md, int val)

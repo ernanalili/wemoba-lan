@@ -17,13 +17,11 @@ import zlib
 import zipfile
 
 # 32-bit DBT / Android 11-17 crash-prone third-party native SDKs & bloatware stripped from APK.
-# Apollo entry points are disabled in WemobaPatcher before stripping both libraries.
+# NEVER strip: libmain.so, libunity.so, libmono.so, libtprt.so, libCheat.so, libMSDK.so,
+# libapollo.so, libapollo_voice.so (UnityPlayerNativeActivity.onCreate -> ApolloVoiceDeviceMgr ->
+# ApolloVoiceEngine.<clinit> calls System.exit(1) if missing),
+# libcftutils.so, libnetworkhelper.so, libwtecdh.so, assets/__tpinfo.tsa.
 STRIPPED_TOXIC_ENTRIES = frozenset({
-    "lib/armeabi-v7a/libapollo.so",
-    "lib/armeabi-v7a/libapollo_voice.so",
-    "lib/armeabi-v7a/libcftutils.so",
-    "lib/armeabi-v7a/libnetworkhelper.so",
-    "lib/armeabi-v7a/libwtecdh.so",
     "lib/armeabi-v7a/libtersafe.so",
     "lib/armeabi-v7a/libBugly.so",
     "lib/armeabi-v7a/libtpnsSecurity.so",

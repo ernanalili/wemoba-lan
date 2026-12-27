@@ -693,18 +693,18 @@ apk_path = sys.argv[1]
 REQUIRED_NATIVE_AND_TP = [
     "lib/armeabi-v7a/libCheat.so",
     "lib/armeabi-v7a/libMSDK.so",
-    "lib/armeabi-v7a/libmain.so",
-    "lib/armeabi-v7a/libmono.so",
-    "lib/armeabi-v7a/libtprt.so",
-    "lib/armeabi-v7a/libunity.so",
-    "assets/__tpinfo.tsa",
-]
-STRIPPED_TOXIC_ENTRIES = [
     "lib/armeabi-v7a/libapollo.so",
     "lib/armeabi-v7a/libapollo_voice.so",
     "lib/armeabi-v7a/libcftutils.so",
+    "lib/armeabi-v7a/libmain.so",
+    "lib/armeabi-v7a/libmono.so",
     "lib/armeabi-v7a/libnetworkhelper.so",
+    "lib/armeabi-v7a/libtprt.so",
+    "lib/armeabi-v7a/libunity.so",
     "lib/armeabi-v7a/libwtecdh.so",
+    "assets/__tpinfo.tsa",
+]
+STRIPPED_TOXIC_ENTRIES = [
     "lib/armeabi-v7a/libtersafe.so",
     "lib/armeabi-v7a/libBugly.so",
     "lib/armeabi-v7a/libtpnsSecurity.so",
@@ -733,8 +733,8 @@ with zipfile.ZipFile(apk_path, "r") as zf:
     if present_toxic:
         raise SystemExit(f"[GATE 3 FAILED] Forbidden toxic entries still present in APK: {present_toxic}")
     native = [i for i in zf.infolist() if i.filename.startswith("lib/") and i.filename.endswith(".so")]
-    if len(native) != 6 or any(i.compress_type != zipfile.ZIP_DEFLATED for i in native):
-        raise SystemExit("[GATE 3 FAILED] Expected exactly six DEFLATED native libraries")
+    if len(native) != 11 or any(i.compress_type != zipfile.ZIP_DEFLATED for i in native):
+        raise SystemExit("[GATE 3 FAILED] Expected exactly eleven DEFLATED native libraries")
     bundles = [n for n in names if n.startswith("assets/Res/") and n.endswith(".bytes")]
     if not bundles:
         raise SystemExit("[GATE 3 FAILED] No assets/Res/*.bytes")
@@ -757,7 +757,7 @@ with zipfile.ZipFile(apk_path, "r") as zf:
         f.seek(zf.start_dir - 16)
         if f.read(16) != b"APK Sig Block 42":
             raise SystemExit("[GATE 3 FAILED] APK Signature Scheme v2 block missing!")
-    print(f"  [GATE 3] resources.arsc, HDScenes.unity3d and {len(bundles)} .bytes ZIP_STORED/4B, v1+v2, 6 .so + tpinfo & 0/23 toxic verified.")
+    print(f"  [GATE 3] resources.arsc, HDScenes.unity3d and {len(bundles)} .bytes ZIP_STORED/4B, v1+v2, 11 .so + tpinfo & 0/18 toxic verified.")
 PY
 
 MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${PATCHER_EXE}" \
