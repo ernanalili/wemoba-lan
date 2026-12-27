@@ -99,7 +99,7 @@ namespace WemobaLan
         // Return destination tracking
         private static UIEntryFun _originEntryFun = (UIEntryFun)6;
         private static int _originPvpModeInt = 3;
-        private static bool _pendingReturnToRoomPanel = false;
+        private static bool _pendingHeroSelectExit = false;
         private static float _postExitVerifyDeadline = 0f;
 
         // Active panel references & UI caches
@@ -155,7 +155,7 @@ namespace WemobaLan
             IsPickingHero = false;
             IsInBattle = false;
             _moveSelfMode = false;
-            _pendingReturnToRoomPanel = false;
+            _pendingHeroSelectExit = false;
             _postExitVerifyDeadline = 0f;
             _slotClickMap.Clear();
             _slotHeadSigMap.Clear();
@@ -208,10 +208,9 @@ namespace WemobaLan
 
         public static void Tick()
         {
-            if (_pendingReturnToRoomPanel && IsActive && !IsPickingHero && !IsInBattle)
+            if (_pendingHeroSelectExit && IsActive && !IsPickingHero && !IsInBattle)
             {
-                _pendingReturnToRoomPanel = false;
-                OpenTeamPanelUI();
+                ExitRoomToOriginLobby();
             }
             if (_postExitVerifyDeadline > 0f && Time.realtimeSinceStartup > _postExitVerifyDeadline)
             {
@@ -1241,26 +1240,25 @@ namespace WemobaLan
         {
             UIEntryFun targetEntry = _originEntryFun;
             int targetMode = _originPvpModeInt;
+            WemobaLanNativeRoomUI.ClearTeamPanelDragStatePublic(_activeTeamPanel);
             ResetAllState(true);
             _postExitVerifyDeadline = Time.realtimeSinceStartup + 0.5f;
-            try
-            {
-                WemobaLanNativeRoomUI.BroadcastRegBackImpPublic(null);
-                if (UIEntryMgr.Instance != null)
-                {
-                    UIEntryMgr.Instance.Exit((UIEntryFun)0x29);
-                    UIEntryMgr.Instance.Exit((UIEntryFun)31);
-                    UIEntryMgr.Instance.Exit((UIEntryFun)0x1d);
-                    UIEntryMgr.Instance.CurrentEntryLogic = null;
-                    BattleServerLogicCtrl.teamInfoData = null;
-                    WemobaLanNativeRoomUI.EnsureUiBgBackdropHostAlivePublic();
-                    UIEntryMgr.Instance.Entry(targetEntry, null);
-                    WemobaLanNativeRoomUI.SyncPvpSystemPanelToOriginPublic(targetEntry, targetMode);
-                }
-            }
-            catch
-            {
-            }
+            WemobaLanNativeRoomUI.BroadcastRegBackImpPublic(null);
+            WemobaLanNativeRoomUI.BroadcastDisableBack(false);
+            UIEntryMgr entries = UIEntryMgr.Instance;
+            // PVTHeroSelectEntryLogic inherits the flag-only Hide(). Exit
+            // closes UI_PVPHeroSelect and Money, and pops the selection entry.
+            if (entries.IsStackContainLogic(UIEntryFun.PVT_HEROSELECT)) entries.Exit(UIEntryFun.PVT_HEROSELECT);
+            entries.Exit(UIEntryFun.PVPTEAM_ENTRY);
+            BattleServerLogicCtrl.Default = false;
+            BattleServerLogicCtrl.teamInfoData = null;
+            entries.CurrentEntryLogic = null;
+            WemobaLanNativeRoomUI.EnsureUiBgBackdropHostAlivePublic();
+            PVPSystemCtrl.PVPMODE_TYPE mode = (PVPSystemCtrl.PVPMODE_TYPE)targetMode;
+            BattleServerLogicCtrl.pvpModeTypeForJumpEntry = mode;
+            entries.Entry(targetEntry, mode);
+            WemobaLanNativeRoomUI.EnsureNonNullCurrentEntryLogicPublic(targetEntry);
+            WemobaLanNativeRoomUI.SyncPvpSystemPanelToOriginPublic(targetEntry, targetMode);
         }
 
         public static bool HandleTeamPanelStartMatch(PVPTeamPanelCtrl panel)
@@ -1314,23 +1312,15 @@ namespace WemobaLan
             if (!IsActive || !IsPickingHero) return;
             IsPickingHero = false;
             _activeHeroSelectPanel = null;
-            _pendingReturnToRoomPanel = true;
-            try
-            {
-                if (UIEntryMgr.Instance != null)
-                {
-                    UIEntryMgr.Instance.Hide();
-                }
-            }
-            catch
-            {
-            }
+            // Let BackCtrl finish reading CurrentEntryLogic before popping it.
+            _pendingHeroSelectExit = true;
         }
 
         public static void OnHeroSelectShown(PVPHeroSelectCtrl ctrl)
         {
             if (!IsActive || !IsPickingHero || ctrl == null) return;
             _activeHeroSelectPanel = ctrl;
+            WemobaLanNativeRoomUI.BroadcastDisableBack(false);
             WemobaLanNativeRoomUI.BroadcastRegBackImpPublic(_heroSelectBackCallback);
             try
             {
@@ -1353,9 +1343,13 @@ namespace WemobaLan
 
         public static void OnHeroSelectHidden(PVPHeroSelectCtrl ctrl)
         {
-            if (_activeHeroSelectPanel == ctrl)
+            if (IsActive && IsPickingHero && _activeHeroSelectPanel == ctrl)
             {
                 _activeHeroSelectPanel = null;
+                // Native Back() can pop the entry without invoking our callback.
+                UIEntryLogic current = UIEntryMgr.Instance.CurrentEntryLogic;
+                if (current != null && current.EntryFun == UIEntryFun.PVT_HEROSELECT)
+                    OnHeroSelectBackClicked();
             }
         }
 

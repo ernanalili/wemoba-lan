@@ -221,7 +221,7 @@ namespace WemobaLan
         private float _postMatchTotalElapsed = 0f;
         private bool _forcedResultFrame = false;
         private bool _forcedLobbyExit = false;
-        private bool _wasCatchingUp = false;
+        private long _catchUpTarget;
         private bool _remoteSettlementApplied = false;
         private int _pendingExplicitPickActorId = 0;
         private string _boundMatchId = "";
@@ -256,6 +256,7 @@ namespace WemobaLan
 
             int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
             _currFrame = 0L;
+            _catchUpTarget = 0L;
             ExecutedAuthoritativeFrames = 0;
             IsActiveDriverSceneReady = false;
             _authoritativeLogicFrameDepth = 0;
@@ -314,13 +315,14 @@ namespace WemobaLan
             ClearAndRecycleInputCollection(mLastInputCollection);
             ClearAndRecycleInputCollection(_dummyLogicInputCollection);
 
+            bool superseded = _activeInstance != null && _activeInstance != this;
             if (_activeInstance == this)
             {
                 _activeInstance = null;
+                ExecutedAuthoritativeFrames = 0;
+                IsActiveDriverSceneReady = false;
+                _authoritativeLogicFrameDepth = 0;
             }
-            ExecutedAuthoritativeFrames = 0;
-            IsActiveDriverSceneReady = false;
-            _authoritativeLogicFrameDepth = 0;
             _lastStepRenderFrame = -1;
             _stepsThisRenderFrame = 0;
             _renderFrameStepElapsedSec = 0f;
@@ -363,7 +365,7 @@ namespace WemobaLan
             {
             }
 
-            bool isStaleMatchDriver =
+            bool isStaleMatchDriver = superseded ||
                 WemobaLanSession.CurrentMatchInit != null &&
                 !string.IsNullOrEmpty(_boundMatchId) &&
                 WemobaLanSession.CurrentMatchInit.MatchId != _boundMatchId;
@@ -667,6 +669,7 @@ namespace WemobaLan
         public override void OnUpdate()
         {
             base.OnUpdate();
+            if (_activeInstance != this) return;
             if (_lastPollRenderFrame != Time.frameCount)
             {
                 _lastPollRenderFrame = Time.frameCount;
@@ -679,6 +682,11 @@ namespace WemobaLan
                 return;
             }
 
+            // RECONNECT_RESP can precede scene creation. Never consume a
+            // frame before Start has bound the players and seeded the RNG.
+            if (_activeInstance != this || !IsActiveDriverSceneReady ||
+                (!string.IsNullOrEmpty(_boundMatchId) && WemobaLanSession.CurrentMatchInit != null &&
+                 WemobaLanSession.CurrentMatchInit.MatchId != _boundMatchId)) return;
             if ((WemobaLanSession.IsBattleStarted || WemobaLanSession.MatchEndReported) &&
                 !m_bBattleRuning &&
                 !m_bBattleIsFinished &&
@@ -732,12 +740,109 @@ namespace WemobaLan
                 try
                 {
                     CurrentBattle.OnUpdate(Time.deltaTime);
+                    // Check after the batch, including zero backlog and short
+                    // reconnects which never crossed the ten-frame threshold.
+                    // At low render rates the live stream may never reach zero backlog.
+                    long target = Math.Max(_catchUpTarget, WemobaLanSession.ReconnectViewFrame);
+                    if (target > 0L && _currFrame >= target &&
+                        !WemobaLanSession.MatchEndReported && WemobaLanSession.IsBattleStarted &&
+                        _currFrame + 2L >= WemobaLanSession.HighestReceivedFrame)
+                    {
+                        RefreshCaughtUpView();
+                    }
                 }
                 finally
                 {
                     WemobaLanDetRandom.EndVisualOnlyScope();
                 }
             }
+        }
+
+        private static int TeamKills(BattleTeam team)
+        {
+            int kills = 0;
+            for (int i = 0; i < team.Members.Count; ++i)
+                kills += (int)team.Members[i].actorInfo.RoleData.KillHeroNum;
+            return kills;
+        }
+
+        private static void RestoreRespawnedModel(BattleActor a, ActorEffectCtrl eff)
+        {
+            // A delayed death fade can disable the whole model after respawn.
+            // Never override a skill, style change or a partially hidden mesh.
+            if (a.ActorType != 0 || a.actorInfo.RoleData.DeathNum == 0 ||
+                eff.hideAlways || eff.SubComponent == null || a.mSkillState.bInSkillMove ||
+                a.behavior.logicMovement.state == null || a.behavior.actorMovement.state == null) return;
+            ActorStateId state = a.behavior.logicMovement.state.stateId;
+            if (state != a.behavior.actorMovement.state.stateId ||
+                (state != ActorStateId.Standing && state != ActorStateId.Running && state != ActorStateId.Attacking)) return;
+            for (int i = 0; i < eff.SubComponent.skins.Length; ++i)
+                if (eff.SubComponent.skins[i].enabled) return;
+            for (int i = 0; i < eff.SubComponent.meshes.Length; ++i)
+                if (eff.SubComponent.meshes[i].enabled) return;
+            List<Moba.Skill.SkillFlow> flows = BattleDriver.Instance.skillFlowMgr.playingFlow;
+            for (int i = 0; i < flows.Count; ++i)
+            {
+                Moba.Skill.SkillFlow flow = flows[i];
+                for (int j = 0; j < flow.runningNode.Count; ++j)
+                {
+                    Moba.Skill.SkillNode node = flow.runningNode[j];
+                    Moba.Skill.HideModel hide = node as Moba.Skill.HideModel;
+                    Moba.Skill.HideModelRealTime instant = node as Moba.Skill.HideModelRealTime;
+                    string target = hide != null ? hide.targetName :
+                        instant != null && instant.hide ? instant.targetName :
+                        node is Moba.Skill.InvincibleCutNode ? "Attacker" : null;
+                    if (target == null) continue;
+                    Moba.Skill.SkillVar variable = node.GetVar(target);
+                    if (variable != null && variable.GetActor() == a) return;
+                }
+            }
+            eff.ShowModel();
+        }
+
+        private void RefreshCaughtUpView()
+        {
+            BattleActor me = GetLocalControlledActor();
+            if (me == null || me.IsInvalid || CoreEntry.uiMgr == null || CoreEntry.uiMgr.DataRoot == null) return;
+            MobaGamePlayData hud = CoreEntry.uiMgr.DataRoot.gamePlayData;
+            if (hud == null) return;
+            BattleTeam team = CurrentBattle.GetActorTeam(me.actorInfo);
+            if (team == null) return;
+            WemobaLanDeterministicMoveAgent.RefreshCaughtUpPositions();
+            foreach (BattleActor a in CurrentBattle.ActorManager.Actors.Values)
+            {
+                if (a == null || a.actorInfo == null) continue;
+                ActorInfo info = a.actorInfo;
+                if (!IsAliveForTargeting(a) || info.IsCleanUP || info.behavior == null ||
+                    info.behavior.actorMovement == null || info.sceneObjTransform == null) continue;
+                // Re-evaluate native visibility without ticking grass timers or AI.
+                HideController view = a.m_HideController;
+                ActorEffectCtrl eff = info.behavior.actorMovement.ActorEff;
+                if (view != null && view.enable && !view.isFading && eff != null)
+                {
+                    view.state = view.GetHideStateWithOutGrassDelay(me);
+                    if (view.state == HiddinState.Displayed) RestoreRespawnedModel(a, eff);
+                    view.FreshView();
+                }
+                info.IsCameraVisable = BattleCamera.IsCameraVisiable(info.sceneObjTransform.position);
+                if (info.headInfo != null && info.headInfo.progressBar != null && info.headInfo.uiCamera != null)
+                {
+                    info.headInfo.progressBar.UpdateImmediate();
+                    WemobaBattlePerf.HeadPosition(info.headInfo);
+                }
+            }
+            // Read final RoleData, not the transient HeroKillEvent payload
+            // (the native record system increments KillHeroNum afterwards).
+            hud.LastMyScore = hud.MyScore = TeamKills(team);
+            hud.LastEnemyScore = hud.EnemyScore = TeamKills(CurrentBattle.GetOppositeTeam(team));
+            hud.PlayerKillNum = (int)me.actorInfo.RoleData.KillHeroNum;
+            hud.PlayerDeathNum = (int)me.actorInfo.RoleData.DeathNum;
+            hud.MyAssistsScore = hud.PlayerAssistNum = (int)me.actorInfo.RoleData.AssistNum;
+            hud.PlayerKillDogNum = me.actorInfo.RoleData.KillDogNum + me.actorInfo.RoleData.KillMonsterNum;
+            WemobaSurrenderAndModeRules.ReconcileLocalUiAfterCatchUp((uint)_currFrame);
+            WemobaBattleRenderGuard.RequestCheck("caught-up");
+            _catchUpTarget = 0L;
+            WemobaLanSession.ReconnectViewFrame = 0u;
         }
 
         public override void OnFixedUpdate()
@@ -1185,6 +1290,8 @@ namespace WemobaLan
             // Pending means the request survived throttling AND entered the socket queue.
             for (int k = 0; k < batchCount; k++)
             {
+                // Never replay a purchase or upgrade discarded by batch deduplication.
+                WemobaLanSession.TrackOutgoingCommand(_outgoingBatch[k], queuedToSocket);
                 if (_outgoingBatch[k].cmd_id != 7) continue;
                 int id = _outgoingBatch[k].t1;
                 if (!queuedToSocket)
@@ -1324,7 +1431,7 @@ namespace WemobaLan
 
             // Post-settlement local tick continuation:
             // Once base crystal is destroyed (MatchEndReported == true), server has received END_MATCH_REQ and stopped
-            // sending frames. Drain all remaining buffered server frames (bridging any dropped gap frame) and step
+            // sending frames. Drain the continuous prefix of buffered server frames and step
             // empty authoritative frames locally every 0.066s so PvcMobaPhase_Complete finishes the crystal explosion
             // animation and opens the native Victory/Defeat settlement panel!
             if (WemobaLanSession.MatchEndReported)
@@ -1372,7 +1479,7 @@ namespace WemobaLan
                 if (!_postMatchResidualDrained)
                 {
                     uint highestBuffered = WemobaLanSession.HighestReceivedFrame;
-                    if (highestBuffered <= (uint)_currFrame || (highestBuffered - (uint)_currFrame) > 45u)
+                    if (highestBuffered <= (uint)_currFrame)
                     {
                         _postMatchResidualDrained = true;
                     }
@@ -1390,14 +1497,10 @@ namespace WemobaLan
                             ServerFrameBroadcast residualFb;
                             if (!WemobaLanSession.TryConsumeServerFrame(pendingNext, out residualFb))
                             {
-                                if ((highestBuffered - pendingNext) > 4u)
-                                {
-                                    _postMatchResidualDrained = true;
-                                    break;
-                                }
-                                residualFb = new ServerFrameBroadcast();
-                                residualFb.FrameNo = pendingNext;
-                                residualFb.Commands = EmptyCommands;
+                                // History is closed at match end. Stop at the
+                                // first gap rather than inventing command frames.
+                                _postMatchResidualDrained = true;
+                                break;
                             }
                             float resT0 = Time.realtimeSinceStartup;
                             ExecuteSingleAuthoritativeFrame(residualFb, (highestBuffered - (uint)_currFrame) > 2u);
@@ -1584,11 +1687,7 @@ namespace WemobaLan
             // never on normal 2..3-frame WiFi micro-jitter; during replay fast-forward keep isCatchingUp=false
             // when stepping within normalQuota so regular smooth interpolation paths are exercised.
             bool isCatchingUp = replayFast ? (backlog > 90L) : (backlog >= 10L);
-            if (_wasCatchingUp && !isCatchingUp)
-            {
-                WemobaSurrenderAndModeRules.ReconcileLocalUiAfterCatchUp((uint)_currFrame);
-            }
-            _wasCatchingUp = isCatchingUp;
+            if (isCatchingUp) _catchUpTarget = WemobaLanSession.HighestReceivedFrame;
             float frameStepBudgetSec = (backlog > 45L) ? 0.014f : MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC;
             // Stop between steps even when a single expensive step exhausts the budget.
             int stepped = 0;
@@ -1603,7 +1702,7 @@ namespace WemobaLan
                 ServerFrameBroadcast fb;
                 if (!WemobaLanSession.TryConsumeServerFrame(nextFrameNo, out fb))
                 {
-                    if (WemobaLanSession.HighestReceivedFrame > nextFrameNo)
+                    if (WemobaLanSession.HighestReceivedFrame >= nextFrameNo)
                     {
                         WemobaLanSession.SendReplayReq(nextFrameNo, 0);
                     }
@@ -2437,7 +2536,7 @@ namespace WemobaLan
                             if (realPrice <= money)
                             {
                                 int modMoney = 0;
-                                if (bInfo.BuyArm(armId, aInfo, money, ref modMoney))
+                                if (WemobaShopAndGems.BuyArm(bInfo, armId, aInfo, money, ref modMoney))
                                 {
                                     aInfo.ConsumeMoney += modMoney;
                                     if (isLocalSlot)

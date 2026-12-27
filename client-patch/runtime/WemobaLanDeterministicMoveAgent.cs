@@ -197,6 +197,17 @@ namespace WemobaLan
             return false;
         }
 
+        internal static void RefreshCaughtUpPositions()
+        {
+            for (int i = 0; i < sActiveAgents.Count; ++i)
+            {
+                WemobaLanDeterministicMoveAgent ag = sActiveAgents[i];
+                // Disabled agents can have a skill-owned airborne visual Y.
+                if (ag.IsEnable() && !ag.mActor.actorInfo.IsDead())
+                    ag.SyncVisualBaselineFromLogic();
+            }
+        }
+
         public static void SnapAllVisualsToLogicBeforeTick()
         {
             for (int i = sActiveAgents.Count - 1; i >= 0; i--)

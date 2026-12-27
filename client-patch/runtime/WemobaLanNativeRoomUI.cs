@@ -159,7 +159,7 @@ namespace WemobaLan
             }
         }
 
-        private static void BroadcastDisableBack(bool disabled)
+        internal static void BroadcastDisableBack(bool disabled)
         {
             try
             {

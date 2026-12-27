@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v20-hf6";
+        public const string CLIENT_HOTFIX_VERSION = "v20-hf7";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -84,6 +84,7 @@ namespace WemobaLan
         private static readonly Queue<comm_sync_struct> _pendingExtCmds = new Queue<comm_sync_struct>();
         private static readonly List<comm_sync_struct> _unackedCriticalExtCmds = new List<comm_sync_struct>(16);
         private static uint _reconnectAckBarrierFrame = 0u;
+        internal static uint ReconnectViewFrame;
         private const int MAX_UNACKED_CRITICAL_EXT_CMDS = 16;
         private static readonly Dictionary<int, int> _actorIdToSlot = new Dictionary<int, int>();
         public static readonly Dictionary<ulong, bool> OnlineChatMaskedRoleIds = new Dictionary<ulong, bool>();
@@ -980,6 +981,7 @@ namespace WemobaLan
 
         private static void ResetReplayTracking()
         {
+            ReconnectViewFrame = 0u;
             _pendingReplayRequests.Clear();
             _lastReplayReqTime = 0f;
             _lastReplayReqFromFrame = 0u;
@@ -1379,8 +1381,9 @@ namespace WemobaLan
         {
             if (_replayAbortedClipped || !Socket.IsConnected || !IsOnlineGame || MatchEndReported) return;
             uint baseContig = (_contiguousBufferedFrame >= LastExecutedFrame) ? _contiguousBufferedFrame : LastExecutedFrame;
-            uint reqFrom = (fromFrame > 0u) ? fromFrame : (baseContig + 1u);
+            uint reqFrom = fromFrame > baseContig ? fromFrame : baseContig + 1u;
             uint reqTo = (toFrame > 0u) ? toFrame : (LastExecutedFrame + (uint)MAX_FRAME_BUFFER_AHEAD);
+            if (reqFrom > reqTo || reqFrom > HighestReceivedFrame) return;
             float now = Time.realtimeSinceStartup;
             float sentAt;
             // Backpressure can drop a request without a response. Allow a bounded retry.
@@ -2033,15 +2036,10 @@ namespace WemobaLan
                 }
                 return false;
             }
-            if (!_frameBuffer.ContainsKey(fb.FrameNo) && _frameBuffer.Count >= MAX_FRAME_BUFFER_AHEAD + 64)
-            {
-                if (fb.FrameNo > HighestReceivedFrame)
-                {
-                    HighestReceivedFrame = fb.FrameNo;
-                }
-                return false;
-            }
-            _frameBuffer[fb.FrameNo] = fb;
+            // Live and replay batches overlap. A broadcast can acknowledge
+            // only one occurrence of each command, even before consumption.
+            if (_frameBuffer.ContainsKey(fb.FrameNo)) return false;
+            _frameBuffer.Add(fb.FrameNo, fb);
             if (fb.FrameNo > _maxBufferedFrame)
             {
                 _maxBufferedFrame = fb.FrameNo;
@@ -2052,19 +2050,22 @@ namespace WemobaLan
             }
             AckAuthoritativeCriticalExtCmds(fb);
             AdvanceContiguousBufferedFrame();
-            if (_reconnectAckBarrierFrame > 0u && _contiguousBufferedFrame >= _reconnectAckBarrierFrame)
-            {
-                _reconnectAckBarrierFrame = 0u;
-                if (_unackedCriticalExtCmds.Count > 0)
-                {
-                    for (int uIdx = 0; uIdx < _unackedCriticalExtCmds.Count; uIdx++)
-                    {
-                        _pendingExtCmds.Enqueue(_unackedCriticalExtCmds[uIdx]);
-                    }
-                    _unackedCriticalExtCmds.Clear();
-                }
-            }
+            if (_reconnectAckBarrierFrame > 0u) ReleaseConfirmedReplayBarrier();
             return true;
+        }
+
+        private static void ReleaseConfirmedReplayBarrier()
+        {
+            if (_contiguousBufferedFrame < _reconnectAckBarrierFrame) return;
+            _reconnectAckBarrierFrame = 0u;
+            if (_unackedCriticalExtCmds.Count == 0) return;
+            // Retry outstanding inputs before those created during replay.
+            int newer = _pendingExtCmds.Count;
+            for (int i = 0; i < _unackedCriticalExtCmds.Count; ++i)
+                _pendingExtCmds.Enqueue(_unackedCriticalExtCmds[i]);
+            _unackedCriticalExtCmds.Clear();
+            for (int i = 0; i < newer; ++i)
+                _pendingExtCmds.Enqueue(_pendingExtCmds.Dequeue());
         }
 
         private static void DispatchPacket(RawWirePacket pkt)
@@ -2550,22 +2551,9 @@ namespace WemobaLan
                                 HighestReceivedFrame = srvFrame;
                             }
                             ResetReplayTracking();
-                            if (srvFrame <= LastExecutedFrame)
-                            {
-                                _reconnectAckBarrierFrame = 0u;
-                                if (_unackedCriticalExtCmds.Count > 0)
-                                {
-                                    for (int uIdx = 0; uIdx < _unackedCriticalExtCmds.Count; uIdx++)
-                                    {
-                                        _pendingExtCmds.Enqueue(_unackedCriticalExtCmds[uIdx]);
-                                    }
-                                    _unackedCriticalExtCmds.Clear();
-                                }
-                            }
-                            else
-                            {
-                                _reconnectAckBarrierFrame = srvFrame;
-                            }
+                            ReconnectViewFrame = srvFrame > 0u ? srvFrame : 1u;
+                            _reconnectAckBarrierFrame = srvFrame;
+                            ReleaseConfirmedReplayBarrier();
                             bool driverReady = WemobaLanLockstepDriver.IsActiveDriverSceneReady;
                             if (srvFrame > LastExecutedFrame)
                             {
@@ -2593,7 +2581,6 @@ namespace WemobaLan
                                 _pendingReplayAfterSceneReady = false;
                                 SetBattleReconnectSpinner(false, null);
                             }
-                            WemobaBattleRenderGuard.RequestCheck("reconnect");
                             StatusMessage = "RECONNECTED - REPLAY F:" + LastExecutedFrame + " -> F:" + srvFrame;
                         }
                         else if (st == "LOADING")
@@ -3569,32 +3556,33 @@ namespace WemobaLan
 
         public static int DrainPendingExtCommands(List<comm_sync_struct> dest, int maxCount)
         {
+            if (_reconnectAckBarrierFrame != 0u) return 0;
             int c = 0;
             while (_pendingExtCmds.Count > 0 && c < maxCount)
             {
-                comm_sync_struct cmd = _pendingExtCmds.Dequeue();
-                dest.Add(cmd);
-                if (IsCriticalExtCmd(cmd.cmd_id))
-                {
-                    if (cmd.cmd_id == ExtCmdId.SET_AUTO_AI || cmd.cmd_id == ExtCmdId.SURRENDER_VOTE)
-                    {
-                        for (int k = _unackedCriticalExtCmds.Count - 1; k >= 0; k--)
-                        {
-                            if (_unackedCriticalExtCmds[k].cmd_id == cmd.cmd_id)
-                            {
-                                _unackedCriticalExtCmds.RemoveAt(k);
-                            }
-                        }
-                    }
-                    if (_unackedCriticalExtCmds.Count >= MAX_UNACKED_CRITICAL_EXT_CMDS)
-                    {
-                        _unackedCriticalExtCmds.RemoveAt(0);
-                    }
-                    _unackedCriticalExtCmds.Add(cmd);
-                }
+                dest.Add(_pendingExtCmds.Dequeue());
                 c++;
             }
             return c;
+        }
+
+        internal static void TrackOutgoingCommand(comm_sync_struct cmd, bool queued)
+        {
+            if (!IsCriticalExtCmd(cmd.cmd_id)) return;
+            if (!queued)
+            {
+                _pendingExtCmds.Enqueue(cmd);
+                return;
+            }
+            if (cmd.cmd_id == ExtCmdId.SET_AUTO_AI || cmd.cmd_id == ExtCmdId.SURRENDER_VOTE)
+            {
+                for (int k = _unackedCriticalExtCmds.Count - 1; k >= 0; k--)
+                    if (_unackedCriticalExtCmds[k].cmd_id == cmd.cmd_id)
+                        _unackedCriticalExtCmds.RemoveAt(k);
+            }
+            if (_unackedCriticalExtCmds.Count >= MAX_UNACKED_CRITICAL_EXT_CMDS)
+                _unackedCriticalExtCmds.RemoveAt(0);
+            _unackedCriticalExtCmds.Add(cmd);
         }
 
         public static void SetOnlineSlotVoteExcluded(int normalizedSlot, bool excluded)

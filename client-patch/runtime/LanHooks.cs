@@ -1453,7 +1453,8 @@ namespace WemobaLan
 
         public static bool OnHeroSelectConfirm(PVPHeroSelectCtrl ctrl)
         {
-            if (WemobaOfflineCustomRoom.IsActive && WemobaOfflineCustomRoom.IsPickingHero)
+            if (WemobaOfflineCustomRoom.IsActive && !WemobaOfflineCustomRoom.IsPickingHero) return true;
+            if (WemobaOfflineCustomRoom.IsActive)
             {
                 return WemobaOfflineCustomRoom.HandleHeroSelectConfirm(ctrl);
             }
@@ -6218,7 +6219,7 @@ namespace WemobaLan
                             ShowShopCenterBlockedTip("1612", "离开泉水后阵亡才可购买装备");
                             return true;
                         }
-                        return false;
+                        return WemobaShopAndGems.BuyLocalHealthArm(null, armId);
                     }
                     if (WemobaLanSession.IsExecutingFrameCmd)
                     {
@@ -6266,7 +6267,7 @@ namespace WemobaLan
                             ShowShopCenterBlockedTip("1612", "离开泉水后阵亡才可购买装备");
                             return true;
                         }
-                        return false;
+                        return WemobaShopAndGems.BuyLocalHealthArm(shop, shop.selHandler.GetSelShopItemId());
                     }
                     if (WemobaLanSession.IsExecutingFrameCmd)
                     {

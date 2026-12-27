@@ -18,6 +18,75 @@ namespace WemobaLan
     /// </summary>
     public static class WemobaShopAndGems
     {
+        // BuyArm removes materials one at a time. ApplyArmAttrib truncates
+        // each ratio and multiplies it by base HP, ignoring max-HP modifiers.
+        // Scale once across the whole purchase, using both effective limits.
+        private struct PurchaseHealth
+        {
+            private readonly int hp;
+            internal readonly int limit;
+
+            internal PurchaseHealth(ActorInfo actor, uint id)
+            {
+                PVPArmDesc item = ArmDataBase.GetPVPArmDesc(id);
+                if (item == null || item.dwMax_Hp == 0)
+                {
+                    hp = limit = 0;
+                    return;
+                }
+                hp = actor.attrib.GetAttr(AttrType.EN_ATTR_HP);
+                limit = actor.attrib.GetAttr(AttrType.EN_ATTR_MAX_HP);
+            }
+
+            internal void Finish(ActorInfo actor)
+            {
+                if (hp <= 0 || limit <= 0 || actor.IsDead()) return;
+                ActorAttribute attr = actor.attrib;
+                int max = attr.GetAttr(AttrType.EN_ATTR_MAX_HP);
+                if (max <= 0) return;
+                long scaled = ((long)hp * max + limit / 2) / limit;
+                int value = (int)Math.Min(max, Math.Max(hp, scaled));
+                if (attr.GetAttr(AttrType.EN_ATTR_HP) == value) return;
+                attr.SetAttrBase(AttrType.EN_ATTR_HP, value);
+                LanHooks.BroadcastTyped1("BloodChanged", actor);
+            }
+        }
+
+        internal static bool BuyArm(BattleInfo battle, uint id, ActorInfo actor, uint money, ref int cost)
+        {
+            PurchaseHealth health = new PurchaseHealth(actor, id);
+            if (!battle.BuyArm(id, actor, money, ref cost)) return false;
+            health.Finish(actor);
+            return true;
+        }
+
+        private static bool insideLocalBuy;
+
+        internal static bool BuyLocalHealthArm(GameShopingPanelCtrl shop, uint id)
+        {
+            if (insideLocalBuy || id == 0 || (MobaGameType.gameType != GameType.SINGLE &&
+                MobaGameType.gameType != GameType.PVE)) return false;
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            if (owner == null) return false;
+            ActorInfo actor = owner.actorInfo;
+            PurchaseHealth health = new PurchaseHealth(actor, id);
+            if (health.limit == 0) return false;
+            // Both frozen hooks are prefixes. Re-enter the native body once
+            // to retain price checks, material consumption and shop callbacks.
+            insideLocalBuy = true;
+            try
+            {
+                if (shop != null) shop._Buy();
+                else CoreEntry.uiMgr.DataRoot.gameHeroInfo.SendQuickBuyArm(id);
+            }
+            finally
+            {
+                insideLocalBuy = false;
+            }
+            health.Finish(actor);
+            return true;
+        }
+
         // ==================== M1 & M2: Gem Isolation & Online Custom Lv5 Sync ====================
 
         public static void ClampPlayerGemPagesToMaxLv5()

@@ -1211,7 +1211,7 @@ namespace WemobaLan
             if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
             {
                 int modMoney = 0;
-                if (CoreEntry.gameContext.battleInfo.BuyArm(armId, actorInfo, (uint)actorInfo.Money, ref modMoney))
+                if (WemobaShopAndGems.BuyArm(CoreEntry.gameContext.battleInfo, armId, actorInfo, (uint)actorInfo.Money, ref modMoney))
                 {
                     actorInfo.ConsumeMoney += modMoney;
                     return true;
