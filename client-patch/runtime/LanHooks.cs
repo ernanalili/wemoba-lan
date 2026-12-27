@@ -1454,6 +1454,8 @@ namespace WemobaLan
         public static bool OnHeroSelectConfirm(PVPHeroSelectCtrl ctrl)
         {
             if (WemobaOfflineCustomRoom.IsActive && !WemobaOfflineCustomRoom.IsPickingHero) return true;
+            if (!WemobaLanSession.IsOnlineRoom &&
+                !WemobaGraphicsQuality.EnsureOnlineHdMapReady(BattleServerLogicCtrl.iMapID)) return true;
             if (WemobaOfflineCustomRoom.IsActive)
             {
                 return WemobaOfflineCustomRoom.HandleHeroSelectConfirm(ctrl);
@@ -1505,7 +1507,7 @@ namespace WemobaLan
             WemobaSmartAiV2.ResetMatchState();
             WemobaTargetRingOverlay.Reset();
             WemobaSkillCancelFix.ResetMatchState();
-            WemobaGraphicsQuality.SetLocalDriverPending(!WemobaLanSession.IsOnlineGame);
+            WemobaGraphicsQuality.ClearBattleSceneSelection();
             if (WemobaLanSession.IsOnlineGame)
             {
                 return new WemobaLanLockstepDriver();
@@ -5811,7 +5813,7 @@ namespace WemobaLan
                     _menuChangeStarted = true;
                     _postBattleExitArmedAt = now;
                     Time.timeScale = 1f;
-                    WemobaGraphicsQuality.SetLocalDriverPending(false);
+                    WemobaGraphicsQuality.ClearBattleSceneSelection();
                     // LAN/PVC never receives BattleSVREndResponse. Set MATCHEND and
                     // stop native PVP reconnect before PreLoadSceneFinish checks IsInBattle().
                     Messenger.Broadcast("Event_SetBattleEnd");
@@ -11972,7 +11974,7 @@ namespace WemobaLan
             WemobaSmartAiV2.ResetMatchState();
             try { WemobaGraphicsQuality.EndBattleVisuals(); }
             catch (Exception ex) { CameraModuleError(1, "exit", ex); }
-            WemobaGraphicsQuality.SetLocalDriverPending(false);
+            WemobaGraphicsQuality.ClearBattleSceneSelection();
             WemobaPracticeSandbox.ResetOnBattleExit();
             WemobaPveSandbox.OnBattleExit();
             WemobaSingleplayerCampaign.ResetOfflineAllyAfkMatchState();

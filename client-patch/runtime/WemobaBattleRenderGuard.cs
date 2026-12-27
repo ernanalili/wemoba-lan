@@ -73,7 +73,17 @@ namespace WemobaLan
             if (!changed && !object.ReferenceEquals(_coveredTarget, null) && _main != null &&
                 !object.ReferenceEquals(_main.targetTexture, _coveredTarget)) changed = true;
             if (rig != BattleCamera.Instance) return;
-            if (changed) Bind(rig, false);
+            if (changed && !Bind(rig, false)) return;
+            // DistortEffect.Start and FinishBattleAll can replace or disable
+            // the target after the settings callback, before the next probe.
+            if (!changed && _main != null && _hd == null && _fx != null && (_legacy == null || !_legacy.enabled))
+            {
+                if (_fx.enabled)
+                    changed = _main.targetTexture != _coveredTarget || !FinalReady() ||
+                              _fxFinal == null || !_fxFinal.enabled || (_next >= 0 && FxOwner != null &&
+                              !object.ReferenceEquals(FxOwner.GetValue(_fxFinal), _fx));
+                else if (_coveredTarget != null || (_final != null && _final.enabled)) changed = true;
+            }
             WemobaBattleResolution.TickPlain(_hd == null && (_legacy == null || !_legacy.enabled) &&
                 (_fx == null || !_fx.enabled) ? rig.camera : null);
             if (!changed && _next < 0 && _sceneNext < 0) return;
@@ -122,7 +132,8 @@ namespace WemobaLan
                 if (main == null) return false;
                 if (manual) rig.camera = main;
             }
-            if (_main == main && _rig == rig && _final != null && _final.transform.IsChildOf(root)) return true;
+            if (_main == main && _rig == rig && _final != null && _final.gameObject.activeInHierarchy &&
+                _final.transform.IsChildOf(root)) return true;
             _rig = rig;
             _main = main;
             _hd = main.GetComponent(typeof(PostProcessChain)) as PostProcessChain;
@@ -141,6 +152,8 @@ namespace WemobaLan
                 _final = candidate;
                 if (candidate.gameObject.activeInHierarchy) break;
             }
+            if (_hd == null && _fx != null && _fx.finalCam != null && _fx.finalCam != main &&
+                _fx.finalCam.transform.IsChildOf(root)) _final = _fx.finalCam;
             _hdFinal = _final == null ? null : _final.GetComponent(typeof(PostProcessChainInternal)) as PostProcessChainInternal;
             _fxFinal = _final == null ? null : _final.GetComponent(typeof(DistortEffectFinal)) as DistortEffectFinal;
             return true;
@@ -156,48 +169,88 @@ namespace WemobaLan
             return _final != null && _final.gameObject.activeInHierarchy && _final.enabled && _final.targetTexture == null;
         }
 
+        private static void StopFx()
+        {
+            if (_fx.enabled || _fx.cameraRenderTexture != null || _fx.distortRenderTexture != null ||
+                (_fx.finalCam != null && _fx.finalCam.enabled)) _fx.SetEffectEnable(false);
+            if (_final != null) _final.enabled = false;
+            _coveredTarget = null;
+        }
+
+        private static bool ApplyFx(int pic)
+        {
+            LODManager manager = LODManager.Instance;
+            bool distort = pic == 3 && manager != null && FxOwner != null &&
+                Supported(_fx.compositeShader) && _final != null && _final != _main &&
+                _final == _fx.finalCam && _final.gameObject.activeInHierarchy &&
+                _final.targetTexture == null && _fxFinal != null && _fxFinal == _fx.finalDistort;
+            // A disabled DistortEffect still listens for LodDistort. Retire
+            // the scaled pass before that event can bind the native target.
+            if (distort) WemobaBattleResolution.TickPlain(null);
+            bool committed = false;
+            try
+            {
+                if (manager != null)
+                    manager.SetLod(LOD_TYPE.DISTORT, distort ? LOD_STATE.ENABLE : LOD_STATE.DISABLE);
+                if (!distort) return pic != 3;
+                if (!_fx.enabled || _fx.cameraRenderTexture == null || _fx.distortRenderTexture == null)
+                    _fx.SetEffectEnable(true);
+                FxOwner.SetValue(_fxFinal, _fx);
+                WemobaBattleResolution.PrepareFinal(_main, _final);
+                _fx.enableDistort = true;
+                if (!_fx.enabled || FxFault(pic) != null || !_fx.cameraRenderTexture.Create() ||
+                    !_fx.distortRenderTexture.Create()) return false;
+                _fx.compositeMaterial.SetTexture("_DistortTex", _fx.distortRenderTexture);
+                _coveredTarget = _fx.cameraRenderTexture;
+                committed = true;
+                return true;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    StopFx();
+                    if (!WemobaBattleResolution.OwnsPlain(_main)) _main.targetTexture = null;
+                    WemobaBattleResolution.TickPlain(_main);
+                }
+            }
+        }
+
         internal static bool ApplyCameraQuality(BattleCamera rig)
         {
             if (rig == null || !Bind(rig, false)) return false;
             _coveredTarget = null;
             int pic = WemobaGraphicsQuality.GetPictureToggle();
+            if (!_main.enabled) _main.enabled = true;
             if (_hd == null)
             {
-                if (_fx == null || _legacy != null) return true;
-                // SD final and our scaled pass must never own the target together.
-                LODManager manager = LODManager.Instance;
-                LOD_STATE wanted = pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE;
-                if (manager != null && manager.GetLod(LOD_TYPE.DISTORT) != wanted &&
-                    _fx.finalCam != null && _fx.finalDistort != null && (pic != 3 || Supported(_fx.compositeShader)))
-                {
-                    WemobaBattleResolution.TickPlain(null);
-                    // Start can be deferred until the next Update when enabling
-                    // from LateUpdate. Bind the stock final before its first draw.
-                    if (pic == 3 && FxOwner != null) FxOwner.SetValue(_fx.finalDistort, _fx);
-                    manager.SetLod(LOD_TYPE.DISTORT, wanted);
-                    if (!_fx.enabled) WemobaBattleResolution.TickPlain(_main);
-                }
-                if (!_fx.enabled) return pic != 3;
-                if (_fx.distortRenderTexture == null || _fx.cameraRenderTexture == null ||
-                    _main.targetTexture != _fx.cameraRenderTexture || !FinalReady()) return false;
-                if (pic == 3) _fx.compositeMaterial.SetTexture("_DistortTex", _fx.distortRenderTexture);
-                _fx.enableDistort = pic == 3;
+                if (_legacy != null && _legacy.enabled) return true;
+                if (_fx != null) return ApplyFx(pic);
+                WemobaBattleResolution.TickPlain(_main);
                 return true;
             }
-            if (!_hd.enabled) return false;
-            if (_hdFinal != null && _hd._cameraInternal == null) _hd._cameraInternal = _hdFinal;
-            WemobaBattleResolution.UpdateChain(_hd);
+            if (!_hd.enabled)
+            {
+                RestoreDirect(false);
+                return false;
+            }
+            if (_hdFinal != null && (_hd._cameraInternal == null || !_hd._cameraInternal.gameObject.activeInHierarchy))
+                _hd._cameraInternal = _hdFinal;
             WemobaBattleResolution.Configure(_hd);
             _coveredTarget = _main.targetTexture;
-            bool bloom = pic == 1 || pic == 3;
-            _hd.bloomBlurIterations = pic == 3 ? 3 : 1;
-            _hd.toneMapping = pic != 2;
-            _hd.fastBloom = bloom;
-            // Never broadcast a live target change on a legacy DistortEffect rig.
             LODManager lod = LODManager.Instance;
             if (_fx == null && lod != null)
                 lod.SetLod(LOD_TYPE.DISTORT, pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE);
-            return true;
+            return _coveredTarget != null;
+        }
+
+        private static void RestoreDirect(bool manual)
+        {
+            if (_fx != null) StopFx();
+            if (_legacy != null && _legacy.enabled) _legacy.enabled = false;
+            if (_final != null) _final.enabled = false;
+            _coveredTarget = null;
+            WemobaBattleResolution.Direct(_main, _hd, manual);
         }
 
         private static string HdFault(int pic)
@@ -205,7 +258,8 @@ namespace WemobaLan
             if (!_main.enabled || !_hd.enabled || (!WemobaBattleResolution.Low(pic) && !Supported(_hd.postProcessingShader))) return "hd-support";
             if (!FinalReady() || _hdFinal == null || !_hdFinal.enabled ||
                 !object.ReferenceEquals(_hdFinal.ppc, _hd)) return "hd-final";
-            if (_hd.fastBloom != (pic == 1 || pic == 3) || _hd.toneMapping != (pic != 2) ||
+            if ((!WemobaBattleResolution.Low(pic) && _hd.postProcessingMaterial == null) ||
+                _hd.toneMapping != (pic != 2) ||
                 (_hd.fastBloom && _hd.bloomBlurIterations != (pic == 3 ? 3 : 1))) return "hd-tier";
             if (_fx == null && LODManager.Instance != null && LODManager.Instance.GetLod(LOD_TYPE.DISTORT) !=
                 (pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE)) return "hd-distort-lod";
@@ -217,9 +271,9 @@ namespace WemobaLan
 
         private static string FxFault(int pic)
         {
-            if (!Supported(_fx.compositeShader)) return "fx-support";
             if (!_fx.enabled && _main.enabled && _main.targetTexture == null &&
                 (_final == null || !_final.enabled)) return null; // Native LOD already chose direct output.
+            if (!Supported(_fx.compositeShader)) return "fx-support";
             if (!_main.enabled || !_fx.enabled || !FinalReady() || _fxFinal == null || !_fxFinal.enabled ||
                 _fx.finalCam != _final || _fx.finalDistort != _fxFinal || FxOwner == null ||
                 !object.ReferenceEquals(FxOwner.GetValue(_fxFinal), _fx)) return "fx-final";
@@ -227,7 +281,7 @@ namespace WemobaLan
             LODManager lod = LODManager.Instance;
             if (rt == null || rt != _main.targetTexture || _fx.distortRenderTexture == null || lod == null)
                 return "fx-target";
-            if (CoreEntry.m_isInHDScene && _fx.enableDistort != (pic == 3)) return "fx-tier";
+            if (pic != 3 || !_fx.enableDistort) return "fx-tier";
             Vector2 size = lod.GetCameraRenderTextureSize(_main);
             Vector2 distort = lod.GetDistortTexSize();
             return rt.width != (int)size.x || rt.height != (int)size.y ||
@@ -248,14 +302,18 @@ namespace WemobaLan
             try
             {
                 if (manual) fault = "manual";
+                else if (!_main.enabled) fault = "disabled";
+                else if (_hd == null && WemobaBattleResolution.OwnsPlain(_main)) fault = null;
                 else if (_hd == null && _main.targetTexture != null && (_fx == null || !_fx.enabled) &&
-                         (_legacy == null || !_legacy.enabled)) fault = "scaled";
+                         (_legacy == null || !_legacy.enabled)) fault = "orphan-target";
                 else if (_hd != null)
                 {
+                    if (DirectOutput && _hd.enabled && _hdFinal != null && _hdFinal.gameObject.activeInHierarchy)
+                        ApplyCameraQuality(rig);
                     fault = DirectOutput ? "direct" : HdFault(pic);
                     if (fault == "hd-tier" && ApplyCameraQuality(rig)) fault = HdFault(pic);
                 }
-                else if (_fx != null)
+                else if (_fx != null && (_legacy == null || !_legacy.enabled))
                 {
                     fault = FxFault(pic);
                     if (fault == "fx-tier" && ApplyCameraQuality(rig)) fault = FxFault(pic);
@@ -263,14 +321,11 @@ namespace WemobaLan
                 else if (_legacy != null && _legacy.enabled &&
                     (!Supported(_legacy.distortShader) || !Supported(_legacy.outlineShader) ||
                      _legacy.finalRT == null || _main.targetTexture != _legacy.finalRT)) fault = "legacy";
-                else if (!_main.enabled) fault = "disabled";
             }
             catch (Exception ex) { fault = ex.GetType().Name; }
 
-            if (manual && _main == rig.camera && (_hd != null || (_legacy == null && (_fx == null || !_fx.enabled))))
-                WemobaBattleResolution.Direct(_main, _hd);
-            else if (manual && _fx == null && _legacy == null && _main.targetTexture == null)
-                _main.enabled = true;
+            if (fault != null && (fault != "direct" || (_final != null && _final.enabled)))
+                RestoreDirect(manual);
             string result = fault ?? "ok";
             if (manual || result != _lastResult)
             {

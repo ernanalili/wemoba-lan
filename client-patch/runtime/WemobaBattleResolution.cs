@@ -67,7 +67,8 @@ namespace WemobaLan
 
         public static bool EnableLow(PostProcessChain chain)
         {
-            if (!Low(WemobaGraphicsQuality.GetPictureToggle())) return false;
+            // The frozen OnEnable prefix owns both tiers. Never re-enter
+            // native OnEnable from Update while a previous target is bound.
             chain._cameraSelf = chain.camera;
             Configure(chain);
             return true;
@@ -97,6 +98,29 @@ namespace WemobaLan
             }
         }
 
+        internal static void PrepareFinal(Camera main, Camera output)
+        {
+            // Both final components blit in OnPreRender. A subsequent clear
+            // or scene draw on this camera would erase the completed frame.
+            output.clearFlags = CameraClearFlags.Nothing;
+            output.cullingMask = 0;
+            if (output.depth <= main.depth) output.depth = main.depth + 0.01f;
+        }
+
+        private static bool PrepareMaterial(PostProcessChain chain)
+        {
+            if (chain.postProcessingShader == null)
+                chain.postProcessingShader = Shader.Find("Hidden/PostProcessChain");
+            if (!SystemInfo.supportsImageEffects || chain.postProcessingShader == null ||
+                !chain.postProcessingShader.isSupported) return false;
+            if (chain.postProcessingMaterial == null)
+            {
+                chain.postProcessingMaterial = new Material(chain.postProcessingShader);
+                chain.postProcessingMaterial.hideFlags = HideFlags.HideAndDontSave;
+            }
+            return chain.postProcessingMaterial.shader == chain.postProcessingShader;
+        }
+
         public static void Configure(PostProcessChain chain)
         {
             Camera main = chain._cameraSelf;
@@ -104,20 +128,38 @@ namespace WemobaLan
             int pic = WemobaGraphicsQuality.GetPictureToggle();
             bool low = Low(pic);
             PostProcessChainInternal final = FindFinal(chain);
-            bool ready = final != null && final.gameObject.activeInHierarchy && final.camera != null &&
-                         final.camera != main && final.camera.targetTexture == null;
+            Camera output = final == null ? null : final.camera;
+            bool ready = chain.enabled && output != null && output != main &&
+                         output.gameObject.activeInHierarchy && output.targetTexture == null;
             int w = Dimension(Screen.width, pic), h = Dimension(Screen.height, pic);
             RenderTexture old = chain._originRenderTexture;
             RenderTexture next = null;
-            if (ready && main != forced && w > 0 && h > 0 && (low || chain.postProcessingMaterial != null))
-                next = old != null && old.width == w && old.height == h ? old : Allocate(w, h, low ? 16 : 24);
+            if (ready && main != forced && w >= 4 && h >= 4 && (low || PrepareMaterial(chain)))
+            {
+                if (old != null && old.width == w && old.height == h && old.Create()) next = old;
+                else next = Allocate(w, h, low ? 16 : 24);
+            }
+            ReleaseDistort(chain);
+            chain.toneMapping = pic != 2;
+            chain.bloomBlurIterations = pic == 3 ? 3 : 1;
+            if (chain.bloomRT0 != null && (old != next || low || next == null))
+            {
+                Object.Destroy(chain.bloomRT0);
+                chain.bloomRT0 = null;
+            }
+            // The stock bloom pass creates an unchecked RT during the final
+            // draw. Preflight it now; a failed allocation still permits blit.
+            if (!low && next != null && chain.bloomRT0 == null)
+                chain.bloomRT0 = Allocate(w / 4, h / 4, 0);
+            chain.fastBloom = !low && chain.bloomRT0 != null;
 
             // Commit only a complete main -> RT -> final pair, otherwise keep direct output.
-            if (final != null && final.camera != null && final.camera != main)
+            if (output != null && output != main)
             {
                 final.ppc = chain;
                 final.enabled = next != null;
-                final.camera.enabled = next != null;
+                if (next != null) PrepareFinal(main, output);
+                output.enabled = next != null;
             }
             chain._width = w;
             chain._height = h;
@@ -126,26 +168,20 @@ namespace WemobaLan
             if (low && next != null) scaledCamera = main;
             else if (main == scaledCamera) scaledCamera = null;
             if (old != null && old != next) Object.Destroy(old);
-            if (chain.bloomRT0 != null && (old != next || low))
-            {
-                Object.Destroy(chain.bloomRT0);
-                chain.bloomRT0 = null;
-            }
         }
 
         public static void UpdateChain(PostProcessChain chain)
         {
             int pic = WemobaGraphicsQuality.GetPictureToggle();
-            if (!Low(pic) && chain.postProcessingMaterial == null && chain._cameraSelf != forced)
-            {
-                chain.OnEnable();
-                return;
-            }
             PostProcessChainInternal final = chain._cameraInternal;
             Camera output = final == null ? null : final.camera;
+            Camera main = chain._cameraSelf;
+            if (main == null) return;
             if (chain._width != Dimension(Screen.width, pic) || chain._height != Dimension(Screen.height, pic) ||
-                (chain._originRenderTexture != null && (output == null || !final.enabled ||
-                 !output.isActiveAndEnabled || output.targetTexture != null)))
+                main.targetTexture != chain._originRenderTexture ||
+                (chain._originRenderTexture != null && (output == null || !final.enabled || final.ppc != chain ||
+                 !output.isActiveAndEnabled || output.targetTexture != null || output.depth <= main.depth ||
+                 (!Low(pic) && chain.postProcessingMaterial == null))))
                 Configure(chain);
         }
 
@@ -165,7 +201,12 @@ namespace WemobaLan
                 return true;
             }
             int pic = WemobaGraphicsQuality.GetPictureToggle();
-            if (pic == 3) return false;
+            if (pic == 3 && chain.postProcessingMaterial != null)
+            {
+                // Native OnPreRender releases last frame's temporary texture.
+                if (chain.distortCamera != null) chain.distortCamera.targetTexture = null;
+                return false;
+            }
             ReleaseDistort(chain);
             if (pic == 1 && chain.postProcessingMaterial != null)
             {
@@ -183,7 +224,10 @@ namespace WemobaLan
         public static bool BlitLow(PostProcessChain chain, RenderTexture dest)
         {
             if (chain._originRenderTexture == null) return true;
-            if (!Low(WemobaGraphicsQuality.GetPictureToggle()) && chain.postProcessingMaterial != null) return false;
+            int pic = WemobaGraphicsQuality.GetPictureToggle();
+            if (!Low(pic) && chain.postProcessingMaterial != null && chain.postProcessingShader != null &&
+                chain.postProcessingShader.isSupported && chain.coverTex != null &&
+                (pic != 3 || chain.distortRT != null) && chain.fastBloom && chain.bloomRT0 != null) return false;
             Graphics.Blit(chain._originRenderTexture, dest);
             return true;
         }
@@ -215,6 +259,12 @@ namespace WemobaLan
         {
             if (camera == plainFinal && plainTarget != null && plainOwner != null &&
                 plainOwner.targetTexture == plainTarget) Graphics.Blit(plainTarget, null);
+        }
+
+        internal static bool OwnsPlain(Camera main)
+        {
+            return plainOwner == main && plainTarget != null && main.targetTexture == plainTarget &&
+                   plainFinal != null && plainFinal.isActiveAndEnabled && plainFinal.targetTexture == null;
         }
 
         private static void ClearPlain()
@@ -276,12 +326,14 @@ namespace WemobaLan
             }
         }
 
-        internal static void Direct(Camera main, PostProcessChain chain)
+        internal static void Direct(Camera main, PostProcessChain chain, bool manual)
         {
             forced = main;
             ClearPlain();
             if (chain != null) Configure(chain);
+            main.targetTexture = null;
             main.enabled = true;
+            if (!manual) forced = null;
         }
 
         internal static void Reset()

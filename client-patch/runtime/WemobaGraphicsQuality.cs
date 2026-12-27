@@ -17,15 +17,12 @@ namespace WemobaLan
         private static int _cachedPictureToggle = 3;
 
         private static bool _pendingHDSelection;
-        private static bool _localDriverPending;
         private static string _normalBattleScene, _visualBattleScene;
 
         private static bool _frameRateLoaded = false;
         private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
 
         private static bool _applyingQuality = false;
-        // v19 mainData starts on Fantastic. Reapplying it rebuilds Android's surface.
-        private static int _unityLevel = 1;
         private static bool _pendingVisuals;
         private static bool _notifyVisuals;
         private static GameObject _sceneRoot;
@@ -350,18 +347,9 @@ namespace WemobaLan
             }
         }
 
-        private static bool HasNetworkOrReplayContext()
-        {
-            return WemobaLanSession.IsOnlineGame || WemobaLanSession.IsOnlineRoom ||
-                   WemobaLanSession.IsReplayMode || WemobaLanSession.ActiveReplayCtrl != null ||
-                   WemobaLanSession.CurrentMatchInit != null || WemobaLanSession.CurrentRoom != null ||
-                   WemobaLanSession.IsBattleStarted;
-        }
-
-        internal static void SetLocalDriverPending(bool local)
+        internal static void ClearBattleSceneSelection()
         {
             _normalBattleScene = _visualBattleScene = null;
-            _localDriverPending = local;
         }
 
         internal static string NormalizeMapName(string name)
@@ -377,32 +365,15 @@ namespace WemobaLan
             }
         }
 
-        private static bool CanUseNormal(string normal)
-        {
-            if (normal != "moba3_new" && normal != "moba5" && normal != "map1")
-                return false;
-            return Application.CanStreamedLevelBeLoaded(normal);
-        }
-
         internal static void SelectBattleScene(Battle battle, bool classicBound)
         {
-            bool local = _localDriverPending;
-            SetLocalDriverPending(false);
-            bool network = LanHooks.ShouldUseAuthoritativeNav() || HasNetworkOrReplayContext();
+            ClearBattleSceneSelection();
             string normal = LanHooks.ResolveLogicMapFileName(battle.CreationParams.stageParams.stageName);
             if (WemobaAuthNavData.Resolve(normal) == null) return;
-            // Classic and duel preferences belong to the scene, independent of driver creation order.
-            if (normal != "moba2" && normal != "map1" && !network &&
-                (!local || (!(battle is PVCMobaBattle) && !(battle is PVPMobaBattle)))) return;
             if (normal == "moba2" && LanHooks.ShouldUseAuthoritativeNav() && !classicBound)
                 throw new InvalidOperationException("Missing classicmap binding for 1901");
-            string visual = WemobaBattleMapTheme.BuiltIn(normal);
-            if (visual == null)
-            {
-                bool allowSD = network || normal == "moba3_new";
-                visual = allowSD && GetPictureToggle() != 3 && CanUseNormal(normal)
-                    ? normal : DefaultScene(normal);
-            }
+            // The authored layout must not depend on driver order or picture tier.
+            string visual = WemobaBattleMapTheme.BuiltIn(normal) ?? DefaultScene(normal);
             _normalBattleScene = normal;
             _visualBattleScene = visual;
             WemobaBattleMapTheme.Freeze(normal, visual);
@@ -418,17 +389,15 @@ namespace WemobaLan
 
         private static string DefaultScene(string normalized)
         {
-            if (EnsureEmbeddedHdResources())
-            {
-                string hd = HDSceneController.GetHDSceneName(normalized);
-                if (HDSceneController.IsHDScene(hd)) return hd;
-            }
-            return normalized;
+            string hd = HDSceneController.GetHDSceneName(normalized);
+            return HDSceneController.IsHDScene(hd) && EnsureEmbeddedHdResources() ? hd : normalized;
         }
 
         public static bool EnsureEmbeddedHdResources()
         {
-            return HDSceneController.HDEnabled() && HDSceneController.HDPackageExists();
+            // Match TransAction.LoadScene: HDEnable.ini is a legacy preference,
+            // not a prerequisite for loading the installed scene bundle.
+            return HDSceneController.HDPackageExists();
         }
 
         public static bool EnsureOnlineHdMapReady(int canonicalMapId)
@@ -437,25 +406,23 @@ namespace WemobaLan
             {
                 return true;
             }
-            string normal = canonicalMapId == 1901 ? "moba2" : canonicalMapId == 1913 ? "moba5" : "moba3_new";
             // Preflight precedes Battle.OnInit. Check that the shipped WMAP
             // can actually be loaded before waiving the HD package requirement.
-            if (canonicalMapId == 1901 && WemobaBattleMapTheme.BuiltIn(normal) != null)
+            if (canonicalMapId == 1901 && WemobaBattleMapTheme.BuiltIn("moba2") != null)
             {
-                try { return WemobaAuthNavData.Load(normal).Name == "classicmap"; }
+                try { return WemobaAuthNavData.Load("moba2").Name == "classicmap"; }
                 catch (System.IO.IOException e)
                 {
                     Debug.LogError("[WemobaGraphics] classic WMAP " + e.Message);
                     return false;
                 }
             }
-            if (GetPictureToggle() != 3 && CanUseNormal(normal)) return true;
             bool ready = EnsureEmbeddedHdResources();
             if (!ready)
             {
                 try
                 {
-                    WemobaLanNativeRoomUI.ShowToast("缺少高清地图资源包，无法开启联机对局");
+                    WemobaLanNativeRoomUI.ShowToast("缺少高清地图资源包，无法开启对局");
                 }
                 catch
                 {
@@ -494,40 +461,13 @@ namespace WemobaLan
             }
         }
 
-        // Use the same preset for lobby selection, battle load and live tier changes.
-        private static void ApplyUnityQuality(bool reduced)
-        {
-            string target = reduced ? "Fastest" : "Fantastic";
-            try
-            {
-                string[] names = QualitySettings.names;
-                for (int i = 0; names != null && i < names.Length; ++i)
-                {
-                    if (names[i] != target) continue;
-                    if (_unityLevel != i)
-                    {
-                        // Avoid MSAA changes that can recreate the Android EGLSurface.
-                        QualitySettings.SetQualityLevel(i, false);
-                        _unityLevel = i;
-                        LanHooks.ApplyDisplaySettings(true);
-                    }
-                    return;
-                }
-                Debug.LogWarning("[WemobaGraphics] Missing quality level " + target);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning("[WemobaGraphics] Quality preset failed: " + ex.Message);
-            }
-        }
-
         private static void ApplyRenderSettings(int pic, bool loading)
         {
             bool reduced = WemobaBattleResolution.Low(pic);
-            ApplyUnityQuality(reduced);
+            // Keep mainData's boot MSAA/surface and the terrain/water shader
+            // variants stable. Scale only the battle target, units and effects.
             LOD_STATE state = reduced ? LOD_STATE.DISABLE : LOD_STATE.ENABLE;
-            // HD terrain needs LOD >= 200. Match the two original shader ceilings.
-            Shader.globalMaximumLOD = reduced ? 210 : 310;
+            Shader.globalMaximumLOD = 310;
             ActorDisplayCtrl.IsLowRoleModel = reduced;
             ResPoolForNc.useShrink = pic == 2;
             LODManager lod = LODManager.Instance;
@@ -538,12 +478,16 @@ namespace WemobaLan
                 {
                     // Leave all camera targets exclusively under their owners' control.
                     lod.SetLod(LOD_TYPE.POSTEFFECT, LOD_STATE.DISABLE);
-                    lod.SetLod(LOD_TYPE.CAM_R_TEX, state);
-                    lod.SetLod(LOD_TYPE.DISTORT, pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE);
+                    // DistortEffect.Start must not bind an unchecked target.
+                    // The active rig opts in once its final pass is available.
+                    lod.SetLod(LOD_TYPE.DISTORT, LOD_STATE.DISABLE);
                 }
+                // CAM_R_TEX is a state flag only. SetCamRTSize would broadcast
+                // LodCamRTex and replace an active camera target behind its owner.
+                lod.SetLod(LOD_TYPE.CAM_R_TEX, state);
                 lod.SetLod(LOD_TYPE.UIPANEL_INTERVAL, state);
                 lod.SetLod(LOD_TYPE.MODEL_LOD, state);
-                lod.SetLod(LOD_TYPE.SCENE_EFFECT, state);
+                lod.SetLod(LOD_TYPE.SCENE_EFFECT, LOD_STATE.ENABLE);
                 lod.SetLod(LOD_TYPE.EFFECT, state);
                 lod.SetLod(LOD_TYPE.SOUND_FAST_BUFF, state);
             }
@@ -570,7 +514,7 @@ namespace WemobaLan
                 }
                 ApplyRenderSettings(pic, inBattleScene);
                 if (inBattleScene)
-                    Debug.Log("[WemobaGraphics] battle picture=" + pic + " qualityIndex=" + _unityLevel +
+                    Debug.Log("[WemobaGraphics] battle picture=" + pic +
                               " localScene=" + (_normalBattleScene ?? "default"));
             }
             catch (Exception ex)
@@ -598,11 +542,7 @@ namespace WemobaLan
         // Only reviewed decorative names. Keep the original scene hierarchy and physics intact.
         private static readonly string[] PowerOnly = {
             "Light_tree_003_pre", "light_tree_02a_pre", "light_tree_02b_pre",
-            "HD_xiaoguaidian02_e_pre", "HD_object03_c_pre", "HD_Object_zhanlan_02b_pre",
-            "HD_Object_zhanlan_02a_pre", "HD_Object_zhanlan_02c_pre", "dark_rock_01b_pre",
-            "HD_xiaoguaidian01_b1_pre", "HD_xiaoguaidian01_a1_pre", "Forest_building_chair_pre",
-            "dark_bone_01e_pre", "dark_bone_01d_pre", "HD_Stone_ed_001_A_pre",
-            "Forest_grass_017_c_pre", "Forest_object_015_c_pre", "Forest_object_015_d_pre"
+            "Forest_building_chair_pre"
         };
 
         private static bool Protected(Transform node, Transform root)
@@ -610,9 +550,12 @@ namespace WemobaLan
             for (; node != null && node != root; node = node.parent)
             {
                 string n = node.name;
-                if (n.StartsWith("caocong", StringComparison.OrdinalIgnoreCase) ||
-                    n.StartsWith("Dark_grass_017", StringComparison.OrdinalIgnoreCase) ||
-                    n.StartsWith("byg_plant_grass001_pre", StringComparison.OrdinalIgnoreCase) ||
+                if (n.IndexOf("caocong", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("grass", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("bush", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("lantern", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("rune", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("wall", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     n.IndexOf("water", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     n.IndexOf("spring", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     n.IndexOf("tower", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -624,23 +567,12 @@ namespace WemobaLan
 
         private static int DetailIndex(string name)
         {
-            if (name == "Light_bush_006_a_a_pre" || name == "dds_plant_frutex004_pre" ||
-                name == "wzg_plant_grass003_pre" || name == "Forest_tree_016_leaf2_pre" ||
-                name == "Forest_tree_016_leaf_pre" || name == "light_grass_06a_pre" ||
+            if (name == "Forest_tree_016_leaf2_pre" || name == "Forest_tree_016_leaf_pre" ||
                 name == "lotus_leaf_001_a_pre") return 1;
             for (int i = 0; i < PowerOnly.Length; ++i)
                 if (name == PowerOnly[i]) return 0;
             if (name.StartsWith("light_vine_", StringComparison.Ordinal) ||
                 name.StartsWith("wzg_Plant07", StringComparison.Ordinal)) return 2;
-            // byg_plant_grass001_pre is the concealment mesh under Mesh_GPR/caocong.
-            if (name.StartsWith("byg_plant_grass002", StringComparison.Ordinal) ||
-                name.StartsWith("byg_plant_grass003", StringComparison.Ordinal) ||
-                name.StartsWith("ngg_plant_grass", StringComparison.Ordinal)) return 1;
-            if (name.StartsWith("Forest_grass_09_b_pre", StringComparison.Ordinal) ||
-                name.StartsWith("Forest_grass_010_c", StringComparison.Ordinal) ||
-                name.StartsWith("Forest_grass_01_b_pre", StringComparison.Ordinal) ||
-                name.StartsWith("Forest_grass_02_pre", StringComparison.Ordinal) ||
-                name.StartsWith("HD_grass_t_01_pre", StringComparison.Ordinal)) return 0;
             return -1;
         }
 
@@ -649,7 +581,6 @@ namespace WemobaLan
             ClearTrimmedBattleVisualCaches();
             for (int i = 0; i < _details.Length; ++i) _details[i] = new DetailGroup();
             IndexMeshes(root.transform.Find("Mesh_GPR"));
-            IndexMeshes(root.transform.Find("GrassVertexColor"));
             IndexMeshes(root.transform.Find("scene_lod0"));
             IndexEffects(root.transform.Find("scene_lod0/Effect"));
             IndexEffects(root.transform.Find("Mesh_GPR/scene_lod0/Effect"));
@@ -674,21 +605,11 @@ namespace WemobaLan
         private static void IndexEffects(Transform fx)
         {
             if (fx == null) return;
-            Component[] items = fx.gameObject.GetComponentsInChildren(typeof(Renderer), true);
+            Component[] items = fx.gameObject.GetComponentsInChildren(typeof(ParticleSystemRenderer), true);
             for (int i = 0; i < items.Length; ++i)
             {
                 Renderer r = items[i] as Renderer;
                 if (r == null || Protected(r.transform, fx)) continue;
-                if (r is MeshRenderer)
-                {
-                    Material mat = r.sharedMaterial;
-                    if (mat == null || mat.shader == null) continue;
-                    string shader = mat.shader.name;
-                    if (shader.IndexOf("water", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                    if (mat.renderQueue < 3000 && shader.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        shader.IndexOf("Alpha Blend", StringComparison.OrdinalIgnoreCase) < 0) continue;
-                }
-                else if (!(r is ParticleSystemRenderer)) continue;
                 _details[1].Items.Add(r);
             }
         }
