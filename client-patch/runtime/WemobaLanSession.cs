@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v20-hf5";
+        public const string CLIENT_HOTFIX_VERSION = "v20-hf6";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -1354,7 +1354,7 @@ namespace WemobaLan
 
         public static void SendBattleLoaded()
         {
-            if (!IsOnlineGame || CurrentMatchInit == null) return;
+            if (!IsOnlineGame || MatchEndReported || CurrentMatchInit == null) return;
             if (!Socket.IsConnected) return;
             if (_pendingReplayAfterSceneReady && IsBattleStarted)
             {
@@ -1748,7 +1748,7 @@ namespace WemobaLan
                 Time.realtimeSinceStartup >= _pendingAutoRejoinReadyAt)
             {
                 string loadedScene = Application.loadedLevelName;
-                if (!string.IsNullOrEmpty(loadedScene) &&
+                if (!LanHooks.IsPostBattleExitArmed() && !string.IsNullOrEmpty(loadedScene) &&
                     string.Equals(loadedScene, "mainmenu", StringComparison.OrdinalIgnoreCase))
                 {
                     string rejoinCode = PendingAutoRejoinRoomCode;
@@ -2490,7 +2490,8 @@ namespace WemobaLan
                             ClearPendingEndMatch();
                             _nextAutoReconnectTime = 0f;
                             _ignoringRoomCode = !string.IsNullOrEmpty(pendingRoom) ? pendingRoom : LanProtocol.GetString(jd, "room_code", "");
-                            MatchEndReported = true;
+                            // A background settlement can complete after OnDeInit has reset the driver.
+                            MatchEndReported = IsOnlineGame;
 
                             bool sameMatch = !string.IsNullOrEmpty(pendingId) &&
                                              (string.IsNullOrEmpty(srvMatchId) || srvMatchId == pendingId);
@@ -2684,7 +2685,7 @@ namespace WemobaLan
                         bool hadPendingEnd = _hasPendingEndMatch;
                         ClearPendingEndMatch();
                         RecordLastValidRoomCode("");
-                        if (MatchEndReported)
+                        if (MatchEndReported || (!IsOnlineGame && !IsOnlineRoom))
                         {
                             if (hadPendingEnd)
                             {

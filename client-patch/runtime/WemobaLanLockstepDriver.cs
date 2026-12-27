@@ -389,11 +389,12 @@ namespace WemobaLan
 
             if (!isStaleMatchDriver && (WemobaLanSession.IsOnlineGame || WemobaLanSession.MatchEndReported))
             {
-                if (WemobaLanSession.IsOnlineRoom && WemobaLanSession.Socket.IsConnected)
-                {
+                // A reconnect can finish between ReportEndMatch and OnDestroy.
+                // RequestLeaveRoom clears the queued settlement before RECONNECT_RESP.
+                if (!WemobaLanSession.MatchEndReported && WemobaLanSession.IsOnlineRoom && WemobaLanSession.Socket.IsConnected)
                     WemobaLanSession.RequestLeaveRoom();
-                }
-                WemobaLanSession.ResetOnlineState("OFFLINE (READY)");
+                else
+                    WemobaLanSession.ResetOnlineState("OFFLINE (READY)");
             }
             _boundMatchId = "";
         }
@@ -1728,24 +1729,7 @@ namespace WemobaLan
             catch
             {
             }
-            try
-            {
-                if (CoreEntry.transActionMgr != null)
-                {
-                    LanHooks.ArmPostBattleExitWatchdog(true);
-                    CoreEntry.transActionMgr.ChangeScene(
-                        (SceneType)1,
-                        "mainmenu",
-                        false,
-                        true,
-                        (SceneUtilsType)11,
-                        null,
-                        (int)BattleServerLogicCtrl.pvpModeTypeForJumpEntry);
-                }
-            }
-            catch
-            {
-            }
+            LanHooks.ArmPostBattleExitWatchdog(false);
         }
 
         private void EnforceHumanHeroesNoAutoAI()

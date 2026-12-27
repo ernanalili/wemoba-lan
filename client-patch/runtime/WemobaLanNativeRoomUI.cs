@@ -599,6 +599,9 @@ namespace WemobaLan
         {
             if (ctrl == null) return;
             _activeRoomTips = ctrl;
+            UIEventListener confirm = UIEventListener.Get(ctrl.enterBtn);
+            confirm.onPress -= OnRoomConfirmPress;
+            confirm.onPress += OnRoomConfirmPress;
             try
             {
                 if (WaitingForCreateSecret)
@@ -632,25 +635,20 @@ namespace WemobaLan
             }
         }
 
+        private static void OnRoomConfirmPress(GameObject button, bool pressed)
+        {
+            // UICamera deselects at the end of the press frame, before OnClick on release.
+            if (pressed && _activeRoomTips != null && button == _activeRoomTips.enterBtn)
+                WemobaBattleChatGuard.SyncSelectedInput(_activeRoomTips.idTxt);
+        }
+
         public static bool HandleRoomTipsConfirm(PVPRoomTipsCtrl ctrl)
         {
             if (ctrl == null) return false;
             _activeRoomTips = ctrl;
-            string raw = "";
-            try
-            {
-                if (ctrl.idTxt != null)
-                {
-                    ctrl.idTxt.RemoveFocus();
-                    if (ctrl.idTxt.value != null)
-                    {
-                        raw = ctrl.idTxt.value.Trim();
-                    }
-                }
-            }
-            catch
-            {
-            }
+            WemobaBattleChatGuard.SyncSelectedInput(ctrl.idTxt);
+            string raw = ctrl.idTxt.value.Trim();
+            ctrl.idTxt.RemoveFocus();
 
             if (WaitingForCreateSecret)
             {

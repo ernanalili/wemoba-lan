@@ -150,6 +150,7 @@ namespace WemobaLan
 
         internal static void ApplyDisplaySettings(bool force)
         {
+            if (WemobaHighRefreshRate.DeferWindowChangesForInput()) return;
             int wantFps = WemobaGraphicsQuality.ResolveTargetFps();
             // v55 strips both vSyncCount accessors. patch_maindata sets both
             // presets to zero. Reassert it on engines that expose the setter.
@@ -259,6 +260,7 @@ namespace WemobaLan
                     return;
                 }
 
+                if (WemobaHighRefreshRate.WindowChangesDeferred) return;
                 if (sdkInt >= 28)
                 {
                     IntPtr getAttrsMid = AndroidJNI.GetMethodID(windowClass, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;");
@@ -296,6 +298,7 @@ namespace WemobaLan
                     }
                 }
 
+                if (WemobaHighRefreshRate.WindowChangesDeferred) return;
                 if (sdkInt < 30)
                 {
                     IntPtr getDecorMid = AndroidJNI.GetMethodID(windowClass, "getDecorView", "()Landroid/view/View;");
@@ -383,6 +386,7 @@ namespace WemobaLan
                 return;
             }
             float now = Time.realtimeSinceStartup;
+            if (WemobaHighRefreshRate.DeferWindowChangesForInput()) return;
             // Audit #4 [P0-JNI-1]: Keep 50ms debounce even on force=true to coalesce same-frame
             // OnApplicationPause(false) + OnApplicationFocus(true) bursts.
             float minGap = force ? 0.05f : 1.0f;
@@ -407,6 +411,7 @@ namespace WemobaLan
             {
                 return;
             }
+            if (WemobaHighRefreshRate.DeferWindowChangesForInput()) return;
             _lastAdaptedScreenW = curW;
             _lastAdaptedScreenH = curH;
             ReassertAndroidFullscreenAndCutout(false);
@@ -701,11 +706,11 @@ namespace WemobaLan
                         {
                             panel.chatSender.characterLimit = 60;
                         }
-                        WemobaBattleChatGuard.Attach(panel);
                     }
                     catch
                     {
                     }
+                    WemobaBattleChatGuard.Attach(panel);
                 }
 
                 public static void OnBattleChatSetMask(BattleChatMaskItemCtrl item, bool isMasked)
@@ -736,11 +741,11 @@ namespace WemobaLan
                         {
                             panel.InitMaskInfo();
                         }
-                        WemobaBattleChatGuard.OnPanelShown(panel);
                     }
                     catch
                     {
                     }
+                    WemobaBattleChatGuard.OnPanelShown(panel);
                 }
 
                 public static int OverrideShowFastChat()
@@ -1491,6 +1496,7 @@ namespace WemobaLan
         {
             // Scene teardown can call UIInterface.DestroyImmediate without OnHide.
             WemobaHiddenSkinsAndAudio.UnbindSelectionVoice(null);
+            _lateMenuPoster = null;
             DisarmPostBattleExitWatchdog();
             WemobaHomeBgSwitcher.TrimCacheOnBattleEnter();
             WemobaHeroFixes.ResetMatchTransientState();
@@ -5745,8 +5751,9 @@ namespace WemobaLan
         private static bool _menuFinishRecoverySent;
         private static bool _postBattleExitArmed = false;
         private static float _postBattleExitArmedAt = -100f;
-        private static bool _postBattleChangeSceneFallbackSent = false;
+        private static bool _menuChangeStarted = false;
         private static float _mainmenuLoadingStuckSince = -1f;
+        private static UIInterface _lateMenuPoster;
 
         public static bool IsPostBattleExitArmed()
         {
@@ -5760,7 +5767,7 @@ namespace WemobaLan
             _menuLoadRecoverySent = false;
             _menuFinishRecoverySent = false;
             _postBattleExitArmedAt = Time.realtimeSinceStartup;
-            _postBattleChangeSceneFallbackSent = changeSceneAlreadyTriggered;
+            _menuChangeStarted = changeSceneAlreadyTriggered;
             _mainmenuLoadingStuckSince = -1f;
         }
 
@@ -5768,68 +5775,45 @@ namespace WemobaLan
         {
             _offlineSurrender = false;
             _postBattleExitArmed = false;
-            _postBattleChangeSceneFallbackSent = false;
+            _menuChangeStarted = false;
             _mainmenuLoadingStuckSince = -1f;
         }
 
         public static bool GuardResultClickContinue(ResultFrameCtrl ctrl)
         {
             if (ctrl == null) return false;
-            if (ctrl.m_bReadyExit) return true;
-            if (!WemobaLanSession.IsOnlineGame)
-            {
-                BattleServerLogicCtrl.finishPvpBattleRes = null;
-                if (MobaGameType.gameType != GameType.SINGLE)
-                {
-                    MobaGameType.gameType = GameType.SINGLE;
-                }
-            }
-            if (_offlineSurrender && !WemobaLanSession.IsOnlineGame)
-            {
-                // Do not put up a persistent poster and then depend on ResultFrame.Update
-                // surviving UI teardown. BeginLoadScene owns the one return poster.
-                if (!_postBattleExitArmed)
-                {
-                    ArmPostBattleExitWatchdog(false);
-                    WemobaPracticeSandbox.OnSurrenderOrMatchEnding();
-                    HudInput.EnableGestureHandleUI(GestureHandle.GestureHandleType.GestureHandle_UpDownLock);
-                    HudInput.EnableAllGestureHandle();
-                }
-                return true;
-            }
-            // Fast-track legacy 90-frame GameType.SINGLE wait (6..15s frozen Loading screen on low-FPS 5v5)
-            // down to 2 render frames so "Loading" paints cleanly and immediately starts ChangeScene("mainmenu").
-            if (MobaGameType.gameType == GameType.SINGLE)
-            {
-                if (ctrl.m_FrameIndex < 88)
-                {
-                    ctrl.m_FrameIndex = 88;
-                }
-                ArmPostBattleExitWatchdog(false);
-            }
-            return false;
+            if (_postBattleExitArmed) return true;
+
+            // LAN and local PVC both use ResultFrame. Let the persistent overlay own
+            // the transition, and BeginLoadScene alone create the persistent Loading UI.
+            ArmPostBattleExitWatchdog(false);
+            ctrl.m_bReadyExit = false;
+            BattleServerLogicCtrl.finishPvpBattleRes = null;
+            MobaGameType.gameType = GameType.SINGLE;
+            WemobaPracticeSandbox.OnSurrenderOrMatchEnding();
+            HudInput.EnableGestureHandleUI(GestureHandle.GestureHandleType.GestureHandle_UpDownLock);
+            HudInput.EnableAllGestureHandle();
+            if (ctrl.shareGuide != null) ctrl.shareGuide.SetActive(false);
+            return true;
         }
 
-        private static void TickOfflineSurrenderExit(string sceneName, float now)
+        private static void TickBattleExit(string sceneName, float now)
         {
             TransAction ta = CoreEntry.transActionMgr;
             if (ta == null) return;
-            if (Application.isLoadingLevel)
-            {
-                _postBattleChangeSceneFallbackSent = true;
-                return;
-            }
+            if (Application.isLoadingLevel) return;
             if (sceneName != "mainmenu")
             {
                 if (now < _postBattleExitArmedAt) return;
-                if (!_postBattleChangeSceneFallbackSent)
+                if (!_menuChangeStarted)
                 {
-                    _postBattleChangeSceneFallbackSent = true;
+                    _menuChangeStarted = true;
                     _postBattleExitArmedAt = now;
                     Time.timeScale = 1f;
                     WemobaGraphicsQuality.SetLocalDriverPending(false);
-                    if (CoreEntry.gameContext != null && CoreEntry.gameContext.pvpLoginLogic != null)
-                        CoreEntry.gameContext.pvpLoginLogic.RoomStep = RoomStepType.ROOM_STEP_MATCHEND;
+                    // LAN/PVC never receives BattleSVREndResponse. Set MATCHEND and
+                    // stop native PVP reconnect before PreLoadSceneFinish checks IsInBattle().
+                    Messenger.Broadcast("Event_SetBattleEnd");
                     ta.ChangeScene(SceneType.Mainmenu, "mainmenu", false, true,
                         SceneUtilsType.MenuGotoPVP, null, (int)BattleServerLogicCtrl.pvpModeTypeForJumpEntry);
                 }
@@ -5838,15 +5822,22 @@ namespace WemobaLan
                     // ChangeScene can throw during cleanup, before starting its coroutine.
                     // Never run cleanup twice or race an outstanding async operation.
                     _menuLoadRecoverySent = true;
-                    Debug.LogWarning("[WemobaLan] Offline surrender: resuming interrupted menu load");
+                    Debug.LogWarning("[WemobaLan] Resuming interrupted menu load");
                     if (BattleDriver.Instance != null && BattleDriver.Instance.CurrentBattle != null)
                     {
                         try { BattleDriver.Instance.TerminateBattle(); }
                         catch (Exception ex) { Debug.LogWarning(ex.ToString()); }
                     }
+                    // Unregister schedules LocalBattleTest.OnDestroy -> driver.OnDeInit,
+                    // including LAN session cleanup, even if CleanupBattleScene stopped early.
+                    CoreEntry.instance.UnregisterBattleStarter();
                     try { UIEntryMgr.Instance.ExitAll(); }
                     catch (Exception ex) { Debug.LogWarning(ex.ToString()); }
-                    Application.LoadLevelAsync("mainmenu");
+                    // Resume the native coroutine including audio, preload and menu entry.
+                    MethodInfo load = typeof(TransAction).GetMethod("LoadScene",
+                        BindingFlags.Instance | BindingFlags.NonPublic);
+                    ta.StartCoroutine((System.Collections.IEnumerator)load.Invoke(ta,
+                        new object[] { SceneType.Mainmenu, "mainmenu" }));
                 }
                 return;
             }
@@ -5854,13 +5845,20 @@ namespace WemobaLan
             UIManager ui = UIManager.Instance;
             if (ui == null || ui._interface == null || UIEntryMgr.Instance == null) return;
             UIInterface poster;
-            bool visible = ui._interface.TryGetValue("Loading", out poster) && poster != null &&
-                !poster.Destroyed && poster.go != null && poster.go.activeInHierarchy;
-            if (ta.currentSceneType == SceneType.Mainmenu && !visible &&
-                UIEntryMgr.Instance.CurrentEntryLogic != null && !UICamera.ProhibitUI)
+            bool hasPoster = ui._interface.TryGetValue("Loading", out poster) && poster != null && !poster.Destroyed;
+            bool visible = hasPoster && poster.go != null && poster.go.activeInHierarchy;
+            bool menuReady = ta.currentSceneType == SceneType.Mainmenu && UIEntryMgr.Instance.CurrentEntryLogic != null;
+            if (menuReady)
             {
-                DisarmPostBattleExitWatchdog();
-                return;
+                // UIShowMgr.Hide does not cancel a pending Show. EndLoadMenuScene may
+                // have run before OnLoadFinish attached the DontDestroyOnLoad poster.
+                if (visible) ui.DisableInterface("Loading", null, false);
+                if (!UICamera.ProhibitUI)
+                {
+                    _lateMenuPoster = hasPoster && poster.bIsLoadWaiting ? poster : null;
+                    DisarmPostBattleExitWatchdog();
+                    return;
+                }
             }
             if (_mainmenuLoadingStuckSince < 0f) _mainmenuLoadingStuckSince = now;
             if (now - _mainmenuLoadingStuckSince < 5f) return;
@@ -5879,15 +5877,18 @@ namespace WemobaLan
                 }
             }
             if (UICamera.ProhibitUI) UIShowMgr.Instance.Clear();
-            ui.EnableInterface("UIBG", null, null, false);
-            if (ta.currentSceneType != SceneType.Mainmenu || UIEntryMgr.Instance.CurrentEntryLogic == null)
-                UIEntryMgr.Instance.Entry(UIEntryFun.START_ENTRY, null);
-            ta.currentSceneType = SceneType.Mainmenu;
-            ta.currentSceneName = "mainmenu";
-            ui.DisableInterface("Loading", null, false);
-            if (visible && poster.go != null && poster.go.activeInHierarchy) ui.DestroyInterface("Loading");
             UICamera.ProhibitUI = false;
-            DisarmPostBattleExitWatchdog();
+            if (menuReady) return;
+            ui.EnableInterface("UIBG", null, null, false);
+            if (UIEntryMgr.Instance.CurrentEntryLogic == null)
+                UIEntryMgr.Instance.Entry(UIEntryFun.START_ENTRY, null);
+            if (ta.currentSceneType != SceneType.Mainmenu)
+            {
+                // Keep the native scene broadcasts and login bookkeeping intact.
+                MethodInfo end = typeof(TransAction).GetMethod("EndLoadScene",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                end.Invoke(ta, new object[] { SceneType.Mainmenu, "mainmenu" });
+            }
         }
 
         public static void TickPostBattleExitWatchdog()
@@ -5896,125 +5897,12 @@ namespace WemobaLan
             try
             {
                 string sceneName = Application.loadedLevelName ?? string.Empty;
-                if (sceneName == "MobaEntry" || sceneName == "Login")
+                if (sceneName == "Login")
                 {
                     DisarmPostBattleExitWatchdog();
                     return;
                 }
-
-                float now = Time.realtimeSinceStartup;
-
-                if (_offlineSurrender && !WemobaLanSession.IsOnlineGame)
-                {
-                    TickOfflineSurrenderExit(sceneName, now);
-                    return;
-                }
-                // Stage 1: If ResultFrameCtrl::Update() failed to start ChangeScene("mainmenu") within 2.0s wall-clock
-                // after ClickContinue (e.g., ResultFrame disabled/destroyed or low-FPS stall), trigger it directly.
-                if (_postBattleExitArmed && sceneName != "mainmenu")
-                {
-                    float elapsed = now - _postBattleExitArmedAt;
-                    if (!_postBattleChangeSceneFallbackSent && elapsed >= 2.0f && !Application.isLoadingLevel)
-                    {
-                        _postBattleChangeSceneFallbackSent = true;
-                        Debug.LogWarning("[WemobaLan] ResultFrame exit watchdog triggered ChangeScene(mainmenu) fallback after " + elapsed.ToString("F1") + "s");
-                        if (CoreEntry.transActionMgr != null)
-                        {
-                            CoreEntry.transActionMgr.ChangeScene(
-                                SceneType.Mainmenu,
-                                "mainmenu",
-                                false,
-                                true,
-                                SceneUtilsType.MenuGotoPVP,
-                                null,
-                                (int)BattleServerLogicCtrl.pvpModeTypeForJumpEntry);
-                        }
-                    }
-                    else if (elapsed >= 25.0f)
-                    {
-                        DisarmPostBattleExitWatchdog();
-                    }
-                    return;
-                }
-
-                // Stage 2: Once mainmenu scene is loaded, ensure progress-bar-less "Loading" panel never hangs forever.
-                if (sceneName == "mainmenu")
-                {
-                    UIManager uiMgr = UIManager.Instance;
-                    UIInterface loadingUi = null;
-                    bool loadingActive = false;
-                    if (uiMgr != null && uiMgr._interface != null &&
-                        uiMgr._interface.TryGetValue("Loading", out loadingUi) &&
-                        loadingUi != null && !loadingUi.Destroyed &&
-                        loadingUi.go != null && loadingUi.go.activeInHierarchy)
-                    {
-                        loadingActive = true;
-                    }
-
-                    if (!loadingActive)
-                    {
-                        if (_postBattleExitArmed || _mainmenuLoadingStuckSince >= 0f)
-                        {
-                            DisarmPostBattleExitWatchdog();
-                        }
-                        return;
-                    }
-
-                    // Do not interfere if a battle load is actively starting.
-                    if (TransAction.IsLoading)
-                    {
-                        _mainmenuLoadingStuckSince = -1f;
-                        return;
-                    }
-
-                    if (_mainmenuLoadingStuckSince < 0f)
-                    {
-                        _mainmenuLoadingStuckSince = now;
-                        return;
-                    }
-
-                    if (now - _mainmenuLoadingStuckSince >= 4.5f)
-                    {
-                        Debug.LogWarning("[WemobaLan] Stuck Loading panel in mainmenu recovered by watchdog.");
-                        DisarmPostBattleExitWatchdog();
-                        try
-                        {
-                            uiMgr.EnableInterface("UIBG", null, null, false);
-                        }
-                        catch
-                        {
-                        }
-                        try
-                        {
-                            uiMgr.DisableInterface("Loading", null, false);
-                        }
-                        catch
-                        {
-                        }
-                        try
-                        {
-                            if (loadingUi != null && loadingUi.go != null)
-                            {
-                                UnityEngine.Object.DestroyImmediate(loadingUi.go);
-                                loadingUi.go = null;
-                                loadingUi.bIsLoadWaiting = false;
-                            }
-                        }
-                        catch
-                        {
-                        }
-                        UICamera.ProhibitUI = false;
-                        if (CoreEntry.transActionMgr != null)
-                        {
-                            CoreEntry.transActionMgr.currentSceneType = SceneType.Mainmenu;
-                            CoreEntry.transActionMgr.currentSceneName = "mainmenu";
-                        }
-                        if (UIEntryMgr.Instance != null && UIEntryMgr.Instance.CurrentEntryLogic == null)
-                        {
-                            UIEntryMgr.Instance.Entry(UIEntryFun.START_ENTRY, null);
-                        }
-                    }
-                }
+                TickBattleExit(sceneName, Time.realtimeSinceStartup);
             }
             catch (Exception ex)
             {
@@ -7288,6 +7176,15 @@ namespace WemobaLan
             if (ctrl == null)
             {
                 return;
+            }
+            if (_lateMenuPoster != null && _lateMenuPoster.go == ctrl.gameObject)
+            {
+                _lateMenuPoster = null;
+                if (!ctrl.data.showProgress && CoreEntry.transActionMgr.currentSceneType == SceneType.Mainmenu)
+                {
+                    UIManager.Instance.DisableInterface("Loading", null, true);
+                    return;
+                }
             }
             try
             {

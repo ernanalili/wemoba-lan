@@ -111,6 +111,7 @@ namespace WemobaLan
             {
                 if (_laidOut) Restore();
                 _list = list;
+                _skills = list.transform.parent.GetComponent(typeof(SkillListCtrl)) as SkillListCtrl;
             }
             if (!Enabled || list.enemies == null) return;
             for (int i = 0; i < list.enemies.Count && i < 5; ++i)
@@ -224,17 +225,18 @@ namespace WemobaLan
             if (_buffPanel != null) _buffPanel.localPosition = Vector3.zero;
             _buffPanel = null;
             _buffRoot = null;
+            _skills = null;
             _list = null;
         }
 
         private static Transform _buffPanel;
         private static UIRoot _buffRoot;
 
+        private static SkillListCtrl _skills;
+
         internal static void Tick()
         {
-            // BuffListCtrl lays out the local player's five slots from (100,-165)
-            // leftwards. Dock the row just left of Recall, outside the portrait links.
-            if (_list != null && InBattle)
+            if (_skills != null && InBattle)
             {
                 if (_buffPanel == null && UIManager.Instance != null)
                 {
@@ -247,7 +249,43 @@ namespace WemobaLan
                 }
                 if (_buffPanel != null && _buffRoot != null)
                 {
-                    Vector3 dock = new Vector3(-60f - 100f, 64f + 165f - _buffRoot.activeHeight * .5f, 0f);
+                    // DownSlots runs right to left: up to two summoners, heal, recall.
+                    // Read the anchored slot after NGUI has applied the margin and scale.
+                    GameObject[] slots = _skills.downSlots;
+                    int last = 3;
+                    while (last > 0 && slots[last].transform.childCount == 0) --last;
+                    Transform slot = slots[last].transform;
+                    Transform root = _buffRoot.transform;
+                    Vector3 center = root.InverseTransformPoint(slot.position);
+                    // SkillSprite is 128 square, scaled by the slot (normally 0.75).
+                    Vector3 corner = root.InverseTransformPoint(slot.TransformPoint(new Vector3(-64f, 64f, 0f)));
+                    float aspect = (float)Screen.width / Screen.height;
+                    float left = _buffRoot.activeHeight * aspect * (WemobaSkillMargin.GetBattleLeftInsetRatio(aspect) - .5f) + 12f;
+                    if (corner.x < left)
+                    {
+                        // On narrow screens keep the four buttons together inside the safe edge.
+                        Transform row = _skills.downSlotCtrl.transform;
+                        Vector3 pos = root.InverseTransformPoint(row.position);
+                        pos.x += left - corner.x;
+                        row.position = root.TransformPoint(pos);
+                        corner.x = left;
+                    }
+
+                    // BuffListCtrl starts at (100,-165), with five slots spaced 59 apart.
+                    // Reserve the shadow (27), count (+34) and lower badge (-35).
+                    // Keep the row on the left of the target links even on wide screens.
+                    float x = Mathf.Min(-60f, corner.x - 34f - 12f);
+                    float y = center.y;
+                    if (x - 4f * 59f - 27f < left)
+                    {
+                        x = Mathf.Max(-60f, left + 4f * 59f + 27f);
+                        y = corner.y + 35f + 12f;
+                    }
+                    Transform parent = _buffPanel.parent;
+                    Vector3 dock = parent.InverseTransformPoint(root.TransformPoint(new Vector3(x, y, 0f)));
+                    dock.x -= 100f;
+                    dock.y += 165f;
+                    dock.z = 0f;
                     if (_buffPanel.localPosition != dock) _buffPanel.localPosition = dock;
                 }
             }

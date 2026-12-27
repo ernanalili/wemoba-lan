@@ -76,7 +76,8 @@ namespace WemobaLan
             {
                 IntPtr act = TakeActivity();
                 if (act == IntPtr.Zero) return;
-                try { work(act, targetFps); }
+                // A queued task can outlive the focus state at dispatch.
+                try { if (!WindowChangesDeferred) work(act, targetFps); }
                 finally { AndroidJNI.DeleteGlobalRef(act); }
             }
         }
@@ -238,8 +239,35 @@ namespace WemobaLan
 
         // ==================== Android JNI High Refresh Rate Negotiation ====================
 
+        // Only the Unity thread reads NGUI/keyboard state. JNI tasks read the
+        // published flag and still release their activity reference when skipped.
+        internal static volatile bool WindowChangesDeferred;
+
+        private static bool AndroidInputActive()
+        {
+            return Application.platform == RuntimePlatform.Android &&
+                (WemobaBattleChatGuard.IsInputActive || UICamera.inputHasFocus || TouchScreenKeyboard.visible);
+        }
+
+        internal static bool DeferWindowChangesForInput()
+        {
+            // Keep focus/resume callbacks from consuming the debounce interval
+            // between deselection and the first tick that can replay both requests.
+            if (!WindowChangesDeferred && AndroidInputActive()) WindowChangesDeferred = true;
+            return WindowChangesDeferred;
+        }
+
         internal static void TickDisplaySettings()
         {
+            if (WindowChangesDeferred)
+            {
+                if (AndroidInputActive()) return;
+                WindowChangesDeferred = false;
+                LanHooks.ApplyDisplaySettings(true);
+                LanHooks.ReassertAndroidFullscreenAndCutout(true);
+                return;
+            }
+            if (DeferWindowChangesForInput()) return;
             float now = Time.realtimeSinceStartup;
             if (now < _nextDisplayCheck) return;
             int target = WemobaGraphicsQuality.ResolveTargetFps();
@@ -255,6 +283,7 @@ namespace WemobaLan
         public static void ApplyAndroidDisplayRefreshRate(int targetFps, bool force)
         {
             if (Application.platform != RuntimePlatform.Android) return;
+            if (DeferWindowChangesForInput()) return;
             // ResolveTargetFps also handles the independent replay override.
             // A zero vote releases both our previous window and Surface requests.
             if (targetFps != 90 && targetFps != 120)
@@ -584,6 +613,7 @@ namespace WemobaLan
 
                         if (wantFps > 0) _detectedMaxRefreshHz = maxHz;
 
+                        if (WindowChangesDeferred) return;
                         bool lpChanged = false;
                         bool ok = sdkInt < 28 || SetShortEdges(lpClass, lp, ref lpChanged);
                         if (sdkInt >= 23)
@@ -626,6 +656,7 @@ namespace WemobaLan
                     }
                 }
 
+                if (WindowChangesDeferred) return;
                 // 4. API 30 / 31+ Surface.setFrameRate on Unity's SurfaceView
                 if (sdkInt >= 30)
                 {

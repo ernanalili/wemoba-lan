@@ -12,6 +12,8 @@ namespace WemobaLan
         readonly int[] seen, queue;
         readonly bool[] connected;
         readonly int[] wallFrom;
+        internal const int BuildingInset = 3500;
+        readonly bool[] buildingWall;
         readonly List<int> buildingEdges = new List<int>();
         readonly Dictionary<int, bool> buildings = new Dictionary<int, bool>();
         int stamp;
@@ -29,6 +31,7 @@ namespace WemobaLan
             // The four shipped maps have one connected surface plus a single
             // portal-less fragment on bigmap. It cannot be a movement anchor.
             connected = new bool[n];
+            buildingWall = new bool[d.Edges.Length];
             wallFrom = new int[d.X.Length];
             for (int p = 0; p < n; ++p)
                 for (int i = d.Start[p]; i < d.Start[p+1]; ++i)
@@ -130,14 +133,15 @@ namespace WemobaLan
         // A portal may be arbitrarily close to a real wall in another polygon.
         // Check the whole disk via the WMAP grid, including both ends of each
         // finite wall. Normals point OUT of the clockwise walkable polygons.
-        internal bool NearWallD4(int x, int z, int radius, out int pushX, out int pushZ)
+        internal bool NearWallD4(int x, int z, int terrainInset, out int pushX, out int pushZ)
         {
             pushX = pushZ = 0;
+            int reach = Math.Max(terrainInset, BuildingInset);
             int u = x-d.X0, v = z-d.Z0;
-            int right = Math.Min(d.Width-1,(u+radius)/d.Cell);
-            int top = Math.Min(d.Height-1,(v+radius)/d.Cell);
-            for (int row = Math.Max(0,(v-radius)/d.Cell); row <= top; ++row)
-                for (int col = Math.Max(0,(u-radius)/d.Cell); col <= right; ++col)
+            int right = Math.Min(d.Width-1,(u+reach)/d.Cell);
+            int top = Math.Min(d.Height-1,(v+reach)/d.Cell);
+            for (int row = Math.Max(0,(v-reach)/d.Cell); row <= top; ++row)
+                for (int col = Math.Max(0,(u-reach)/d.Cell); col <= right; ++col)
                 {
                     int[] cell = d.Grid[row*d.Width+col];
                     for (int j = 0; j < cell.Length; ++j)
@@ -148,6 +152,7 @@ namespace WemobaLan
                         {
                             Edge e = d.Edges[i];
                             if (e.Next >= 0) continue;
+                            int radius = buildingWall[i] ? BuildingInset : terrainInset;
                             int a = d.X[e.A], b = d.Z[e.A], c = d.X[e.B], f = d.Z[e.B];
                             if (x+radius < Math.Min(a,c) || x-radius > Math.Max(a,c) ||
                                 z+radius < Math.Min(b,f) || z-radius > Math.Max(b,f)) continue;
@@ -305,7 +310,7 @@ namespace WemobaLan
                 if (a <= 0 || (first >= 0 && Compare(a,b,num,den) >= 0)) continue;
                 first = i; num = a; den = b;
             }
-            if (first < 0) return;
+            if (first < 0 || buildingWall[first]) return;
             int edge = first, winding = 0, start = buildingEdges.Count;
             do
             {
@@ -316,6 +321,8 @@ namespace WemobaLan
                 edge = wallFrom[e.B]-1;
             } while (edge != first);
             if (winding != 1) buildingEdges.RemoveRange(start, buildingEdges.Count-start);
+            else for (int i = start; i < buildingEdges.Count; ++i)
+                buildingWall[buildingEdges[i]] = true;
         }
 
         // Unlike a walking ray, a blink can leave and re-enter the surface

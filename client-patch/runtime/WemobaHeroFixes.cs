@@ -25,6 +25,25 @@ namespace WemobaLan
         private static readonly LogicTransform[] _rotToHitTransforms = new LogicTransform[16];
         private static int _rotToHitWriteIdx = 0;
 
+        // One independent streak per 1913 crystal (2709, 2710).
+        private struct CrystalHits
+        {
+            private int target, frame, hits;
+
+            internal long Hit(int actorId, int now, long armor)
+            {
+                // Same hero within three seconds: 100/125/150/175/200%.
+                hits = target == actorId && now >= frame && now-frame <= 45 ? Math.Min(5, hits+1) : 1;
+                target = actorId;
+                frame = now;
+                long effective = armor * 5000L / 10000L;
+                // Keep the native negative armor cap.
+                long coe = effective < 0L ? Math.Min(13000L, 10000L-effective*100L) : 1000000L/(100L+effective);
+                return 420L * coe / 10000L * (10000L + (hits-1)*2500L) / 10000L;
+            }
+        }
+        private static readonly CrystalHits[] crystalHits = new CrystalHits[2];
+
         public static void ResetMatchTransientState()
         {
             for (int i = 0; i < _rotToHitTransforms.Length; i++)
@@ -32,6 +51,7 @@ namespace WemobaLan
                 _rotToHitTransforms[i] = null;
             }
             _rotToHitWriteIdx = 0;
+            Array.Clear(crystalHits, 0, crystalHits.Length);
         }
 
         // ==================== Batch H2: Whitelisted Skill-Node Fixes ====================
@@ -797,6 +817,30 @@ namespace WemobaLan
             return rawBonus * CalcDeterministicMagicArmorCoe(dc) / 10000L;
         }
 
+        private static long TowerRateD4(int map, int role)
+        {
+            // Both 1v1 and 3v3 use map1. Exclude other modes sharing a spawner.
+            if (map == 1 && (role == 2468 || role == 2470)) return 12500L;
+            if (map == 1901 && (role == 2500 || role == 2501 || role == 2480 || role == 2482)) return 10000L;
+            if (map == 1902 && role >= 2504 && role <= 2509) return role <= 2505 ? 12000L : 11000L;
+            if (map == 1913 && role >= 2701 && role <= 2706)
+                return role <= 2702 ? 17500L : role <= 2704 ? 16500L : 16000L;
+            return 0L;
+        }
+
+        private static long BackdoorRateD4(int map, int frame)
+        {
+            if (frame < 7200) return map == 1901 ? 11500L : 12500L;
+            if (frame < 10800) return map == 1901 ? 11000L : 11500L;
+            return 10000L;
+        }
+
+        private static int BuildingHitFrame(BattleActor attacker)
+        {
+            return LanHooks.ShouldUseAuthoritativeNav()
+                ? WemobaLanLockstepDriver.ExecutedAuthoritativeFrames : attacker.OwnerBattle.FrameCount;
+        }
+
         /// <summary>
         /// Batch H3 [P1 #33/#35/#37/#44] + W6 Plan B [Building Magic Resistance #56/#57/7160022]:
         /// Deterministic pure-Int64 formula damage override for audited skills & building damage balance.
@@ -816,6 +860,47 @@ namespace WemobaLan
             DamageCalculator dc = effect.damageCalculator;
             BattleActor attacker = effect.attacker.IsVaild() ? effect.attacker.battleActor : null;
             BattleActor target = effect.behit.IsVaild() ? effect.behit.battleActor : null;
+
+            long towerRate = 0L;
+            int map = 0;
+            if (sid == 6740000 || sid == 6170001 || sid == 6170002)
+            {
+                if (attacker == null || target == null || attacker.Team == null || target.Team == null ||
+                    attacker.Team.m_TeamType == target.Team.m_TeamType) return false;
+
+                map = LanHooks.ShouldUseAuthoritativeNav()
+                    ? WemobaLanSession.CurrentMatchInit.MapId : BattleServerLogicCtrl.iMapID;
+                int role = attacker.actorInfo.iRole;
+                if (sid == 6740000)
+                {
+                    if (attacker.ActorType != 5 || target.ActorType != 0) return false;
+                    towerRate = TowerRateD4(map, role);
+                    if (towerRate == 0L) return false;
+                }
+                else
+                {
+                    if (map != 1913 || attacker.ActorType != 6 || (role != 2709 && role != 2710)) return false;
+                    int slot = role-2709;
+                    if (target.ActorType != 0)
+                    {
+                        crystalHits[slot] = new CrystalHits();
+                        return false;
+                    }
+
+                    // Keep the original hit roll and zero-damage states. Shields
+                    // and damage callbacks still run downstream in DoHurtEffect.
+                    long original = dc.CalcHitValue();
+                    if (original <= 0L || dc.input.isMiss || dc.input.isDodge || IsPhysicalImmune(dc))
+                    {
+                        crystalHits[slot] = new CrystalHits();
+                        return true;
+                    }
+                    finalDmg = crystalHits[slot].Hit(target.ActorId, BuildingHitFrame(attacker),
+                        target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_ARMOR));
+                    dc.DoPVCDamageMultiplier(ref finalDmg);
+                    return true;
+                }
+            }
 
             // W6 Plan B — Tech God (#57) Ult Turret auto-attack (6770101/6770102, empty szFormula) vs buildings:
             // BaseConfig(44) true dmg is already excluded (dmgType==Magic); apply Plan B 50% building multiplier.
@@ -881,7 +966,7 @@ namespace WemobaLan
             bool isHero37Passive = (sid == 1371001);
             bool isHero44Passive = (sid == 1441000 || sid == 1441001);
 
-            if (!isHero33Q && !isHero33Poison && !isHero35Passive && !isHero37Passive && !isHero44Passive)
+            if (towerRate == 0L && !isHero33Q && !isHero33Poison && !isHero35Passive && !isHero37Passive && !isHero44Passive)
             {
                 return false;
             }
@@ -924,13 +1009,24 @@ namespace WemobaLan
                 return true;
             }
 
-            // Run standard base hit + RPN formula for #33 Poison, #35 Tear, #37 Static Field, #44 Flame
+            // Run standard base hit + RPN formula for towers, #33 Poison, #35 Tear, #37 Static Field, #44 Flame
             long baseHit = dc.CalcHitValue();
             MobaHitVars hitVars = new MobaHitVars();
             hitVars.varHelper.SetVar("dmg", (int)baseHit);
             RPN rpn = BattleDriver.Instance.rpnCache.GetRpn(effect.skillEffect.szFormula);
             MobaVarHelper.ApplyRPNBaseVar(rpn, attacker, target, effect.carrier, hitVars);
             long formulaVal = (rpn != null) ? rpn.Evaluate() : baseHit;
+
+            // The stock 6740000 RPN above already includes att.Sp1.
+            if (towerRate != 0L)
+            {
+                dc.DoPVCDamageMultiplier(ref formulaVal);
+                finalDmg = formulaVal * towerRate / 10000L;
+                Buff protection = attacker.actorInfo.behavior.GetBuff(20020020);
+                if (protection != null && !protection.bFinished)
+                    finalDmg = finalDmg * BackdoorRateD4(map, BuildingHitFrame(attacker)) / 10000L;
+                return true;
+            }
 
             // 2. #33 暗影舞者 被动 涂毒 (1331001, 1331002): physical damage must apply ArmorCoe & physical immunity.
             if (isHero33Poison)

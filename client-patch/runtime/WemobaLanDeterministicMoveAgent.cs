@@ -64,6 +64,7 @@ namespace WemobaLan
         private int _minDistD4;
 
         private bool _hasLastTarget;
+        private bool _shortSlide;
         private LogicVector3 _lastRequestedTarget, _plannedTarget;
         private int _plannedFrame;
         private bool _exactPath, _adjustedTail;
@@ -373,6 +374,7 @@ namespace WemobaLan
         {
             _pathCount = 0;
             _pathIndex = 0;
+            _shortSlide = false;
             _hasLastTarget = false;
             _hasPathAnchorPos = false;
             _stepRemainder = 0;
@@ -659,6 +661,35 @@ namespace WemobaLan
                 _disableRefCount = 0;
                 return;
             }
+            // BackToBaseEffect brackets the position write with Add/Dec.
+            // Capture it here, before SkillFlowMgr retires the flow this tick.
+            if (mActor.ActorType == 0 && LanHooks.ShouldUseAuthoritativeNav())
+            {
+                LogicVector3 spawn = mActor.actorInfo.m_SpawnPos;
+                LogicVector3 pos = mActor.actorInfo.Transform.position;
+                if (Math.Abs(pos.x-spawn.x) <= 2 && Math.Abs(pos.z-spawn.z) <= 2)
+                {
+                    List<SkillFlow> flows = BattleDriver.Instance.skillFlowMgr.playingFlow;
+                    for (int i = 0; i < flows.Count; ++i)
+                    {
+                        SkillFlow flow = flows[i];
+                        if (flow.actor != mActor.actorInfo || flow.state != SkillFlowState.Running ||
+                            flow.skillData == null || flow.skillData.iSkillId != 9990201) continue;
+                        pos.x = spawn.x;
+                        pos.z = spawn.z;
+                        mActor.actorInfo.Transform.position = pos;
+                        // Sweep only subsequent displacements from the fountain.
+                        // Commit still projects the landing and snaps the visual.
+                        _preTickLogicPos = pos;
+                        _hasVisualState = _visualGlideActive = false;
+                        _isStopped = true;
+                        _hasPendingTarget = false;
+                        _pendingRetryTicks = 0;
+                        ClearPath();
+                        break;
+                    }
+                }
+            }
             _disableRefCount--;
             if (_disableRefCount == 0)
             {
@@ -823,7 +854,33 @@ namespace WemobaLan
             int effMinDistD4 = ComputeEffectiveStopDistD4(minDistD4);
             long directDx = (long)dstLogic.x - (long)srcLogic.x;
             long directDz = (long)dstLogic.z - (long)srcLogic.z;
-            if ((directDx * directDx + directDz * directDz) <= (long)effMinDistD4 * (long)effMinDistD4)
+            // RunBehaviorMesh ticks the driver before RunByPath's arrival
+            // check. Only bypass its stop radius for a matching stick contact.
+            long directSq = directDx*directDx + directDz*directDz;
+            _shortSlide = false;
+            if (minDistD4 == 5000 && directSq <= 5004L*5004 && mActor.ActorType == 0 &&
+                LanHooks.IsHumanControlledOperationActor(mActor))
+            {
+                CmdMoveForwardParam cmd = mActor.m_AISystem.m_BevTreeInputData.moveForwardParam;
+                if (cmd.capture && cmd.opmode != 2)
+                {
+                    bool shortSlide;
+                    LogicVector3 end = LanHooks.AdjustStickD4(srcLogic,cmd.targetPos,out shortSlide);
+                    if (shortSlide && Math.Abs(end.x-dstLogic.x) <= 2 && Math.Abs(end.z-dstLogic.z) <= 2)
+                    {
+                        EnsureCornerCapacity(2);
+                        _pathCorners[0] = srcLogic;
+                        _pathCorners[1] = end;
+                        _pathCount = 2;
+                        _pathIndex = 1;
+                        _minDistD4 = 0;
+                        _hasLastTarget = _isStopped = false;
+                        _shortSlide = true;
+                        return true;
+                    }
+                }
+            }
+            if (directSq <= (long)effMinDistD4 * (long)effMinDistD4)
             {
                 _minDistD4 = effMinDistD4;
                 _lastRequestedTarget = dstLogic;
@@ -1085,6 +1142,20 @@ namespace WemobaLan
                     nextSegPos.z += (int)((dz * moveD4) / segLen);
                 }
 
+                if (_shortSlide)
+                {
+                    // Recheck the actual budget-limited step after integer rounding.
+                    CmdMoveForwardParam cmd = mActor.m_AISystem.m_BevTreeInputData.moveForwardParam;
+                    long sx = nextSegPos.x-segBasePos.x, sz = nextSegPos.z-segBasePos.z;
+                    if (!cmd.capture || cmd.opmode == 2 ||
+                        sx*(cmd.targetPos.x-segBasePos.x)+sz*(cmd.targetPos.z-segBasePos.z) <= 0 ||
+                        !LanHooks.ValidSlideStep(segBasePos,nextSegPos))
+                    {
+                        _isStopped = true;
+                        ClearPath();
+                        return;
+                    }
+                }
                 if (posFilter != null)
                 {
                     LogicVector3 filteredSegPos = posFilter(mActor, segBasePos, nextSegPos);
