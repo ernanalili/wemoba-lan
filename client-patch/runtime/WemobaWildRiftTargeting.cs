@@ -362,6 +362,7 @@ namespace WemobaLan
             Vector3 origin, Vector2 direction, float reach, ref float best)
         {
             if (team == null || team.Members == null) return;
+            float pad = 0.04f * Screen.height;
             for (int i = 0; i < team.Members.Count; ++i)
             {
                 BattleActor a = team.Members[i];
@@ -374,8 +375,8 @@ namespace WemobaLan
                 if (!hero && !building && !unit) continue;
 
                 Vector3 screen = WemobaBattleResolution.WorldToScreenPoint(cam, Feet(a));
-                if (screen.z <= 0f || screen.x < 0f || screen.x > Screen.width ||
-                    screen.y < 0f || screen.y > Screen.height) continue;
+                if (screen.z <= 0f || screen.x < -pad || screen.x > Screen.width + pad ||
+                    screen.y < -pad || screen.y > Screen.height + pad) continue;
 
                 Vector2 offset = screen - origin;
                 if (offset.sqrMagnitude < 9f) continue;

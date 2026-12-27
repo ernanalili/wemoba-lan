@@ -1,0 +1,357 @@
+using MAMI_Logic;
+using MAMI_Logic.SkillLS;
+using Moba;
+using Moba.Skill;
+using MobaResDBMeta;
+using UnityEngine;
+
+namespace WemobaLan
+{
+    // Local input only. Never retain a pooled BattleInput or an authoritative actor/skill.
+    internal static class WemobaInputBuffer
+    {
+        private const string PrefEnabledKey = "Wemoba_InputBuffer_Enabled_v1";
+        private const string PrefWindowMsKey = "Wemoba_InputBuffer_WindowMs_v1";
+        private static int _enabled = -1;
+        private static int _windowMs = -1;
+
+        internal static bool Enabled
+        {
+            get
+            {
+                if (_enabled < 0) _enabled = PlayerPrefs.GetInt(PrefEnabledKey, 1) == 1 ? 1 : 0;
+                return _enabled != 0;
+            }
+            set
+            {
+                _enabled = value ? 1 : 0;
+                if (!value) Clear("disabled");
+                PlayerPrefs.SetInt(PrefEnabledKey, _enabled);
+            }
+        }
+
+        internal static int BufferWindowMs
+        {
+            get
+            {
+                if (_windowMs < 0) _windowMs = ClampWindow(PlayerPrefs.GetInt(PrefWindowMsKey, 180));
+                return _windowMs;
+            }
+            set
+            {
+                _windowMs = ClampWindow(value);
+                if (_windowMs == 0) Clear("disabled");
+                PlayerPrefs.SetInt(PrefWindowMsKey, _windowMs);
+            }
+        }
+
+        private static int ClampWindow(int ms)
+        {
+            return ms == 0 ? 0 : Mathf.Clamp(ms, 60, 240);
+        }
+
+        private enum BufferSource : byte
+        {
+            None, PendingRelease, UiRejectedSkill, LogicBlockedSkill, NormalAttackTap
+        }
+
+        private struct BufferedCommand
+        {
+            internal BufferSource Source;
+            internal int ActorId, SkillId, FingerIndex;
+            internal bool IsManual, WasControlled;
+            internal LogicVector3 Pos, Dir;
+            internal float EnqueueTime;
+            internal int EnqueueFrame, RestCd, Charges;
+        }
+
+        private static BufferedCommand _slot;
+        private static int _lastDispatchedSkillId, _lastDispatchedFrame;
+        private static int _offlineStart;
+        internal static bool InFingerEvent { get; private set; }
+
+        internal static void Clear(string reason)
+        {
+            _slot = new BufferedCommand();
+        }
+
+        internal static void ResetForBattle()
+        {
+            Clear("battle");
+            InFingerEvent = false;
+            _offlineStart = -1;
+            _lastDispatchedSkillId = 0;
+            _lastDispatchedFrame = -1;
+        }
+
+        private static BattleActor ActiveOwner()
+        {
+            BattleDriver driver = BattleDriver.Instance;
+            if (Enabled && BufferWindowMs > 0 && !WemobaLanSession.IsReplayMode &&
+                driver != null && driver.CurrentInputCollection != null && !driver.IsPause() && !driver.IsBattleFinished() &&
+                driver.CurrentBattle != null && !driver.CurrentBattle.CheckRunningComplete() &&
+                !driver.CurrentBattle.IsGuideMode() && !BattleUitls.IsArenaMode() &&
+                !(WemobaLanSession.IsOnlineGame && WemobaLanSession.MatchEndReported))
+            {
+                BattleActor actor = BattleUitls.GetOwnerControlledActor();
+                if (actor != null && !actor.IsInvalid && actor.actorInfo != null && !actor.actorInfo.IsDead() &&
+                    actor.OwnerBattle == driver.CurrentBattle && actor.m_AISystem != null && actor.m_AISystem.IsEnableCmd() &&
+                    actor.behavior.logicMovement.state != null && !actor.m_BuffCtrlEffect.IsInStory())
+                    return actor;
+            }
+            Clear("inactive");
+            return null;
+        }
+
+        // FindSkillById resolves the group's CURRENT variant even when passed the previous ID.
+        private static MobaSkill EligibleSkill(BattleActor actor, int id)
+        {
+            MobaSkill skill = actor.behavior.FindSkillById(id);
+            if (skill == null || skill.skillData.iSkillId != id || skill.IsPlaying() || skill.IsPassive()) return null;
+            MobaSkillData data = skill.skillData;
+            // Purification runs in ProcessAnyTimeSkill before command rejection.
+            if (data.targetType == MobaSkillData.TargetType.AdjustDir || data.targetType == MobaSkillData.TargetType.Friend ||
+                data.targetType == MobaSkillData.TargetType.EnemyHeroIcon || skill.CanCastAnyTime()) return null;
+            // Summoner skills are granted separately from learned hero spells (MobaSkill.PreClick).
+            if (!skill.IsNormalSkill() && !CapIndexCheck.IsSummonerSkill(data.iCapIndex) &&
+                actor.actorInfo.RoleData.GetSpellLevelCap(data.iCapIndex) == 0) return null;
+            int maxCdFrames = (BufferWindowMs * 15 + 999) / 1000;
+            if (skill.iRestCoolDownFrames > maxCdFrames ||
+                !actor.OwnerBattle.GetBattleSkillPtSystem().IsSkillUnlock(actor.actorInfo, data.iCapIndex / 10) ||
+                !skill.mConsume.IsEnough()) return null;
+            return skill;
+        }
+
+        private static int Charges(BattleActor actor, MobaSkill skill)
+        {
+            switch (skill.skillData.consumeType)
+            {
+                case SkillConsumeType.SCT_CUPID_LOVE: return actor.love;
+                case SkillConsumeType.SCT_ENERGE: return actor.mEnergy.mValue;
+                default: return 0;
+            }
+        }
+
+        private static bool Controlled(BattleActor actor, MobaSkill skill)
+        {
+            return actor.m_BuffCtrlEffect.IsInDebuff() || !actor.mAutoCtrl.IsAICanUICmd() ||
+                actor.actorInfo.attrib.GetState(ActorStateType.EPSI_CAN_NOT_SPELL_ATTACK) ||
+                actor.mTomatoMgr.HasTomato(Moba.Tomato.TomatoDef.Silence) ||
+                (skill.IsNormalSkill() && actor.m_BuffCtrlEffect.IsNoNormalAttInDebuff());
+        }
+
+        private static bool Blocked(BattleActor actor, MobaSkill skill)
+        {
+            if (skill.iRestCoolDownFrames > 0 || (skill.skillData.StatusChange == 0 &&
+                actor.mCommCD.IsInCDByCapIndex(skill.skillData.iCapIndex))) return true;
+            // CmdPre handles direct casts before the windup and RunAttack checks.
+            if (skill.IsDirectCast() || skill.IsHpSkill()) return false;
+            LogicState state = actor.behavior.logicMovement.state;
+            // The existing CmdPre hook already consumes targeted summoners in RunAttack.
+            if (state.stateId == ActorStateId.RunAttack) return !CapIndexCheck.IsSummonerSkill(skill.skillData.iCapIndex);
+            if (state.stateId != ActorStateId.Attacking) return false;
+            OpMethod op = state.GetSkillLSMethod();
+            return op != null && !op.CanTurnDir() && op.IsSkillFlowValid() && op.IsInQianYao() && !op.IsPlayNomalSkill();
+        }
+
+        private static void Capture(BattleActor actor, MobaSkill skill, BufferSource source, int finger,
+            bool manual, LogicVector3 pos, LogicVector3 dir)
+        {
+            int frame = actor.OwnerBattle.FrameCount;
+            int id = skill.skillData.iSkillId;
+            if (id == _lastDispatchedSkillId && frame - _lastDispatchedFrame < 2) return;
+            bool controlled = Controlled(actor, skill);
+            if (!controlled && !Blocked(actor, skill)) return;
+
+            _slot.ActorId = actor.ActorId;
+            _slot.SkillId = id;
+            _slot.FingerIndex = finger;
+            _slot.IsManual = manual;
+            _slot.Pos = pos;
+            _slot.Dir = dir;
+            _slot.WasControlled = controlled;
+            _slot.RestCd = skill.iRestCoolDownFrames;
+            _slot.Charges = Charges(actor, skill);
+            if (source == BufferSource.PendingRelease) _slot.Source = source;
+            else Arm(source, frame);
+        }
+
+        private static void Arm(BufferSource source, int frame)
+        {
+            _slot.Source = source;
+            _slot.EnqueueTime = Time.realtimeSinceStartup;
+            _slot.EnqueueFrame = frame;
+        }
+
+        // Native SkillCanCast already ran NGUI's allocating RaycastAll. Reuse its top hit
+        // and verify the current finger against the collider without a second scene query.
+        private static bool Hit(SkillFingerGestureBaseUI rec, Transform hit)
+        {
+            if (rec == null || !rec.enabled || !rec.enable || rec.GestureIndex != -1 ||
+                !rec.gameObject.activeInHierarchy || rec.skillItem == null || !hit.IsChildOf(rec.skillItem.transform)) return false;
+            PlaySkill play = rec.skillItem.GetComponent(typeof(PlaySkill)) as PlaySkill;
+            return play != null && play.m_SkillSprite != null && hit.IsChildOf(play.m_SkillSprite.transform);
+        }
+
+        private static int RejectedSkillId(Vector2 position)
+        {
+            GameObject hovered = UICamera.hoveredObject;
+            if (hovered == null || hovered.collider == null || UICamera.currentCamera == null) return 0;
+            RaycastHit hit;
+            if (!hovered.collider.Raycast(UICamera.currentCamera.ScreenPointToRay(position), out hit, Mathf.Infinity)) return 0;
+            Transform target = hovered.transform;
+            AidSkillRecocgnize[] aids = WemobaSkillCancelFix.GetCachedAids();
+            for (int i = 0; i < aids.Length; ++i)
+                if (Hit(aids[i], target)) return aids[i].SkillID;
+            SkillRecognize[] drags = WemobaSkillCancelFix.GetCachedDragRecs();
+            for (int i = 0; i < drags.Length; ++i)
+                if (Hit(drags[i], target)) return drags[i].SkillID;
+            return 0;
+        }
+
+        // BeginNormalFinger and the normal release paths also call ClearHoldNormalAttackState.
+        // Those synchronous pad resets must preserve a queued skill and the tap just captured.
+        internal static void OnPreFingerDown(FingerEvent e)
+        {
+            InFingerEvent = true;
+        }
+
+        internal static void OnPostFingerDown(FingerEvent e)
+        {
+            InFingerEvent = false;
+            BattleActor actor = ActiveOwner();
+            if (actor == null || e == null || e.Finger == null) return;
+            int index = e.Finger.Index;
+            if (WemobaSkillCancelFix.OwnsSkillFinger(index))
+            {
+                Clear("native_skill");
+                return;
+            }
+            int id = RejectedSkillId(e.Position);
+            if (id <= 0) return;
+            Clear("new_skill");
+            MobaSkill skill = EligibleSkill(actor, id);
+            if (skill == null || skill.IsNormalSkill()) return;
+            MobaSkillData.TargetType type = skill.skillData.targetType;
+            bool drag = type == MobaSkillData.TargetType.Dir || type == MobaSkillData.TargetType.Area;
+            Capture(actor, skill, drag ? BufferSource.PendingRelease : BufferSource.UiRejectedSkill,
+                index, false, LogicVector3.Zero(), LogicVector3.Zero());
+        }
+
+        internal static void OnPreFingerUp(FingerEvent e)
+        {
+            InFingerEvent = true;
+            _offlineStart = !WemobaLanSession.IsOnlineGame && ActiveOwner() != null
+                ? BattleDriver.Instance.CurrentInputCollection.GetCount() : -1;
+        }
+
+        internal static void OnPostFingerUp(FingerEvent e)
+        {
+            InFingerEvent = false;
+            if (e == null || e.Finger == null || ActiveOwner() == null) return;
+            int index = e.Finger.Index;
+            bool rejected = (_slot.Source == BufferSource.PendingRelease || _slot.Source == BufferSource.UiRejectedSkill) &&
+                _slot.FingerIndex == index;
+            if (WemobaSkillCancelFix.WasLastFingerCancelled(index) ||
+                (rejected && WemobaSkillCancelFix.IsRejectedReleaseInCancelZone(e.Position)))
+            {
+                Clear("cancel");
+                return;
+            }
+            if (_offlineStart >= 0)
+            {
+                BattleInputCollection inputs = BattleDriver.Instance.CurrentInputCollection;
+                for (int i = inputs.GetCount() - 1; i >= _offlineStart; --i)
+                {
+                    BattleInput input = inputs.GetAt(i);
+                    if (input.cmdId != 4) continue;
+                    ObserveOutgoingPlaySkill((BattleInputArgs_PlaySkill)input.args, input.mExtFriendActor);
+                    return;
+                }
+            }
+            if (rejected)
+            {
+                _slot.FingerIndex = -1;
+                if (_slot.Source == BufferSource.PendingRelease)
+                    Arm(BufferSource.UiRejectedSkill, BattleDriver.Instance.CurrentBattle.FrameCount);
+            }
+        }
+
+        internal static void ObserveOutgoingPlaySkill(BattleInputArgs_PlaySkill args, BattleActor friend)
+        {
+            // CmdPre saw this release before ControllerFramTick recycled its inputs.
+            // Skip the tail scan even if NotifyAcceptedCast clears the slot in the meantime.
+            if (!WemobaLanSession.IsOnlineGame && InFingerEvent) _offlineStart = -1;
+            BattleActor actor = ActiveOwner();
+            if (actor == null || friend != null) return;
+            MobaSkill skill = EligibleSkill(actor, args.skillID);
+            // Only the two explicit short-tap callbacks may enqueue a normal attack.
+            if (skill == null || skill.IsNormalSkill()) return;
+            Clear("outgoing_skill");
+            Capture(actor, skill, BufferSource.LogicBlockedSkill, -1, args.bManual, args.dst, args.dir);
+        }
+
+        internal static void ObserveNormalAttackTap()
+        {
+            BattleActor actor = ActiveOwner();
+            if (actor == null || (_slot.Source != BufferSource.None && _slot.Source != BufferSource.NormalAttackTap)) return;
+            Clear("new_tap");
+            MobaSkill skill = EligibleSkill(actor, actor.behavior.GetNormalSkillID());
+            if (skill != null && skill.IsNormalSkill())
+                Capture(actor, skill, BufferSource.NormalAttackTap, -1, false, LogicVector3.Zero(), LogicVector3.Zero());
+        }
+
+        internal static void NotifyAcceptedCast(AISystem ai, CmdCastSkillParam cast)
+        {
+            if (_slot.Source != BufferSource.None && cast != null && cast.mobaSkill != null &&
+                ai.m_Owner.ActorId == _slot.ActorId && cast.mobaSkill.skillData.iSkillId == _slot.SkillId)
+                Clear("accepted_cast");
+        }
+
+        internal static void TickInBattle()
+        {
+            if (_slot.Source == BufferSource.None) return;
+            BattleActor actor = ActiveOwner();
+            if (actor == null) return;
+            // A rejected directional gesture has no native release command. Its window starts on lift.
+            bool pending = _slot.Source == BufferSource.PendingRelease;
+            FingerGestures.Finger f = pending ? FingerGestures.GetFinger(_slot.FingerIndex) : null;
+            float age = pending ? 0f : Time.realtimeSinceStartup - _slot.EnqueueTime;
+            if (actor.ActorId != _slot.ActorId || age > BufferWindowMs * 0.001f ||
+                (pending && (f == null || !f.IsDown)))
+            {
+                Clear("expired");
+                return;
+            }
+            MobaSkill skill = EligibleSkill(actor, _slot.SkillId);
+            if (skill == null || skill.iRestCoolDownFrames > _slot.RestCd || Charges(actor, skill) != _slot.Charges)
+            {
+                Clear("skill_changed");
+                return;
+            }
+            // Ordinary CD countdown is expected. A rise, even below the original CD, indicates a new cast.
+            _slot.RestCd = skill.iRestCoolDownFrames;
+            if (Controlled(actor, skill))
+            {
+                if (!_slot.WasControlled) Clear("new_cc");
+                return;
+            }
+            _slot.WasControlled = false;
+            int frame = actor.OwnerBattle.FrameCount;
+            if (pending || frame <= _slot.EnqueueFrame ||
+                (_slot.Source == BufferSource.LogicBlockedSkill && age < 0.050f) || Blocked(actor, skill)) return;
+            string failure = string.Empty;
+            if (skill.IsNormalSkill() ? !actor.m_BuffCtrlEffect.IsCanCastNormalSkill(ref failure)
+                : !skill.IsDirectCast() && !actor.m_BuffCtrlEffect.IsCanCastSkill(ref failure, false)) return;
+
+            BattleDriver driver = BattleDriver.Instance;
+            BattleInput input = V.M.CreateSkillInput(_slot.SkillId, _slot.IsManual, _slot.Pos, _slot.Dir, -1);
+            // ControllerFramTick synchronously re-enters the LAN outgoing observer.
+            _lastDispatchedSkillId = _slot.SkillId;
+            _lastDispatchedFrame = frame;
+            Clear("dispatch");
+            driver.CurrentInputCollection.Append(input);
+            driver.ControllerFramTick();
+        }
+    }
+}

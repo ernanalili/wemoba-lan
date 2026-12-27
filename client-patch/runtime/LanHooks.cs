@@ -3410,6 +3410,7 @@ namespace WemobaLan
         {
             if (cast != null && cast.mobaSkill != null)
                 WemobaLanLockstepDriver.NoteAcceptedInput(ai.m_Owner, false);
+            WemobaInputBuffer.NotifyAcceptedCast(ai, cast);
         }
 
         public static void OnAcceptedMove(AISystem ai)
@@ -4697,6 +4698,7 @@ namespace WemobaLan
                 }
                 WemobaLanDetRandom.SeedAll(seed);
             }
+            WemobaInputBuffer.ResetForBattle();
         }
 
         public static bool OnSendCmdMoveEnd(Battle battle)
@@ -5200,6 +5202,7 @@ namespace WemobaLan
             catch (Exception ex) { CameraModuleError(2, "target", ex); }
             try { WemobaSkillCancelFix.TickInBattle(); }
             catch (Exception ex) { CameraModuleError(4, "cancel", ex); }
+            WemobaInputBuffer.TickInBattle();
             try { WemobaTargetRingOverlay.Tick(ResolveLocalOverlayTarget()); }
             catch (Exception ex) { CameraModuleError(6, "ring", ex); }
             if (cam == null) return;
@@ -5611,6 +5614,7 @@ namespace WemobaLan
 
         public static void OnBattleComplete(Battle battle)
         {
+            WemobaInputBuffer.ResetForBattle();
             WemobaHdTouchProxy.Clear();
             WemobaShopAndGems.ResetInBattlePreOrder();
             ClearHoldNormalAttackState();
@@ -9681,6 +9685,7 @@ namespace WemobaLan
 
         public static void ClearHoldNormalAttackState()
         {
+            if (!WemobaInputBuffer.InFingerEvent) WemobaInputBuffer.Clear("focus_or_disable");
             if (WemobaWildRiftTargeting.Cancel() && _holdingNormalPad != null)
             {
                 _holdingNormalPad.GestureIndex = -1;
@@ -9824,7 +9829,11 @@ namespace WemobaLan
                 if (!WemobaLanLockstepDriver.CanUnlock(owner)) return true;
                 if (!WemobaWildRiftTargeting.Aim(e.Position, false))
                 {
-                    if (!_normalPulseSent) V.M.UpdownLock(UpDownLock.InteractionType.None);
+                    if (!_normalPulseSent)
+                    {
+                        V.M.UpdownLock(UpDownLock.InteractionType.None);
+                        WemobaInputBuffer.ObserveNormalAttackTap();
+                    }
                 }
                 else if (!WemobaWildRiftTargeting.Cancelled)
                 {
@@ -9851,7 +9860,11 @@ namespace WemobaLan
             if (_normalFinger == null || e == null || e.Finger == null || e.Finger.Index != _normalFinger.Index) return;
             bool repeated = type == UpDownLock.InteractionType.None && _normalPulseSent;
             ClearHoldNormalAttackState();
-            if (!repeated && !IsBattleModalWindowOpenForHoldAttack()) mediator.UpdownLock(type);
+            if (!repeated && !IsBattleModalWindowOpenForHoldAttack())
+            {
+                mediator.UpdownLock(type);
+                if (type == UpDownLock.InteractionType.None) WemobaInputBuffer.ObserveNormalAttackTap();
+            }
         }
 
         public static void TickHoldNormalAttack()
@@ -12045,6 +12058,7 @@ namespace WemobaLan
 
         public static bool TryConsumeRunAttackSummonerCmd(Moba.AISystem ai, Moba.BattleInput input)
         {
+            if (!WemobaLanSession.IsOnlineGame && WemobaInputBuffer.InFingerEvent && input != null && input.cmdId == 4 && ai != null && ai.m_Owner == BattleUitls.GetOwnerControlledActor()) WemobaInputBuffer.ObserveOutgoingPlaySkill((BattleInputArgs_PlaySkill)input.args, input.mExtFriendActor);
             if (WemobaHeroFixes.TryConsumeRunAttackSummonerCmd(ai, input))
             {
                 return true;
@@ -12472,6 +12486,7 @@ namespace WemobaLan
 
         public static void OnLocalDriverDeInit()
         {
+            WemobaInputBuffer.ResetForBattle();
             WemobaHdTouchProxy.Clear();
             WemobaSmartAiV2.ResetMatchState();
             try { WemobaGraphicsQuality.EndBattleVisuals(); }

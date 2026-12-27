@@ -1002,6 +1002,7 @@ namespace WemobaLan
                                     ? bi.mExtFriendActor.ActorId
                                     : 0;
                                 encoded.t2 = (friendActorId << 1) | (psOut.bManual ? 1 : 0);
+                                if (isConnected && bi.cmdId == 4) WemobaInputBuffer.ObserveOutgoingPlaySkill(psOut, bi.mExtFriendActor);
                             }
                         }
                         encoded.player_id = myPid;

@@ -51,6 +51,11 @@ namespace WemobaLan
 
         private static AidSkillRecocgnize[] _cachedAids = new AidSkillRecocgnize[0];
         private static SkillRecognize[] _cachedDragRecs = new SkillRecognize[0];
+        private static int _lastCancelledFinger = -1;
+
+        internal static AidSkillRecocgnize[] GetCachedAids() { return _cachedAids; }
+        internal static SkillRecognize[] GetCachedDragRecs() { return _cachedDragRecs; }
+        internal static bool WasLastFingerCancelled(int index) { return index >= 0 && index == _lastCancelledFinger; }
 
         // ---- 动态取消按钮 UI 句柄（纯静态托管，无 MonoBehaviour） ----
         private static GameObject _cancelBtnRoot;
@@ -82,7 +87,10 @@ namespace WemobaLan
         private static readonly FingerRecognizer.FingerStationHandler _beforeStation = RestoreBeforeNative;
         private static readonly FingerRecognizer.FingerStationHandler _afterStation = OnStation;
         private static readonly FingerRecognizer.FingerMoveHandler _onMoveDelegate = OnGlobalFingerMove;
+        private static readonly FingerRecognizer.FingerDownHandler _beforeDown = WemobaInputBuffer.OnPreFingerDown;
+        private static readonly FingerRecognizer.FingerDownHandler _afterDown = WemobaInputBuffer.OnPostFingerDown;
         private static readonly FingerRecognizer.FingerUpHandler _onUpDelegate = OnGlobalFingerUp;
+        private static readonly FingerRecognizer.FingerUpHandler _afterUp = WemobaInputBuffer.OnPostFingerUp;
 
         public static void ResetMatchState()
         {
@@ -99,6 +107,7 @@ namespace WemobaLan
             _nextPeriodicCheckTime = 0f;
             _forceRefreshPending = true;
             _activeCancelFinger = -1;
+            _lastCancelledFinger = -1;
             _cancelBtnVisible = false;
             _cancelBtnHover = false;
         }
@@ -367,6 +376,8 @@ namespace WemobaLan
 
         private static void OnGlobalFingerUp(FingerEvent e)
         {
+            _lastCancelledFinger = -1;
+            WemobaInputBuffer.OnPreFingerUp(e);
             if (e == null || e.Finger == null || !_cancelBtnVisible ||
                 e.Finger.Index != _activeCancelFinger) return;
 
@@ -374,6 +385,7 @@ namespace WemobaLan
             bool inside = IsInCancelButtonHitZone(e.Position);
             HideCancelButton();
             if (!inside || BattleUitls.CurrentBattle == null) return;
+            _lastCancelledFinger = fingerIdx;
 
             for (int i = 0; i < _cachedAids.Length; i++)
             {
@@ -615,17 +627,36 @@ namespace WemobaLan
             // Wuzhishan shop R-50, quick-buy R-130. Stay on the physical
             // signal column even when the skill margin shifts the HUD inward.
             // Denglong reserves the outer column for portraits, shop at R-131.
-            bool lantern = uiMode == (int)SystemSetingsConstant.GamePlayUILayout.Denglong;
             Camera cam = ResolveUiCamera();
             Transform root = _cancelBtnRoot.transform;
             if (cam == null) return;
+            float scale;
+            root.position = cam.ScreenToWorldPoint(CancelButtonCenter(cam, root, sw, sh, uiMode, out scale));
+        }
+
+        private static Vector3 CancelButtonCenter(Camera cam, Transform root, int sw, int sh, int uiMode, out float scale)
+        {
+            bool lantern = uiMode == (int)SystemSetingsConstant.GamePlayUILayout.Denglong;
             Vector3 center = cam.WorldToScreenPoint(root.position);
             Vector3 edge = cam.WorldToScreenPoint(root.TransformPoint(Vector3.right * 100f));
-            float scale = Mathf.Abs(edge.x - center.x) / 100f;
+            scale = Mathf.Abs(edge.x - center.x) / 100f;
             if (scale <= 0f) scale = sh / 640f;
             float right = lantern ? 128f * scale + sw * WemobaSkillMargin.GetBattleRightInsetRatio() : 48f * scale;
             float top = (lantern ? 202f : 144f) * scale;
-            root.position = cam.ScreenToWorldPoint(new Vector3(sw - right, sh - top, center.z));
+            return new Vector3(sw - right, sh - top, center.z);
+        }
+
+        // A rejected press never owns a native gesture, so its cancel circle may not exist yet.
+        internal static bool IsRejectedReleaseInCancelZone(Vector2 position)
+        {
+            if (_cancelBtnVisible) return IsInCancelButtonHitZone(position);
+            Transform parent = ResolveHudParent(null, null);
+            Camera cam = ResolveUiCamera();
+            if (parent == null || cam == null) return false;
+            float scale;
+            Vector2 center = CancelButtonCenter(cam, parent, Screen.width, Screen.height, _lastUiMode, out scale);
+            float radius = CancelBtnSizeNgui * 0.5f * scale + CancelHitTolerancePx;
+            return (position - center).sqrMagnitude <= radius * radius;
         }
 
         private static void ShowCancelButton(int fingerIdx)
@@ -993,8 +1024,8 @@ namespace WemobaLan
         {
             EnsureReflection();
             _listenersAttached = true;
-            CheckChain(0, _fiFingerDownEvent, null, null);
-            CheckChain(1, _fiFingerUpEvent, _onUpDelegate, null);
+            CheckChain(0, _fiFingerDownEvent, _beforeDown, _afterDown);
+            CheckChain(1, _fiFingerUpEvent, _onUpDelegate, _afterUp);
             CheckChain(2, _fiFingerMoveEvent, _beforeMove, _onMoveDelegate);
             CheckChain(3, _fiFingerStationEvent, _beforeStation, _afterStation);
         }
@@ -1037,6 +1068,9 @@ namespace WemobaLan
             if (!_listenersAttached) return;
             _listenersAttached = false;
             Array.Clear(_checkedChains, 0, _checkedChains.Length);
+            FingerRecognizer.On_FingerDownHandler -= _beforeDown;
+            FingerRecognizer.On_FingerDownHandler -= _afterDown;
+            FingerRecognizer.On_FingerUpHandler -= _afterUp;
             try { FingerRecognizer.On_FingerMoveHandler -= _beforeMove; } catch { }
             try { FingerRecognizer.On_FingerStationHandler -= _beforeStation; } catch { }
             try { FingerRecognizer.On_FingerStationHandler -= _afterStation; } catch { }
