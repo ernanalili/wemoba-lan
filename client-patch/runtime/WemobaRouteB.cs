@@ -303,8 +303,11 @@ namespace WemobaLan
             long tangent = nx*dz < nz*dx ? -40000L : 40000L;
             LogicVector3 best = src;
             long progress = 0, alignment = 0;
-            // Keep the original first usable long ray. Only project short
-            // contacts on the second pass, in the same deterministic order.
+            bool hasLongBest = false;
+            LogicVector3 longBest = src;
+            long longAlign = -1, longProgress = 0;
+            // Pick the forward-aligned ray closest to the player's joystick direction
+            // (never pick a 90-degree sideways or backward ray around towers/jungle walls).
             for (int pass = 0; pass < 2; ++pass)
             {
                 for (int i = normal == 0 ? 1 : 0; i <= 8; ++i)
@@ -321,14 +324,26 @@ namespace WemobaLan
                     end = ProjectHeroD4(end);
                     x = end.x-src.x; z = end.z-src.z;
                     long sq = x*x+z*z;
+                    long dot = x*dx+z*dz;
+                    if (dot <= 0) continue;
                     if (pass == 0)
                     {
                         if (sq > 5000L*5000 &&
-                            ((end.x == contact.x && end.z == contact.z) || !WallD4(src,end))) return end;
+                            ((end.x == contact.x && end.z == contact.z) || !WallD4(src,end)))
+                        {
+                            long rayLen = ISqrt64Hooks(sq);
+                            long align = rayLen > 0 ? dot / rayLen : 0;
+                            if (!hasLongBest || align > longAlign || (align == longAlign && dot > longProgress))
+                            {
+                                hasLongBest = true;
+                                longAlign = align;
+                                longProgress = dot;
+                                longBest = end;
+                            }
+                        }
                         continue;
                     }
-                    long dot = x*dx+z*dz;
-                    if (sq < 300L*300 || sq > 5000L*5000 || dot <= 0 || WallD4(src,end)) continue;
+                    if (sq < 300L*300 || sq > 5000L*5000 || WallD4(src,end)) continue;
                     // Prefer forward progress over long lateral zigzags in a V.
                     // For equal progress prefer closer alignment to the tangent.
                     long along = Math.Abs(x*nz-z*nx)/ISqrt64Hooks(sq);
@@ -339,6 +354,7 @@ namespace WemobaLan
                         best = end;
                     }
                 }
+                if (pass == 0 && hasLongBest) return longBest;
             }
             shortSlide = progress != 0;
             return shortSlide ? best : ProjectHeroD4(hit);

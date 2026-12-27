@@ -13,11 +13,40 @@ namespace WemobaLan
 
         internal static bool Low(int pic) { return pic == 0 || pic == 2; }
 
+        internal static bool DirectHigh(int pic) { return pic == 1; }
+
+        internal static float ScaleForTier(int pic)
+        {
+            int shortEdge = Screen.width < Screen.height ? Screen.width : Screen.height;
+            if (shortEdge <= 0) return 1f;
+            if (pic == 2)
+            {
+                // 省电 (Low): visibly softer low-res (~45% scale, capped at 480p short edge)
+                float s = 0.45f;
+                if (shortEdge * s > 480f) s = 480f / shortEdge;
+                return s;
+            }
+            if (pic == 0)
+            {
+                // 流畅 (Mid): balanced mid-res (~62% scale, capped at 680p short edge)
+                float s = 0.62f;
+                if (shortEdge * s > 680f) s = 680f / shortEdge;
+                return s;
+            }
+            if (pic == 3)
+            {
+                // 超清 (HD): cap offscreen post-process RT at 900p short edge on 1080p+/2K screens
+                return shortEdge > 900 ? (900f / shortEdge) : 1f;
+            }
+            return 1f;
+        }
+
         internal static int Dimension(int pixels, int pic)
         {
-            if (!Low(pic)) return pixels;
-            // Scale the battle camera even on 720p/1080p screens. NGUI stays native.
-            return Mathf.RoundToInt(pixels * (pic == 2 ? 0.65f : 0.75f));
+            float s = ScaleForTier(pic);
+            if (s >= 0.999f) return pixels;
+            int scaled = Mathf.RoundToInt(pixels * s);
+            return scaled < 4 ? 4 : scaled;
         }
 
         // Use normalized viewport coordinates for our RT only. The UI cameras
@@ -127,9 +156,10 @@ namespace WemobaLan
             if (main == null) return;
             int pic = WemobaGraphicsQuality.GetPictureToggle();
             bool low = Low(pic);
+            bool directHigh = DirectHigh(pic);
             PostProcessChainInternal final = FindFinal(chain);
             Camera output = final == null ? null : final.camera;
-            bool ready = chain.enabled && output != null && output != main &&
+            bool ready = !directHigh && chain.enabled && output != null && output != main &&
                          output.gameObject.activeInHierarchy && output.targetTexture == null;
             int w = Dimension(Screen.width, pic), h = Dimension(Screen.height, pic);
             RenderTexture old = chain._originRenderTexture;
@@ -140,18 +170,18 @@ namespace WemobaLan
                 else next = Allocate(w, h, low ? 16 : 24);
             }
             ReleaseDistort(chain);
-            chain.toneMapping = pic != 2;
-            chain.bloomBlurIterations = pic == 3 ? 3 : 1;
-            if (chain.bloomRT0 != null && (old != next || low || next == null))
+            chain.toneMapping = pic == 3;
+            chain.bloomBlurIterations = pic == 3 ? 2 : 1;
+            if (chain.bloomRT0 != null && (old != next || low || directHigh || next == null))
             {
                 Object.Destroy(chain.bloomRT0);
                 chain.bloomRT0 = null;
             }
             // The stock bloom pass creates an unchecked RT during the final
             // draw. Preflight it now; a failed allocation still permits blit.
-            if (!low && next != null && chain.bloomRT0 == null)
+            if (pic == 3 && next != null && chain.bloomRT0 == null)
                 chain.bloomRT0 = Allocate(w / 4, h / 4, 0);
-            chain.fastBloom = !low && chain.bloomRT0 != null;
+            chain.fastBloom = pic == 3 && chain.bloomRT0 != null;
 
             // Commit only a complete main -> RT -> final pair, otherwise keep direct output.
             if (output != null && output != main)
@@ -165,7 +195,7 @@ namespace WemobaLan
             chain._height = h;
             chain._originRenderTexture = next;
             main.targetTexture = next;
-            if (low && next != null) scaledCamera = main;
+            if (next != null && (low || next.width != Screen.width || next.height != Screen.height)) scaledCamera = main;
             else if (main == scaledCamera) scaledCamera = null;
             if (old != null && old != next) Object.Destroy(old);
         }
@@ -177,6 +207,13 @@ namespace WemobaLan
             Camera output = final == null ? null : final.camera;
             Camera main = chain._cameraSelf;
             if (main == null) return;
+            if (DirectHigh(pic))
+            {
+                if (chain._originRenderTexture != null || main.targetTexture != null ||
+                    (output != null && output.enabled) || (final != null && final.enabled))
+                    Configure(chain);
+                return;
+            }
             if (chain._width != Dimension(Screen.width, pic) || chain._height != Dimension(Screen.height, pic) ||
                 main.targetTexture != chain._originRenderTexture ||
                 (chain._originRenderTexture != null && (output == null || !final.enabled || final.ppc != chain ||

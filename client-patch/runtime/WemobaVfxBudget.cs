@@ -148,21 +148,37 @@ namespace WemobaLan
             }
         }
 
-        private static LoadLevel Pressure(bool power)
+        private static LoadLevel Pressure(int pic)
         {
             int total = _active.Count;
-            if (total >= (power ? 18 : 28) || _activeHeavy >= (power ? 5 : 8)) return LoadLevel.Teamfight;
-            if (total >= (power ? 10 : 18) || _activeHeavy >= (power ? 3 : 5)) return LoadLevel.Busy;
+            if (pic == 2)
+            {
+                if (total >= 16 || _activeHeavy >= 4) return LoadLevel.Teamfight;
+                if (total >= 9 || _activeHeavy >= 2) return LoadLevel.Busy;
+                return LoadLevel.Normal;
+            }
+            if (pic == 1)
+            {
+                if (total >= 34 || _activeHeavy >= 9) return LoadLevel.Teamfight;
+                return LoadLevel.Normal;
+            }
+            if (total >= 26 || _activeHeavy >= 7) return LoadLevel.Teamfight;
+            if (total >= 16 || _activeHeavy >= 4) return LoadLevel.Busy;
             return LoadLevel.Normal;
         }
 
-        private static Budget SelectBudget(bool power, LoadLevel load, PrefabMeta meta, OwnerKind owner)
+        private static Budget SelectBudget(int pic, LoadLevel load, PrefabMeta meta, OwnerKind owner)
         {
             const int all = int.MaxValue;
             bool heavy = meta.Tier == WeightTier.Heavy;
             bool local = owner == OwnerKind.LocalPlayer;
             bool core = local || meta.IsUltimate;
-            if (!power)
+            if (pic == 1)
+            {
+                int keepHigh = heavy ? (core ? 8 : 7) : all;
+                return new Budget(0.75f, keepHigh, false);
+            }
+            if (pic == 0)
             {
                 if (load == LoadLevel.Normal) return new Budget(0.80f, all, false);
                 if (load == LoadLevel.Busy) return new Budget(0.70f, heavy ? 6 : all, false);
@@ -171,16 +187,16 @@ namespace WemobaLan
             }
 
             if (load == LoadLevel.Normal)
-                return heavy ? new Budget(0.50f, local ? 8 : 6, false)
-                             : new Budget(0.60f, all, false);
+                return heavy ? new Budget(0.45f, local ? 7 : 5, false)
+                             : new Budget(0.55f, all, false);
             if (load == LoadLevel.Busy)
-                return heavy ? new Budget(0.40f, local ? 6 : meta.IsUltimate ? 5 : 4, true)
-                             : new Budget(0.45f, core ? all : 4, false);
+                return heavy ? new Budget(0.35f, local ? 5 : meta.IsUltimate ? 4 : 3, true)
+                             : new Budget(0.40f, core ? all : 3, false);
             if (TrimAllyNonUltInPowerSaver && owner == OwnerKind.Ally && !meta.IsUltimate &&
                 meta.Tier >= WeightTier.MidHeavy)
                 return new Budget(0.25f, 2, true);
-            return heavy ? new Budget(0.30f, local ? 5 : meta.IsUltimate ? 4 : 3, true)
-                         : new Budget(0.35f, core ? 4 : 3, true);
+            return heavy ? new Budget(0.28f, local ? 4 : meta.IsUltimate ? 4 : 3, true)
+                         : new Budget(0.32f, core ? 4 : 3, true);
         }
 
         private struct PsOrig
@@ -317,10 +333,10 @@ namespace WemobaLan
 
         internal static void OnQualityRestoreCheck(int pic)
         {
-            // TickUnits calls this every smooth frame. Keep pressure across 0 <-> 2.
+            // TickUnits calls this every smooth frame. Keep pressure across budgeted tiers.
             if (_lastPic == pic) return;
             _lastPic = pic;
-            if (_active.Count != 0) RestoreAll(pic == 0 || pic == 2);
+            if (_active.Count != 0) RestoreAll(pic == 0 || pic == 1 || pic == 2);
         }
 
         internal static bool OnPostReplayEffect(PoolResItem item, EffectPlayer ep, GameObject parent)
@@ -341,7 +357,7 @@ namespace WemobaLan
             }
 
             bool power = pic == 2;
-            bool useBudget = power ? EnablePowerSaverBudget : pic == 0 && EnableSmoothBudget;
+            bool useBudget = power ? EnablePowerSaverBudget : ((pic == 0 || pic == 1) && EnableSmoothBudget);
             if (!useBudget)
             {
                 if (_active.Count != 0) RestoreAll(false);
@@ -359,13 +375,14 @@ namespace WemobaLan
 
             // Count exempt and light effects toward pressure without modifying them.
             if (meta.IsExempt || meta.Tier == WeightTier.Light) return true;
-            LoadLevel load = Pressure(power);
-            if (!power && ((load == LoadLevel.Normal && !entry.IsHeavy) ||
-                           (load == LoadLevel.Busy && meta.Tier == WeightTier.Clip3))) return true;
+            LoadLevel load = Pressure(pic);
+            if (pic == 1 && (load != LoadLevel.Teamfight || !entry.IsHeavy)) return true;
+            if (pic == 0 && ((load == LoadLevel.Normal && !entry.IsHeavy) ||
+                             (load == LoadLevel.Busy && meta.Tier == WeightTier.Clip3))) return true;
             bool needsOwner = power ? entry.IsHeavy || load != LoadLevel.Normal
                                     : entry.IsHeavy && load == LoadLevel.Teamfight;
             OwnerKind owner = needsOwner ? Owner(ep, parent) : OwnerKind.Unknown;
-            Budget budget = SelectBudget(power, load, meta, owner);
+            Budget budget = SelectBudget(pic, load, meta, owner);
             Apply(entry, ep, budget, meta.IsUltimate);
             return true;
         }

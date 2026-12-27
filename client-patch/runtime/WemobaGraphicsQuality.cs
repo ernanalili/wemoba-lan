@@ -445,27 +445,35 @@ namespace WemobaLan
             int pic = GetPictureToggle();
             if (pic == 2)
             {
-                // Low tier: leave headroom above the stock pool for projectiles.
-                V.MaxEffectInScene = 24;
-                V.MaxEffectInScene2 = 36;
-                V.MaxSingleEffectInScene = 10;
-                V.MaxSingleEffectInScene2 = 16;
+                // Low tier (省电): tighter scene effect budget while keeping projectiles reliable.
+                V.MaxEffectInScene = 18;
+                V.MaxEffectInScene2 = 28;
+                V.MaxSingleEffectInScene = 8;
+                V.MaxSingleEffectInScene2 = 12;
             }
             else if (pic == 0)
             {
-                // Middle tier
-                V.MaxEffectInScene = 48;
-                V.MaxEffectInScene2 = 72;
-                V.MaxSingleEffectInScene = 20;
-                V.MaxSingleEffectInScene2 = 32;
+                // Middle tier (流畅)
+                V.MaxEffectInScene = 40;
+                V.MaxEffectInScene2 = 60;
+                V.MaxSingleEffectInScene = 16;
+                V.MaxSingleEffectInScene2 = 24;
+            }
+            else if (pic == 1)
+            {
+                // High tier (清晰): crisp visuals with guarded teamfight cap
+                V.MaxEffectInScene = 56;
+                V.MaxEffectInScene2 = 84;
+                V.MaxSingleEffectInScene = 24;
+                V.MaxSingleEffectInScene2 = 36;
             }
             else
             {
-                // High (1) & HD (3)
-                V.MaxEffectInScene = pic == 3 ? 88 : 68;
-                V.MaxEffectInScene2 = pic == 3 ? 128 : 100;
-                V.MaxSingleEffectInScene = 32;
-                V.MaxSingleEffectInScene2 = 48;
+                // HD tier (超清)
+                V.MaxEffectInScene = 76;
+                V.MaxEffectInScene2 = 112;
+                V.MaxSingleEffectInScene = 28;
+                V.MaxSingleEffectInScene2 = 44;
             }
         }
 
@@ -673,7 +681,9 @@ namespace WemobaLan
             Skins.Clear();
         }
 
-        private static void ReduceSkins(BattleTeam team)
+        private static int _lastSkinPic = -1;
+
+        private static void ReduceSkins(BattleTeam team, int pic)
         {
             if (team == null || team.Members == null) return;
             List<BattleActor> actors = team.Members;
@@ -682,10 +692,15 @@ namespace WemobaLan
                 BattleActor actor = actors[i];
                 if (actor == null || actor.ActorType < 0 || actor.ActorType > 3 || actor.behavior == null ||
                     actor.behavior.actorMovement == null) continue;
+                bool isHero = actor.ActorType == 0;
+                // On High/HD never downgrade hero skinning quality; only trim non-hero CPU skinning.
+                if (isHero && (pic == 1 || pic == 3)) continue;
                 ActorEffectCtrl effects = actor.behavior.actorMovement.actorEffect;
                 Renderer[] parts = effects == null ? null : effects.CachedRenderers;
                 if (parts == null) continue;
-                SkinQuality quality = actor.ActorType == 0 ? SkinQuality.Bone2 : SkinQuality.Bone1;
+                SkinQuality quality = pic == 2 ? SkinQuality.Bone1
+                    : (pic == 0 ? (isHero ? SkinQuality.Bone2 : SkinQuality.Bone1) : SkinQuality.Bone1);
+                bool changeQuality = pic != 3;
                 for (int j = 0; j < parts.Length; ++j)
                 {
                     SkinnedMeshRenderer r = parts[j] as SkinnedMeshRenderer;
@@ -694,7 +709,7 @@ namespace WemobaLan
                     Skin old;
                     if (!Skins.TryGetValue(id, out old) || old.Renderer != r)
                         Skins[id] = new Skin { Renderer = r, Quality = r.quality, Offscreen = r.updateWhenOffscreen };
-                    if (r.quality != quality) r.quality = quality;
+                    if (changeQuality && r.quality != quality) r.quality = quality;
                     if (r.updateWhenOffscreen) r.updateWhenOffscreen = false;
                 }
             }
@@ -718,23 +733,25 @@ namespace WemobaLan
             WemobaEffectSanitizer.RestoreEmission();
             WemobaHudPerf.Reset();
             _nextSkinFrame = 0;
+            _lastSkinPic = -1;
         }
 
         private static void TickUnits(int pic)
         {
             Shadows(pic == 2 || pic == 0);
-            if (pic != 2)
+            if (pic != _lastSkinPic)
             {
                 if (Skins.Count != 0) RestoreSkins();
-                WemobaEffectSanitizer.RestoreEmission();
-                return;
+                _lastSkinPic = pic;
+                _nextSkinFrame = 0;
             }
+            if (pic != 2) WemobaEffectSanitizer.RestoreEmission();
             Battle battle = BattleUitls.CurrentBattle;
             if (battle == null || (!_pendingVisuals && Time.frameCount < _nextSkinFrame)) return;
             _nextSkinFrame = Time.frameCount + 24;
-            ReduceSkins(battle.BlueTeam);
-            ReduceSkins(battle.RedTeam);
-            ReduceSkins(battle.WhiteTeam);
+            ReduceSkins(battle.BlueTeam, pic);
+            ReduceSkins(battle.RedTeam, pic);
+            ReduceSkins(battle.WhiteTeam, pic);
         }
 
         internal static void TickBattleVisuals()

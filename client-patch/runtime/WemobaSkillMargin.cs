@@ -358,10 +358,17 @@ namespace WemobaLan
                 Color btnBg = new Color(0.12f, 0.18f, 0.28f, 0.94f);
                 Color pillBg = new Color(0.08f, 0.12f, 0.20f, 0.94f);
 
-                // Centered cleanly on left side of "设置" title (absolute X = 310 - 610 = -300, Y = +223; no FPS button in battle).
-                _targetLabel = CreateButton(root, "BtnTargetStyle", WemobaWildRiftTargeting.Label, -610f, 0f, 176, 34, btnBg, borderGold, 10, uiLayer,
-                    new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle));
-                // Absolute X [-200,-92], between target style (ends -212) and title (starts -77).
+                if (!WemobaWildRiftTargeting.FeatureHidden)
+                {
+                    // Centered cleanly on left side of "设置" title (absolute X = 310 - 610 = -300, Y = +223; no FPS button in battle).
+                    _targetLabel = CreateButton(root, "BtnTargetStyle", WemobaWildRiftTargeting.Label, -610f, 0f, 176, 34, btnBg, borderGold, 10, uiLayer,
+                        new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle));
+                }
+                else
+                {
+                    _targetLabel = null;
+                }
+                // Absolute X [-200,-92], to the left of title (starts -77).
                 CreateButton(root, "BtnRepairRender", "修复黑屏", -456f, 0f, 108, 34, btnBg, borderGold, 10, uiLayer,
                     new UIEventListener.VoidDelegate(OnRepairRender));
                 CreateButton(root, "BtnMarginMinus", "-", -160f, 0f, 38, 34, btnBg, borderGold, 10, uiLayer,

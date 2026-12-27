@@ -26,7 +26,10 @@ namespace WemobaLan
         private static string _reason;
 
         private static bool DirectOutput { get { return _hd != null && _main != null && _main.targetTexture == null; } }
-        internal static bool HasDirectCamera { get { return DirectOutput; } }
+        internal static bool HasDirectCamera
+        {
+            get { return DirectOutput && !WemobaBattleResolution.DirectHigh(WemobaGraphicsQuality.GetPictureToggle()); }
+        }
 
         internal static void ResetMatch()
         {
@@ -241,7 +244,7 @@ namespace WemobaLan
             LODManager lod = LODManager.Instance;
             if (_fx == null && lod != null)
                 lod.SetLod(LOD_TYPE.DISTORT, pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE);
-            return _coveredTarget != null;
+            return WemobaBattleResolution.DirectHigh(pic) ? (_coveredTarget == null) : (_coveredTarget != null);
         }
 
         private static void RestoreDirect(bool manual)
@@ -255,12 +258,21 @@ namespace WemobaLan
 
         private static string HdFault(int pic)
         {
+            if (WemobaBattleResolution.DirectHigh(pic))
+            {
+                if (!_main.enabled) return "disabled";
+                if (_main.targetTexture != null || _hd._originRenderTexture != null ||
+                    (_final != null && _final.enabled) || (_hdFinal != null && _hdFinal.enabled)) return "hd-tier";
+                if (_fx == null && LODManager.Instance != null && LODManager.Instance.GetLod(LOD_TYPE.DISTORT) != LOD_STATE.DISABLE)
+                    return "hd-distort-lod";
+                return null;
+            }
             if (!_main.enabled || !_hd.enabled || (!WemobaBattleResolution.Low(pic) && !Supported(_hd.postProcessingShader))) return "hd-support";
             if (!FinalReady() || _hdFinal == null || !_hdFinal.enabled ||
                 !object.ReferenceEquals(_hdFinal.ppc, _hd)) return "hd-final";
             if ((!WemobaBattleResolution.Low(pic) && _hd.postProcessingMaterial == null) ||
-                _hd.toneMapping != (pic != 2) ||
-                (_hd.fastBloom && _hd.bloomBlurIterations != (pic == 3 ? 3 : 1))) return "hd-tier";
+                _hd.toneMapping != (pic == 3) ||
+                (_hd.fastBloom && _hd.bloomBlurIterations != (pic == 3 ? 2 : 1))) return "hd-tier";
             if (_fx == null && LODManager.Instance != null && LODManager.Instance.GetLod(LOD_TYPE.DISTORT) !=
                 (pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE)) return "hd-distort-lod";
             RenderTexture rt = _hd._originRenderTexture;
@@ -308,10 +320,18 @@ namespace WemobaLan
                          (_legacy == null || !_legacy.enabled)) fault = "orphan-target";
                 else if (_hd != null)
                 {
-                    if (DirectOutput && _hd.enabled && _hdFinal != null && _hdFinal.gameObject.activeInHierarchy)
-                        ApplyCameraQuality(rig);
-                    fault = DirectOutput ? "direct" : HdFault(pic);
-                    if (fault == "hd-tier" && ApplyCameraQuality(rig)) fault = HdFault(pic);
+                    if (WemobaBattleResolution.DirectHigh(pic))
+                    {
+                        fault = HdFault(pic);
+                        if (fault == "hd-tier" && ApplyCameraQuality(rig)) fault = HdFault(pic);
+                    }
+                    else
+                    {
+                        if (DirectOutput && _hd.enabled && _hdFinal != null && _hdFinal.gameObject.activeInHierarchy)
+                            ApplyCameraQuality(rig);
+                        fault = DirectOutput ? "direct" : HdFault(pic);
+                        if (fault == "hd-tier" && ApplyCameraQuality(rig)) fault = HdFault(pic);
+                    }
                 }
                 else if (_fx != null && (_legacy == null || !_legacy.enabled))
                 {

@@ -78,8 +78,8 @@ namespace WemobaLan
         }
 
         // Batch cooldown and portrait changes independently of moving HUD geometry.
-        private static int sampled = -1, mask, portrait, hud;
-        private static bool maskDue, portraitDue, hudDue, highRefresh;
+        private static int sampled = -1, mask, portrait, hud, maskHigh, portraitHigh;
+        private static bool maskDue, portraitDue, hudDue, maskHighDue, portraitHighDue, highRefresh;
         private static bool Due(ref int bucket, int value)
         {
             if (bucket == value) return false;
@@ -94,7 +94,9 @@ namespace WemobaLan
             sampled = frame;
             float time = Time.unscaledTime;
             maskDue = Due(ref mask, (int)(time * 15));
+            maskHighDue = Due(ref maskHigh, (int)(time * 24));
             portraitDue = Due(ref portrait, (int)(time * 10));
+            portraitHighDue = Due(ref portraitHigh, (int)(time * 15));
             highRefresh = WemobaGraphicsQuality.ResolveTargetFps() > 60;
             hudDue = highRefresh || Due(ref hud, (int)(time * 30));
         }
@@ -108,14 +110,15 @@ namespace WemobaLan
         public static void Fill(UISprite sprite, float value)
         {
             Sample();
-            if (!Reduced() || maskDue || value <= 0 || value >= 1 || sprite.fillAmount == 0 || sprite.fillAmount == 1)
+            bool due = Reduced() ? maskDue : maskHighDue;
+            if (due || value <= 0 || value >= 1 || sprite.fillAmount == 0 || sprite.fillAmount == 1)
                 if (sprite.fillAmount != value) sprite.fillAmount = value;
         }
 
         public static bool SkipPortrait()
         {
             Sample();
-            return Reduced() && !portraitDue;
+            return Reduced() ? !portraitDue : !portraitHighDue;
         }
 
         public static void PortraitIcon(UISprite sprite, string name)
@@ -125,8 +128,8 @@ namespace WemobaLan
 
         // There are separate HUDText pools for each target and damage type.
         // Limit the live set across pools, returning entries to their own owner.
-        private static readonly HUDText[] owners = new HUDText[16];
-        private static readonly HUDText.Entry[] entries = new HUDText.Entry[16];
+        private static readonly HUDText[] owners = new HUDText[32];
+        private static readonly HUDText.Entry[] entries = new HUDText.Entry[32];
         private static int tracked;
 
         internal static void ResetHud()
@@ -138,9 +141,9 @@ namespace WemobaLan
 
         public static void TrackText(HUDText text)
         {
-            if (!Reduced()) return;
             HUDText.Entry added = text.mList[text.mList.Count - 1];
-            int cap = WemobaGraphicsQuality.GetPictureToggle() == 2 ? 12 : 16;
+            int pic = WemobaGraphicsQuality.GetPictureToggle();
+            int cap = pic == 2 ? 10 : (pic == 0 ? 16 : (pic == 1 ? 24 : 32));
             int kept = 0;
             for (int i = 0; i < tracked; ++i)
             {
@@ -202,7 +205,7 @@ namespace WemobaLan
                     Vector3 pos = parent == null ? h.posInRange : parent.InverseTransformPoint(h.posInRange);
                     pos.z = 0;
                     Sample();
-                    if (wasVisible && !highRefresh && Reduced() && h.attachedActor.battleActor != null &&
+                    if (wasVisible && !highRefresh && h.attachedActor.battleActor != null &&
                         h.attachedActor.battleActor.ActorType != 0 && (pos - h.trans.localPosition).sqrMagnitude <= 0.25f)
                     {
                         h.UpdateVisible();

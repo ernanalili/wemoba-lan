@@ -90,6 +90,7 @@ namespace WemobaLan
             public int LastHpSampleVal;
             public int RecentBurstLossPctD4;
             public bool InRetreatHysteresis;
+            public bool EmergencyRetreat;
             public int TowerAggroStartMs;
             public int DeathCount;
             public int RetreatTowerActorId;
@@ -1021,7 +1022,7 @@ namespace WemobaLan
 
         public static int OverrideCheckUnderTowerEscape(BattleActor actor)
         {
-            if (ResolveHeroAiTier(actor) == TIER_VANILLA) return -1;
+            if (ResolveHeroAiTier(actor) == TIER_VANILLA && !IsOfflineEasyBotHero(actor)) return -1;
             Battle battle = actor.OwnerBattle;
             EnsureBattleFresh(battle);
             int idx = GetSlotIndex(actor);
@@ -1103,7 +1104,15 @@ namespace WemobaLan
                 _slots[slotIdx].InRetreatHysteresis = true;
                 return 1;
             }
-            bool ttkDisadv = (nearEnemies > 0 && WemobaAiMacroAndBuild.EvaluateCombatAdvantageD4(owner, 4000) <= -3800);
+            int combatAdvantage = nearEnemies > 0 ? WemobaAiMacroAndBuild.EvaluateCombatAdvantageD4(owner, 4000) : 0;
+            if (nearAllies <= 1 && nearEnemies >= 2 && combatAdvantage <= -2800 && myHpPct <= 5500)
+            {
+                input.escapeParam.escapeType = Bev_HeroEscapeType.BEVESCAPE_LINE;
+                _slots[slotIdx].EmergencyRetreat = true;
+                _slots[slotIdx].InRetreatHysteresis = true;
+                return 1;
+            }
+            bool ttkDisadv = combatAdvantage <= -3800;
             bool outnumberedOrBurst = (nearEnemies > nearAllies) || (_slots[slotIdx].RecentBurstLossPctD4 >= 1800) || ttkDisadv;
 
             int enterThreshold;
@@ -1117,14 +1126,17 @@ namespace WemobaLan
             }
             if (outnumberedOrBurst)
             {
-                enterThreshold += 600;
+                enterThreshold += nearEnemies > nearAllies && nearEnemies >= 2 ? 1000 : 600;
             }
             int exitThreshold = enterThreshold + 1000; // +10% Schmitt Trigger hysteresis band
 
             if (_slots[slotIdx].InRetreatHysteresis)
             {
+                bool recovered = nearEnemies <= nearAllies && combatAdvantage > -1800;
+                if (_slots[slotIdx].EmergencyRetreat && !recovered) exitThreshold = 6500;
                 if (myHpPct >= exitThreshold || nearEnemies == 0)
                 {
+                    _slots[slotIdx].EmergencyRetreat = false;
                     _slots[slotIdx].InRetreatHysteresis = false;
                 }
                 else
@@ -1878,6 +1890,7 @@ namespace WemobaLan
                 ai.SetBevCmdEscapeFinished();
                 ai.SetBevCmdRescueBaseFinished();
                 slot.InRetreatHysteresis = false;
+                slot.EmergencyRetreat = false;
                 ai.EnableVisual(true);
                 owner.AIActorAIVisual.UnLockTarget();
                 ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKPATH, true);

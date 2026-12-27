@@ -920,28 +920,37 @@ namespace WemobaLan
             return true;
         }
 
-        private bool ShouldDeferPendingMoveForwardForSkillDebounce(float now)
+        private bool IsActorInRunAttackState(BattleActor actor)
+        {
+            return actor != null && actor.behavior != null && actor.behavior.logicMovement != null &&
+                actor.behavior.logicMovement.state != null &&
+                actor.behavior.logicMovement.state.stateId == ActorStateId.RunAttack;
+        }
+
+        private bool ShouldDeferPendingMoveForwardForSkillDebounce(float now, BattleActor myActor)
         {
             if (!_hasPendingMoveForward)
+            {
+                return false;
+            }
+            // Keep the cast frame free of movement, then steer RunAttack immediately.
+            if (_currFrame == _lastLocalNonNormalSkillFrame) return true;
+            if (IsActorInRunAttackState(myActor))
             {
                 return false;
             }
             float sinceSkill = now - _lastLocalNonNormalSkillSendTime;
             if (sinceSkill >= 0f && sinceSkill < 0.095f)
             {
-                if (_currFrame == _lastLocalNonNormalSkillFrame && sinceSkill < 0.068f)
-                {
-                    return true;
-                }
                 return !HasSignificantMoveForwardTurn(_pendingMoveForward.t5, _pendingMoveForward.t6);
             }
             return false;
         }
 
-        private void FlushPendingMoveForwardToBatch(float now)
+        private void FlushPendingMoveForwardToBatch(float now, BattleActor myActor)
         {
             if (!_hasPendingMoveForward) return;
-            if (ShouldDeferPendingMoveForwardForSkillDebounce(now)) return;
+            if (ShouldDeferPendingMoveForwardForSkillDebounce(now, myActor)) return;
             _pendingMoveForward.frame_cnt = (int)_currFrame;
             _outgoingBatch.Add(_pendingMoveForward);
             _lastMoveForwardDirX = _pendingMoveForward.t5;
@@ -1020,7 +1029,7 @@ namespace WemobaLan
                 }
             }
 
-            FlushPendingMoveForwardToBatch(now);
+            FlushPendingMoveForwardToBatch(now, myActor);
             comm_sync_struct pickSync = new comm_sync_struct();
             pickSync.cmd_id = 7;
             pickSync.player_id = myPid;
@@ -1134,7 +1143,7 @@ namespace WemobaLan
                             {
                                 if (encoded.cmd_id == 7)
                                 {
-                                    FlushPendingMoveForwardToBatch(now);
+                                    FlushPendingMoveForwardToBatch(now, myActor);
                                     BattleActor picked = (encoded.t1 > 0 && CurrentBattle != null && CurrentBattle.ActorManager != null)
                                         ? CurrentBattle.ActorManager.GetActorById(encoded.t1)
                                         : null;
@@ -1173,7 +1182,7 @@ namespace WemobaLan
                                     }
                                     else
                                     {
-                                        FlushPendingMoveForwardToBatch(now);
+                                        FlushPendingMoveForwardToBatch(now, myActor);
                                     }
                                     // Only prepend unsynced myActor.curAim Pick when curAim actually differs from
                                     // _lastSyncedAimActorId, this batch carries no explicit Pick(7), and none is in flight.
@@ -1190,7 +1199,7 @@ namespace WemobaLan
                                 }
                                 else
                                 {
-                                    FlushPendingMoveForwardToBatch(now);
+                                    FlushPendingMoveForwardToBatch(now, myActor);
                                 }
                                 _outgoingBatch.Add(encoded);
                                 if (encoded.cmd_id == 7)
@@ -1236,12 +1245,13 @@ namespace WemobaLan
 
             if (_hasPendingMoveForward &&
                 _currFrame > 0L &&
-                !ShouldDeferPendingMoveForwardForSkillDebounce(now) &&
-                (now - _lastMoveForwardSendTime >= 0.042f ||
-                 (now - _lastMoveForwardSendTime >= 0.030f &&
+                !ShouldDeferPendingMoveForwardForSkillDebounce(now, myActor) &&
+                ((_lastMoveForwardDirX == 0 && _lastMoveForwardDirZ == 0) ||
+                 now - _lastMoveForwardSendTime >= 0.025f ||
+                 (now - _lastMoveForwardSendTime >= 0.015f &&
                   HasSignificantMoveForwardTurn(_pendingMoveForward.t5, _pendingMoveForward.t6))))
             {
-                FlushPendingMoveForwardToBatch(now);
+                FlushPendingMoveForwardToBatch(now, myActor);
             }
 
             int extStartIdx = _outgoingBatch.Count;

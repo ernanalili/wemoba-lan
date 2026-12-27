@@ -8,6 +8,9 @@ namespace WemobaLan
     // Local HUD/input only. Never consulted when replaying an authoritative frame.
     internal static class WemobaWildRiftTargeting
     {
+        // Temporarily hidden & forced back to official vanilla targeting (Style == 0);
+        // keep implementation intact so it can be re-enabled in a future release.
+        internal static readonly bool FeatureHidden = true;
         private const string Key = "Wemoba_TargetLockStyle_v1";
         private static int _style = -1;
         private static EnemyListCtrl _list;
@@ -25,6 +28,7 @@ namespace WemobaLan
         {
             get
             {
+                if (FeatureHidden) return 0;
                 if (_style < 0)
                 {
                     _style = PlayerPrefs.GetInt(Key, 0);

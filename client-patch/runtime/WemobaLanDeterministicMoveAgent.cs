@@ -669,6 +669,26 @@ namespace WemobaLan
             _disableRefCount++;
         }
 
+        internal static void OnHeroRespawnOrReborn(BattleHero hero)
+        {
+            if (hero == null || !LanHooks.ShouldUseAuthoritativeNav()) return;
+            WemobaLanDeterministicMoveAgent ag;
+            if (!sAgentByActorId.TryGetValue(hero.ActorId, out ag) || ag == null) return;
+            ag._disableRefCount = 0;
+            ag._forcedMoveThisTick = false;
+            ag._isStopped = true;
+            ag._hasPendingTarget = false;
+            ag._pendingRetryTicks = 0;
+            ag._visualGlideActive = false;
+            ag.ClearPath();
+            if (hero.actorInfo != null && hero.actorInfo.Transform != null)
+            {
+                ag._preTickLogicPos = hero.actorInfo.Transform.position;
+                ag._hasPreTickLogicPos = true;
+                ag.SyncVisualBaselineFromLogic();
+            }
+        }
+
         public override void DecDisableRefCount()
         {
             if (_disableRefCount <= 0)
@@ -678,30 +698,40 @@ namespace WemobaLan
             }
             // BackToBaseEffect brackets the position write with Add/Dec.
             // Capture it here, before SkillFlowMgr retires the flow this tick.
-            if (mActor.ActorType == 0 && LanHooks.ShouldUseAuthoritativeNav())
+            if (mActor != null && mActor.ActorType == 0 && mActor.actorInfo != null &&
+                mActor.actorInfo.Transform != null && LanHooks.ShouldUseAuthoritativeNav())
             {
                 LogicVector3 spawn = mActor.actorInfo.m_SpawnPos;
                 LogicVector3 pos = mActor.actorInfo.Transform.position;
-                if (Math.Abs(pos.x-spawn.x) <= 2 && Math.Abs(pos.z-spawn.z) <= 2)
+                if (Math.Abs(pos.x - spawn.x) <= 50 && Math.Abs(pos.z - spawn.z) <= 50)
                 {
-                    List<SkillFlow> flows = BattleDriver.Instance.skillFlowMgr.playingFlow;
-                    for (int i = 0; i < flows.Count; ++i)
+                    BattleDriver drv = BattleDriver.Instance;
+                    List<SkillFlow> flows = (drv != null && drv.skillFlowMgr != null) ? drv.skillFlowMgr.playingFlow : null;
+                    if (flows != null)
                     {
-                        SkillFlow flow = flows[i];
-                        if (flow.actor != mActor.actorInfo || flow.state != SkillFlowState.Running ||
-                            flow.skillData == null || flow.skillData.iSkillId != 9990201) continue;
-                        pos.x = spawn.x;
-                        pos.z = spawn.z;
-                        mActor.actorInfo.Transform.position = pos;
-                        // Sweep only subsequent displacements from the fountain.
-                        // Commit still projects the landing and snaps the visual.
-                        _preTickLogicPos = pos;
-                        _hasVisualState = _visualGlideActive = false;
-                        _isStopped = true;
-                        _hasPendingTarget = false;
-                        _pendingRetryTicks = 0;
-                        ClearPath();
-                        break;
+                        for (int i = 0; i < flows.Count; ++i)
+                        {
+                            SkillFlow flow = flows[i];
+                            if (flow == null || flow.actor != mActor.actorInfo || flow.state != SkillFlowState.Running) continue;
+                            // NEVER touch flow.skillData directly: buff flows have bIsBuff=true and mobaSkill=null,
+                            // which causes SkillFlow.get_skillData() to throw NullReferenceException and leak _disableRefCount!
+                            SkillInfoCarrier info = flow.skillInfo;
+                            if (info == null || info.bIsBuff || info.mobaSkill == null ||
+                                info.mobaSkill.skillData == null || info.mobaSkill.skillData.iSkillId != 9990201) continue;
+                            pos.x = spawn.x;
+                            pos.z = spawn.z;
+                            mActor.actorInfo.Transform.position = pos;
+                            // Sweep only subsequent displacements from the fountain.
+                            // Commit still projects the landing and snaps the visual.
+                            _preTickLogicPos = pos;
+                            _hasPreTickLogicPos = true;
+                            _hasVisualState = _visualGlideActive = false;
+                            _isStopped = true;
+                            _hasPendingTarget = false;
+                            _pendingRetryTicks = 0;
+                            ClearPath();
+                            break;
+                        }
                     }
                 }
             }

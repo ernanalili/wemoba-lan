@@ -3381,14 +3381,173 @@ namespace WemobaLan
 
         public static bool IgnoreWindupJitter(AISystem ai, BattleInput input)
         {
-            if (!WemobaLanSession.IsOnlineGame || input == null || input.cmdId != 2 ||
-                ai.m_Owner == null || !ai.m_Owner.IsCmdMoving() || !ai.HasSkillStart()) return false;
+            BattleActor owner = ai.m_Owner;
+            if (input == null || input.cmdId != 2 || owner == null || owner.ActorType != 0 ||
+                !IsHumanControlledOperationActor(owner) ||
+                (!ShouldUseAuthoritativeNav() && (owner.OwnerBattle.IsAutoBattle() || owner.GetPVPMobaHostAI())) ||
+                !ai.HasSkillStart()) return false;
             BattleInputArgs_MoveForward move = input.args as BattleInputArgs_MoveForward;
-            if (move == null || move.mode != 1) return false;
-            long x = (long)move.screenDir.x - ai.m_lastScreenDir.x;
-            long z = (long)move.screenDir.z - ai.m_lastScreenDir.z;
-            // HasSkillStart guards only normal windup. Keep real turns and MoveEnd immediate.
-            return x >= -800 && x <= 800 && z >= -800 && z <= 800 && x*x + z*z <= 640000L;
+            if (move == null || move.mode != 1 || (move.screenDir.x == 0 && move.screenDir.z == 0)) return false;
+
+            long turnSq = (move.screenDir - ai.m_lastScreenDir).magnitudeSq;
+            if (owner.IsCmdMoving() && turnSq <= 300L * 300L)
+            {
+                LogicVector3 travel = move.dst - owner.actorInfo.Position;
+                bool stationary = travel.x == 0 && travel.z == 0;
+                BattleActor target = owner.AIActorAIVisual.GetTarget();
+                if (target != null && target.actorInfo != null)
+                {
+                    LogicVector3 toward = target.actorInfo.Position - owner.actorInfo.Position;
+                    LogicVector3 dir = stationary ? move.screenDir : travel;
+                    long dot = (long)dir.x * toward.x + (long)dir.z * toward.z;
+                    // A steady push or a lateral/retreat command must still cancel windup.
+                    if (dot > 0 && stationary && turnSq > 0 && turnSq <= 50L * 50L) return true;
+                }
+            }
+            ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, false);
+            owner.SetScreenPointChanged(true);
+            ai.m_lastScreenDir = move.screenDir;
+            return false;
+        }
+
+        public static bool AllowMoveDuringNormalWindup(BattleActor owner, MAMI_Logic.SkillLS.OpMethod skill)
+        {
+            if (!owner.screenPointChanged) return false;
+            SkillInfoCarrier carrier = skill.GetSkillInfoCarrier();
+            return carrier != null && carrier.mobaSkill != null && carrier.mobaSkill.IsNormalSkill();
+        }
+
+        public static bool IsLogicRunAttack(BattleActor owner)
+        {
+            LogicState state = owner.behavior.logicMovement.state;
+            return state != null && state.stateId == ActorStateId.RunAttack;
+        }
+
+        private static bool IsMobaNeutral(BattleActor actor)
+        {
+            return actor.Team != null && IsNeutralMonster(actor) && actor.OwnerBattle.IsMobaMode();
+        }
+
+        public static int EffectiveTraceRadius(int radius, AISystem ai)
+        {
+            if (!IsMobaNeutral(ai.m_Owner)) return radius;
+            return Math.Max(radius, ai.m_Owner.ActorType == 3 ? 105000 : 95000);
+        }
+
+        private static long SpawnDistanceSq(BattleActor actor, LogicVector3 spawn)
+        {
+            LogicVector3 offset = actor.actorInfo.Position - spawn;
+            return (long)offset.x * offset.x + (long)offset.z * offset.z;
+        }
+
+        public static int BackSpawnDistance(BattleActor owner, LogicVector3 spawn)
+        {
+            if (!IsMobaNeutral(owner)) return ActorAIUtils.GetTargetDistance(owner, spawn);
+            long sq = SpawnDistanceSq(owner, spawn);
+            long distance = ISqrt64Hooks(sq);
+            return (int)(distance * distance == sq ? distance : distance + 1);
+        }
+
+        public static bool OnNeutralHit(BattleActor owner, BattleActor attacker)
+        {
+            if (!IsMobaNeutral(owner)) return false;
+            RefreshNeutralTarget(owner, attacker);
+            return true;
+        }
+
+        public static bool OnNeutralSignal(ActorAIMonsterSensory sensory, Bev_BoradCastType type, BattleActor target)
+        {
+            BattleActor owner = sensory.m_Owner;
+            if (!IsMobaNeutral(owner)) return false;
+            if ((type == Bev_BoradCastType.BEVBORADCAST_BEATTACK || type == Bev_BoradCastType.BEVBORADCAST_ENTERBATTLE) &&
+                (!owner.AIActorAIVisual.IsTargetValid() || owner.AIActorAIVisual.GetTarget() == target))
+                RefreshNeutralTarget(owner, target);
+            return true;
+        }
+
+        private static void RefreshNeutralTarget(BattleActor owner, BattleActor attacker)
+        {
+            if (owner.actorInfo == null || owner.actorInfo.IsDead() || owner.m_AISystem == null ||
+                attacker == null || attacker.actorInfo == null || attacker.actorInfo.IsDead() ||
+                attacker.Team == null || attacker.Team == owner.Team) return;
+            AISystem ai = owner.m_AISystem;
+            if (ai.m_BevRootNode != null && ai.m_BevRootNode.GetActiveNode() is BevActionBackSpawn) return;
+            LogicVector3 spawn = ai.m_BevTreeInputData.backSpwanParam.spwanPos;
+            long reach = ai.GetTraceRadius() + 35000L;
+            if (SpawnDistanceSq(attacker, spawn) > reach * reach) return;
+            ai.GetActorAIVisual().LockTargetByTime(attacker, 4000);
+            ai.SetBackSpwanTrigger(false);
+            owner.EnableAutoAI(true);
+        }
+
+        public static int ComputeToughTimeRate(ToughSys sys, Buff buff)
+        {
+            if (sys.dic.Count == 0) sys.Init();
+            for (int i = 0; i < buff.lstEffects.Count; i++)
+            {
+                BuffEffect effect = buff.lstEffects[i];
+                BuffEffectType type = (BuffEffectType)effect.effectDesc.bType;
+                if (!sys.HasTough(effect) && type != BuffEffectType.BET_SLEEP && type != BuffEffectType.BET_ESCAPE &&
+                    type != BuffEffectType.BET_STONE_EFFECT && type != BuffEffectType.BET_WRECKAGE_EFFECT) continue;
+
+                if (buff.owner.battleActor.IsInvalid) return 0;
+                long rate = buff.owner.attrib.GetAttr(AttrType.EN_ATTR_TENACITY_RATE);
+                if (buff.giver != null && buff.giver.RoleData != null)
+                {
+                    RoleLevelCoeDesc level = ActorDataBase.GetRoleLevelCoeDesc(buff.giver.RoleData.Level);
+                    if (level != null && level.iTenacity > 0)
+                        rate += DecimalMath.Divid(buff.owner.attrib.GetAttr(AttrType.EN_ATTR_TENACITY), level.iTenacity);
+                }
+                return (int)DecimalMath.Clamp(rate, 0L, 6000L);
+            }
+            return 0;
+        }
+
+        private static int MaxDisableFrames(ActorBehavior behavior, Buff exitingBuff)
+        {
+            List<Buff> buffs = behavior.mBuffMgr.GetBuffList();
+            int maxFrames = 0;
+            for (int i = 0; i < buffs.Count; i++)
+            {
+                Buff other = buffs[i];
+                if (other != exitingBuff && other.bInDisableState && other.iRestFrames > maxFrames && !other.IsFinished())
+                    maxFrames = other.iRestFrames;
+            }
+            return maxFrames;
+        }
+
+        private static void SetDisableFrames(ActorBehavior behavior, int frames)
+        {
+            if (behavior.logicMovement != null)
+            {
+                DisableLS logic = behavior.logicMovement.state as DisableLS;
+                if (logic != null) logic.iRestFrames = logic.iTotalFrames = frames;
+            }
+            if (behavior.actorMovement != null)
+            {
+                DisableState display = behavior.actorMovement.state as DisableState;
+                if (display != null) display.fRestTime = display.fTotalTime = LogicTransform.FrameToFloat(frames);
+            }
+        }
+
+        public static void SyncDisableDuration(Buff buff, bool overlay)
+        {
+            if (buff.owner == null || buff.owner.behavior == null) return;
+            if (overlay && buff.iRestFrames > 0)
+                buff.iRestFrames = (int)DecimalMath.Product(buff.iRestFrames, 10000L - BattleDriver.Instance.toughSys.ToughTimeRate(buff));
+            if (!buff.bInDisableState || buff.iRestFrames <= 0) return;
+            ActorBehavior behavior = buff.owner.behavior;
+            // OnEnter may run before the manager has added this buff.
+            SetDisableFrames(behavior, Math.Max(buff.iRestFrames, MaxDisableFrames(behavior, null)));
+        }
+
+        public static void OnBuffExitDisable(Buff buff)
+        {
+            if (buff.owner == null || buff.owner.behavior == null) return;
+            ActorBehavior behavior = buff.owner.behavior;
+            int remainFrames = MaxDisableFrames(behavior, buff);
+            if (remainFrames > 0) SetDisableFrames(behavior, remainFrames);
+            else if (behavior.logicMovement != null) behavior.logicMovement.ExitDisable();
         }
 
         public static void OnAcceptedCast(AISystem ai, CmdCastSkillParam cast)
@@ -4947,7 +5106,7 @@ namespace WemobaLan
             try
             {
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
-                WemobaTargetRingOverlay.Tick(owner, LocalTarget(owner));
+                if (WemobaWildRiftTargeting.Enabled) WemobaTargetRingOverlay.Tick(owner, LocalTarget(owner));
             }
             catch (Exception ex) { CameraModuleError(6, "ring", ex); }
             if (cam == null) return;
@@ -8587,7 +8746,7 @@ namespace WemobaLan
         {
             // The existing IL guards skip only ClickSelectedActor, halo/highlight and
             // SelectTarget. Render those together once per frame, after all Pick echoes.
-            return WemobaWildRiftTargeting.InBattle ||
+            return WemobaWildRiftTargeting.Enabled ||
                 (WemobaLanSession.IsOnlineGame && controlActor != null && !BattleUitls.isPlayer(controlActor));
         }
 
@@ -8800,7 +8959,7 @@ namespace WemobaLan
 
         public static bool InterceptOnlineEnemyItemSelect(Moba.EnemyItem item)
         {
-            bool toggle = WemobaWildRiftTargeting.InBattle;
+            bool toggle = WemobaWildRiftTargeting.Enabled;
             if (!toggle && !WemobaLanSession.IsOnlineGame)
             {
                 return false;
@@ -8850,10 +9009,10 @@ namespace WemobaLan
 
         public static void OnPreEnemyItemLateUpdate(Moba.EnemyItem item)
         {
-            if (item == null) return;
+            if (!WemobaWildRiftTargeting.Enabled || item == null) return;
             BattleActor target = LocalTarget(BattleUitls.GetOwnerControlledActor());
             bool selected = target != null && !target.IsInvalid && item.actorInfo == target.actorInfo && item.CanbeSelect();
-            if (WemobaWildRiftTargeting.Enabled && item.transform.localScale != Vector3.one)
+            if (item.transform.localScale != Vector3.one)
                 item.transform.localScale = Vector3.one;
             item.bSelected = selected;
             if (item.highlight != null && item.highlight.enabled != selected) item.highlight.enabled = selected;
@@ -8867,6 +9026,7 @@ namespace WemobaLan
 
         public static bool InterceptEnemyItemUpdateLinkTarget(Moba.EnemyItem item)
         {
+            if (!WemobaWildRiftTargeting.Enabled) return false;
             if (item == null || item.Mode != 0) return true;
             Transform anchor = WemobaTargetRingOverlay.Spine(item.actorInfo);
             Camera mainCam = WemobaEffectSanitizer.FrameBattleCamera();
@@ -11213,20 +11373,12 @@ namespace WemobaLan
         // v9 Reborn Boots Fix (Online + Offline): Restore unique equipment passive buffs on in-place BattleHero::Reborn()
         public static void OnHeroRebornRestoreArmBuffs(BattleHero hero)
         {
-            if (hero != null)
-            {
-                ResetAimForLifeChange(hero);
-            }
-            if (hero != null && hero.mArmMgr != null)
-            {
-                try
-                {
-                    hero.mArmMgr.OnRespawn();
-                }
-                catch
-                {
-                }
-            }
+            if (hero == null) return;
+            ResetAimForLifeChange(hero);
+            WemobaLanDeterministicMoveAgent.OnHeroRespawnOrReborn(hero);
+            if (hero.mArmMgr != null) hero.mArmMgr.OnRespawn();
+            if (hero.actorInfo != null && hero.actorInfo.mPassivitySkill != null)
+                hero.actorInfo.mPassivitySkill.ReSetAll();
         }
 
         // v9 Super-Creep Hooks (Online + Offline symmetric deterministic 5v5 high-tower -> super-minion spawning)
@@ -11736,6 +11888,7 @@ namespace WemobaLan
             if (hero != null)
             {
                 ResetAimForLifeChange(hero);
+                WemobaLanDeterministicMoveAgent.OnHeroRespawnOrReborn(hero);
                 WemobaSurrenderAndModeRules.OnHeroRespawnOrReborn(hero.ActorId);
             }
         }
@@ -12322,17 +12475,6 @@ namespace WemobaLan
                         {
                             StopBasicAttackIntent(owner);
                             return 0;
-                        }
-                        // MoveEnd after CmdSkill clears SEEK but leaves NORMAL armed.
-                        // Resume only the pending opener; a new MoveForward clears NORMAL.
-                        if (autoNormal && owner.skillInMove && IsNeutralMonster(target) &&
-                            !ai.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET) &&
-                            cast != null && cast.castState == Bev_SkillCastState.BEVSKILL_CAST_START &&
-                            object.ReferenceEquals(cast.lockTarget, target) && object.ReferenceEquals(owner.curAim, target) &&
-                            cast.mobaSkill.IsNormalSkill() && cast.mobaSkill.GetAttackDistance() > 20000 &&
-                            !owner.AIActorAIVisual.IsTargetInNormalAttackRange(target))
-                        {
-                            ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, true);
                         }
                         return -1;
                     }

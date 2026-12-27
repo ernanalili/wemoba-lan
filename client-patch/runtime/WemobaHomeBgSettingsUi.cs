@@ -294,6 +294,7 @@ namespace WemobaLan
 
         private static void AttachWildRiftTargetingToOperationTab(SystemSetingsCtrl ctrl)
         {
+            if (WemobaWildRiftTargeting.FeatureHidden) return;
             if (ctrl == null || ctrl.OperSetPanel == null || ctrl.openMyVideoBtn == null)
             {
                 return;
@@ -641,35 +642,60 @@ namespace WemobaLan
                 _bgmBtnLabels[i] = lb;
             }
 
-            // Section 4: Controls & Singleplayer Extensions (4 + 2 buttons, X ∈ [-288, +520])
+            // Section 4: Controls & Singleplayer Extensions (X ∈ [-288, +520])
             CreateSectionLabel(
                 root.transform, "SecTitle_Controls", "操控与单机设置",
                 -288f, -196f, 300, 30, 22, ColorSectionTitle,
                 UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
 
-            CloneOptionButton(
-                btnTemplate, root.transform, "BtnSkillMargin", FormatSkillMarginText(),
-                -193f, -246f, 190, 48, 19,
-                new UIEventListener.VoidDelegate(OnSkillMarginClicked),
-                out _skillMarginSprite, out _skillMarginLabel);
+            if (WemobaWildRiftTargeting.FeatureHidden)
+            {
+                _targetSprite = null;
+                _targetLabel = null;
+                CloneOptionButton(
+                    btnTemplate, root.transform, "BtnSkillMargin", FormatSkillMarginText(),
+                    -159f, -246f, 258, 48, 19,
+                    new UIEventListener.VoidDelegate(OnSkillMarginClicked),
+                    out _skillMarginSprite, out _skillMarginLabel);
 
-            CloneOptionButton(
-                btnTemplate, root.transform, "BtnSkillSync", FormatSkillSyncText(),
-                13f, -246f, 190, 48, 19,
-                new UIEventListener.VoidDelegate(OnSkillSyncClicked),
-                out _skillSyncSprite, out _skillSyncLabel);
+                CloneOptionButton(
+                    btnTemplate, root.transform, "BtnSkillSync", FormatSkillSyncText(),
+                    116f, -246f, 258, 48, 19,
+                    new UIEventListener.VoidDelegate(OnSkillSyncClicked),
+                    out _skillSyncSprite, out _skillSyncLabel);
 
-            CloneOptionButton(
-                btnTemplate, root.transform, "BtnTargetStyle", WemobaWildRiftTargeting.Label,
-                219f, -246f, 190, 48, 19,
-                new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle),
-                out _targetSprite, out _targetLabel);
+                CloneOptionButton(
+                    btnTemplate, root.transform, "BtnAllyAfk", FormatAllyAfkText(),
+                    391f, -246f, 258, 48, 19,
+                    new UIEventListener.VoidDelegate(OnAllyAfkClicked),
+                    out _allyAfkSprite, out _allyAfkLabel);
+            }
+            else
+            {
+                CloneOptionButton(
+                    btnTemplate, root.transform, "BtnSkillMargin", FormatSkillMarginText(),
+                    -193f, -246f, 190, 48, 19,
+                    new UIEventListener.VoidDelegate(OnSkillMarginClicked),
+                    out _skillMarginSprite, out _skillMarginLabel);
 
-            CloneOptionButton(
-                btnTemplate, root.transform, "BtnAllyAfk", FormatAllyAfkText(),
-                425f, -246f, 190, 48, 19,
-                new UIEventListener.VoidDelegate(OnAllyAfkClicked),
-                out _allyAfkSprite, out _allyAfkLabel);
+                CloneOptionButton(
+                    btnTemplate, root.transform, "BtnSkillSync", FormatSkillSyncText(),
+                    13f, -246f, 190, 48, 19,
+                    new UIEventListener.VoidDelegate(OnSkillSyncClicked),
+                    out _skillSyncSprite, out _skillSyncLabel);
+
+                CloneOptionButton(
+                    btnTemplate, root.transform, "BtnTargetStyle", WemobaWildRiftTargeting.Label,
+                    219f, -246f, 190, 48, 19,
+                    new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle),
+                    out _targetSprite, out _targetLabel);
+
+                CloneOptionButton(
+                    btnTemplate, root.transform, "BtnAllyAfk", FormatAllyAfkText(),
+                    425f, -246f, 190, 48, 19,
+                    new UIEventListener.VoidDelegate(OnAllyAfkClicked),
+                    out _allyAfkSprite, out _allyAfkLabel);
+            }
 
             CloneOptionButton(
                 btnTemplate, root.transform, "BtnInputBuffer", WemobaInputBuffer.Label,

@@ -515,6 +515,9 @@ namespace WemobaPatcher
                 "MAMI_Logic.AddNewBuffOneShotLocal",
                 "MAMI_Logic.BuffEffect",
                 "MAMI_Logic.Buff",
+                "MAMI_Logic.DisableLS",
+                "DisableState",
+                "ToughSys",
                 "MAMI_Logic.SkillInfoCarrier",
                 "Moba.Skill.SkillFlowMgr",
                 "Moba.Skill.MobaSkillData/SkillPhase",
@@ -7100,12 +7103,11 @@ namespace WemobaPatcher
                 Instruction.Create(OpCodes.Ldarg_0)
             );
 
-            // v9-RebornBoots (Online + Offline): Restore unique equipment passive buffs on in-place BattleHero::Reborn()
-            InsertBeforeEveryRet(
-                RequireMethod(RequireType(mod, "Moba.BattleHero"), "Reborn", 0),
-                ImportHook(mod, hooksType, "OnHeroRebornRestoreArmBuffs", 1),
-                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) }
-            );
+            // Restore equipment before reloading passive buffs, exactly once per rebirth.
+            MethodDefinition rebornHero = RequireMethod(RequireType(mod, "Moba.BattleHero"), "Reborn", 0);
+            Instruction resetPassives = EconomyCall(rebornHero, "ReSetAll");
+            ReplaceEconomyBlock(rebornHero, resetPassives.Previous.Previous, resetPassives.Next,
+                Instruction.Create(OpCodes.Call, ImportHook(mod, hooksType, "OnHeroRebornRestoreArmBuffs", 1)));
 
             // v9-SuperCreep (Online + Offline): Track high-tower/barracks destruction & spawn super-creeps per lane
             InsertBeforeEveryRet(
@@ -9229,6 +9231,109 @@ namespace WemobaPatcher
             PrependVoidCall(accept, ImportHook(mod, hooks, "OnAcceptedCast", 2),
                 Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
             checkedMethods.Add(accept);
+
+            foreach (string typeName in new string[] { "Moba.BevHeroCondCmdMovePos", "Moba.BevHeroCondCmdMovingSkill", "Moba.BevActionMovingSkill" })
+            {
+                MethodDefinition cond = RequireMethod(RequireType(mod, typeName),
+                    typeName == "Moba.BevActionMovingSkill" ? "_DoEnter" : "ExternalCondition", 1);
+                ExpandShortBranches(cond.Body);
+                Instruction behavior = EconomyCall(cond, "get_behavior");
+                Instruction branch = behavior.Next;
+                while (branch != null && branch.OpCode.FlowControl != FlowControl.Cond_Branch) branch = branch.Next;
+                if (branch == null || branch.OpCode != OpCodes.Bne_Un || branch.Previous.OpCode != OpCodes.Ldc_I4_7)
+                    throw new InvalidOperationException("Unexpected RunAttack comparison in " + cond.FullName);
+                ReplaceEconomyBlock(cond, behavior, branch, Instruction.Create(OpCodes.Call, ImportHook(mod, hooks, "IsLogicRunAttack", 1)));
+                branch.OpCode = OpCodes.Brfalse;
+                checkedMethods.Add(cond);
+            }
+
+            TypeDefinition ctrl = RequireType(mod, "Moba.BattleActorBuffCtrlEffect");
+            MethodDefinition canMove = RequireMethod(ctrl, "IsCanMove", 0);
+            ExpandShortBranches(canMove.Body);
+            Instruction windup = EconomyCall(canMove, "IsInQianYao");
+            if (windup.Previous.OpCode != OpCodes.Ldloc_1 || windup.Next.OpCode != OpCodes.Brfalse ||
+                windup.Next.Next.OpCode != OpCodes.Ldc_I4_0 || windup.Next.Next.Next.OpCode != OpCodes.Ret)
+                throw new InvalidOperationException("Unexpected IsCanMove windup guard");
+            // Rejoin the remaining movement checks at the original non-windup target.
+            Instruction deny = windup.Next.Next;
+            il = canMove.Body.GetILProcessor();
+            il.InsertBefore(deny, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(deny, il.Create(OpCodes.Ldfld, RequireField(ctrl, "m_Owner")));
+            il.InsertBefore(deny, il.Create(OpCodes.Ldloc_1));
+            il.InsertBefore(deny, il.Create(OpCodes.Call, ImportHook(mod, hooks, "AllowMoveDuringNormalWindup", 2)));
+            il.InsertBefore(deny, il.Create(OpCodes.Brtrue, (Instruction)windup.Next.Operand));
+            checkedMethods.Add(canMove);
+        }
+
+        private static void ApplyNeutralAndToughnessFixes(ModuleDefinition mod, TypeDefinition hooks, List<MethodDefinition> checkedMethods)
+        {
+            ILProcessor il;
+            // Preserve base.OnBehit, intercept only the derived escape trigger.
+            foreach (string typeName in new string[] { "Moba.BattleMonster", "Moba.BattleBoss" })
+            {
+                MethodDefinition neutralHit = RequireMethod(RequireType(mod, typeName), "OnBehit", 2);
+                Instruction resume = EconomyCall(neutralHit, "OnBehit").Next;
+                il = neutralHit.Body.GetILProcessor();
+                il.InsertBefore(resume, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(resume, il.Create(OpCodes.Ldarg_1));
+                il.InsertBefore(resume, il.Create(OpCodes.Call, ImportHook(mod, hooks, "OnNeutralHit", 2)));
+                il.InsertBefore(resume, il.Create(OpCodes.Brfalse, resume));
+                il.InsertBefore(resume, il.Create(OpCodes.Ret));
+                checkedMethods.Add(neutralHit);
+            }
+            MethodDefinition receiver = RequireMethod(RequireType(mod, "Moba.ActorAIMonsterSensory"), "Receiver", 3);
+            PrependBoolInterceptVoid(receiver, ImportHook(mod, hooks, "OnNeutralSignal", 3),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1), Instruction.Create(OpCodes.Ldarg_3));
+            checkedMethods.Add(receiver);
+
+            foreach (string typeName in new string[] { "Moba.BevMonsterCondBackSpawn", "Moba.BevBossCondBackSpawn" })
+            {
+                MethodDefinition back = RequireMethod(RequireType(mod, typeName), "ExternalCondition", 1);
+                EconomyCall(back, "GetTargetDistance").Operand = ImportHook(mod, hooks, "BackSpawnDistance", 2);
+                checkedMethods.Add(back);
+            }
+            MethodDefinition radius = RequireMethod(RequireType(mod, "Moba.AISystem"), "GetTraceRadius", 0);
+            InsertBeforeEveryRet(radius, ImportHook(mod, hooks, "EffectiveTraceRadius", 2),
+                proc => new Instruction[] { proc.Create(OpCodes.Ldarg_0) });
+            checkedMethods.Add(radius);
+
+            MethodDefinition tough = RequireMethod(RequireType(mod, "ToughSys"), "ToughTimeRate", 1);
+            ReplaceBodyWithStaticCall0(tough, ImportHook(mod, hooks, "ComputeToughTimeRate", 2));
+            il = tough.Body.GetILProcessor();
+            Instruction callRate = tough.Body.Instructions[0];
+            il.InsertBefore(callRate, il.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(callRate, il.Create(OpCodes.Ldarg_1));
+            checkedMethods.Add(tough);
+
+            TypeDefinition buffType = RequireType(mod, "MAMI_Logic.Buff");
+            foreach (bool overlay in new bool[] { false, true })
+            {
+                MethodDefinition duration = RequireMethod(buffType, overlay ? "OnOverlayTime" : "OnEnter", overlay ? 1 : 0);
+                ExpandShortBranches(duration.Body);
+                Instruction store = overlay ? EconomyCall(duration, "Product") : EconomyCall(duration, "ToughTimeRate");
+                while (store != null && store.OpCode != OpCodes.Stfld) store = store.Next;
+                if (store == null || ((FieldReference)store.Operand).Name != "iRestFrames")
+                    throw new InvalidOperationException("Missing Buff duration store in " + duration.Name);
+                il = duration.Body.GetILProcessor();
+                Instruction afterStore = store.Next;
+                il.InsertBefore(afterStore, il.Create(OpCodes.Ldarg_0));
+                il.InsertBefore(afterStore, il.Create(overlay ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
+                il.InsertBefore(afterStore, il.Create(OpCodes.Call, ImportHook(mod, hooks, "SyncDisableDuration", 2)));
+                checkedMethods.Add(duration);
+            }
+
+            MethodDefinition exit = RequireMethod(buffType, "OnExit", 3);
+            ExpandShortBranches(exit.Body);
+            Instruction exitCall = EconomyCall(exit, "ExitDisable");
+            Instruction clear = exitCall.Previous;
+            while (clear != null && clear.OpCode != OpCodes.Stfld) clear = clear.Previous;
+            if (clear == null || ((FieldReference)clear.Operand).Name != "bInDisableState" ||
+                clear.Next.OpCode != OpCodes.Ldarg_0)
+                throw new InvalidOperationException("Unexpected Buff.OnExit disable block");
+            il = exit.Body.GetILProcessor();
+            ReplaceEconomyBlock(exit, clear.Next, exitCall.Next, il.Create(OpCodes.Ldarg_0),
+                il.Create(OpCodes.Call, ImportHook(mod, hooks, "OnBuffExitDisable", 1)));
+            checkedMethods.Add(exit);
         }
 
         private static Instruction EconomyCall(MethodDefinition md, string name)
@@ -9375,6 +9480,7 @@ namespace WemobaPatcher
         {
             var verifiedPkg3 = new List<MethodDefinition>();
             ApplyBattleInputFixes(mod, hooksType, verifiedPkg3);
+            ApplyNeutralAndToughnessFixes(mod, hooksType, verifiedPkg3);
 
             // 1. SmartAiV3: Replace BattleAIGankGroupSystem::OnFixedUpdate + #55 SpecificSkillGroup + Smart AutoBuy + Bot Summoners/BossMult
             MethodDefinition gankFixed = RequireMethod(RequireType(mod, "Moba.BattleAIGankGroupSystem"), "OnFixedUpdate", 0);
