@@ -518,7 +518,7 @@ namespace WemobaLan
             for (int group = 0; group < 3; ++group)
             {
                 float y = 114 - group * 99;
-                CreateLabel(_battlePage, "MapTitle" + group, 0, y, 294, 26, 18,
+                CreateLabel(_battlePage, "MapTitle" + group, 0, y, 294, 26, group == 2 ? 16 : 18,
                     WemobaBattleMapTheme.Titles[group], SectionTextColor, NGUIText.Alignment.Left, 10, uiLayer);
                 int first = WemobaBattleMapTheme.First[group], count = WemobaBattleMapTheme.First[group+1] - first;
                 int stride = 300 / count;

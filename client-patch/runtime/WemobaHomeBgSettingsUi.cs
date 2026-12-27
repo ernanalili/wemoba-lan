@@ -553,9 +553,6 @@ namespace WemobaLan
             SyncWinterToggle();
         }
 
-        private static readonly UISprite[] MapSprites = new UISprite[8];
-        private static readonly UILabel[] MapLabels = new UILabel[8];
-
         private static void ClearBufferAndVfxButtons()
         {
             _inputBufferSprite = null;
@@ -685,26 +682,6 @@ namespace WemobaLan
                 322f, -302f, 396, 48, 19,
                 new UIEventListener.VoidDelegate(OnPowerSaverAllyVfxClicked),
                 out _powerSaverAllyVfxSprite, out _powerSaverAllyVfxLabel);
-
-            CreateSectionLabel(root.transform, "MapThemeTitle", "战斗地图主题", -288, -360, 300, 30, 22,
-                ColorSectionTitle, UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
-            for (int group = 0; group < 3; ++group)
-            {
-                float y = -408 - group * 56;
-                CreateSectionLabel(root.transform, "MapGroup" + group, WemobaBattleMapTheme.Titles[group],
-                    -288, y, 202, 28, 19, ColorHintText, UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
-                int first = WemobaBattleMapTheme.First[group], count = WemobaBattleMapTheme.First[group+1] - first;
-                int stride = 600/count;
-                for (int j = 0; j < count; ++j)
-                {
-                    int index = first + j;
-                    CloneOptionButton(btnTemplate, root.transform, index.ToString(), WemobaBattleMapTheme.Options[index],
-                        -78 + stride*(j+.5f), y, stride-12, 44, 19, WemobaBattleMapTheme.Choose,
-                        out MapSprites[index], out MapLabels[index]);
-                }
-            }
-            CreateSectionLabel(root.transform, "MapHint", WemobaBattleMapTheme.Hint, -288, -572, 795, 36, 18,
-                ColorHintText, UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
         }
 
         // ==================== Event Callbacks ====================
@@ -734,7 +711,6 @@ namespace WemobaLan
             {
                 _winterToggle.gameObject.SetActive(visible);
             }
-            // Include the bottom MapHint in the bounds even when the tab starts selected.
             if (visible && _videoScrollPanel != null)
             {
                 UIScrollView scroll = _videoScrollPanel.GetComponent(typeof(UIScrollView)) as UIScrollView;
@@ -932,14 +908,6 @@ namespace WemobaLan
                 {
                     ApplyButtonStyle(_bgmBtnSprites[i], _bgmBtnLabels[i], i == savedBgm);
                 }
-            }
-
-            for (int group = 0; group < 3; ++group)
-            {
-                int first = WemobaBattleMapTheme.First[group];
-                int selected = first + WemobaBattleMapTheme.Read(group);
-                for (int i = first; i < WemobaBattleMapTheme.First[group+1]; ++i)
-                    ApplyButtonStyle(MapSprites[i], MapLabels[i], i == selected);
             }
 
             // 4. Controls & singleplayer extension buttons

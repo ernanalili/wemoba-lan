@@ -12,7 +12,7 @@ namespace WemobaLan
         public const string PrefMap1v1ThemeKey = "wemoba_map_theme_1v1_v1";
         public const string PrefFilterThemeKey = "wemoba_map_theme_filter_v1";
         private static readonly string[] Keys = { PrefClassic5v5ThemeKey, PrefMap1v1ThemeKey, PrefFilterThemeKey };
-        internal static readonly string[] Titles = { "经典 5v5", "1v1 地图", "经典高清 / 大地图 / 大乱斗滤镜" };
+        internal static readonly string[] Titles = { "经典 5v5", "1v1 地图", "大地图/无限火力/克隆/大乱斗滤镜" };
         internal static readonly string[] Options = { "高清标准", "冰雪节", "暗夜经典", "日间标准", "暗夜", "默认原版", "夜景模式", "雪景模式" };
         internal static readonly int[] First = { 0, 3, 5, 8 };
         internal const string Hint = "跨主题联机零失步 · 切换后下一局生效";
