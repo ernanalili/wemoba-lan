@@ -576,18 +576,6 @@ namespace WemobaLan
                     panel.enterTxt.text = "开始选人";
                 }
 
-                if (panel.acvBtn != null)
-                {
-                    panel.acvBtn.SetActive(true);
-                    Collider acvCol = panel.acvBtn.GetComponent(typeof(Collider)) as Collider;
-                    if (acvCol != null) acvCol.enabled = true;
-                    UILabel acvLbl = panel.acvBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
-                    if (acvLbl != null)
-                    {
-                        acvLbl.text = _moveSelfMode ? "空位:移自己" : "空位:+加人机";
-                    }
-                }
-
                 EnsureOfflineCustomDeck(panel);
                 RefreshOfflineCustomDeckLabels(blueCnt, redCnt);
 
@@ -804,6 +792,10 @@ namespace WemobaLan
             if (sidebarParent == null) return;
 
             // Snapshot & hide native right sidebar friend-list widgets once
+            if (panel.lineTxt != null) SaveAndHideRightWidget(panel.lineTxt.gameObject);
+            if (panel.myFriendTxt != null) SaveAndHideRightWidget(panel.myFriendTxt.gameObject);
+            if (panel.myFriendTxt2 != null) SaveAndHideRightWidget(panel.myFriendTxt2.gameObject);
+            SaveAndHideRightWidget(panel.acvBtn);
             SaveAndHideRightWidget(panel.noFriendObj);
             if (panel.friendScrollView != null) SaveAndHideRightWidget(panel.friendScrollView.gameObject);
             SaveAndHideRightWidget(panel.invitePlatformFriend);
@@ -839,15 +831,14 @@ namespace WemobaLan
             _deckRoot.transform.localScale = Vector3.one;
 
             _deckHeaderLabel = CloneDeckLabel(panel, "HeaderLabel", new Vector3(0f, 212f, 0f), 20, 236);
-            _deckPresetLabel = CloneDeckButton(panel, "BtnPreset", new Vector3(0f, 154f, 0f), new UIEventListener.VoidDelegate(OnDeckCyclePreset));
-            _deckDiffLabel = CloneDeckButton(panel, "BtnDifficulty", new Vector3(0f, 102f, 0f), new UIEventListener.VoidDelegate(OnDeckCycleDifficulty));
-            _deckSideLabel = CloneDeckButton(panel, "BtnSwitchSide", new Vector3(0f, 50f, 0f), new UIEventListener.VoidDelegate(OnDeckSwitchSide));
-            CloneDeckButton(panel, "BtnClearAllies", new Vector3(0f, -2f, 0f), new UIEventListener.VoidDelegate(OnDeckClearAllies), "清空己方人机");
-            CloneDeckButton(panel, "BtnFillEnemies", new Vector3(0f, -54f, 0f), new UIEventListener.VoidDelegate(OnDeckFillEnemies), "补满敌方人机");
-            _deckModeLabel = CloneDeckButton(panel, "BtnCycleMode", new Vector3(0f, -106f, 0f), new UIEventListener.VoidDelegate(OnDeckCycleMode));
-            _deckBossLabel = CloneDeckButton(panel, "BtnBossMult", new Vector3(0f, -158f, 0f), new UIEventListener.VoidDelegate(OnDeckCycleBossMult));
-            _deckSandboxLabel = CloneDeckButton(panel, "BtnSandboxToggle", new Vector3(0f, -210f, 0f), new UIEventListener.VoidDelegate(OnDeckToggleSandbox));
-            _deckHintLabel = CloneDeckLabel(panel, "HintLabel", new Vector3(0f, -264f, 0f), 16, 240);
+            _deckModeLabel = CloneDeckButton(panel, "BtnCycleMode", new Vector3(0f, 148f, 0f), OnDeckCycleMode);
+            _deckPresetLabel = CloneDeckButton(panel, "BtnPreset", new Vector3(0f, 84f, 0f), OnDeckCyclePreset);
+            _deckSideLabel = CloneDeckButton(panel, "BtnSwitchSide", new Vector3(0f, 20f, 0f), OnDeckSwitchSide);
+
+            _deckDiffLabel = CloneDeckButton(panel, "BtnDifficulty", new Vector3(0f, -64f, 0f), OnDeckCycleDifficulty);
+            _deckBossLabel = CloneDeckButton(panel, "BtnBossMult", new Vector3(0f, -128f, 0f), OnDeckCycleBossMult);
+            _deckSandboxLabel = CloneDeckButton(panel, "BtnSandboxToggle", new Vector3(0f, -192f, 0f), OnDeckToggleSandbox);
+            _deckHintLabel = CloneDeckLabel(panel, "HintLabel", new Vector3(0f, -258f, 0f), 16, 240);
         }
 
         private static void SaveAndHideRightWidget(GameObject go)
@@ -896,6 +887,8 @@ namespace WemobaLan
             UILabel lbl = go.GetComponent(typeof(UILabel)) as UILabel;
             if (lbl != null)
             {
+                lbl.maxLineCount = 0;
+                lbl.color = Color.white;
                 lbl.fontSize = fontSize;
                 lbl.width = width;
                 lbl.height = 56;
@@ -906,7 +899,7 @@ namespace WemobaLan
             return lbl;
         }
 
-        private static UILabel CloneDeckButton(PVPTeamPanelCtrl panel, string name, Vector3 pos, UIEventListener.VoidDelegate onClick, string fixedText = null)
+        private static UILabel CloneDeckButton(PVPTeamPanelCtrl panel, string name, Vector3 pos, UIEventListener.VoidDelegate onClick)
         {
             if (panel.acvBtn == null || _deckRoot == null) return null;
             GameObject go = NGUITools.AddChild(_deckRoot, panel.acvBtn);
@@ -914,7 +907,13 @@ namespace WemobaLan
             go.name = name;
             go.SetActive(true);
             go.transform.localPosition = pos;
-            go.transform.localScale = new Vector3(1.18f, 1.0f, 1.0f);
+            go.transform.localScale = Vector3.one;
+            UISprite background = go.GetComponent(typeof(UISprite)) as UISprite;
+            if (background != null)
+            {
+                background.width = 184;
+                NGUITools.UpdateWidgetCollider(go);
+            }
 
             Collider col = go.GetComponent(typeof(Collider)) as Collider;
             if (col != null) col.enabled = true;
@@ -926,9 +925,9 @@ namespace WemobaLan
             UILabel lbl = go.GetComponentInChildren(typeof(UILabel)) as UILabel;
             if (lbl != null)
             {
-                lbl.fontSize = 18;
+                lbl.fontSize = 20;
+                lbl.width = 156;
                 lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
-                if (fixedText != null) lbl.text = fixedText;
             }
             go.BroadcastMessage("ParentHasChanged", SendMessageOptions.DontRequireReceiver);
             return lbl;
@@ -938,37 +937,37 @@ namespace WemobaLan
         {
             if (_deckHeaderLabel != null)
             {
-                _deckHeaderLabel.text = "[fbc932]离线自定义控制台[-]\n蓝方 " + blueCnt + " 人  VS  红方 " + redCnt + " 人";
+                _deckHeaderLabel.text = "[fbc932]离线自定义[-]\n蓝方 " + blueCnt + " 人  VS  红方 " + redCnt + " 人";
             }
             if (_deckPresetLabel != null)
             {
-                _deckPresetLabel.text = "预设: " + GetCurrentPresetLabel();
+                _deckPresetLabel.text = "阵容  " + GetCurrentPresetLabel();
             }
             if (_deckDiffLabel != null)
             {
-                _deckDiffLabel.text = "难度: " + GetDifficultyShortName();
+                _deckDiffLabel.text = "AI 难度  " + (_difficultyLvl <= 0 ? "普通" : (_difficultyLvl == 1 ? "困难" : "噩梦"));
             }
             if (_deckSideLabel != null)
             {
-                _deckSideLabel.text = (PlayerTeam == 1) ? "换边: 我去红方" : "换边: 我回蓝方";
+                _deckSideLabel.text = (PlayerTeam == 1) ? "换到红方" : "换到蓝方";
             }
             if (_deckModeLabel != null)
             {
-                _deckModeLabel.text = "地图: " + GetModeShortName(_mapId);
+                _deckModeLabel.text = GetModeShortName(_mapId);
             }
             if (_deckBossLabel != null)
             {
-                _deckBossLabel.text = "敌方强度: " + EnemyBossMultiplierPct + "%";
+                _deckBossLabel.text = "敌方强度 " + EnemyBossMultiplierPct + "%";
             }
             if (_deckSandboxLabel != null)
             {
-                _deckSandboxLabel.text = WemobaPracticeSandbox.IsSandboxSession ? "[66ff88][沙盒:开][-]" : "[沙盒:关]";
+                _deckSandboxLabel.text = WemobaPracticeSandbox.IsSandboxSession ? "[66ff88]沙盒模式  开[-]" : "沙盒模式  关";
             }
             if (_deckHintLabel != null)
             {
                 _deckHintLabel.text = _moveSelfMode
-                    ? "[00ff99]当前为换位模式：点任意槽位移动自己[-]"
-                    : "点空位:+人机 | 点人机/×:移除\n点自己卡片可自由换到任意位置";
+                    ? "[00ff99]点目标位置换位[-]\n再点自己取消"
+                    : "点空位加人机，点×移除\n点自己卡片可自由换位";
             }
         }
 
@@ -1069,8 +1068,7 @@ namespace WemobaLan
         public static bool HandleTeamPanelAuxBtn()
         {
             if (!IsActive) return false;
-            _moveSelfMode = !_moveSelfMode;
-            if (_activeTeamPanel != null) RefreshTeamPanel(_activeTeamPanel);
+            OnDeckCycleMode(null);
             return true;
         }
 
@@ -1175,40 +1173,6 @@ namespace WemobaLan
             }
 
             _slotHeadSigMap.Clear();
-            if (_activeTeamPanel != null) RefreshTeamPanel(_activeTeamPanel);
-        }
-
-        private static void OnDeckClearAllies(GameObject go)
-        {
-            if (!IsActive) return;
-            int myBase = (PlayerTeam == 1) ? 0 : 5;
-            for (int i = 0; i < _teamSize; i++)
-            {
-                int s = myBase + i;
-                if (_slotState[s] == 2)
-                {
-                    _slotState[s] = 0;
-                    _slotBotAvatarHero[s] = 0;
-                    _slotHeadSigMap.Remove(s);
-                }
-            }
-            if (_activeTeamPanel != null) RefreshTeamPanel(_activeTeamPanel);
-        }
-
-        private static void OnDeckFillEnemies(GameObject go)
-        {
-            if (!IsActive) return;
-            int oppBase = (PlayerTeam == 1) ? 5 : 0;
-            for (int i = 0; i < _teamSize; i++)
-            {
-                int s = oppBase + i;
-                if (_slotState[s] == 0)
-                {
-                    _slotState[s] = 2;
-                    _slotBotAvatarHero[s] = PickDistinctAvatarHero(s);
-                    _slotHeadSigMap.Remove(s);
-                }
-            }
             if (_activeTeamPanel != null) RefreshTeamPanel(_activeTeamPanel);
         }
 
