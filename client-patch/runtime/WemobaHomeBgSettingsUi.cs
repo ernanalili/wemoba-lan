@@ -549,6 +549,9 @@ namespace WemobaLan
             SyncWinterToggle();
         }
 
+        private static readonly UISprite[] MapSprites = new UISprite[8];
+        private static readonly UILabel[] MapLabels = new UILabel[8];
+
         private static void BuildPersonalPanelContent(SystemSetingsCtrl ctrl, Transform bgTr, UILabel fontSourceLabel)
         {
             GameObject btnTemplate = ctrl.openMyVideoBtn;
@@ -657,6 +660,26 @@ namespace WemobaLan
                 425f, -246f, 190, 48, 19,
                 new UIEventListener.VoidDelegate(OnAllyAfkClicked),
                 out _allyAfkSprite, out _allyAfkLabel);
+
+            CreateSectionLabel(root.transform, "MapThemeTitle", "战斗地图主题", -288, -303, 300, 30, 22,
+                ColorSectionTitle, UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
+            for (int group = 0; group < 3; ++group)
+            {
+                float y = -352 - group * 56;
+                CreateSectionLabel(root.transform, "MapGroup" + group, WemobaBattleMapTheme.Titles[group],
+                    -288, y, 202, 28, 19, ColorHintText, UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
+                int first = WemobaBattleMapTheme.First[group], count = WemobaBattleMapTheme.First[group+1] - first;
+                int stride = 600/count;
+                for (int j = 0; j < count; ++j)
+                {
+                    int index = first + j;
+                    CloneOptionButton(btnTemplate, root.transform, index.ToString(), WemobaBattleMapTheme.Options[index],
+                        -78 + stride*(j+.5f), y, stride-12, 44, 19, WemobaBattleMapTheme.Choose,
+                        out MapSprites[index], out MapLabels[index]);
+                }
+            }
+            CreateSectionLabel(root.transform, "MapHint", WemobaBattleMapTheme.Hint, -288, -516, 795, 36, 18,
+                ColorHintText, UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
         }
 
         // ==================== Event Callbacks ====================
@@ -672,6 +695,12 @@ namespace WemobaLan
                     RefreshAllThemeViews();
                     if (_videoScrollPanel != null)
                     {
+                        UIScrollView scroll = _videoScrollPanel.GetComponent(typeof(UIScrollView)) as UIScrollView;
+                        if (scroll != null)
+                        {
+                            scroll.movement = UIScrollView.Movement.Vertical;
+                            scroll.UpdateScrollbars(true);
+                        }
                         _videoScrollPanel.RebuildAllDrawCalls();
                     }
                 }
@@ -864,6 +893,14 @@ namespace WemobaLan
                 }
             }
 
+            for (int group = 0; group < 3; ++group)
+            {
+                int first = WemobaBattleMapTheme.First[group];
+                int selected = first + WemobaBattleMapTheme.Read(group);
+                for (int i = first; i < WemobaBattleMapTheme.First[group+1]; ++i)
+                    ApplyButtonStyle(MapSprites[i], MapLabels[i], i == selected);
+            }
+
             // 4. Controls & singleplayer extension buttons
             RefreshTargetStyle();
             if (_skillMarginLabel != null)
@@ -920,6 +957,9 @@ namespace WemobaLan
             go.transform.localRotation = Quaternion.identity;
             go.transform.localScale = Vector3.one;
             go.SetActive(true);
+
+            if (go.GetComponent(typeof(UIDragScrollView)) == null)
+                go.AddComponent(typeof(UIDragScrollView));
 
             // Clear and disable UIButton so UIButtonColor hover/press tweens never overwrite selected gold tint
             UIButton uiBtn = go.GetComponent(typeof(UIButton)) as UIButton;

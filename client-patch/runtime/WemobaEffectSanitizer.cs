@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Reflection;
 using Moba;
 using UnityEngine;
 
@@ -32,16 +31,6 @@ namespace WemobaLan
         private static readonly Dictionary<string, bool> _loggedPrefabs = new Dictionary<string, bool>();
         private static readonly Dictionary<int, float> _origTrailTimes = new Dictionary<int, float>();
 
-        private static readonly FieldInfo _fiRootParent =
-            typeof(EffectPlayer).GetField("rootParent", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        private static readonly FieldInfo _fiSysNeedActive =
-            typeof(EffectPlayer).GetField("sysNeedActive", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        private static readonly FieldInfo _fiTrailNeedActive =
-            typeof(EffectPlayer).GetField("trailNeedActive", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        private static readonly FieldInfo _fiBeginFadeout =
-            typeof(EffectPlayer).GetField("beginFadeout", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-
-        private static readonly object s_boxedFalse = false;
         private static readonly Dictionary<int, bool> _suspectMatCache = new Dictionary<int, bool>(256);
         private static int _cameraFrame = -1;
         private static Camera _battleCamera;
@@ -95,8 +84,8 @@ namespace WemobaLan
             {
                 state = new PlayerState();
                 state.Owner = ep;
-                if (_fiSysNeedActive != null) state.Systems = _fiSysNeedActive.GetValue(ep) as IList;
-                if (_fiTrailNeedActive != null) state.PendingTrails = _fiTrailNeedActive.GetValue(ep) as IList;
+                state.Systems = ep.sysNeedActive;
+                state.PendingTrails = ep.trailNeedActive;
                 Players[key] = state;
             }
             state.Trails = ep.trailRender;
@@ -311,7 +300,7 @@ namespace WemobaLan
 
                 // 2. Clear rootParent / offset / deferred activation queues omitted by vanilla EffectPlayer.OnRecyle()
                 ep.offset = Vector3.zero;
-                if (_fiRootParent != null) _fiRootParent.SetValue(ep, null);
+                ep.rootParent = null;
                 if (state.Systems != null) state.Systems.Clear();
                 if (state.PendingTrails != null) state.PendingTrails.Clear();
 
@@ -347,7 +336,7 @@ namespace WemobaLan
                 // 4. Move isFadeOut effects off-screen immediately so 0.3s fadeout never lingers at dash collision spots
                 if (ep.isFadeOut)
                 {
-                    if (_fiBeginFadeout != null) _fiBeginFadeout.SetValue(ep, s_boxedFalse);
+                    ep.beginFadeout = false;
                     if (ep.selfTrans != null)
                     {
                         ep.selfTrans.localPosition = new Vector3(0f, -1000f, 0f);

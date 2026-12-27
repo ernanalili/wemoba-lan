@@ -13,12 +13,23 @@ namespace WemobaLan
         private static readonly bool[] Changed = new bool[3];
         private static int _tier = -1, _probe, _attempts;
 
+        private static UIPanel head, mapPanel, movingPanel;
+
+        internal static bool IsMovingPanel(UIPanel panel)
+        {
+            return object.ReferenceEquals(panel, head) || object.ReferenceEquals(panel, mapPanel) ||
+                   object.ReferenceEquals(panel, movingPanel) ||
+                   (HUDRoot.inst != null && object.ReferenceEquals(panel, HUDRoot.inst.topheadchildPanel));
+        }
+
         internal static void Reset()
         {
+            WemobaBattlePerf.ResetHud();
             Style(false);
             for (int i = 0; i < Labels.Length; ++i) Labels[i] = null;
             _ping = null;
             _map = null;
+            head = mapPanel = movingPanel = null;
             _tier = -1;
             _probe = _attempts = 0;
         }
@@ -44,6 +55,8 @@ namespace WemobaLan
 
         internal static void Tick(int pic)
         {
+            if (head == null && HUDRoot.inst != null)
+                head = HUDRoot.inst.GetComponent(typeof(UIPanel)) as UIPanel;
             PingDelay pd = PingDelay.Instance;
             if (!object.ReferenceEquals(pd, _ping) && pd != null && pd.fps != null && pd.fps.panel != null)
             {
@@ -81,6 +94,7 @@ namespace WemobaLan
             if (map == null || map.root == null || map.mapUITexture == null || map.mapUITexture.panel == null) return;
             UIPanel source = map.mapUITexture.panel;
             _map = map;
+            if (source.depth == 121) mapPanel = source;
             // MobaMiniMap.FetchAndCreateRes uses root. The stock StartAt panel also
             // has higher signal widgets. Only an isolated automatic variant is safe.
             if (source.renderQueue != UIPanel.RenderQueue.Automatic || source.depth != 121 ||
@@ -145,6 +159,7 @@ namespace WemobaLan
             UIPanel panel = node.gameObject.AddComponent(typeof(UIPanel)) as UIPanel;
             if (panel == null) return;
             panel.depth = depth;
+            if (moving) movingPanel = panel;
             for (int i = 0; i < children.Length; ++i)
                 ((UIWidget)children[i]).ParentHasChanged();
             source.RebuildAllDrawCalls();

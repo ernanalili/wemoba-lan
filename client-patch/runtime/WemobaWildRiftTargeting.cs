@@ -324,7 +324,7 @@ namespace WemobaLan
                 if (_panel != null) _panel.SetActive(false);
                 return true;
             }
-            Vector3 origin = cam.WorldToScreenPoint(Feet(owner));
+            Vector3 origin = WemobaBattleResolution.WorldToScreenPoint(cam, Feet(owner));
             if (origin.z <= 0f)
             {
                 _candidate = null;
@@ -346,7 +346,7 @@ namespace WemobaLan
             if (draw)
             {
                 Vector3 end = _candidate != null
-                    ? cam.WorldToScreenPoint(Feet(_candidate))
+                    ? WemobaBattleResolution.WorldToScreenPoint(cam, Feet(_candidate))
                     : origin + (Vector3)(direction * Mathf.Min(length, _full));
                 Draw(origin, end);
             }
@@ -373,7 +373,7 @@ namespace WemobaLan
                 bool unit = (type == 1 || type == 2 || type == 3 || type == 13 || type == 16);
                 if (!hero && !building && !unit) continue;
 
-                Vector3 screen = cam.WorldToScreenPoint(Feet(a));
+                Vector3 screen = WemobaBattleResolution.WorldToScreenPoint(cam, Feet(a));
                 if (screen.z <= 0f || screen.x < 0f || screen.x > Screen.width ||
                     screen.y < 0f || screen.y > Screen.height) continue;
 

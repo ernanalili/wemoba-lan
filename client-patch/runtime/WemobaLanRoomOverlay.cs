@@ -54,31 +54,12 @@ namespace WemobaLan
             LanHooks.TickPendingColdStartNotice();
             LanHooks.TickHoldNormalAttack();
             TickNativeInBattlePingHud();
-            WemobaBattleRenderGuard.ReleaseRetired();
-        }
-
-        // ShowPackStat dereferences six labels unconditionally. Suspend its timer only.
-        private static readonly System.Reflection.FieldInfo StatInterval = typeof(PingDelay).GetField(
-            "statInterval", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        private static PingDelay _mutedStats;
-        private static object _oldInterval;
-
-        private static void MuteStats(PingDelay pd)
-        {
-            if (StatInterval == null || object.ReferenceEquals(pd, _mutedStats)) return;
-            if (_mutedStats != null) StatInterval.SetValue(_mutedStats, _oldInterval);
-            _mutedStats = null;
-            if (pd == null || pd.statPanel == null || pd.statPanel.activeInHierarchy) return;
-            _oldInterval = StatInterval.GetValue(pd);
-            StatInterval.SetValue(pd, float.MaxValue);
-            _mutedStats = pd;
         }
 
         private static void TickNativeInBattlePingHud()
         {
             if (!WemobaLanSession.IsOnlineGame)
             {
-                MuteStats(null);
                 if (_sanitizedPingDelayInstance != null)
                 {
                     _sanitizedPingDelayInstance = null;
@@ -102,7 +83,6 @@ namespace WemobaLan
 
             try
             {
-                MuteStats(pd.statPanel != null && !pd.statPanel.activeInHierarchy ? pd : null);
                 if (pd.delayPanel != null && !pd.delayPanel.activeSelf)
                 {
                     pd.delayPanel.SetActive(true);

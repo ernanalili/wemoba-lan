@@ -549,6 +549,10 @@ namespace WemobaPatcher
                 "ActorMovement",
                 "ActorEffectCtrl",
                 "ResPoolForNc",
+                "HUDText",
+                "UIPanel",
+                "PostProcessChain",
+                "PostProcessChainInternal",
                 "PoolResItem",
                 "Moba.EffectPlayer",
                 "Moba.Skill.VarCtrlFlyEffectNode",
@@ -873,6 +877,7 @@ namespace WemobaPatcher
 
                 // Stage C [Pkg 3 Merged & Audited]: SmartAiV3, Practice Sandbox, PVE Campaign Revival, Lobby Cleanup & Career
                 ApplyStageCPkg3Hooks(mod, hooksType);
+                ApplyPhase2A(mod, runtimeAsm.MainModule);
 
                 if (!string.IsNullOrEmpty(abiTxtOut) || !string.IsNullOrEmpty(abiSymbolsOut) || devHotfix != null)
                 {

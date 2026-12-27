@@ -18,7 +18,7 @@ namespace WemobaLan
 
         private static bool _pendingHDSelection;
         private static bool _localDriverPending;
-        private static string _normalBattleScene;
+        private static string _normalBattleScene, _visualBattleScene;
 
         private static bool _frameRateLoaded = false;
         private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
@@ -198,6 +198,8 @@ namespace WemobaLan
         public static void SafeNotifySceneEffect()
         {
             WemobaBattleRenderGuard.RequestCheck("scene");
+            if (!_applyingQuality && IsInBattleScene())
+                WemobaBattleMapTheme.ApplyBattleFilterIfNeeded(Application.loadedLevelName);
             try
             {
                 // Patched NotifySceneEffect also runs at FinishBattleAll. Never destroy
@@ -360,7 +362,7 @@ namespace WemobaLan
 
         internal static void SetLocalDriverPending(bool local)
         {
-            _normalBattleScene = null;
+            _normalBattleScene = _visualBattleScene = null;
             _localDriverPending = local;
         }
 
@@ -377,51 +379,51 @@ namespace WemobaLan
             }
         }
 
-        private const bool ALLOW_ONLINE_CLASSIC_MAP_SD_MIX = false;
-
         private static bool CanUseNormal(string normal, bool network)
         {
-            if (normal == "moba2" && network && !ALLOW_ONLINE_CLASSIC_MAP_SD_MIX) return false;
+            // Retain the original online HD policy for classic unless the
+            // explicitly selected built-in theme has a bound Route B map.
+            if (normal == "moba2" && network) return false;
             if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "map1")
                 return false;
             try { return Application.CanStreamedLevelBeLoaded(normal); }
             catch { return false; }
         }
 
-        internal static void SelectBattleScene(Battle battle)
+        internal static void SelectBattleScene(Battle battle, bool classicBound)
         {
             bool local = _localDriverPending;
             SetLocalDriverPending(false);
             bool network = LanHooks.ShouldUseAuthoritativeNav() || HasNetworkOrReplayContext();
-            if (!network && (!local || !(battle is PVCMobaBattle))) return;
-            if (GetPictureToggle() == 3 || battle == null) return;
+            if (battle == null || (!network && (!local || !(battle is PVCMobaBattle)))) return;
             string normal = LanHooks.ResolveLogicMapFileName(battle.CreationParams.stageParams.stageName);
-            if (!network && normal != "moba2" && normal != "moba3_new") return;
-            if (CanUseNormal(normal, network)) _normalBattleScene = normal;
+            if (WemobaAuthNavData.Resolve(normal) == null) return;
+            string visual = normal == "moba2" && network && !classicBound ? null : WemobaBattleMapTheme.BuiltIn(normal);
+            if (visual == null)
+            {
+                bool allowSD = network || normal == "moba2" || normal == "moba3_new";
+                visual = allowSD && GetPictureToggle() != 3 && CanUseNormal(normal, network)
+                    ? normal : DefaultScene(normal);
+            }
+            _normalBattleScene = normal;
+            _visualBattleScene = visual;
+            WemobaBattleMapTheme.Freeze(normal, visual);
         }
 
         public static string ResolveBattleSceneName(string sceneName)
         {
             string normalized = LanHooks.ResolveLogicMapFileName(sceneName);
             if (string.IsNullOrEmpty(normalized)) return sceneName;
-            try
-            {
-                // The selection is frozen at Battle.OnInit until the next driver.
-                if (_normalBattleScene == normalized) return normalized;
+            return normalized == _normalBattleScene ? _visualBattleScene : DefaultScene(normalized);
+        }
 
-                if (HDSceneController.HDEnabled() && HDSceneController.HDPackageExists())
-                {
-                    string hdName = HDSceneController.GetHDSceneName(normalized);
-                    if (!string.IsNullOrEmpty(hdName) && HDSceneController.IsHDScene(hdName))
-                    {
-                        return hdName;
-                    }
-                }
-            }
-            catch
+        private static string DefaultScene(string normalized)
+        {
+            if (EnsureEmbeddedHdResources())
             {
+                string hd = HDSceneController.GetHDSceneName(normalized);
+                if (HDSceneController.IsHDScene(hd)) return hd;
             }
-
             return normalized;
         }
 
@@ -444,6 +446,13 @@ namespace WemobaLan
                 return true;
             }
             string normal = canonicalMapId == 1901 ? "moba2" : canonicalMapId == 1913 ? "moba5" : "moba3_new";
+            // Preflight precedes Battle.OnInit. Check that the shipped WMAP
+            // can actually be loaded before waiving the HD package requirement.
+            if (canonicalMapId == 1901 && WemobaBattleMapTheme.BuiltIn(normal) != null)
+            {
+                try { if (WemobaAuthNavData.Load(normal).Name == "classicmap") return true; }
+                catch (Exception e) { Debug.LogWarning("[WemobaGraphics] classic WMAP " + e.Message); }
+            }
             if (GetPictureToggle() != 3 && CanUseNormal(normal, true)) return true;
             bool ready = EnsureEmbeddedHdResources();
             if (!ready)
@@ -773,6 +782,8 @@ namespace WemobaLan
 
         internal static void EndBattleVisuals()
         {
+            WemobaBattleMapTheme.CleanupBattleTheme();
+            _normalBattleScene = _visualBattleScene = null;
             _pendingVisuals = _notifyVisuals = false;
             ResetUnits();
             ClearTrimmedBattleVisualCaches();
@@ -810,6 +821,8 @@ namespace WemobaLan
         {
             if (_applyingQuality) return;
             int pic = GetPictureToggle();
+            WemobaBattleMapTheme.OnGraphicsQualityChanged(pic);
+            if (BattleCamera.Instance != null) WemobaBattleMapTheme.TickSnow(BattleCamera.Instance.camera);
             TickUnits(pic);
             if (!_pendingVisuals)
             {

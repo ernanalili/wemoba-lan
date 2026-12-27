@@ -4662,6 +4662,7 @@ namespace WemobaLan
             WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(battle);
             ResetOnlineBattleHooksState();
             EnsureBattleEffectPoolCaps();
+            WemobaBattleMapTheme.CleanupBattleTheme();
             WemobaBattleRenderGuard.ResetMatch();
             try { WemobaHomeThemeDrawer.CloseDrawerIfOpen(); }
             catch (Exception ex) { CameraModuleError(9, "drawer", ex); }
@@ -4670,7 +4671,7 @@ namespace WemobaLan
             geometry = null;
             if (ShouldUseAuthoritativeNav())
                 BindGeometry(ResolveLogicMapFileName(battle.CreationParams.stageParams.stageName));
-            WemobaGraphicsQuality.SelectBattleScene(battle);
+            WemobaGraphicsQuality.SelectBattleScene(battle, ShouldUseAuthoritativeNav() && geometry != null && geometry.Name == "classicmap");
             WemobaGraphicsQuality.ApplyGraphicsQuality(true);
             EnsureWideBattleCameraViewRange();
             WemobaBattlePrewarmer.RunPrewarmUnderLoading(battle);
@@ -12513,6 +12514,7 @@ namespace WemobaLan
 
         public static void OnMainEntryShowPkg3(MainEntryCtrl ctrl)
         {
+            WemobaBattleMapTheme.CleanupBattleTheme();
             WemobaSingleplayerCampaign.SanitizeBotNamePool();
             WemobaSingleplayerCampaign.CleanMainEntryDeadButtons(ctrl);
             WemobaHomeThemeDrawer.AttachToMainEntry(ctrl);

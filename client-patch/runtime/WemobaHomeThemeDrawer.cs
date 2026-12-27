@@ -36,11 +36,16 @@ namespace WemobaLan
         private static MainEntryCtrl _boundMainCtrl;
         private static GameObject _drawerRoot;
         private static bool _drawerOpen;
+        private static GameObject _homePage, _battlePage;
+        private static readonly UIWidget[] _tabBgs = new UIWidget[2];
+        private static readonly UILabel[] _tabLabels = new UILabel[2];
+        private static readonly UIWidget[] _mapBgs = new UIWidget[8];
+        private static readonly UILabel[] _mapLabels = new UILabel[8];
 
         private static UIAtlas _panelAtlas;
         private static Font _cachedTtfFont;
         private static UIFont _cachedUiFont;
-        private static Texture2D _whiteTex;
+        private static Texture2D _whiteTex, _pill;
 
         private static readonly int[] _bgBtnModes = new int[MaxBgButtons];
         private static readonly UIWidget[] _bgBtnBgs = new UIWidget[MaxBgButtons];
@@ -197,6 +202,13 @@ namespace WemobaLan
 
             try
             {
+                for (int group = 0; group < 3; ++group)
+                {
+                    int first = WemobaBattleMapTheme.First[group];
+                    int selectedMap = first + WemobaBattleMapTheme.Read(group);
+                    for (int i = first; i < WemobaBattleMapTheme.First[group+1]; ++i)
+                        ApplySelectableStyle(_mapBgs[i], _mapLabels[i], i == selectedMap);
+                }
                 int savedMode = WemobaHomeBgSwitcher.GetSavedMode();
                 for (int i = 0; i < _bgBtnCount; i++)
                 {
@@ -478,7 +490,7 @@ namespace WemobaLan
             // 顶栏（Y = +194）：左侧标题 + 右侧「×」关闭按钮
             CreateLabel(
                 cardRoot, "HeaderTitle", -24f, 194f, 232, 28, 20,
-                "大厅主题装扮", TitleTextColor, NGUIText.Alignment.Left, 10, uiLayer);
+                "主题装扮", TitleTextColor, NGUIText.Alignment.Left, 10, uiLayer);
 
             UIWidget closeBg;
             UILabel closeLbl;
@@ -496,9 +508,35 @@ namespace WemobaLan
                 closeLbl.color = TitleTextColor;
             }
 
+            _homePage = Page(cardRoot, "LobbyPage");
+            _battlePage = Page(cardRoot, "BattlePage");
+            for (int i = 0; i < 2; ++i)
+                CreateDrawerButton(cardRoot, i == 0 ? "LobbyTab" : "BattleTab", i == 0 ? -76 : 76, 163,
+                    142, 28, UnselectedBtnColor, i == 0 ? "大厅装扮" : "战斗地图", 16, 12, uiLayer,
+                    OnTab, out _tabBgs[i], out _tabLabels[i]);
+
+            for (int group = 0; group < 3; ++group)
+            {
+                float y = 114 - group * 99;
+                CreateLabel(_battlePage, "MapTitle" + group, 0, y, 294, 26, 18,
+                    WemobaBattleMapTheme.Titles[group], SectionTextColor, NGUIText.Alignment.Left, 10, uiLayer);
+                int first = WemobaBattleMapTheme.First[group], count = WemobaBattleMapTheme.First[group+1] - first;
+                int stride = 300 / count;
+                for (int j = 0; j < count; ++j)
+                {
+                    int index = first + j;
+                    CreateDrawerButton(_battlePage, index.ToString(), -150 + stride*(j+.5f), y-40,
+                        stride-6, 36, UnselectedBtnColor, WemobaBattleMapTheme.Options[index], 16, 12, uiLayer,
+                        WemobaBattleMapTheme.Choose, out _mapBgs[index], out _mapLabels[index]);
+                }
+            }
+            CreateLabel(_battlePage, "MapHint", 0, -181, 302, 26, 14, WemobaBattleMapTheme.Hint,
+                SectionTextColor, NGUIText.Alignment.Center, 10, uiLayer);
+            SelectTab(false);
+
             // 区域 1：首页动态背景（2 列 × 6 行，共 11 格）
             CreateLabel(
-                cardRoot, "SecBgTitle", 0f, 164f, 294, 22, 16,
+                _homePage, "SecBgTitle", 0f, 134f, 294, 22, 16,
                 "首页背景（实时预览）", SectionTextColor, NGUIText.Alignment.Left, 10, uiLayer);
 
             UIEventListener.VoidDelegate bgClickDelegate = new UIEventListener.VoidDelegate(OnBgModeButtonClicked);
@@ -520,7 +558,7 @@ namespace WemobaLan
                 int col = slot % 2;
                 int row = slot / 2;
                 float x = (col == 0) ? -76f : 76f;
-                float y = 132f - (float)row * 34f;
+                float y = 106f - (float)row * 32f;
 
                 string btnName = BgBtnPrefix + mode.ToString();
                 string shortName = WemobaHomeBgSwitcher.GetBgShortNameByIndex(mode);
@@ -528,7 +566,7 @@ namespace WemobaLan
                 UIWidget btnBg;
                 UILabel btnLbl;
                 CreateDrawerButton(
-                    cardRoot, btnName, x, y, 142, 30,
+                    _homePage, btnName, x, y, 142, 28,
                     UnselectedBtnColor, shortName, 15, 12, uiLayer,
                     bgClickDelegate, out btnBg, out btnLbl);
 
@@ -538,20 +576,20 @@ namespace WemobaLan
                 _bgBtnCount++;
             }
 
-            // 区域 2：冬季飘雪与红福（Y = -82 单行横条）
+            // 区域 2：冬季飘雪与红福（Y = -88 单行横条）
             CreateLabel(
-                cardRoot, "SecWinterTitle", -62f, -82f, 176, 26, 17,
+                _homePage, "SecWinterTitle", -62f, -88f, 176, 26, 17,
                 "冬季飘雪与红福", UnselectedTextColor, NGUIText.Alignment.Left, 10, uiLayer);
 
             CreateDrawerButton(
-                cardRoot, "DrawerWinterFxBtn", 92f, -82f, 112, 30,
+                _homePage, "DrawerWinterFxBtn", 92f, -88f, 112, 30,
                 UnselectedBtnColor, "已开启", 15, 12, uiLayer,
                 new UIEventListener.VoidDelegate(OnWinterFxButtonClicked),
                 out _winterFxBtnBg, out _winterFxBtnLabel);
 
             // 区域 3：大厅主题音乐（2 × 2 网格）
             CreateLabel(
-                cardRoot, "SecBgmTitle", 0f, -118f, 294, 22, 16,
+                _homePage, "SecBgmTitle", 0f, -120f, 294, 22, 16,
                 "大厅主题音乐", SectionTextColor, NGUIText.Alignment.Left, 10, uiLayer);
 
             UIEventListener.VoidDelegate bgmClickDelegate = new UIEventListener.VoidDelegate(OnBgmButtonClicked);
@@ -571,7 +609,7 @@ namespace WemobaLan
                 int col = b % 2;
                 int row = b / 2;
                 float x = (col == 0) ? -76f : 76f;
-                float y = -148f - (float)row * 37f;
+                float y = -150f - (float)row * 36f;
 
                 string btnName = BgmBtnPrefix + b.ToString();
                 string bgmName = WemobaHomeBgSettingsUi.GetBgmShortName(b);
@@ -579,7 +617,7 @@ namespace WemobaLan
                 UIWidget btnBg;
                 UILabel btnLbl;
                 CreateDrawerButton(
-                    cardRoot, btnName, x, y, 142, 32,
+                    _homePage, btnName, x, y, 142, 32,
                     UnselectedBtnColor, bgmName, 15, 12, uiLayer,
                     bgmClickDelegate, out btnBg, out btnLbl);
 
@@ -590,6 +628,54 @@ namespace WemobaLan
 
             _drawerOpen = false;
             _drawerRoot.SetActive(false);
+        }
+
+        private static GameObject Page(GameObject card, string name)
+        {
+            GameObject page = new GameObject(name);
+            page.layer = card.layer;
+            page.transform.parent = card.transform;
+            page.transform.localPosition = Vector3.zero;
+            page.transform.localRotation = Quaternion.identity;
+            page.transform.localScale = Vector3.one;
+            return page;
+        }
+
+        private static void OnTab(GameObject go)
+        {
+            SelectTab(go.name == "BattleTab");
+        }
+
+        private static void SelectTab(bool battle)
+        {
+            _homePage.SetActive(!battle);
+            _battlePage.SetActive(battle);
+            ApplySelectableStyle(_tabBgs[0], _tabLabels[0], !battle);
+            ApplySelectableStyle(_tabBgs[1], _tabLabels[1], battle);
+            UILabel selected = _tabLabels[battle ? 1 : 0];
+            if (selected != null)
+            {
+                selected.color = new Color(.10f, .15f, .22f, 1);
+                selected.effectStyle = UILabel.Effect.None;
+            }
+        }
+
+        private static Texture2D TabTexture()
+        {
+            if (_pill != null) return _pill;
+            _pill = new Texture2D(142, 28, TextureFormat.RGBA32, false);
+            _pill.wrapMode = TextureWrapMode.Clamp;
+            Color32[] pixels = new Color32[142*28];
+            for (int i = 0; i < pixels.Length; ++i)
+            {
+                float x = Mathf.Max(0, Mathf.Abs(i % 142 - 70.5f) - 57);
+                float y = i / 142 - 13.5f;
+                float alpha = Mathf.Clamp01(14.5f - Mathf.Sqrt(x*x + y*y));
+                pixels[i] = new Color32(255, 255, 255, (byte)(255 * alpha));
+            }
+            _pill.SetPixels32(pixels);
+            _pill.Apply(false, true);
+            return _pill;
         }
 
         private static UIWidget CreatePanelSurface(
@@ -603,7 +689,8 @@ namespace WemobaLan
             go.transform.localRotation = Quaternion.identity;
             go.transform.localScale = Vector3.one;
 
-            if (_panelAtlas != null)
+            bool pill = parent.name == "LobbyTab" || parent.name == "BattleTab";
+            if (!pill && _panelAtlas != null)
             {
                 UISprite sp = go.AddComponent(typeof(UISprite)) as UISprite;
                 if (sp != null)
@@ -622,7 +709,7 @@ namespace WemobaLan
             UITexture tex = go.AddComponent(typeof(UITexture)) as UITexture;
             if (tex != null)
             {
-                tex.mainTexture = _whiteTex;
+                tex.mainTexture = pill ? TabTexture() : _whiteTex;
                 tex.shader = Shader.Find("Unlit/Transparent Colored");
                 tex.width = width;
                 tex.height = height;
@@ -937,6 +1024,11 @@ namespace WemobaLan
         private static void ResetDrawerCache()
         {
             _boundMainCtrl = null;
+            _homePage = _battlePage = null;
+            Array.Clear(_mapBgs, 0, _mapBgs.Length);
+            Array.Clear(_mapLabels, 0, _mapLabels.Length);
+            Array.Clear(_tabBgs, 0, _tabBgs.Length);
+            Array.Clear(_tabLabels, 0, _tabLabels.Length);
             _drawerRoot = null;
             _drawerOpen = false;
             _bgBtnCount = 0;
