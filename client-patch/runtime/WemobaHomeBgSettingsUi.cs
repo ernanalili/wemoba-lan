@@ -79,6 +79,10 @@ namespace WemobaLan
         private static UILabel _skillSyncLabel;
         private static UISprite _allyAfkSprite;
         private static UILabel _allyAfkLabel;
+        private static UISprite _inputBufferSprite;
+        private static UILabel _inputBufferLabel;
+        private static UISprite _powerSaverAllyVfxSprite;
+        private static UILabel _powerSaverAllyVfxLabel;
 
         private const string WildRiftOpSectionName = "__WemobaWildRiftOpSection__";
         private static readonly string[] WildRiftOpBtnTitles = new string[]
@@ -552,8 +556,17 @@ namespace WemobaLan
         private static readonly UISprite[] MapSprites = new UISprite[8];
         private static readonly UILabel[] MapLabels = new UILabel[8];
 
+        private static void ClearBufferAndVfxButtons()
+        {
+            _inputBufferSprite = null;
+            _inputBufferLabel = null;
+            _powerSaverAllyVfxSprite = null;
+            _powerSaverAllyVfxLabel = null;
+        }
+
         private static void BuildPersonalPanelContent(SystemSetingsCtrl ctrl, Transform bgTr, UILabel fontSourceLabel)
         {
+            ClearBufferAndVfxButtons();
             GameObject btnTemplate = ctrl.openMyVideoBtn;
             int uiLayer = bgTr.gameObject.layer;
 
@@ -631,7 +644,7 @@ namespace WemobaLan
                 _bgmBtnLabels[i] = lb;
             }
 
-            // Section 4: Controls & Singleplayer Extensions (4 columns, X ∈ [-288, +520], aligned with BGM)
+            // Section 4: Controls & Singleplayer Extensions (4 + 2 buttons, X ∈ [-288, +520])
             CreateSectionLabel(
                 root.transform, "SecTitle_Controls", "操控与单机设置",
                 -288f, -196f, 300, 30, 22, ColorSectionTitle,
@@ -661,11 +674,23 @@ namespace WemobaLan
                 new UIEventListener.VoidDelegate(OnAllyAfkClicked),
                 out _allyAfkSprite, out _allyAfkLabel);
 
-            CreateSectionLabel(root.transform, "MapThemeTitle", "战斗地图主题", -288, -303, 300, 30, 22,
+            CloneOptionButton(
+                btnTemplate, root.transform, "BtnInputBuffer", WemobaInputBuffer.Label,
+                -90f, -302f, 396, 48, 19,
+                new UIEventListener.VoidDelegate(OnInputBufferClicked),
+                out _inputBufferSprite, out _inputBufferLabel);
+
+            CloneOptionButton(
+                btnTemplate, root.transform, "BtnPowerSaverAllyVfx", WemobaVfxBudget.AllyTrimLabel,
+                322f, -302f, 396, 48, 19,
+                new UIEventListener.VoidDelegate(OnPowerSaverAllyVfxClicked),
+                out _powerSaverAllyVfxSprite, out _powerSaverAllyVfxLabel);
+
+            CreateSectionLabel(root.transform, "MapThemeTitle", "战斗地图主题", -288, -360, 300, 30, 22,
                 ColorSectionTitle, UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
             for (int group = 0; group < 3; ++group)
             {
-                float y = -352 - group * 56;
+                float y = -408 - group * 56;
                 CreateSectionLabel(root.transform, "MapGroup" + group, WemobaBattleMapTheme.Titles[group],
                     -288, y, 202, 28, 19, ColorHintText, UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
                 int first = WemobaBattleMapTheme.First[group], count = WemobaBattleMapTheme.First[group+1] - first;
@@ -678,7 +703,7 @@ namespace WemobaLan
                         out MapSprites[index], out MapLabels[index]);
                 }
             }
-            CreateSectionLabel(root.transform, "MapHint", WemobaBattleMapTheme.Hint, -288, -516, 795, 36, 18,
+            CreateSectionLabel(root.transform, "MapHint", WemobaBattleMapTheme.Hint, -288, -572, 795, 36, 18,
                 ColorHintText, UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
         }
 
@@ -690,20 +715,7 @@ namespace WemobaLan
             {
                 bool active = (_boundTabToggle != null && _boundTabToggle.value);
                 ApplyPersonalTabVisibility(active);
-                if (active)
-                {
-                    RefreshAllThemeViews();
-                    if (_videoScrollPanel != null)
-                    {
-                        UIScrollView scroll = _videoScrollPanel.GetComponent(typeof(UIScrollView)) as UIScrollView;
-                        if (scroll != null)
-                        {
-                            scroll.movement = UIScrollView.Movement.Vertical;
-                            scroll.UpdateScrollbars(true);
-                        }
-                        _videoScrollPanel.RebuildAllDrawCalls();
-                    }
-                }
+                if (active) RefreshAllThemeViews();
             }
             catch (Exception ex)
             {
@@ -721,6 +733,17 @@ namespace WemobaLan
                 _winterToggle.gameObject.activeSelf != visible)
             {
                 _winterToggle.gameObject.SetActive(visible);
+            }
+            // Include the bottom MapHint in the bounds even when the tab starts selected.
+            if (visible && _videoScrollPanel != null)
+            {
+                UIScrollView scroll = _videoScrollPanel.GetComponent(typeof(UIScrollView)) as UIScrollView;
+                if (scroll != null)
+                {
+                    scroll.movement = UIScrollView.Movement.Vertical;
+                    scroll.UpdateScrollbars(true);
+                }
+                _videoScrollPanel.RebuildAllDrawCalls();
             }
         }
 
@@ -845,6 +868,24 @@ namespace WemobaLan
             }
         }
 
+        private static void OnInputBufferClicked(GameObject go)
+        {
+            WemobaInputBuffer.Cycle();
+            RefreshPersonalTabViews();
+            ShowToast(!WemobaInputBuffer.IsEnabled ? "技能预输入缓冲：已关闭" :
+                WemobaInputBuffer.BufferWindowMs == 120 ? "技能预输入缓冲：120ms（紧凑）" :
+                "技能预输入缓冲：180ms（推荐，兼顾联机延迟）");
+        }
+
+        private static void OnPowerSaverAllyVfxClicked(GameObject go)
+        {
+            WemobaVfxBudget.ToggleAllyTrim();
+            RefreshPersonalTabViews();
+            ShowToast(WemobaVfxBudget.TrimAllyNonUltInPowerSaver
+                ? "省电档精简队友非大招特效：已开启（仅省电档团战生效，超清/清晰不变）"
+                : "省电档精简队友非大招特效：已关闭");
+        }
+
         // ==================== View Refresh & UI Helpers ====================
 
         internal static void RefreshTargetStyle()
@@ -917,6 +958,21 @@ namespace WemobaLan
             {
                 _allyAfkLabel.text = FormatAllyAfkText();
                 ApplyButtonStyle(_allyAfkSprite, _allyAfkLabel, WemobaSingleplayerCampaign.GetOfflineAllyAfkCount() > 0);
+            }
+            if (_personalRoot == null)
+            {
+                ClearBufferAndVfxButtons();
+                return;
+            }
+            if (_inputBufferLabel != null)
+            {
+                _inputBufferLabel.text = WemobaInputBuffer.Label;
+                ApplyButtonStyle(_inputBufferSprite, _inputBufferLabel, WemobaInputBuffer.IsEnabled);
+            }
+            if (_powerSaverAllyVfxLabel != null)
+            {
+                _powerSaverAllyVfxLabel.text = WemobaVfxBudget.AllyTrimLabel;
+                ApplyButtonStyle(_powerSaverAllyVfxSprite, _powerSaverAllyVfxLabel, WemobaVfxBudget.TrimAllyNonUltInPowerSaver);
             }
         }
 

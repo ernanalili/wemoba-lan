@@ -11,7 +11,38 @@ namespace WemobaLan
         public static bool Enabled = true;
         public static bool EnablePowerSaverBudget = true;
         public static bool EnableSmoothBudget = true;
-        public static bool TrimAllyNonUltInPowerSaver = false;
+        private const string TrimAllyKey = "wemoba_vfx_trim_ally_ps_v1";
+        private static int _trimAlly = -1;
+
+        private static void LoadAllyTrimSetting()
+        {
+            if (_trimAlly < 0) _trimAlly = PlayerPrefs.GetInt(TrimAllyKey, 0) == 1 ? 1 : 0;
+        }
+
+        public static bool TrimAllyNonUltInPowerSaver
+        {
+            get
+            {
+                LoadAllyTrimSetting();
+                return _trimAlly != 0;
+            }
+            set
+            {
+                _trimAlly = value ? 1 : 0;
+                PlayerPrefs.SetInt(TrimAllyKey, _trimAlly);
+                PlayerPrefs.Save();
+            }
+        }
+
+        internal static string AllyTrimLabel
+        {
+            get { return TrimAllyNonUltInPowerSaver ? "省电精简队友特效:开" : "省电精简队友特效:关"; }
+        }
+
+        internal static void ToggleAllyTrim()
+        {
+            TrimAllyNonUltInPowerSaver = !TrimAllyNonUltInPowerSaver;
+        }
 
         private enum WeightTier { Light, Clip3, MidHeavy, Heavy }
         private enum LoadLevel { Normal, Busy, Teamfight }
@@ -274,6 +305,7 @@ namespace WemobaLan
 
         internal static void ResetMatch()
         {
+            LoadAllyTrimSetting();
             RestoreAll(false);
             _pool.Clear();
             _metaCache.Clear();

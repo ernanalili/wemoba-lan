@@ -45,6 +45,24 @@ namespace WemobaLan
             }
         }
 
+        internal static bool IsEnabled
+        {
+            get { return Enabled && BufferWindowMs > 0; }
+        }
+
+        internal static string Label
+        {
+            get { return IsEnabled ? "技能缓冲:" + BufferWindowMs + "ms" : "技能缓冲:关闭"; }
+        }
+
+        internal static void Cycle()
+        {
+            int next = !IsEnabled ? 180 : BufferWindowMs == 180 ? 120 : 0;
+            BufferWindowMs = next;
+            Enabled = next != 0;
+            PlayerPrefs.Save();
+        }
+
         private static int ClampWindow(int ms)
         {
             return ms == 0 ? 0 : Mathf.Clamp(ms, 60, 240);
@@ -87,7 +105,7 @@ namespace WemobaLan
         private static BattleActor ActiveOwner()
         {
             BattleDriver driver = BattleDriver.Instance;
-            if (Enabled && BufferWindowMs > 0 && !WemobaLanSession.IsReplayMode &&
+            if (IsEnabled && !WemobaLanSession.IsReplayMode &&
                 driver != null && driver.CurrentInputCollection != null && !driver.IsPause() && !driver.IsBattleFinished() &&
                 driver.CurrentBattle != null && !driver.CurrentBattle.CheckRunningComplete() &&
                 !driver.CurrentBattle.IsGuideMode() && !BattleUitls.IsArenaMode() &&
