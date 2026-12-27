@@ -18,7 +18,11 @@ namespace WemobaLan
             lastFrame = frame;
             float start = Time.realtimeSinceStartup;
             int fps = d.mCreationParams.framePerSecond;
-            if (fps <= 0) return;
+            if (fps <= 0)
+            {
+                Debug.LogError("[WemobaBattlePerf] Invalid local framePerSecond=" + fps);
+                return;
+            }
             // Both stock users of this field are patched. Keep only unconsumed
             // seconds here so long matches do not lose sub-frame precision.
             float interval = 1f / fps;

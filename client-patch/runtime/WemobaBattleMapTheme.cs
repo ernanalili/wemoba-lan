@@ -12,7 +12,7 @@ namespace WemobaLan
         public const string PrefMap1v1ThemeKey = "wemoba_map_theme_1v1_v1";
         public const string PrefFilterThemeKey = "wemoba_map_theme_filter_v1";
         private static readonly string[] Keys = { PrefClassic5v5ThemeKey, PrefMap1v1ThemeKey, PrefFilterThemeKey };
-        internal static readonly string[] Titles = { "经典 5v5", "1v1 地图", "大地图 & 大乱斗滤镜" };
+        internal static readonly string[] Titles = { "经典 5v5", "1v1 地图", "经典高清 / 大地图 / 大乱斗滤镜" };
         internal static readonly string[] Options = { "高清标准", "冰雪节", "暗夜经典", "日间标准", "暗夜", "默认原版", "夜景模式", "雪景模式" };
         internal static readonly int[] First = { 0, 3, 5, 8 };
         internal const string Hint = "跨主题联机零失步 · 切换后下一局生效";
@@ -24,7 +24,8 @@ namespace WemobaLan
                 int v = PlayerPrefs.GetInt(Keys[group], 0);
                 if (v >= 0 && v < First[group + 1] - First[group]) return v;
             }
-            catch { }
+            catch (PlayerPrefsException e) { Warn("read " + Keys[group], e); return 0; }
+            Debug.LogWarning("[WemobaTheme] Invalid preference " + Keys[group]);
             return 0;
         }
 
@@ -38,10 +39,15 @@ namespace WemobaLan
             {
                 PlayerPrefs.SetInt(Keys[group], i - First[group]);
                 PlayerPrefs.Save();
-                WemobaHomeBgSettingsUi.RefreshAllThemeViews();
-                WemobaLanNativeRoomUI.ShowToast(Options[i] + "已保存，下一局生效");
             }
-            catch (Exception e) { Warn("prefs", e); }
+            catch (PlayerPrefsException e)
+            {
+                Warn("save " + Keys[group], e);
+                WemobaLanNativeRoomUI.ShowToast("地图主题保存失败");
+                return;
+            }
+            WemobaHomeBgSettingsUi.RefreshAllThemeViews();
+            WemobaLanNativeRoomUI.ShowToast(Options[i] + "已保存，下一局生效");
         }
 
         internal static string BuiltIn(string normal)
@@ -53,9 +59,9 @@ namespace WemobaLan
                 if (classic != 0) name = classic == 1 ? "moba2" : "moba2_y";
             }
             else if (normal == "map1" && Read(1) == 1) name = "map1_y";
-            try { if (name != null && Application.CanStreamedLevelBeLoaded(name)) return name; }
-            catch { }
-            return null;
+            if (name != null && !Application.CanStreamedLevelBeLoaded(name))
+                throw new InvalidOperationException("Missing built-in scene " + name);
+            return name;
         }
 
         private static int filter, quality = -1;
@@ -70,10 +76,11 @@ namespace WemobaLan
 
         internal static void Freeze(string normal, string visual)
         {
-            if (normal != "moba3_new" && normal != "moba5" && normal != "moba4") return;
+            if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "moba4") return;
             scene = visual;
-            ground = normal == "moba4" ? 0.019f : 8.052f;
-            filter = Read(2);
+            ground = normal == "moba2" ? .109f : normal == "moba4" ? .019f : 8.052f;
+            // The two authored classic variants take precedence over the HD filter.
+            filter = visual == "moba2" && Read(0) == 1 ? 2 : visual == "moba2_y" ? 0 : Read(2);
         }
 
         private static void Warn(string channel, Exception e)
@@ -81,32 +88,41 @@ namespace WemobaLan
             Debug.LogWarning("[WemobaTheme] " + channel + " " + e.Message);
         }
 
-        internal static void ApplyBattleFilterIfNeeded(string loaded)
+        // RenderManager.Update normally rewrites the same globals every frame.
+        public static bool OverridesSceneFog()
+        {
+            return fog && appliedRoot != null;
+        }
+
+        internal static void ApplyBattleFilterIfNeeded()
         {
             if (filter == 0 || appliedRoot != null) return;
+            string loaded = Application.loadedLevelName;
             // TransAction.LoadScene may fall back to the built-in level when
             // the HD package disappears between selection and load.
             if (loaded != scene && HDSceneController.GetNormalSceneName(scene) != loaded) return;
             scene = loaded;
-            GameObject root = GameObject.Find("scene");
+            GameObject root = GameObject.Find(loaded == "moba5" ? "render" : "scene");
             if (root == null) return;
             appliedRoot = root;
             bool snow = filter == 2;
             int pic = WemobaGraphicsQuality.GetPictureToggle();
             try { ApplyLightmaps(snow, WemobaBattleResolution.Low(pic) ? 256 : 512); }
-            catch (Exception e) { Warn("lightmaps", e); RestoreLightmaps(); }
+            catch (UnityException e) { Warn("lightmaps", e); RestoreLightmaps(); }
+            catch (InvalidOperationException e) { Warn("lightmaps", e); RestoreLightmaps(); }
             try
             {
-                fog = true;
-                Shader.SetGlobalColor("_HeightFogColor", snow ? new Color(.760f,.855f,.950f,1) : new Color(.055f,.105f,.220f,1));
-                Shader.SetGlobalColor("_DistanceFogColor", snow ? new Color(.810f,.885f,.960f,1) : new Color(.075f,.130f,.260f,1));
-                Shader.SetGlobalVector("_FogParam", snow ? new Vector4(ground+2.5f, ground-20, 24, 88)
-                                                        : new Vector4(ground+1.5f, ground-22, 26, 92));
+                Shader.SetGlobalColor("_HeightFogColor", snow ? new Color(.84f,.90f,.97f,1) : new Color(.075f,.095f,.225f,1));
+                Shader.SetGlobalColor("_DistanceFogColor", snow ? new Color(.86f,.92f,.98f,1) : new Color(.105f,.145f,.32f,1));
+                Shader.SetGlobalVector("_FogParam", snow ? new Vector4(ground+4.5f, ground-12, 18, 68)
+                                                        : new Vector4(ground+3, ground-15, 20, 76));
+                Shader.DisableKeyword("_FOG_OFF");
                 Shader.EnableKeyword("_FOG_ON");
+                fog = true;
             }
-            catch (Exception e) { Warn("fog", e); }
+            catch (UnityException e) { Warn("fog", e); }
             try { ApplyWater(root, snow); }
-            catch (Exception e) { Warn("water", e); }
+            catch (UnityException e) { Warn("water", e); }
             OnGraphicsQualityChanged(pic);
         }
 
@@ -143,21 +159,28 @@ namespace WemobaLan
 
         private static void ApplyLightmaps(bool snow, int limit)
         {
-            bool hd = scene == "moba3_HD" || scene == "moba5_HD";
-            int count = hd ? 2 : 1;
+            // Serialized v9 LightmapSettings: moba5_HD shares moba3_HD's two pairs.
+            // Built-in moba5 has one populated slot followed by four empty slots.
+            int count = scene == "moba_HD" ? 4 : scene == "moba3_HD" || scene == "moba5_HD" ? 2 : 1;
+            int slots = scene == "moba5" ? 5 : count;
+            int size = scene == "moba2" || scene == "moba3_new" || scene == "moba5" ? 512 : 1024;
+            bool hd = count > 1;
             Object[] all = Resources.FindObjectsOfTypeAll(typeof(Texture2D));
-            LightmapData[] original = new LightmapData[count], next = new LightmapData[count];
+            LightmapData[] original = new LightmapData[slots], next = new LightmapData[slots];
             graded = new Texture2D[count];
             for (int i = 0; i < count; ++i)
             {
-                Texture2D far = FindMap(all, hd ? "LightmapColor-" + i : "LightmapFar-0", scene == "moba4" ? 512 : 1024);
+                Texture2D far = FindMap(all, hd ? "LightmapColor-" + i : "LightmapFar-0", size);
                 Texture2D near = hd ? FindMap(all, "LightmapScale-" + i, 1024) : null;
                 original[i] = Slot(far, near);
                 graded[i] = Grade(far, limit, snow);
                 next[i] = Slot(graded[i], near);
             }
+            for (int i = count; i < slots; ++i)
+                original[i] = next[i] = new LightmapData();
             _origLightmaps = original;
             LightmapSettings.lightmaps = next;
+            Debug.Log("[WemobaTheme] " + scene + " lightmaps=" + count + " size=" + size);
         }
 
         private static byte Channel(float v)
@@ -169,15 +192,15 @@ namespace WemobaLan
         {
             float r = pixel.r / 255f, g = pixel.g / 255f, b = pixel.b / 255f;
             float lum = .299f*r + .587f*g + .114f*b;
-            float desat = snow ? .52f : .28f;
+            float desat = snow ? .88f : .22f;
             r += (lum-r)*desat;
             g += (lum-g)*desat;
             b += (lum-b)*desat;
             if (snow)
             {
-                r = Mathf.Clamp01(r*.92f+.12f);
-                g = Mathf.Clamp01(g*.98f+.15f);
-                b = Mathf.Clamp01(b*1.08f+.20f);
+                r = Mathf.Clamp01(r*.85f+.16f);
+                g = Mathf.Clamp01(g*.88f+.18f);
+                b = Mathf.Clamp01(b*1.02f+.25f);
                 float peak = Mathf.Max(r, Mathf.Max(g,b));
                 if (peak > .92f)
                 {
@@ -190,9 +213,9 @@ namespace WemobaLan
             else
             {
                 float hi = Mathf.Clamp01((lum-.62f)/.38f);
-                r *= .30f+.38f*hi;
-                g *= .42f+.30f*hi;
-                b = b*(.76f+.16f*hi)+.025f;
+                r = r*(.26f+.55f*hi)+.012f;
+                g = g*(.34f+.39f*hi)+.020f;
+                b = b*(.67f+.19f*hi)+.055f;
             }
             return new Color32(Channel(r), Channel(g), Channel(b), 255);
         }
@@ -243,7 +266,7 @@ namespace WemobaLan
                         return result;
                     }
                 }
-                catch (Exception e) { Warn("RGB565", e); }
+                catch (UnityException e) { Warn("RGB565", e); }
                 pixels[0] = first;
                 read.SetPixels32(pixels);
                 read.Apply(true, true);
@@ -278,8 +301,8 @@ namespace WemobaLan
         private static GameObject flakes;
         private static ParticleSystem system;
         private static Material snowMaterial;
-        private static Texture2D dot;
-        private static ParticleSystem.Particle[] particles;
+        private static Texture2D dot, snowAlpha;
+        private static ParticleSystem.Particle[] particles, seeds;
         private static Vector3[] world;
         private static int cap, live, serial;
         private static float credit;
@@ -288,48 +311,74 @@ namespace WemobaLan
         {
             if (filter != 2 || appliedRoot == null || pic == quality) return;
             quality = pic;
-            cap = pic == 2 ? 0 : pic == 0 ? 28 : pic == 1 ? 45 : 55;
-            if (cap == 0) { ClearSnow(); return; }
+            cap = pic == 2 ? 18 : pic == 0 ? 28 : pic == 1 ? 45 : 55;
             if (system != null) { live = Math.Min(live, cap); return; }
             try { CreateSnow(); }
-            catch (Exception e) { Warn("snow", e); ClearSnow(); }
+            catch (UnityException e) { Warn("snow", e); ClearSnow(); }
+            catch (InvalidOperationException e) { Warn("snow", e); ClearSnow(); }
         }
 
         private static void CreateSnow()
         {
-            string[] names = { "Effect_Mid/Alpha Blend", "Sprites/Default", "Unlit/Transparent Colored" };
+            string[] names = { "Sprites/Default", "Unlit/Transparent Colored", "Effect_Mid/Alpha Blend" };
             Shader shader = null;
             for (int i = 0; i < names.Length; ++i)
             {
                 Shader s = Shader.Find(names[i]);
                 if (s != null && s.isSupported) { shader = s; break; }
             }
-            if (shader == null) return;
-            dot = new Texture2D(32, 32, TextureFormat.RGBA32, false);
+            if (shader == null) throw new InvalidOperationException("No supported snow shader");
+            dot = new Texture2D(64, 64, TextureFormat.RGBA32, false);
             dot.filterMode = FilterMode.Bilinear;
-            Color32[] texels = new Color32[1024];
+            dot.wrapMode = TextureWrapMode.Clamp;
+            Color32[] texels = new Color32[64*64];
             for (int i = 0; i < texels.Length; ++i)
             {
-                float x = ((i % 32)-15.5f)/16f, y = ((i / 32)-15.5f)/16f;
-                float t = Mathf.Clamp01(1-Mathf.Sqrt(x*x+y*y));
-                texels[i] = new Color32(235, 245, 255, Channel(.55f*Mathf.Pow(t*t*(3-2*t),1.8f)));
+                // Radius 29.5 leaves the outer two rows and columns fully transparent.
+                float x = Mathf.Abs(i % 64 - 31.5f), y = Mathf.Abs(i / 64 - 31.5f);
+                float rr = x*x + y*y;
+                // Distance to the closest of three axes spaced 60 degrees apart.
+                float d = Mathf.Min(x, Mathf.Abs(.5f*x - .8660254f*y));
+                float halo = .58f * Mathf.Pow(2.7182818f, -rr / 190f);
+                float rays = .48f * Mathf.Pow(2.7182818f, -rr / 290f - d*d / 3.5f);
+                float edge = Mathf.Clamp01((29.5f*29.5f - rr) / 300f);
+                texels[i] = new Color32(255, 255, 255, Channel((halo + rays)*edge*edge));
             }
             dot.SetPixels32(texels);
             dot.Apply(false, true);
             snowMaterial = new Material(shader);
             snowMaterial.mainTexture = dot;
-            if (snowMaterial.HasProperty("_Brightness"))
+            if (shader.name == "Effect_Mid/Alpha Blend")
             {
+                snowMaterial.DisableKeyword("_SEPARATEALPHA_ON");
+                snowMaterial.EnableKeyword("_SEPARATEALPHA_OFF");
+                snowMaterial.DisableKeyword("MASK_ON");
+                snowMaterial.EnableKeyword("MASK_OFF");
+                snowMaterial.DisableKeyword("_FLOW_ON");
+                snowMaterial.EnableKeyword("_FLOW_OFF");
+                snowMaterial.DisableKeyword("_SCALE_ON");
+                snowMaterial.EnableKeyword("_SCALE_OFF");
+                // RenderManager.Start enables global split alpha. This variant reads
+                // _AlphaTex.r, so the white main texture cannot double as its mask.
+                for (int i = 0; i < texels.Length; ++i) texels[i].r = texels[i].a;
+                snowAlpha = new Texture2D(64, 64, TextureFormat.RGBA32, false);
+                snowAlpha.filterMode = FilterMode.Bilinear;
+                snowAlpha.wrapMode = TextureWrapMode.Clamp;
+                snowAlpha.SetPixels32(texels);
+                snowAlpha.Apply(false, true);
+                snowMaterial.SetTexture("_AlphaTex", snowAlpha);
                 snowMaterial.color = Color.white;
                 snowMaterial.SetFloat("_Brightness", 1);
             }
+            if (shader.name == "Unlit/Transparent Colored") snowMaterial.EnableKeyword("GRAY_OFF");
+            Debug.Log("[WemobaTheme] snow shader=" + shader.name);
             snowMaterial.renderQueue = 2950;
             flakes = new GameObject("__WemobaBattleSnowFx__");
             system = (ParticleSystem)flakes.AddComponent(typeof(ParticleSystem));
             system.enableEmission = false;
             system.startSpeed = 0;
-            system.startLifetime = 3.2f;
-            system.startSize = .26f;
+            system.startLifetime = 4.8f;
+            system.startSize = .16f;
             system.Pause(false);
             system.Clear(false);
             flakes.renderer.sharedMaterial = snowMaterial;
@@ -339,7 +388,16 @@ namespace WemobaLan
             world = new Vector3[55];
             system.Emit(1);
             if (system.GetParticles(particles) != 1) throw new InvalidOperationException("No snow particle");
-            for (int i = 1; i < 55; ++i) particles[i] = particles[0];
+            // v55 strips Particle.color. Prepare the four vertex alpha levels once.
+            FieldInfo color = typeof(ParticleSystem.Particle).GetField("m_Color", BindingFlags.NonPublic | BindingFlags.Instance);
+            if (color == null) throw new MissingFieldException("Particle.m_Color");
+            seeds = new ParticleSystem.Particle[4];
+            object seed = particles[0];
+            for (int i = 0; i < seeds.Length; ++i)
+            {
+                color.SetValue(seed, new Color32(255, 255, 255, Channel(.48f + .09f*i)));
+                seeds[i] = (ParticleSystem.Particle)seed;
+            }
             system.Clear(false);
         }
 
@@ -351,7 +409,7 @@ namespace WemobaLan
             flakes.transform.position = center;
             flakes.layer = (camera.cullingMask & 1) != 0 ? 0 : 12;
             float dt = Mathf.Min(.1f, Time.deltaTime);
-            credit += dt * (quality == 0 ? 8 : 14);
+            credit += dt * (cap / 4f);
             bool local = system.simulationSpace == ParticleSystemSimulationSpace.Local;
             for (int i = live-1; i >= 0; --i)
             {
@@ -370,13 +428,16 @@ namespace WemobaLan
                 // Visual-only sequence. No game RNG or UnityEngine.Random.
                 int n = ++serial;
                 world[live] = center + new Vector3((n*73%101-50)*.28f, 0, (n*41%103-51)*.18f);
-                particles[live].lifetime = 3.2f;
-                particles[live].size = .18f+(n*19%18)*.01f;
+                particles[live] = seeds[n % 4];
+                particles[live].size = .10f + (n*19%13)*.01f;
+                particles[live].lifetime = 10.5f / (1.85f + 4.5f*particles[live].size);
                 ++live;
             }
             for (int i = 0; i < live; ++i)
             {
-                world[i] += new Vector3(-.8f,-3.2f,-.4f)*dt;
+                float size = particles[i].size;
+                float drift = .18f * (particles[i].lifetime - 2f);
+                world[i] += new Vector3(-.38f + drift, -1.85f - 4.5f*size, .12f - size - drift)*dt;
                 particles[i].position = local ? world[i]-center : world[i];
             }
             system.SetParticles(particles, live);
@@ -388,10 +449,11 @@ namespace WemobaLan
             if (flakes != null) { flakes.SetActive(false); Object.Destroy(flakes); }
             if (snowMaterial != null) Object.Destroy(snowMaterial);
             if (dot != null) Object.Destroy(dot);
+            if (snowAlpha != null) Object.Destroy(snowAlpha);
             flakes = null;
             snowMaterial = null;
-            dot = null;
-            particles = null;
+            dot = snowAlpha = null;
+            particles = seeds = null;
             world = null;
             credit = 0;
             live = serial = 0;
@@ -404,7 +466,7 @@ namespace WemobaLan
                 if (_origLightmaps != null && appliedRoot != null && Application.loadedLevelName == scene)
                     LightmapSettings.lightmaps = _origLightmaps;
             }
-            catch (Exception e) { Warn("restore", e); }
+            catch (UnityException e) { Warn("restore", e); }
             _origLightmaps = null;
             if (graded != null)
                 for (int i = 0; i < graded.Length; ++i)
@@ -426,7 +488,7 @@ namespace WemobaLan
                     Shader.SetGlobalColor("_DistanceFogColor", Color.clear);
                     Shader.SetGlobalVector("_FogParam", Vector4.zero);
                 }
-                catch (Exception e) { Warn("clear fog", e); }
+                catch (UnityException e) { Warn("clear fog", e); }
             }
             RestoreLightmaps();
             try
@@ -437,7 +499,7 @@ namespace WemobaLan
                     water.SetColor("SpecularColor", oldSpecular);
                 }
             }
-            catch (Exception e) { Warn("restore water", e); }
+            catch (UnityException e) { Warn("restore water", e); }
             water = null;
             ClearSnow();
             scene = null;

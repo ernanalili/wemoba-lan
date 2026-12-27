@@ -693,18 +693,18 @@ apk_path = sys.argv[1]
 REQUIRED_NATIVE_AND_TP = [
     "lib/armeabi-v7a/libCheat.so",
     "lib/armeabi-v7a/libMSDK.so",
-    "lib/armeabi-v7a/libapollo.so",
-    "lib/armeabi-v7a/libapollo_voice.so",
-    "lib/armeabi-v7a/libcftutils.so",
     "lib/armeabi-v7a/libmain.so",
     "lib/armeabi-v7a/libmono.so",
-    "lib/armeabi-v7a/libnetworkhelper.so",
     "lib/armeabi-v7a/libtprt.so",
     "lib/armeabi-v7a/libunity.so",
-    "lib/armeabi-v7a/libwtecdh.so",
     "assets/__tpinfo.tsa",
 ]
 STRIPPED_TOXIC_ENTRIES = [
+    "lib/armeabi-v7a/libapollo.so",
+    "lib/armeabi-v7a/libapollo_voice.so",
+    "lib/armeabi-v7a/libcftutils.so",
+    "lib/armeabi-v7a/libnetworkhelper.so",
+    "lib/armeabi-v7a/libwtecdh.so",
     "lib/armeabi-v7a/libtersafe.so",
     "lib/armeabi-v7a/libBugly.so",
     "lib/armeabi-v7a/libtpnsSecurity.so",
@@ -732,23 +732,32 @@ with zipfile.ZipFile(apk_path, "r") as zf:
     present_toxic = [e for e in STRIPPED_TOXIC_ENTRIES if e in names]
     if present_toxic:
         raise SystemExit(f"[GATE 3 FAILED] Forbidden toxic entries still present in APK: {present_toxic}")
-    info = zf.getinfo("resources.arsc")
-    if info.compress_type != zipfile.ZIP_STORED:
-        raise SystemExit(f"[GATE 3 FAILED] resources.arsc compress_type={info.compress_type}, expected 0")
-with open(apk_path, "rb") as f:
-    f.seek(info.header_offset)
-    hdr = f.read(30)
-    sig, _, _, _, _, _, _, _, _, fname_len, extra_len = struct.unpack("<IHHHHHIIIHH", hdr)
-    if sig != 0x04034B50:
-        raise SystemExit(f"[GATE 3 FAILED] Bad local header sig for resources.arsc")
-    data_off = info.header_offset + 30 + fname_len + extra_len
-    if data_off % 4 != 0:
-        raise SystemExit(f"[GATE 3 FAILED] resources.arsc offset {data_off} NOT 4-byte aligned")
-    sz = os.path.getsize(apk_path)
-    f.seek(sz - min(sz, 8 * 1024 * 1024))
-    if b"APK Sig Block 42" not in f.read():
-        raise SystemExit("[GATE 3 FAILED] APK Signature Scheme v2 block missing!")
-    print(f"  [GATE 3] resources.arsc: ZIP_STORED offset={data_off} (4B aligned OK) + APK Sig Block 42 + 11 .so/tpinfo & 0/18 toxic verified.")
+    native = [i for i in zf.infolist() if i.filename.startswith("lib/") and i.filename.endswith(".so")]
+    if len(native) != 6 or any(i.compress_type != zipfile.ZIP_DEFLATED for i in native):
+        raise SystemExit("[GATE 3 FAILED] Expected exactly six DEFLATED native libraries")
+    bundles = [n for n in names if n.startswith("assets/Res/") and n.endswith(".bytes")]
+    if not bundles:
+        raise SystemExit("[GATE 3 FAILED] No assets/Res/*.bytes")
+    stored = ["resources.arsc", "assets/Res/HDScenes.unity3d"] + bundles
+    stored.extend(n for n in names if n.lower().endswith(".ress") or
+                  (n.startswith("assets/") and n.endswith(".mp4")))
+    with open(apk_path, "rb") as f:
+        for name in stored:
+            info = zf.getinfo(name)
+            f.seek(info.header_offset)
+            sig, method, fname_len, extra_len = struct.unpack("<I4xH16xHH", f.read(30))
+            data_off = info.header_offset + 30 + fname_len + extra_len
+            if (sig != 0x04034B50 or method != zipfile.ZIP_STORED or
+                    info.compress_type != method or data_off % 4):
+                raise SystemExit(f"[GATE 3 FAILED] {name} must be ZIP_STORED and 4B aligned at {data_off}")
+        # Both signing paths run sign_apk.verify_signed_apk (v1 CMS + v2 digest and signature).
+        for name in ("META-INF/MANIFEST.MF", "META-INF/CERT.SF", "META-INF/CERT.RSA"):
+            if not zf.getinfo(name).file_size:
+                raise SystemExit(f"[GATE 3 FAILED] Empty v1 signature entry {name}")
+        f.seek(zf.start_dir - 16)
+        if f.read(16) != b"APK Sig Block 42":
+            raise SystemExit("[GATE 3 FAILED] APK Signature Scheme v2 block missing!")
+    print(f"  [GATE 3] resources.arsc, HDScenes.unity3d and {len(bundles)} .bytes ZIP_STORED/4B, v1+v2, 6 .so + tpinfo & 0/23 toxic verified.")
 PY
 
 MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${PATCHER_EXE}" \

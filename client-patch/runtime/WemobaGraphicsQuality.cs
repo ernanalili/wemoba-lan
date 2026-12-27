@@ -199,7 +199,7 @@ namespace WemobaLan
         {
             WemobaBattleRenderGuard.RequestCheck("scene");
             if (!_applyingQuality && IsInBattleScene())
-                WemobaBattleMapTheme.ApplyBattleFilterIfNeeded(Application.loadedLevelName);
+                WemobaBattleMapTheme.ApplyBattleFilterIfNeeded();
             try
             {
                 // Patched NotifySceneEffect also runs at FinishBattleAll. Never destroy
@@ -379,15 +379,11 @@ namespace WemobaLan
             }
         }
 
-        private static bool CanUseNormal(string normal, bool network)
+        private static bool CanUseNormal(string normal)
         {
-            // Retain the original online HD policy for classic unless the
-            // explicitly selected built-in theme has a bound Route B map.
-            if (normal == "moba2" && network) return false;
-            if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "map1")
+            if (normal != "moba3_new" && normal != "moba5" && normal != "map1")
                 return false;
-            try { return Application.CanStreamedLevelBeLoaded(normal); }
-            catch { return false; }
+            return Application.CanStreamedLevelBeLoaded(normal);
         }
 
         internal static void SelectBattleScene(Battle battle, bool classicBound)
@@ -395,19 +391,24 @@ namespace WemobaLan
             bool local = _localDriverPending;
             SetLocalDriverPending(false);
             bool network = LanHooks.ShouldUseAuthoritativeNav() || HasNetworkOrReplayContext();
-            if (battle == null || (!network && (!local || !(battle is PVCMobaBattle)))) return;
             string normal = LanHooks.ResolveLogicMapFileName(battle.CreationParams.stageParams.stageName);
             if (WemobaAuthNavData.Resolve(normal) == null) return;
-            string visual = normal == "moba2" && network && !classicBound ? null : WemobaBattleMapTheme.BuiltIn(normal);
+            // Classic and duel preferences belong to the scene, independent of driver creation order.
+            if (normal != "moba2" && normal != "map1" && !network &&
+                (!local || (!(battle is PVCMobaBattle) && !(battle is PVPMobaBattle)))) return;
+            if (normal == "moba2" && LanHooks.ShouldUseAuthoritativeNav() && !classicBound)
+                throw new InvalidOperationException("Missing classicmap binding for 1901");
+            string visual = WemobaBattleMapTheme.BuiltIn(normal);
             if (visual == null)
             {
-                bool allowSD = network || normal == "moba2" || normal == "moba3_new";
-                visual = allowSD && GetPictureToggle() != 3 && CanUseNormal(normal, network)
+                bool allowSD = network || normal == "moba3_new";
+                visual = allowSD && GetPictureToggle() != 3 && CanUseNormal(normal)
                     ? normal : DefaultScene(normal);
             }
             _normalBattleScene = normal;
             _visualBattleScene = visual;
             WemobaBattleMapTheme.Freeze(normal, visual);
+            Debug.Log("[WemobaGraphics] stage=" + normal + " visual=" + visual);
         }
 
         public static string ResolveBattleSceneName(string sceneName)
@@ -429,14 +430,7 @@ namespace WemobaLan
 
         public static bool EnsureEmbeddedHdResources()
         {
-            try
-            {
-                return HDSceneController.HDEnabled() && HDSceneController.HDPackageExists();
-            }
-            catch
-            {
-                return false;
-            }
+            return HDSceneController.HDEnabled() && HDSceneController.HDPackageExists();
         }
 
         public static bool EnsureOnlineHdMapReady(int canonicalMapId)
@@ -450,10 +444,14 @@ namespace WemobaLan
             // can actually be loaded before waiving the HD package requirement.
             if (canonicalMapId == 1901 && WemobaBattleMapTheme.BuiltIn(normal) != null)
             {
-                try { if (WemobaAuthNavData.Load(normal).Name == "classicmap") return true; }
-                catch (Exception e) { Debug.LogWarning("[WemobaGraphics] classic WMAP " + e.Message); }
+                try { return WemobaAuthNavData.Load(normal).Name == "classicmap"; }
+                catch (System.IO.IOException e)
+                {
+                    Debug.LogError("[WemobaGraphics] classic WMAP " + e.Message);
+                    return false;
+                }
             }
-            if (GetPictureToggle() != 3 && CanUseNormal(normal, true)) return true;
+            if (GetPictureToggle() != 3 && CanUseNormal(normal)) return true;
             bool ready = EnsureEmbeddedHdResources();
             if (!ready)
             {
@@ -821,6 +819,7 @@ namespace WemobaLan
         {
             if (_applyingQuality) return;
             int pic = GetPictureToggle();
+            WemobaBattleMapTheme.ApplyBattleFilterIfNeeded();
             WemobaBattleMapTheme.OnGraphicsQualityChanged(pic);
             if (BattleCamera.Instance != null) WemobaBattleMapTheme.TickSnow(BattleCamera.Instance.camera);
             TickUnits(pic);

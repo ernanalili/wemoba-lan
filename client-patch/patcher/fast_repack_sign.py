@@ -6,7 +6,7 @@ Eliminates redundant I/O compared to separate repack_apk.py + sign_apk.py:
 1. Caches untouched chassis entry v1 SHA-256 digests once per read-only base APK
    (13,590 entries -> ~0.07s instead of decompressing 680 MB every build).
 2. Caches raw DEFLATE streams + CRC32 + SHA-256 for large invariant replacements
-   (e.g. 99 MB Assembly-CSharp.dll, 54 MB HDScenes.unity3d) keyed by content SHA-256.
+   such as Assembly-CSharp.dll. Stored assets bypass the DEFLATE cache.
 3. Streams untouched entries + pre-compressed replacements + v1 META-INF in ONE pass,
    then inserts APK Signature Scheme v2 ("APK Sig Block 42") IN-PLACE without rewriting
    the 678 MB payload a second time.
@@ -81,9 +81,14 @@ def load_or_build_v1_cache(base_apk: Path, cas_dir: Path) -> Tuple[Dict[str, str
     return digests, order, False
 
 
-def get_precompressed_entry(local_path: Path, level: int, cas_dir: Path) -> Tuple[Dict[str, object], bytes, bool]:
+def get_precompressed_entry(arcname: str, local_path: Path, level: int, cas_dir: Path) -> Tuple[Dict[str, object], bytes, bool]:
     raw = local_path.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()
+    if ra.store_aligned(arcname):
+        return {
+            "file_size": len(raw), "compress_size": len(raw), "crc": zlib.crc32(raw),
+            "sha256_b64": base64.b64encode(bytes.fromhex(sha)).decode("ascii"),
+        }, raw, False
     deflate_dir = cas_dir / "deflated"
     meta_file = deflate_dir / f"{sha}_L{level}.json"
     blob_file = deflate_dir / f"{sha}_L{level}.deflate"
@@ -110,7 +115,9 @@ def write_precompressed_entry(dst_zf: zipfile.ZipFile, arcname: str, meta: Dict[
     out_info.file_size = int(meta["file_size"])
     out_info.compress_size = int(meta["compress_size"])
     out_info.external_attr = 0o644 << 16
-    out_info.extra = b""
+    if ra.store_aligned(arcname):
+        out_info.compress_type = zipfile.ZIP_STORED
+        ra.align_payload(dst_zf, out_info)
 
     dst_zf.fp.seek(dst_zf.start_dir)
     out_info.header_offset = dst_zf.fp.tell()
@@ -226,8 +233,8 @@ def main() -> int:
     prepped: Dict[str, Tuple[Dict[str, object], bytes]] = {}
     deflate_hits = 0
     for arc, loc_p in ordered_specs:
-        lvl = 1 if (arc.endswith(".unity3d") or arc.endswith(".bytes") or arc.endswith("Assembly-CSharp.dll")) else 6
-        meta, cbytes, hit = get_precompressed_entry(loc_p, lvl, cas_dir)
+        lvl = 1 if arc.endswith("Assembly-CSharp.dll") else 6
+        meta, cbytes, hit = get_precompressed_entry(arc, loc_p, lvl, cas_dir)
         deflate_hits += int(hit)
         prepped[arc] = (meta, cbytes)
         digests[arc] = str(meta["sha256_b64"])

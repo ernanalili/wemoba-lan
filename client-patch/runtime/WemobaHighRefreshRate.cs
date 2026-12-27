@@ -344,6 +344,21 @@ namespace WemobaLan
             }
         }
 
+        // Shared with the startup/fullscreen callback, which runs even at 20–60 fps.
+        internal static bool SetShortEdges(IntPtr lpClass, IntPtr lp, ref bool changed)
+        {
+            const int shortEdges = 1;
+            IntPtr mode = AndroidJNI.GetFieldID(lpClass, "layoutInDisplayCutoutMode", "I");
+            if (ClearPendingJniException() || mode == IntPtr.Zero) return false;
+            int current = AndroidJNI.GetIntField(lp, mode);
+            if (ClearPendingJniException()) return false;
+            if (current == shortEdges) return true;
+            AndroidJNI.SetIntField(lp, mode, shortEdges);
+            if (ClearPendingJniException()) return false;
+            changed = true;
+            return true;
+        }
+
         /// <summary>
         /// Runs on the Android UI thread via Activity.runOnUiThread.
         /// NEVER call UnityEngine.Debug.Log* or touch Unity scene objects here.
@@ -559,7 +574,7 @@ namespace WemobaLan
                         _detectedMaxRefreshHz = maxHz;
 
                         bool lpChanged = false;
-                        bool ok = true;
+                        bool ok = sdkInt < 28 || SetShortEdges(lpClass, lp, ref lpChanged);
                         if (sdkInt >= 23)
                         {
                             IntPtr modeId = AndroidJNI.GetFieldID(lpClass, "preferredDisplayModeId", "I");

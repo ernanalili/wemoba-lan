@@ -288,21 +288,13 @@ namespace WemobaLan
                             lpClass = AndroidJNI.FindClass("android/view/WindowManager$LayoutParams");
                             if (lpClass != IntPtr.Zero && !ClearPendingJniException())
                             {
-                                IntPtr cutoutFid = AndroidJNI.GetFieldID(lpClass, "layoutInDisplayCutoutMode", "I");
-                                if (cutoutFid != IntPtr.Zero && !ClearPendingJniException())
+                                bool changed = false;
+                                if (WemobaHighRefreshRate.SetShortEdges(lpClass, lp, ref changed) && changed)
                                 {
-                                    // API 30+ (Android 11..17): LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS (3); API 28-29: SHORT_EDGES (1)
-                                    int cutoutMode = (sdkInt >= 30) ? 3 : 1;
-                                    int previous = AndroidJNI.GetIntField(lp, cutoutFid);
-                                    if (!ClearPendingJniException() && previous != cutoutMode)
-                                    {
-                                        AndroidJNI.SetIntField(lp, cutoutFid, cutoutMode);
-                                        ClearPendingJniException();
-                                        jvalue attrArg = new jvalue();
-                                        attrArg.l = lp;
-                                        AndroidJNI.CallVoidMethod(window, setAttrsMid, new jvalue[] { attrArg });
-                                        ClearPendingJniException();
-                                    }
+                                    jvalue attrArg = new jvalue();
+                                    attrArg.l = lp;
+                                    AndroidJNI.CallVoidMethod(window, setAttrsMid, new jvalue[] { attrArg });
+                                    ClearPendingJniException();
                                 }
                             }
                         }

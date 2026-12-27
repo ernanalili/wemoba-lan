@@ -9,6 +9,8 @@ Patches applied:
      - Activity with MAIN/LAUNCHER or VIEW scheme -> exported="true"
      - Receiver without explicit exported -> exported="false"
   3. Adds <application> attributes (and strips any overriding android:networkSecurityConfig):
+     - android:isGame="true", android:appCategory="game"
+     - android:largeHeap="true", android:hardwareAccelerated="true"
      - android:resizeableActivity="true"    (0x010104f6)
      - android:usesCleartextTraffic="true"  (0x010104ec)
      - android:extractNativeLibs="true"     (0x01010506)
@@ -68,9 +70,13 @@ DISABLED_SERVICES = frozenset({
 })
 
 NEW_ATTR_SPECS: List[Tuple[str, int, int, int]] = [
+    ("hardwareAccelerated", 0x010102D3, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
+    ("largeHeap", 0x0101035A, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
+    ("isGame", 0x010103F4, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
     ("usesCleartextTraffic", 0x010104EC, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
     ("resizeableActivity", 0x010104F6, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
     ("extractNativeLibs", 0x01010506, TYPE_INT_BOOLEAN, 0xFFFFFFFF),
+    ("appCategory", 0x01010545, TYPE_INT_DEC, 0),  # CATEGORY_GAME
 ]
 
 REQUIRED_ACTIVITY_ATTR_RIDS: List[Tuple[str, int]] = [
@@ -399,6 +405,7 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     target_sdk: Optional[int] = None
     app_attrs: Dict[str, Tuple[int, int, str]] = {}
     app_rids = set()
+    app_attr_ids: Dict[str, int] = {}
     unity_act_attrs: Optional[Dict[str, Tuple[int, int, str]]] = None
     meta_entries: Dict[str, Tuple[int, int, str]] = {}
     uses_libs: Dict[str, Optional[int]] = {}
@@ -438,7 +445,9 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
                     if saw_non_rid:
                         raise AssertionError(f"[{label}] ResourceID attr '{attr_name}' follows non-ResourceID attr in <{ename}>")
                     rid = rmap[aname]
-                    if rid < prev_rid:
+                    if ename == "application":
+                        app_attr_ids[attr_name] = rid
+                    if rid <= prev_rid:
                         raise AssertionError(
                             f"[{label}] ResourceID order violation in <{ename}>: 0x{rid:08x} < 0x{prev_rid:08x}"
                         )
@@ -500,11 +509,11 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     if "networkSecurityConfig" in app_attrs or RID_NETWORK_SECURITY_CONFIG in app_rids:
         raise AssertionError(f"[{label}] <application> must not retain android:networkSecurityConfig")
 
-    for attr_name, _, _, _ in NEW_ATTR_SPECS:
-        if attr_name not in app_attrs:
+    for attr_name, rid, expected_type, expected_value in NEW_ATTR_SPECS:
+        if app_attr_ids.get(attr_name) != rid:
             raise AssertionError(f"[{label}] <application> missing {attr_name}")
         atype, aval, _ = app_attrs[attr_name]
-        if atype != TYPE_INT_BOOLEAN or aval != 0xFFFFFFFF:
+        if (atype, aval) != (expected_type, expected_value):
             raise AssertionError(f"[{label}] <application> {attr_name} unexpected ({atype}, 0x{aval:x})")
 
     if unity_act_attrs is None:
@@ -561,6 +570,7 @@ def verify_manifest_bytes(data: bytes, label: str = "output") -> None:
     print(
         f"[patch_manifest] VERIFIED {label}: {len(data):,} bytes, "
         f"strings={str_count}, rmap={rmap_len}, targetSdk={target_sdk}, "
+        f"isGame/largeHeap/hardwareAccelerated=true, appCategory=game, "
         f"resizeable/cleartext/extractNativeLibs=true, no-networkSecurityConfig=OK, "
         f"unityActivity(configChanges=0x{unity_cfg:08x}, launchMode=singleTask), "
         f"internet/fg-service-perm=OK, apache-http-legacy=OK, "

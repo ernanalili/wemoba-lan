@@ -17,11 +17,13 @@ import zlib
 import zipfile
 
 # 32-bit DBT / Android 11-17 crash-prone third-party native SDKs & bloatware stripped from APK.
-# NEVER strip: libmain.so, libunity.so, libmono.so, libtprt.so, libCheat.so, libMSDK.so,
-# libapollo.so, libapollo_voice.so (UnityPlayerNativeActivity.onCreate -> ApolloVoiceEngine.<clinit>
-# calls System.exit(1) if missing, and C# VoiceManager.Awake also depends on it),
-# libcftutils.so, libnetworkhelper.so, libwtecdh.so, assets/__tpinfo.tsa.
+# Apollo entry points are disabled in WemobaPatcher before stripping both libraries.
 STRIPPED_TOXIC_ENTRIES = frozenset({
+    "lib/armeabi-v7a/libapollo.so",
+    "lib/armeabi-v7a/libapollo_voice.so",
+    "lib/armeabi-v7a/libcftutils.so",
+    "lib/armeabi-v7a/libnetworkhelper.so",
+    "lib/armeabi-v7a/libwtecdh.so",
     "lib/armeabi-v7a/libtersafe.so",
     "lib/armeabi-v7a/libBugly.so",
     "lib/armeabi-v7a/libtpnsSecurity.so",
@@ -41,6 +43,18 @@ STRIPPED_TOXIC_ENTRIES = frozenset({
     "assets/plugins/qmi/ScreenRecorderPlugin.apk",
     "assets/MidasPay.zip",
 })
+
+
+def store_aligned(name: str) -> bool:
+    return (name in ("resources.arsc", "assets/Res/HDScenes.unity3d")
+            or (name.startswith("assets/Res/") and name.endswith(".bytes"))
+            or (name.startswith("assets/") and name.endswith(".mp4"))
+            or name.lower().endswith(".ress"))
+
+
+def align_payload(dst_zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> None:
+    data_offset = dst_zf.start_dir + 30 + len(info.filename.encode("utf-8"))
+    info.extra = b"\x00" * (-data_offset % 4)
 
 
 def copy_raw_entry(src_fp, info: zipfile.ZipInfo, dst_zf: zipfile.ZipFile) -> None:
@@ -67,24 +81,15 @@ def copy_raw_entry(src_fp, info: zipfile.ZipInfo, dst_zf: zipfile.ZipFile) -> No
     # Exclude bit 3 (data descriptor) since we know exact CRC & sizes up front
     out_info.flag_bits = info.flag_bits & ~0x08
 
-    # For resources.arsc, convert DEFLATED -> ZIP_STORED and align payload strictly to 4 bytes
-    # (required by Android 11–17 when targetSdk >= 30 and harmless/faster on all versions).
-    if out_info.filename == "resources.arsc" and out_info.compress_type != zipfile.ZIP_STORED:
+    if store_aligned(info.filename) and info.compress_type != zipfile.ZIP_STORED:
         raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+        if len(raw_bytes) != info.file_size or zlib.crc32(raw_bytes) != info.CRC:
+            raise RuntimeError(f"Corrupt compressed entry: {info.filename}")
         out_info.compress_type = zipfile.ZIP_STORED
-        out_info.file_size = len(raw_bytes)
         out_info.compress_size = len(raw_bytes)
-        out_info.CRC = zlib.crc32(raw_bytes) & 0xFFFFFFFF
 
-    # Maintain 4-byte alignment for any uncompressed (ZIP_STORED) entry
     if out_info.compress_type == zipfile.ZIP_STORED:
-        fname_bytes = out_info.filename.encode("utf-8")
-        cur_pos = dst_zf.start_dir
-        next_data_pos = cur_pos + 30 + len(fname_bytes)
-        pad = (4 - (next_data_pos % 4)) % 4
-        out_info.extra = b"\x00" * pad
-    else:
-        out_info.extra = b""
+        align_payload(dst_zf, out_info)
 
     dst_zf.fp.seek(dst_zf.start_dir)
     out_info.header_offset = dst_zf.fp.tell()
@@ -102,7 +107,10 @@ def write_new_file_entry(dst_zf: zipfile.ZipFile, arcname: str, local_path: str,
     zinfo = zipfile.ZipInfo(filename=arcname, date_time=(2026, 1, 1, 0, 0, 0))
     zinfo.compress_type = zipfile.ZIP_DEFLATED
     zinfo.external_attr = 0o644 << 16
-    dst_zf.writestr(zinfo, payload, compress_type=zipfile.ZIP_DEFLATED, compresslevel=compress_level)
+    if store_aligned(arcname):
+        zinfo.compress_type = zipfile.ZIP_STORED
+        align_payload(dst_zf, zinfo)
+    dst_zf.writestr(zinfo, payload, compresslevel=compress_level)
 
 
 def main() -> int:
@@ -152,8 +160,7 @@ def main() -> int:
                     stripped_count += 1
                     continue
                 if fn in replacements:
-                    # Use fast compression level 1 for pre-compressed LZMA unity3d/.bytes bundles & Assembly-CSharp.dll
-                    lvl = 1 if (fn.endswith(".unity3d") or fn.endswith(".bytes") or fn.endswith("Assembly-CSharp.dll")) else 6
+                    lvl = 1 if fn.endswith("Assembly-CSharp.dll") else 6
                     write_new_file_entry(dst_zf, fn, replacements[fn], compress_level=lvl)
                     written.add(fn)
                 else:
