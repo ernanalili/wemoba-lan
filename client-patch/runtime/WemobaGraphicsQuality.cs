@@ -312,8 +312,7 @@ namespace WemobaLan
             {
             }
 
-            LanHooks.ApplyFrameRateAndVSync();
-            WemobaHighRefreshRate.ApplyAndroidDisplayRefreshRate(ResolveTargetFps(), true);
+            LanHooks.ApplyDisplaySettings(true);
         }
 
         public static int ResolveTargetFps()
@@ -510,6 +509,7 @@ namespace WemobaLan
                         // Avoid MSAA changes that can recreate the Android EGLSurface.
                         QualitySettings.SetQualityLevel(i, false);
                         _unityLevel = i;
+                        LanHooks.ApplyDisplaySettings(true);
                     }
                     return;
                 }

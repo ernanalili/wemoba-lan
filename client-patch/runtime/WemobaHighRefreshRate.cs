@@ -28,12 +28,15 @@ namespace WemobaLan
 
         // Android JNI state (written/read safely; float/int reads are atomic)
         private static volatile float _detectedMaxRefreshHz = 0f;
-        // Written by the Android UI thread only after applying or verifying LayoutParams.
-        private static volatile int _confirmedFps = -1;
+        // Submission is not proof of physical refresh. API 30+ needs both votes.
+        private static volatile int _submittedFps = -1;
         private static volatile int _lastRequestedFps = -1;
         private static float _lastApplyRealtime = -999f;
+        private static float _nextDisplayCheck;
+        private static bool _reapplyAfterTransition;
 
         private static MethodInfo _closedGetStaticAndroidObj = null;
+        private static readonly jvalue[] NoArgs = new jvalue[0];
 
         internal delegate void AndroidUiWork(IntPtr activity, int targetFps);
 
@@ -141,8 +144,7 @@ namespace WemobaLan
             {
             }
 
-            LanHooks.ApplyFrameRateAndVSync();
-            ApplyAndroidDisplayRefreshRate(WemobaGraphicsQuality.ResolveTargetFps(), true);
+            LanHooks.ApplyDisplaySettings(true);
             RefreshAllLabels();
         }
 
@@ -200,9 +202,8 @@ namespace WemobaLan
                 }
                 else
                 {
-                    LanHooks.ApplyFrameRateAndVSync();
+                    LanHooks.ApplyDisplaySettings(true);
                 }
-                ApplyAndroidDisplayRefreshRate(WemobaGraphicsQuality.ResolveTargetFps(), true);
                 RefreshAllLabels();
             }
         }
@@ -237,39 +238,45 @@ namespace WemobaLan
 
         // ==================== Android JNI High Refresh Rate Negotiation ====================
 
-        /// <summary>
-        /// Requests Android display refresh rate & Surface.setFrameRate negotiation on the UI thread.
-        /// Throttled to at most once every 3.0s when targetFps is unchanged (50ms debounce on force/change).
-        /// Completely safe no-op on non-Android platforms or older Android SDKs.
-        /// </summary>
+        internal static void TickDisplaySettings()
+        {
+            float now = Time.realtimeSinceStartup;
+            if (now < _nextDisplayCheck) return;
+            int target = WemobaGraphicsQuality.ResolveTargetFps();
+            // RefreshRateCtrl.Awake writes 60 independently of ApplySetting.
+            bool changed = Application.targetFrameRate != target;
+            if (changed) Application.targetFrameRate = target;
+            // The old Surface can still be valid at focus/scene notification.
+            ApplyAndroidDisplayRefreshRate(target, changed || _reapplyAfterTransition);
+            _reapplyAfterTransition = false;
+            _nextDisplayCheck = now + 1f;
+        }
+
         public static void ApplyAndroidDisplayRefreshRate(int targetFps, bool force)
         {
-            if (Application.platform != RuntimePlatform.Android)
+            if (Application.platform != RuntimePlatform.Android) return;
+            // ResolveTargetFps also handles the independent replay override.
+            // A zero vote releases both our previous window and Surface requests.
+            if (targetFps != 90 && targetFps != 120)
             {
-                return;
-            }
-
-            if ((targetFps != 90 && targetFps != 120) || GetHighFpsCap() != targetFps)
-            {
-                _lastRequestedFps = -1;
-                _confirmedFps = -1;
-                return;
+                if (_lastRequestedFps < 0 || (_lastRequestedFps == 0 && _submittedFps == 0)) return;
+                targetFps = 0;
             }
 
             float now = Time.realtimeSinceStartup;
+            if (force && targetFps != 0)
+            {
+                _reapplyAfterTransition = true;
+                _nextDisplayCheck = now + 0.5f;
+            }
             if (targetFps == _lastRequestedFps)
             {
-                if (!force && _confirmedFps == targetFps && BattleUitls.CurrentBattle != null) return;
-                float minGap = force ? 0.05f : 3.0f;
-                if ((now - _lastApplyRealtime) < minGap)
-                {
-                    return;
-                }
+                if (!force && _submittedFps == targetFps) return;
+                if (now - _lastApplyRealtime < (force ? 0.05f : 3f)) return;
             }
-            // Throttle failed posts too, but only the UI callback can confirm success.
             _lastRequestedFps = targetFps;
             _lastApplyRealtime = now;
-            _confirmedFps = -1;
+            _submittedFps = -1;
             PostAndroidUiWork(ApplyAndroidDisplayRefreshRateOnUiThread, targetFps);
         }
 
@@ -424,7 +431,7 @@ namespace WemobaLan
                     ClearPendingJniException();
                     return;
                 }
-                window = AndroidJNI.CallObjectMethod(act, midGetWindow, new jvalue[0]);
+                window = AndroidJNI.CallObjectMethod(act, midGetWindow, NoArgs);
                 ClearPendingJniException();
                 if (window == IntPtr.Zero)
                 {
@@ -442,14 +449,14 @@ namespace WemobaLan
                 IntPtr midSetAttributes = AndroidJNI.GetMethodID(windowClass, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V");
                 if (midGetAttributes != IntPtr.Zero && midSetAttributes != IntPtr.Zero)
                 {
-                    lp = AndroidJNI.CallObjectMethod(window, midGetAttributes, new jvalue[0]);
+                    lp = AndroidJNI.CallObjectMethod(window, midGetAttributes, NoArgs);
                     ClearPendingJniException();
                 }
 
                 IntPtr midGetWm = AndroidJNI.GetMethodID(activityClass, "getWindowManager", "()Landroid/view/WindowManager;");
                 if (midGetWm != IntPtr.Zero)
                 {
-                    wm = AndroidJNI.CallObjectMethod(act, midGetWm, new jvalue[0]);
+                    wm = AndroidJNI.CallObjectMethod(act, midGetWm, NoArgs);
                     ClearPendingJniException();
                 }
 
@@ -461,12 +468,14 @@ namespace WemobaLan
                         IntPtr midGetDefaultDisplay = AndroidJNI.GetMethodID(wmClass, "getDefaultDisplay", "()Landroid/view/Display;");
                         if (midGetDefaultDisplay != IntPtr.Zero)
                         {
-                            display = AndroidJNI.CallObjectMethod(wm, midGetDefaultDisplay, new jvalue[0]);
+                            display = AndroidJNI.CallObjectMethod(wm, midGetDefaultDisplay, NoArgs);
                             ClearPendingJniException();
                         }
                     }
                 }
 
+                bool windowSubmitted = false;
+                bool surfaceSubmitted = sdkInt < 30;
                 // 3. Display.Mode selection (API 23+) & preferredRefreshRate fallback (API 21+)
                 if (lp != IntPtr.Zero && midSetAttributes != IntPtr.Zero)
                 {
@@ -477,7 +486,7 @@ namespace WemobaLan
                         float bestRate = (float)wantFps;
                         float maxHz = 0f;
 
-                        if (display != IntPtr.Zero)
+                        if (wantFps > 0 && display != IntPtr.Zero)
                         {
                             displayClass = AndroidJNI.GetObjectClass(display);
                             if (displayClass != IntPtr.Zero)
@@ -502,16 +511,16 @@ namespace WemobaLan
                                         {
                                             int curW = 0;
                                             int curH = 0;
-                                            curMode = AndroidJNI.CallObjectMethod(display, midGetMode, new jvalue[0]);
+                                            curMode = AndroidJNI.CallObjectMethod(display, midGetMode, NoArgs);
                                             ClearPendingJniException();
                                             if (curMode != IntPtr.Zero)
                                             {
-                                                curW = AndroidJNI.CallIntMethod(curMode, midGetW, new jvalue[0]);
-                                                curH = AndroidJNI.CallIntMethod(curMode, midGetH, new jvalue[0]);
+                                                curW = AndroidJNI.CallIntMethod(curMode, midGetW, NoArgs);
+                                                curH = AndroidJNI.CallIntMethod(curMode, midGetH, NoArgs);
                                                     ClearPendingJniException();
                                                 }
 
-                                            modesArr = AndroidJNI.CallObjectMethod(display, midGetSupportedModes, new jvalue[0]);
+                                            modesArr = AndroidJNI.CallObjectMethod(display, midGetSupportedModes, NoArgs);
                                             ClearPendingJniException();
                                             if (modesArr != IntPtr.Zero)
                                             {
@@ -527,10 +536,10 @@ namespace WemobaLan
                                                     if (mObj == IntPtr.Zero) continue;
                                                     try
                                                     {
-                                                        int mw = AndroidJNI.CallIntMethod(mObj, midGetW, new jvalue[0]);
-                                                        int mh = AndroidJNI.CallIntMethod(mObj, midGetH, new jvalue[0]);
-                                                        float mr = AndroidJNI.CallFloatMethod(mObj, midGetRate, new jvalue[0]);
-                                                        int mid = AndroidJNI.CallIntMethod(mObj, midGetModeId, new jvalue[0]);
+                                                        int mw = AndroidJNI.CallIntMethod(mObj, midGetW, NoArgs);
+                                                        int mh = AndroidJNI.CallIntMethod(mObj, midGetH, NoArgs);
+                                                        float mr = AndroidJNI.CallFloatMethod(mObj, midGetRate, NoArgs);
+                                                        int mid = AndroidJNI.CallIntMethod(mObj, midGetModeId, NoArgs);
                                                         ClearPendingJniException();
 
                                                         bool sameRes = curW > 0 && curH > 0 && mw == curW && mh == curH;
@@ -559,7 +568,9 @@ namespace WemobaLan
                                                     bestModeId = bestGeId;
                                                     bestRate = bestGeRate;
                                                 }
-                                                else if (highestId != 0)
+                                                // A filtered LTPO mode list can expose only 60 Hz.
+                                                // Leave the mode unconstrained and retain the high rate vote.
+                                                else if (highestRate > 60.5f)
                                                 {
                                                     bestModeId = highestId;
                                                     bestRate = highestRate;
@@ -571,7 +582,7 @@ namespace WemobaLan
                             }
                         }
 
-                        _detectedMaxRefreshHz = maxHz;
+                        if (wantFps > 0) _detectedMaxRefreshHz = maxHz;
 
                         bool lpChanged = false;
                         bool ok = sdkInt < 28 || SetShortEdges(lpClass, lp, ref lpChanged);
@@ -611,7 +622,7 @@ namespace WemobaLan
                             AndroidJNI.CallVoidMethod(window, midSetAttributes, setAttrArgs);
                             if (ClearPendingJniException()) ok = false;
                         }
-                        if (ok) _confirmedFps = wantFps;
+                        windowSubmitted = ok;
                     }
                 }
 
@@ -622,7 +633,7 @@ namespace WemobaLan
                     ClearPendingJniException();
                     if (midGetDecorView != IntPtr.Zero)
                     {
-                        decorView = AndroidJNI.CallObjectMethod(window, midGetDecorView, new jvalue[0]);
+                        decorView = AndroidJNI.CallObjectMethod(window, midGetDecorView, NoArgs);
                         ClearPendingJniException();
                     }
 
@@ -653,7 +664,7 @@ namespace WemobaLan
                         ClearPendingJniException();
                         if (midGetHolder != IntPtr.Zero)
                         {
-                            holder = AndroidJNI.CallObjectMethod(surfaceView, midGetHolder, new jvalue[0]);
+                            holder = AndroidJNI.CallObjectMethod(surfaceView, midGetHolder, NoArgs);
                             ClearPendingJniException();
                         }
                     }
@@ -667,7 +678,7 @@ namespace WemobaLan
                             ClearPendingJniException();
                             if (midGetSurface != IntPtr.Zero)
                             {
-                                surface = AndroidJNI.CallObjectMethod(holder, midGetSurface, new jvalue[0]);
+                                surface = AndroidJNI.CallObjectMethod(holder, midGetSurface, NoArgs);
                                 ClearPendingJniException();
                             }
                         }
@@ -678,49 +689,25 @@ namespace WemobaLan
                         surfaceClass = AndroidJNI.GetObjectClass(surface);
                         if (surfaceClass != IntPtr.Zero)
                         {
-                            bool valid = true;
                             IntPtr midIsValid = AndroidJNI.GetMethodID(surfaceClass, "isValid", "()Z");
-                            ClearPendingJniException();
-                            if (midIsValid != IntPtr.Zero)
-                            {
-                                valid = AndroidJNI.CallBooleanMethod(surface, midIsValid, new jvalue[0]);
-                                ClearPendingJniException();
-                            }
+                            if (ClearPendingJniException() || midIsValid == IntPtr.Zero) return;
+                            bool valid = AndroidJNI.CallBooleanMethod(surface, midIsValid, NoArgs);
+                            if (ClearPendingJniException() || !valid) return;
 
-                            if (valid)
-                            {
-                                // FRAME_RATE_COMPATIBILITY_FIXED_SOURCE = 1, CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS = 0
-                                if (sdkInt >= 31)
-                                {
-                                    IntPtr midSetFrameRate31 = AndroidJNI.GetMethodID(surfaceClass, "setFrameRate", "(FII)V");
-                                    ClearPendingJniException();
-                                    if (midSetFrameRate31 != IntPtr.Zero)
-                                    {
-                                        jvalue[] args31 = new jvalue[3];
-                                        args31[0].f = (float)wantFps;
-                                        args31[1].i = 1;
-                                        args31[2].i = 0;
-                                        AndroidJNI.CallVoidMethod(surface, midSetFrameRate31, args31);
-                                        ClearPendingJniException();
-                                    }
-                                }
-                                else
-                                {
-                                    IntPtr midSetFrameRate30 = AndroidJNI.GetMethodID(surfaceClass, "setFrameRate", "(FI)V");
-                                    ClearPendingJniException();
-                                    if (midSetFrameRate30 != IntPtr.Zero)
-                                    {
-                                        jvalue[] args30 = new jvalue[2];
-                                        args30[0].f = (float)wantFps;
-                                        args30[1].i = 1;
-                                        AndroidJNI.CallVoidMethod(surface, midSetFrameRate30, args30);
-                                        ClearPendingJniException();
-                                    }
-                                }
-                            }
+                            // Games use DEFAULT compatibility (0) for variable frame rates.
+                            // The optional API 31 strategy is ONLY_IF_SEAMLESS (0).
+                            bool strategy = sdkInt >= 31;
+                            IntPtr setRate = AndroidJNI.GetMethodID(surfaceClass, "setFrameRate", strategy ? "(FII)V" : "(FI)V");
+                            if (ClearPendingJniException() || setRate == IntPtr.Zero) return;
+                            jvalue[] args = new jvalue[strategy ? 3 : 2];
+                            args[0].f = (float)wantFps;
+                            AndroidJNI.CallVoidMethod(surface, setRate, args);
+                            surfaceSubmitted = !ClearPendingJniException();
                         }
                     }
                 }
+                if (windowSubmitted && surfaceSubmitted && wantFps == _lastRequestedFps)
+                    _submittedFps = wantFps;
             }
             catch
             {
@@ -769,7 +756,7 @@ namespace WemobaLan
                 return IntPtr.Zero;
             }
 
-            int childCount = AndroidJNI.CallIntMethod(view, midGetChildCount, new jvalue[0]);
+            int childCount = AndroidJNI.CallIntMethod(view, midGetChildCount, NoArgs);
             ClearPendingJniException();
             jvalue[] idxArg = new jvalue[1];
 

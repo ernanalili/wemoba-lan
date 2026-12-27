@@ -77,10 +77,9 @@ namespace WemobaLan
             return Clocks[key];
         }
 
-        // Batch writes for widgets sharing a draw call. Use real time buckets
-        // so 30/60/90/120 Hz devices all get the same upper bound.
+        // Batch cooldown and portrait changes independently of moving HUD geometry.
         private static int sampled = -1, mask, portrait, hud;
-        private static bool maskDue, portraitDue, hudDue;
+        private static bool maskDue, portraitDue, hudDue, highRefresh;
         private static bool Due(ref int bucket, int value)
         {
             if (bucket == value) return false;
@@ -96,7 +95,8 @@ namespace WemobaLan
             float time = Time.unscaledTime;
             maskDue = Due(ref mask, (int)(time * 15));
             portraitDue = Due(ref portrait, (int)(time * 10));
-            hudDue = Due(ref hud, (int)(time * 30));
+            highRefresh = WemobaGraphicsQuality.ResolveTargetFps() > 60;
+            hudDue = highRefresh || Due(ref hud, (int)(time * 30));
         }
 
         private static bool Reduced()
@@ -171,17 +171,12 @@ namespace WemobaLan
 
         public static void UpdatePanel(UIPanel panel)
         {
-            if (Reduced() && WemobaHudPerf.IsMovingPanel(panel))
+            if (Reduced())
             {
                 Sample();
-                // CheckUpdate reads the original prefab interval and LOD override.
-                // Avoid skipping another frame if already rendering at <=30 Hz.
-                int original = panel.lateUpdateInterval;
-                panel.lateUpdateInterval = Time.unscaledDeltaTime < 0.022f ? 1 : 0;
-                bool due = panel.CheckUpdate();
-                panel.lateUpdateInterval = original;
-                if (panel.drawCalls.size != 0 && (!due || !hudDue)) return;
-                panel.UpdateFrameCount();
+                // One clock only. A second frame-divisor gate can discard a
+                // whole time bucket. Moving panels follow every high-FPS frame.
+                if (!hudDue && panel.drawCalls.size != 0 && WemobaHudPerf.IsMovingPanel(panel)) return;
             }
             panel.UpdateSelf();
         }
@@ -206,7 +201,8 @@ namespace WemobaLan
                     Transform parent = h.trans.parent;
                     Vector3 pos = parent == null ? h.posInRange : parent.InverseTransformPoint(h.posInRange);
                     pos.z = 0;
-                    if (wasVisible && Reduced() && h.attachedActor.battleActor != null &&
+                    Sample();
+                    if (wasVisible && !highRefresh && Reduced() && h.attachedActor.battleActor != null &&
                         h.attachedActor.battleActor.ActorType != 0 && (pos - h.trans.localPosition).sqrMagnitude <= 0.25f)
                     {
                         h.UpdateVisible();

@@ -17,7 +17,7 @@ namespace WemobaLan
     /// - Logic truth: pure 64-bit integer stepping along quantized LogicVector3 corners computed synchronously
     ///   via WemobaAuthNavEngine.FindPathD4 inside logic ticks (15 Hz exact 1/15s step budget with
     ///   integer remainder accumulator -> zero drift over any frame count and identical at 1x or 20x catch-up).
-    /// - Visual smoothness: optional render-frame interpolation between _prevVisualPos and _currVisualPos
+    /// - Visual smoothness: interpolate the last displayed pose to the committed pose over one tick,
     ///   strictly between logic ticks, and snapped back to exact LogicTransform.position before every
     ///   authoritative OnFixedUpdate so render interpolation can NEVER leak into simulation logic.
     /// </summary>
@@ -85,6 +85,10 @@ namespace WemobaLan
         private int _lastUnexpDzD4;
         private Vector3 _visualPos;
         private Vector3 _visualForward;
+        private Vector3 _visualStart, _visualTarget;
+        private Quaternion _turnStart, _turnTarget;
+        private float _visualProgress;
+        private bool _turnActive;
         private bool _hasVisualState;
         private bool _visualGlideActive;
         private bool _hasSavedVisualYBeforeTick;
@@ -493,73 +497,21 @@ namespace WemobaLan
             }
 
             bool isDead = mActor.actorInfo.IsDead();
-            bool isEnabled = IsEnable();
-            if (!_hasVisualState || isCatchingUp || isDead || !isEnabled)
+            Transform trans = GetActorTransform();
+            // A skill can suspend pathfinding while still moving the actor in XZ.
+            // Keep the existing airborne Y owner (e.g. BeatBackState.Update).
+            if (!IsEnable() && !isDead && trans != null)
             {
-                Transform tSnap = GetActorTransform();
-                if (!isEnabled && !isDead && tSnap != null)
-                {
-                    float logicStartY = _hasPreTickLogicPos ? _preTickLogicPos.ToFloat().y : finalFloat.y;
-                    bool logicChangedY = Mathf.Abs(finalFloat.y - logicStartY) > 0.0005f;
-                    bool transChangedY = Mathf.Abs(tSnap.position.y - logicStartY) > 0.0005f;
-                    float keepAirborneY = logicChangedY
-                        ? finalFloat.y
-                        : (transChangedY ? tSnap.position.y : (_hasSavedVisualYBeforeTick ? _savedVisualYBeforeTick : tSnap.position.y));
-                    _visualPos = new Vector3(finalFloat.x, keepAirborneY, finalFloat.z);
-                    tSnap.position = _visualPos;
-                }
-                else
-                {
-                    _visualPos = finalFloat;
-                    if (isCatchingUp && tSnap != null)
-                    {
-                        tSnap.position = finalFloat;
-                    }
-                }
-                _hasSavedVisualYBeforeTick = false;
-                if (_hasLogicFaceDir)
-                {
-                    Vector3 f = _logicFaceDir.ToFloat();
-                    if (f.sqrMagnitude > 0.0001f) _visualForward = f.normalized;
-                }
-                _hasVisualState = true;
-                _visualGlideActive = false;
-                if (isCatchingUp && tSnap != null)
-                {
-                    if (!mActor.isLockMoveDir && _visualForward.sqrMagnitude > 0.0001f)
-                    {
-                        tSnap.forward = _visualForward;
-                    }
-                }
-                return;
+                float startY = baseLogicPos.ToFloat().y;
+                float currentY = trans.position.y;
+                if (Mathf.Abs(finalFloat.y - startY) <= 0.0005f)
+                    finalFloat.y = _hasSavedVisualYBeforeTick && Mathf.Abs(currentY - startY) <= 0.0005f
+                        ? _savedVisualYBeforeTick : currentY;
+                _visualPos.y = finalFloat.y;
             }
             _hasSavedVisualYBeforeTick = false;
 
-            // Detect large 3D jump (blink/teleport/respawn/knockup > 2.5m) -> snap position & forward immediately
-            Vector3 diff = finalFloat - _visualPos;
-            if (diff.sqrMagnitude > 6.25f)
-            {
-                _visualPos = finalFloat;
-                if (_hasLogicFaceDir)
-                {
-                    Vector3 fJump = _logicFaceDir.ToFloat();
-                    if (fJump.sqrMagnitude > 0.0001f) _visualForward = fJump.normalized;
-                }
-                _visualGlideActive = false;
-                Transform tJump = GetActorTransform();
-                if (tJump != null)
-                {
-                    tJump.position = finalFloat;
-                    if (!mActor.isLockMoveDir && _visualForward.sqrMagnitude > 0.0001f)
-                    {
-                        tJump.forward = _visualForward;
-                    }
-                }
-                return;
-            }
-
-            // Compare actual logic displacement against MoveAgent's expected step delta so short-distance external pushes,
-            // pulls, or flashes (even on the exact same tick as walking!) terminate stale walk glide immediately.
+            // Separate external displacement from walking, even when both occur on the same tick.
             long actualDx = (long)finalPos.x - (long)baseLogicPos.x;
             long actualDz = (long)finalPos.z - (long)baseLogicPos.z;
             long unexpDx = actualDx - _steppedDxD4;
@@ -569,53 +521,29 @@ namespace WemobaLan
             // Only hard-snap visual position on real teleports/flashes/knockbacks (> 1.50m = 15000 D4);
             // small unit collisions & wall-sliding adjustments glide smoothly via the continuous visual controller.
             bool movedExternally = (unexpDx * unexpDx + unexpDz * unexpDz) > (15000L * 15000L);
-            bool stoppedTurned = false;
-            if (_isStopped && _hasLogicFaceDir && _visualForward.sqrMagnitude > 0.0001f)
-            {
-                Vector3 authFwd = _logicFaceDir.ToFloat();
-                if (authFwd.sqrMagnitude > 0.0001f && Vector3.Dot(authFwd.normalized, _visualForward) < 0.96f)
-                {
-                    stoppedTurned = true;
-                }
-            }
-            if (movedExternally || stoppedTurned)
-            {
-                _visualPos = finalFloat;
-                if (_hasLogicFaceDir)
-                {
-                    Vector3 fAlign = _logicFaceDir.ToFloat();
-                    if (fAlign.sqrMagnitude > 0.0001f) _visualForward = fAlign.normalized;
-                }
-                _visualGlideActive = false;
-                Transform tAlign = GetActorTransform();
-                if (tAlign != null)
-                {
-                    tAlign.position = finalFloat;
-                    if (!mActor.isLockMoveDir && _visualForward.sqrMagnitude > 0.0001f)
-                    {
-                        tAlign.forward = _visualForward;
-                    }
-                }
-                return;
-            }
+            bool snap = !_hasVisualState || isCatchingUp || isDead || !_enabled || movedExternally ||
+                        (finalFloat - _visualPos).sqrMagnitude > 6.25f;
+            Vector3 forward = _hasLogicFaceDir ? _logicFaceDir.ToFloat().normalized : _visualForward;
+            if (snap) _visualPos = finalFloat;
+            if (snap || mActor.isLockMoveDir || _visualForward == Vector3.zero) _visualForward = forward;
 
-            // If we are actively gliding smoothly, immediately restore visual Transform back to _visualPos
-            // at the end of OnFixedUpdate so Unity NEVER renders a single frame at the stepped 15Hz snap!
-            if (_visualGlideActive)
+            // Rebase early arrivals on the last displayed pose, never on the
+            // temporary logic Transform installed by SnapVisualBeforeTick.
+            _visualStart = _visualPos;
+            _visualTarget = finalFloat;
+            _visualProgress = 0f;
+            _turnActive = !mActor.isLockMoveDir && _hasLogicFaceDir && _visualForward != forward;
+            if (_turnActive)
             {
-                Transform trans = GetActorTransform();
-                if (trans != null)
-                {
-                    trans.position = _visualPos;
-                    if (!mActor.isLockMoveDir && _visualForward.sqrMagnitude > 0.0001f)
-                    {
-                        trans.forward = _visualForward;
-                    }
-                }
+                _turnStart = Quaternion.LookRotation(_visualForward);
+                _turnTarget = Quaternion.LookRotation(forward);
             }
-            else
+            _visualGlideActive = _visualStart != _visualTarget || _turnActive;
+            _hasVisualState = true;
+            if (trans != null && !isDead)
             {
-                _visualPos = finalFloat;
+                trans.position = _visualPos;
+                if (!mActor.isLockMoveDir && _hasLogicFaceDir) trans.forward = _visualForward;
             }
         }
 
@@ -789,6 +717,10 @@ namespace WemobaLan
             _pendingRetryTicks = 0;
             ClearPath();
 
+            // CommitVisualAfterTick owns the stop pose once all skill writes
+            // have landed. Never branch on interpolated distance during logic.
+            if (WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame) return;
+
             if (!IsEnable())
             {
                 _visualGlideActive = false;
@@ -807,7 +739,7 @@ namespace WemobaLan
                     float dz = logicFloat.z - _visualPos.z;
                     if ((dx * dx + dz * dz) <= 1.0f)
                     {
-                        // Smoothly glide remaining centimeters over 1-2 render frames instead of 5Hz snap jitter
+                        // Finish the displayed segment without snapping the remaining distance.
                         return;
                     }
                 }
@@ -1221,13 +1153,11 @@ namespace WemobaLan
                 }
                 _lastPathAnchorPos = curPos;
                 _hasPathAnchorPos = true;
-                _visualGlideActive = true;
                 return;
             }
 
             _lastPathAnchorPos = curPos;
             _hasPathAnchorPos = true;
-            _visualGlideActive = true;
 
             if (_pathIndex >= _pathCount || (totalRemD4 - budgetD4) <= (long)_minDistD4)
             {
@@ -1237,134 +1167,30 @@ namespace WemobaLan
 
         public override void Update()
         {
-            // Continuous 60/120fps visual smoothing (zero backwards jump, zero 15Hz stutter):
-            // _visualPos smoothly chases _currLogicPos at actor's move speed, while SnapVisualBeforeTick()
-            // guarantees logic ALWAYS sees exact LogicTransform.position inside OnFixedUpdate.
-            if (!_visualGlideActive || !_hasVisualState || mActor == null || mActor.IsInvalid || mActor.actorInfo == null)
-            {
-                return;
-            }
+            if (!_visualGlideActive || mActor == null || mActor.IsInvalid) return;
             if (mActor.actorInfo.IsDead())
             {
                 _visualGlideActive = false;
                 return;
             }
             Transform trans = GetActorTransform();
-            if (trans == null)
-            {
-                return;
-            }
+            if (trans == null) return;
 
-            float dt = Time.deltaTime;
-            if (dt <= 0f)
+            // RunDriver.Update runs once per render frame, after lockstep. A short
+            // slide and a full walk step occupy the same interval (6/8 frames at
+            // 90/120 Hz). Scaled delta also follows replay speed and pause.
+            int fps = DecimalMath.iFramesPerSecond > 0 ? DecimalMath.iFramesPerSecond : LOGIC_FPS;
+            _visualProgress = Mathf.Clamp01(_visualProgress + Time.deltaTime * fps);
+            _visualPos = Vector3.Lerp(_visualStart, _visualTarget, _visualProgress);
+            if (_disableRefCount > 0) _visualPos.y = trans.position.y;
+            trans.position = _visualPos;
+            if (_turnActive && !mActor.isLockMoveDir)
             {
-                return;
+                Quaternion rotation = Quaternion.Slerp(_turnStart, _turnTarget, _visualProgress);
+                _visualForward = rotation * Vector3.forward;
+                trans.rotation = rotation;
             }
-            if (dt > 0.1f) dt = 0.1f;
-
-            Vector3 targetPos = _currLogicPos.ToFloat();
-            Vector3 delta = targetPos - _visualPos;
-            float distSq = delta.sqrMagnitude;
-            if (distSq > 6.25f)
-            {
-                // Teleport / blink > 2.5m -> snap immediately and restore authoritative forward
-                _visualPos = targetPos;
-                _visualGlideActive = false;
-                trans.position = targetPos;
-                if (!mActor.isLockMoveDir && mActor.actorInfo.Transform != null)
-                {
-                    Vector3 fSnap = mActor.actorInfo.Transform.faceToD4.ToFloat();
-                    if (fSnap.sqrMagnitude > 0.0001f)
-                    {
-                        _visualForward = fSnap.normalized;
-                        trans.forward = _visualForward;
-                    }
-                }
-                return;
-            }
-
-            if (distSq <= 0.000025f)
-            {
-                _visualPos = targetPos;
-                trans.position = targetPos;
-                if (_isStopped)
-                {
-                    _visualGlideActive = false;
-                    if (!mActor.isLockMoveDir && mActor.actorInfo.Transform != null)
-                    {
-                        Vector3 fStop = mActor.actorInfo.Transform.faceToD4.ToFloat();
-                        if (fStop.sqrMagnitude > 0.0001f)
-                        {
-                            _visualForward = fStop.normalized;
-                            trans.forward = _visualForward;
-                        }
-                    }
-                    return;
-                }
-            }
-            else
-            {
-                float dist = Mathf.Sqrt(distSq);
-                float baseSpeed = (_speedD4 > 0) ? ((float)_speedD4 / (float)D4_SCALE) : 4.641f;
-                int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : LOGIC_FPS;
-                float oneStepDist = baseSpeed / (float)fps;
-                if (oneStepDist < 0.05f) oneStepDist = 0.05f;
-                // Continuous C0 velocity ramp (eliminates the 1.25x -> 2.13x speed cliff & brake-lurch jitter)
-                float chaseSpeed;
-                if (_isStopped)
-                {
-                    chaseSpeed = Mathf.Max(baseSpeed * 1.05f, Mathf.Min(baseSpeed * 1.6f, dist * 12.0f));
-                }
-                else
-                {
-                    float ratio = dist / oneStepDist;
-                    if (ratio <= 1.05f)
-                    {
-                        chaseSpeed = (ratio < 0.35f) ? (baseSpeed * 0.92f) : baseSpeed;
-                    }
-                    else if (ratio <= 2.5f)
-                    {
-                        float t = (ratio - 1.05f) / 1.45f;
-                        chaseSpeed = baseSpeed * (1.0f + 0.55f * t);
-                    }
-                    else
-                    {
-                        chaseSpeed = Mathf.Min(baseSpeed * 2.2f, Mathf.Max(baseSpeed * 1.55f, dist * 12.0f));
-                    }
-                }
-                float maxStep = chaseSpeed * dt;
-                if (dist <= maxStep)
-                {
-                    _visualPos = targetPos;
-                }
-                else
-                {
-                    _visualPos = _visualPos + (delta * (maxStep / dist));
-                }
-                trans.position = _visualPos;
-            }
-
-            if (!mActor.isLockMoveDir && _hasLogicFaceDir)
-            {
-                Vector3 targetFwd = _logicFaceDir.ToFloat();
-                if (targetFwd.sqrMagnitude > 0.0001f)
-                {
-                    targetFwd.Normalize();
-                    if (_visualForward.sqrMagnitude < 0.0001f)
-                    {
-                        _visualForward = targetFwd;
-                    }
-                    else
-                    {
-                        _visualForward = Vector3.Slerp(_visualForward, targetFwd, Mathf.Clamp01(18.0f * dt));
-                        if (_visualForward.sqrMagnitude > 0.0001f)
-                        {
-                            _visualForward.Normalize();
-                        }
-                    }
-                    trans.forward = _visualForward;
-                }
-            }
+            if (_visualProgress >= 1f) _visualGlideActive = false;
         }
 
         public override bool GetCurrentMovePath(ref Vector3[] corners, ref int count)
