@@ -575,8 +575,8 @@ namespace WemobaLan
                 int home;
                 if (a == null || a.ActorType != 0 || !_homeLane.TryGetValue(a.ActorId, out home) ||
                     WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA) continue;
-                bool join = push && IsAliveActor(a) && !WemobaSmartAiV2.IsHeroInEscapeNode(a);
-                SetLane(a, join ? _teamMacro[idx].BestPushPathId : home);
+                if (push && WemobaSmartAiV2.IsHeroInEscapeNode(a)) continue;
+                SetLane(a, push && IsAliveActor(a) ? _teamMacro[idx].BestPushPathId : home);
             }
         }
 
@@ -631,7 +631,10 @@ namespace WemobaLan
                 BattleActor a = team.Members[i];
                 if (a == null || a.ActorType != 0 || _homeLane.ContainsKey(a.ActorId)) continue;
                 int pid = a.GetMobaPathID();
-                _homeLane[a.ActorId] = paths.Contains(pid) ? pid : paths[(a.ActorId & int.MaxValue) % paths.Count];
+                List<LogicVector3> original = sys.GetMobaSeekPath(pid);
+                if (original != null && original.Count >= 2) _homeLane[a.ActorId] = pid;
+                else if (paths.Count == LaneIds[idx].Length)
+                    _homeLane[a.ActorId] = paths[(a.ActorId & int.MaxValue) % paths.Count];
             }
             return paths;
         }
@@ -661,8 +664,8 @@ namespace WemobaLan
             int pid;
             if (paths == null || !_homeLane.TryGetValue(actor.ActorId, out pid)) return;
             int idx = TeamToIndex(team.m_TeamType);
-            if (powerPlay && paths.Count > 1 && PushAllowed(idx, battle.AccuTime) &&
-                !WemobaSmartAiV2.IsHeroInEscapeNode(actor))
+            // ChangePvcSeekPathID is called inside BevActionTp._DoExit, before it clears the active node.
+            if (powerPlay && paths.Count > 1 && PushAllowed(idx, battle.AccuTime))
             {
                 LogicVector3 pos;
                 int push = _teamMacro[idx].DirectiveType == DIRECTIVE_GATHER_PUSH && _teamMacro[idx].ExpireMs > battle.AccuTime

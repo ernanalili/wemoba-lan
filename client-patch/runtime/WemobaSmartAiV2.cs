@@ -1021,7 +1021,7 @@ namespace WemobaLan
             EnsureBattleFresh(battle);
             int idx = GetSlotIndex(actor);
             if (actor.actorInfo.IsDead()) return 0;
-            if (_slots[idx].InTowerRetreat && UpdateRetreat(actor, ref _slots[idx])) return 1;
+            if (_slots[idx].RetreatTowerActorId != 0 && UpdateRetreat(actor, ref _slots[idx])) return 1;
             BattleTeam oppTeam = battle.GetOppositeTeam(actor.Team);
             if (oppTeam == null || oppTeam.Members == null) return 0;
 
@@ -1623,7 +1623,9 @@ namespace WemobaLan
                 _slots[slotIdx].RunSinceMs = _slots[slotIdx].DetourUntilMs = 0;
                 return tier != TIER_VANILLA;
             }
-            if (_slots[slotIdx].TowerOnlyEscape && !IsHeroInEscapeNode(owner))
+            if (_slots[slotIdx].TowerOnlyEscape && (owner.m_AISystem == null ||
+                owner.m_AISystem.m_BevRootNode == null ||
+                !(owner.m_AISystem.m_BevRootNode.GetActiveNode() is BevActionEscape)))
                 _slots[slotIdx].TowerOnlyEscape = false;
             if (_slots[slotIdx].InTowerRetreat || _slots[slotIdx].TowerOnlyEscape) return true;
             if (RecoverBlockedRun(owner, nowMs, ref _slots[slotIdx])) return true;
