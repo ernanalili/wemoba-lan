@@ -372,8 +372,8 @@ namespace WemobaLan
             if (WemobaAuthNavData.Resolve(normal) == null) return;
             if (normal == "moba2" && LanHooks.ShouldUseAuthoritativeNav() && !classicBound)
                 throw new InvalidOperationException("Missing classicmap binding for 1901");
-            // The authored layout must not depend on driver order or picture tier.
-            string visual = WemobaBattleMapTheme.BuiltIn(normal) ?? DefaultScene(normal);
+            // Freeze only the visual choice. Stage, WMAP and spawners keep the logical name.
+            string visual = PreferredBuiltIn(normal) ?? DefaultScene(normal);
             _normalBattleScene = normal;
             _visualBattleScene = visual;
             WemobaBattleMapTheme.Freeze(normal, visual);
@@ -384,7 +384,20 @@ namespace WemobaLan
         {
             string normalized = LanHooks.ResolveLogicMapFileName(sceneName);
             if (string.IsNullOrEmpty(normalized)) return sceneName;
-            return normalized == _normalBattleScene ? _visualBattleScene : DefaultScene(normalized);
+            if (normalized == _normalBattleScene) return _visualBattleScene;
+            return PreferredBuiltIn(normalized) ?? DefaultScene(normalized);
+        }
+
+        // Preflight and scene loading must agree, including before Battle.OnInit.
+        private static string PreferredBuiltIn(string normal)
+        {
+            if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "map1")
+                return null;
+            string theme = WemobaBattleMapTheme.BuiltIn(normal);
+            if (theme != null) return theme;
+            // map1 has no HD counterpart.
+            if (normal != "map1" && GetPictureToggle() == 3) return null;
+            return Application.CanStreamedLevelBeLoaded(normal) ? normal : null;
         }
 
         private static string DefaultScene(string normalized)
@@ -402,34 +415,29 @@ namespace WemobaLan
 
         public static bool EnsureOnlineHdMapReady(int canonicalMapId)
         {
-            if (canonicalMapId != 1901 && canonicalMapId != 1902 && canonicalMapId != 1913 && canonicalMapId != 1914)
+            // MapDesc.szMaskFileName, before battle creation (clone shares 1902).
+            string normal;
+            switch (canonicalMapId)
             {
-                return true;
+                case 1901:
+                    normal = "moba2";
+                    try
+                    {
+                        if (WemobaAuthNavData.Load(normal).Name != "classicmap") return false;
+                    }
+                    catch (System.IO.IOException e)
+                    {
+                        Debug.LogError("[WemobaGraphics] classic WMAP " + e.Message);
+                        return false;
+                    }
+                    break;
+                case 1902: case 1914: normal = "moba3_new"; break;
+                case 1913: normal = "moba5"; break;
+                default: return true;
             }
-            // Preflight precedes Battle.OnInit. Check that the shipped WMAP
-            // can actually be loaded before waiving the HD package requirement.
-            if (canonicalMapId == 1901 && WemobaBattleMapTheme.BuiltIn("moba2") != null)
-            {
-                try { return WemobaAuthNavData.Load("moba2").Name == "classicmap"; }
-                catch (System.IO.IOException e)
-                {
-                    Debug.LogError("[WemobaGraphics] classic WMAP " + e.Message);
-                    return false;
-                }
-            }
-            bool ready = EnsureEmbeddedHdResources();
-            if (!ready)
-            {
-                try
-                {
-                    WemobaLanNativeRoomUI.ShowToast("缺少高清地图资源包，无法开启对局");
-                }
-                catch
-                {
-                }
-                return false;
-            }
-            return true;
+            if (PreferredBuiltIn(normal) != null || EnsureEmbeddedHdResources()) return true;
+            WemobaLanNativeRoomUI.ShowToast("缺少高清地图资源包，无法开启对局");
+            return false;
         }
 
         public static void EnsureEffectPoolCaps()

@@ -13,7 +13,7 @@ namespace WemobaLan
         public const string PrefFilterThemeKey = "wemoba_map_theme_filter_v1";
         private static readonly string[] Keys = { PrefClassic5v5ThemeKey, PrefMap1v1ThemeKey, PrefFilterThemeKey };
         internal static readonly string[] Titles = { "经典 5v5", "1v1 地图", "大地图/无限火力/克隆/大乱斗滤镜" };
-        internal static readonly string[] Options = { "高清标准", "冰雪节", "暗夜经典", "日间标准", "暗夜", "默认原版", "夜景模式", "雪景模式" };
+        internal static readonly string[] Options = { "跟随画质", "冰雪节", "暗夜经典", "日间标准", "暗夜", "默认原版", "夜景模式", "雪景模式" };
         internal static readonly int[] First = { 0, 3, 5, 8 };
         internal const string Hint = "跨主题联机零失步 · 切换后下一局生效";
 
@@ -59,9 +59,7 @@ namespace WemobaLan
                 if (classic != 0) name = classic == 1 ? "moba2" : "moba2_y";
             }
             else if (normal == "map1" && Read(1) == 1) name = "map1_y";
-            if (name != null && !Application.CanStreamedLevelBeLoaded(name))
-                throw new InvalidOperationException("Missing built-in scene " + name);
-            return name;
+            return name != null && Application.CanStreamedLevelBeLoaded(name) ? name : null;
         }
 
         private static int filter, quality = -1;
@@ -79,8 +77,8 @@ namespace WemobaLan
             if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "moba4") return;
             scene = visual;
             ground = normal == "moba2" ? .109f : normal == "moba4" ? .019f : 8.052f;
-            // The two authored classic variants take precedence over the HD filter.
-            filter = visual == "moba2" && Read(0) == 1 ? 2 : visual == "moba2_y" ? 0 : Read(2);
+            // Standard SD and the festival share moba2. Classic never inherits the big-map filter.
+            filter = normal == "moba2" ? (visual == "moba2" && Read(0) == 1 ? 2 : 0) : Read(2);
         }
 
         private static void Warn(string channel, Exception e)
@@ -102,7 +100,7 @@ namespace WemobaLan
             // the HD package disappears between selection and load.
             if (loaded != scene && HDSceneController.GetNormalSceneName(scene) != loaded) return;
             scene = loaded;
-            GameObject root = GameObject.Find(loaded == "moba5" ? "render" : "scene");
+            GameObject root = GameObject.Find("scene");
             if (root == null) return;
             appliedRoot = root;
             bool snow = filter == 2;
@@ -160,14 +158,13 @@ namespace WemobaLan
         private static void ApplyLightmaps(bool snow, int limit)
         {
             // Serialized v9 LightmapSettings: moba5_HD shares moba3_HD's two pairs.
-            // Built-in moba5 has one populated slot followed by four empty slots.
+            // Built-in moba5 and moba3_new share one 1024 LightmapFar-0.
             int count = scene == "moba_HD" ? 4 : scene == "moba3_HD" || scene == "moba5_HD" ? 2 : 1;
-            int slots = scene == "moba5" ? 5 : count;
             int size = scene == "moba4" || scene == "map1" || scene == "map1_y" ||
                        scene == "moba2_s" || scene == "moba3_new_s" ? 512 : 1024;
             bool hd = count > 1;
             Object[] all = Resources.FindObjectsOfTypeAll(typeof(Texture2D));
-            LightmapData[] original = new LightmapData[slots], next = new LightmapData[slots];
+            LightmapData[] original = new LightmapData[count], next = new LightmapData[count];
             graded = new Texture2D[count];
             for (int i = 0; i < count; ++i)
             {
@@ -177,8 +174,6 @@ namespace WemobaLan
                 graded[i] = Grade(far, limit, snow);
                 next[i] = Slot(graded[i], near);
             }
-            for (int i = count; i < slots; ++i)
-                original[i] = next[i] = new LightmapData();
             _origLightmaps = original;
             LightmapSettings.lightmaps = next;
             Debug.Log("[WemobaTheme] " + scene + " lightmaps=" + count + " size=" + size);
