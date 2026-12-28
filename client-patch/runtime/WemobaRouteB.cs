@@ -153,21 +153,62 @@ namespace WemobaLan
             return pos;
         }
 
-        internal static LogicVector3 SkillLandingD4(LogicVector3 src, LogicVector3 dst)
+        // Only direct, variable-distance aims have spare range beyond the requested point.
+        // Fixed displacements (including flash) use their authored endpoint as the cap.
+        internal static LogicVector3 SkillLandingD4(LogicVector3 src, LogicVector3 dst, int range = 0,
+            bool crossTerrain = true)
         {
             int poly;
-            LogicVector3 hit;
-            if (!Nav.ContainsPointD4(src.x,src.z,out poly) || Covered(src.x,src.z,0,0))
+            if (!Nav.ContainsPointD4(src.x,src.z,out poly) || !ClearForHero(src.x,src.z))
                 src = ProjectHeroD4(src);
-            if (!Nav.ContainsPointD4(dst.x,dst.z,out poly) || Covered(dst.x,dst.z,0,0))
+            long dx = dst.x-src.x, dz = dst.z-src.z;
+            long sq = dx*dx+dz*dz;
+            if (sq == 0) return src;
+            int length = (int)ISqrt64Hooks(sq);
+            if ((long)length*length < sq) ++length;
+            if (range == 0) range = length;
+            if (length > range)
             {
-                // The stock 1 m reachability probe never adjusts the input point.
-                TraceD4(src,dst,out hit);
-                dst.x = hit.x; dst.z = hit.z;
+                dst.x = src.x+(int)(dx*range/length);
+                dst.z = src.z+(int)(dz*range/length);
             }
-            else
-                Nav.ClipBuildingD4(src.x,src.z,ref dst.x,ref dst.z);
-            return ProjectHeroD4(dst);
+            LogicVector3 hit;
+            bool clipped = Nav.ClipBuildingD4(src.x,src.z,ref dst.x,ref dst.z);
+            if ((!crossTerrain || Covered(dst.x,dst.z,0,0)) && TraceD4(src,dst,out hit))
+            {
+                dst.x = hit.x; dst.z = hit.z;
+                clipped = true;
+            }
+            bool inside = Nav.ContainsPointD4(dst.x,dst.z,out poly);
+            if (inside && ClearForHero(dst.x,dst.z)) return dst;
+            dx = dst.x-src.x; dz = dst.z-src.z;
+            length = (int)ISqrt64Hooks(dx*dx+dz*dz);
+            if (length == 0) return src;
+            int near = length, far;
+            // Validate normal clearance even at oblique incidence. Stay on the cast
+            // line and never advance through another gap or a building.
+            if (!inside && !clipped && crossTerrain &&
+                Nav.TerrainBanksD4(src.x,src.z,dst.x,dst.z,length,range,out near,out far))
+            {
+                int t = far;
+                while (t < range)
+                {
+                    t = Math.Min(range, t + (t == far ? HeroInset : HeroInset/2));
+                    int x = src.x+(int)(dx*t/length), z = src.z+(int)(dz*t/length);
+                    if (!Nav.ContainsPointD4(x,z,out poly)) break;
+                    if (!ClearForHero(x,z)) continue;
+                    if ((long)(x-src.x)*(x-src.x)+(long)(z-src.z)*(z-src.z) > (long)range*range ||
+                        Nav.ClipBuildingD4(src.x,src.z,ref x,ref z)) break;
+                    return new LogicVector3(x,dst.y,z);
+                }
+            }
+            for (int t = near; t > 0; t -= HeroInset/2)
+            {
+                int x = src.x+(int)(dx*t/length), z = src.z+(int)(dz*t/length);
+                if (Nav.ContainsPointD4(x,z,out poly) && ClearForHero(x,z))
+                    return new LogicVector3(x,dst.y,z);
+            }
+            return src;
         }
 
         private static bool Covered(int x, int z, int hx, int hz, int margin = 0)

@@ -546,6 +546,8 @@ namespace WemobaPatcher
                 "Moba.Skill.SetJoystickParamNode",
                 "Moba.AdjustDirSpecialHandle",
                 "Moba.SkillHandlerArg",
+                "HeroHeadIconMgr",
+                "Moba.HeroIconOp.EnemyHeroIconContainer",
                 "Moba.Skill.SkillMsgMgr",
                 "GrassTriggerObj",
                 "Moba.Grass.ActorGrassInfo",
@@ -4347,7 +4349,22 @@ namespace WemobaPatcher
                 il => new Instruction[] { il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldarg_1) }
             );
 
+            TypeDefinition icons = RequireType(mod, "HeroHeadIconMgr");
+            PrependBoolInterceptVoid(RequireMethod(icons, "OnFriendModeMove", 2),
+                ImportHook(mod, hooksType, "PreviewChargeTarget", 3),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1), Instruction.Create(OpCodes.Ldarg_2));
+            PrependVoidCall(RequireMethod(icons, "OnFriedModePressUp", 2),
+                ImportHook(mod, hooksType, "ValidateChargeTarget", 2),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+            PrependVoidCall(RequireMethod(icons, "ResetCameraToSelfPlayer", 0),
+                ImportHook(mod, hooksType, "ClearChargePreview", 0));
+            PrependBoolInterceptVoid(RequireMethod(RequireType(mod, "Moba.HeroIconOp.EnemyHeroIconContainer"),
+                "FlushHeroHeadIcon", 2), ImportHook(mod, hooksType, "ReuseChargeCandidates", 3),
+                Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1), Instruction.Create(OpCodes.Ldarg_2));
+
             TypeDefinition heroTrackType = RequireType(mod, "Moba.Skill.HeroTrackMove");
+            PrependVoidCall(RequireMethod(heroTrackType, "OnEnd", 0),
+                ImportHook(mod, hooksType, "OnTrackEnd", 1), Instruction.Create(OpCodes.Ldarg_0));
             PrependBoolInterceptVoid(
                 RequireMethod(heroTrackType, "OnGraphicUpate", 1),
                 ImportHook(mod, hooksType, "InterceptOnlineHeroTrackMoveGraphicUpdate", 1),
@@ -5155,7 +5172,12 @@ namespace WemobaPatcher
 
             // H2-4b: TeleportNode::DoTeleport -> honor rotToHit-tagged LogicTransform.faceToD4 before TurnToDir
             {
-                MethodDefinition tpDo = RequireMethod(RequireType(mod, "Moba.Skill.TeleportNode"), "DoTeleport", 0);
+                TypeDefinition teleport = RequireType(mod, "Moba.Skill.TeleportNode");
+                PrependBoolInterceptVoid(RequireMethod(teleport, "InitTeleport", 0),
+                    ImportHook(mod, hooksType, "PreserveTeleportAim", 1), Instruction.Create(OpCodes.Ldarg_0));
+                MethodDefinition tpDo = RequireMethod(teleport, "DoTeleport", 0);
+                PrependBoolInterceptVoid(tpDo, ImportHook(mod, hooksType, "ResolveTeleportLanding", 1),
+                    Instruction.Create(OpCodes.Ldarg_0));
                 ExpandShortBranches(tpDo.Body);
                 MethodReference resolveDirHook = ImportHook(mod, hooksType, "ResolveTeleportTurnDir", 2);
                 ILProcessor il = tpDo.Body.GetILProcessor();

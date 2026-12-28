@@ -8971,9 +8971,89 @@ namespace WemobaLan
             }
         }
 
+        private static Moba.HeroIconOp.EnemyHeroIconContainer _chargeIcons;
+        private static int _chargeFrame;
+        private static Transform _previewTarget;
+        private static Vector3 _previewPosition;
+
+        public static bool ReuseChargeCandidates(Moba.HeroIconOp.EnemyHeroIconContainer icons,
+            Moba.Skill.MobaSkillData data, Vector3 pos)
+        {
+            if (data.iSkillId < 1880101 || data.iSkillId > 1880104) return false;
+            int frame = WemobaLanSession.IsOnlineGame ? WemobaLanLockstepDriver.ExecutedAuthoritativeFrames
+                : BattleDriver.Instance.CurrentBattle.FrameCount;
+            if (_chargeIcons == icons && _chargeFrame == frame)
+            {
+                int index = icons.FindFitIcon(pos);
+                if (index != icons.mSelectIdx)
+                {
+                    icons.mSelectIdx = index;
+                    icons.SetSelectedIcon(index);
+                }
+                return true;
+            }
+            _chargeIcons = icons;
+            _chargeFrame = frame;
+            return false;
+        }
+
+        public static void ClearChargePreview()
+        {
+            _chargeIcons = null;
+            _previewTarget = null;
+        }
+
+        public static void ValidateChargeTarget(HeroHeadIconMgr mgr, int id)
+        {
+            if (id < 1880101 || id > 1880104 || !mgr.CheckSkill(id)) return;
+            // Refresh availability, keeping the index the player actually selected.
+            _chargeIcons = null;
+            ((Moba.HeroIconOp.EnemyHeroIconContainer)mgr.mContainer).DoSearchNearbyHero(
+                BattleUitls.GetOwnerControlledActor(), mgr.mSkillData);
+        }
+
+        public static bool PreviewChargeTarget(HeroHeadIconMgr mgr, int id, SkillHandlerArg arg)
+        {
+            if (id < 1880101 || id > 1880104 || !mgr.CheckSkill(id)) return false;
+            mgr.mContainer.FlushHeroHeadIcon(mgr.mSkillData, mgr.GetTouchPos(arg));
+            BattleHero hero = mgr.mContainer.GetSelectHero();
+            if (hero == null)
+            {
+                if (_previewTarget != null) mgr.FreeEffect();
+                _previewTarget = null;
+                return true;
+            }
+            Transform target = hero.behavior.actorMovement.GetTrans();
+            Vector3 pos = target.position;
+            if (_previewTarget == target)
+            {
+                if (pos != _previewPosition) BattleCamera.Instance.MoveToPostion(pos, 0f);
+                _previewPosition = pos;
+                return true;
+            }
+            // Rebind only on selection change. The pooled marker follows e_top.
+            if (mgr.mEffectObject != null) mgr.FreeEffect();
+            _previewTarget = target;
+            _previewPosition = pos;
+            AllyHeroInfo.CanPressFollow = false;
+            BattleCamera.Instance.LookTarget(null);
+            BattleCamera.Instance.MoveToPostion(pos, 0f);
+            Transform top = target.FindChild("e_top");
+            if (top != null)
+                mgr.mEffectObject = ResPoolForNc.MobaTryFetchForActor(mgr.mEffectPath, top.position,
+                    target.rotation, 1f, top.gameObject, hero.behavior.actorMovement.ActorEff, 1f);
+            return true;
+        }
+
         public static bool InterceptOnlineHeroTrackMoveGraphicUpdate(Moba.Skill.HeroTrackMove node)
         {
             return ShouldUseAuthoritativeNav();
+        }
+
+        public static void OnTrackEnd(Moba.Skill.HeroTrackMove node)
+        {
+            if (ShouldUseAuthoritativeNav() && node.mActor != null)
+                WemobaLanDeterministicMoveAgent.LandCharge(node);
         }
 
         public static void OnOnlineHeroTrackMoveFrameUpdate(Moba.Skill.HeroTrackMove node, long lLogicDeltaTime)
@@ -8981,7 +9061,9 @@ namespace WemobaLan
             if (!ShouldUseAuthoritativeNav() || lLogicDeltaTime <= 0) return;
             if (!node.CheckTargetLive())
             {
-                node.mActor.SetActorPosition(ProjectHeroD4(node.mActor.actorInfo.Transform.position));
+                if (WemobaLanDeterministicMoveAgent.IsCharge(node))
+                    WemobaLanDeterministicMoveAgent.LandCharge(node);
+                else node.mActor.SetActorPosition(ProjectHeroD4(node.mActor.actorInfo.Transform.position));
                 node.OnTargetDead();
                 return;
             }
@@ -10346,9 +10428,6 @@ namespace WemobaLan
 
         public static bool InterceptOnlineHeroTimeMoveFlyFrameUpdate(Moba.Skill.HeroTimeMove node, long lLogicDeltaTime)
         {
-            if (ShouldUseAuthoritativeNav() && node != null && node.timePass == 0 &&
-                node.logicTransform != null && node.owner.actor != null && node.logicTransform == node.owner.actor.Transform)
-                node.posTo = SkillLandingD4(node.posFrom, node.posTo);
             if (!WemobaLanSession.IsOnlineGame || node == null || node.logicTransform != null)
             {
                 return false;
@@ -11544,22 +11623,42 @@ namespace WemobaLan
 
         public static void OnPostGetPositionRoleToward(Moba.Skill.GetPositionRoleToward node, LogicTransform targetTrans, LogicTransform outTrans)
         {
-            // Flash's 4 m SamplePosition can snap an in-wall aim to the far
-            // bank, beyond its range. Resolve the original D4 aim first.
-            if (ShouldUseAuthoritativeNav() && node.owner.skill != null && node.owner.skillData.iSkillId == 9000004)
-            {
-                LogicVector3 dir = targetTrans.faceToD4;
-                outTrans.position = SkillLandingD4(targetTrans.position,
-                    targetTrans.position + dir.ProductD4(node.deltaDist));
-            }
+            // Caster-relative displacements (including flash) are sampled within 4 m
+            // by stock code. Preserve the signed direction before rotToHit changes it.
+            // HeroTimeMove still applies its own isJudgeObstruct ray.
+            if (ShouldUseAuthoritativeNav() && node.target == "Attacker" && node.posName == "TargetPos")
+                outTrans.position = targetTrans.position + outTrans.faceToD4.ProductD4(node.deltaDist);
             WemobaHeroFixes.OnPostGetPositionRoleToward(node, targetTrans, outTrans);
+        }
+
+        public static bool PreserveTeleportAim(Moba.Skill.TeleportNode node)
+        {
+            return ShouldUseAuthoritativeNav() && !node.mTargetNameIsActor &&
+                node.mActor.IsVaild() && node.mActor.battleActor.ActorType == 0;
+        }
+
+        public static bool ResolveTeleportLanding(Moba.Skill.TeleportNode node)
+        {
+            if (!ShouldUseAuthoritativeNav() || node.mActor.battleActor.ActorType != 0) return false;
+            BattleActor actor = node.mActor.battleActor;
+            LogicVector3 src = actor.actorInfo.Transform.position;
+            int range = !node.mTargetNameIsActor && node.mDestName == "Target" && node.owner.skill != null
+                ? node.owner.skill.GetAttackDistance() : 0;
+            node.mPos = SkillLandingD4(src, node.mPos, range);
+            if (node.setRot)
+            {
+                LogicVector3 dir = node.mPos - src;
+                dir.y = 0;
+                dir.NormalizeD4();
+                actor.actorInfo.behavior.logicMovement.TurnToDir(ResolveTeleportTurnDir(dir, node));
+            }
+            // GoOut publishes this exact D4 point as EndPos.
+            actor.SetActorPosition(node.mPos);
+            return true;
         }
 
         public static LogicVector3 ResolveTeleportTurnDir(LogicVector3 defaultDirD, Moba.Skill.TeleportNode node)
         {
-            // DoTeleport reads mPos again after TurnToDir, before SetActorPosition and GoOut.
-            if (ShouldUseAuthoritativeNav() && node.mActor.battleActor.ActorType == 0)
-                node.mPos = SkillLandingD4(node.mActor.battleActor.actorInfo.Transform.position, node.mPos);
             return WemobaHeroFixes.ResolveTeleportTurnDir(defaultDirD, node);
         }
 

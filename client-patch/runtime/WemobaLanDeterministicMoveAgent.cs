@@ -44,6 +44,8 @@ namespace WemobaLan
         private bool _enabled;
         private int _disableRefCount;
         private bool _forcedMoveThisTick;
+        private bool _chargeThisTick;
+        private int _landedChargeGuid = -1;
         private int _trackGuid = -1, _trackSpeed, _trackMax, _trackAccel, _trackStop;
         private bool _isStopped;
 
@@ -243,13 +245,11 @@ namespace WemobaLan
                 {
                     LogicTransform lt = actor.actorInfo.Transform;
                     LogicVector3 pos = lt.position;
-                    // Non-turning blinks, pulls and tracking moves bypass the
-                    // TurnToDir hook. Do not sweep recalls or respawns as dashes.
-                    bool blocked = ag._forcedMoveThisTick && ag._hasPreTickLogicPos &&
-                        LanHooks.Nav.ClipBuildingD4(ag._preTickLogicPos.x, ag._preTickLogicPos.z, ref pos.x, ref pos.z);
                     bool flying = (ag._forcedMoveThisTick || actor.mSkillState.bInSkillMove) &&
                                   ag.ResolveSkillMoves();
-                    if (blocked || !flying)
+                    bool blocked = !ag._chargeThisTick && ag._forcedMoveThisTick && ag._hasPreTickLogicPos &&
+                        LanHooks.Nav.ClipBuildingD4(ag._preTickLogicPos.x, ag._preTickLogicPos.z, ref pos.x, ref pos.z);
+                    if (!ag._chargeThisTick && (blocked || !flying))
                         pos = LanHooks.ProjectHeroD4(pos);
                     if (pos.x != lt.position.x || pos.z != lt.position.z)
                     {
@@ -275,16 +275,6 @@ namespace WemobaLan
                 {
                     SkillNode node = flow.runningNode[j];
                     if (node.bIsEnd || node.CurrState != NodeState.Running) continue;
-                    // LocalRequestHandle fills responses AFTER node updates. Fix
-                    // them before next tick's DoTeleport/StartFlyGoOut, including
-                    // setRot=false teleports that never call TurnToDir.
-                    TeleportNode blink = node as TeleportNode;
-                    if (blink != null && blink.mActor.battleActor == mActor &&
-                        blink.mReqStart.state == RequestState.Finishing)
-                    {
-                        SkillFlashResponse rsp = (SkillFlashResponse)blink.mReqStart.response;
-                        rsp.mPoint = LanHooks.SkillLandingD4(mActor.actorInfo.Transform.position,rsp.mPoint);
-                    }
                     HeroTimeMove dash = node as HeroTimeMove;
                     if (dash != null && dash.mActor.battleActor == mActor)
                     {
@@ -294,18 +284,41 @@ namespace WemobaLan
                             dash.mReqStart.state == RequestState.Finishing)
                         {
                             SkillMoveResponse rsp = (SkillMoveResponse)dash.mReqStart.response;
-                            rsp.mPoint = LanHooks.SkillLandingD4(dash.posFrom,rsp.mPoint);
+                            int range = !dash.isJudgeObstruct && dash.posToVar == "Target" && dash.owner.skill != null
+                                ? dash.owner.skill.GetAttackDistance() : 0;
+                            rsp.mPoint = LanHooks.SkillLandingD4(dash.posFrom,rsp.mPoint,range,!dash.isJudgeObstruct);
                         }
                         // HState.Fly only. WaitStartRsp and EndWait still protect
                         // the cast from input but must never suspend recovery.
                         if (dash.mState == HeroTimeMove.HState.Fly && dash.timePass < dash.mMovingTime) flying = true;
                     }
                     HeroTrackMove track = node as HeroTrackMove;
-                    if (track != null && track.mActor == mActor) flying = true;
+                    if (track != null && track.mActor == mActor)
+                    {
+                        flying = true;
+                        if (IsCharge(track)) _chargeThisTick = true;
+                    }
                 }
             }
             if (!timed) mActor.mSkillState.bInSkillMove = false;
             return flying;
+        }
+
+        internal static bool IsCharge(HeroTrackMove node)
+        {
+            if (node.owner.skill == null) return false;
+            int id = node.owner.skillData.iSkillId;
+            return id >= 1880101 && id <= 1880104;
+        }
+
+        internal static void LandCharge(HeroTrackMove node)
+        {
+            if (!IsCharge(node)) return;
+            WemobaLanDeterministicMoveAgent ag = sAgentByActorId[node.mActor.ActorId];
+            if (ag._landedChargeGuid == node.owner.iGuid) return;
+            ag._chargeThisTick = true;
+            ag._landedChargeGuid = node.owner.iGuid;
+            node.mActor.SetActorPosition(LanHooks.ProjectHeroD4(node.mActor.actorInfo.Transform.position));
         }
 
         internal static void TickTrackMove(HeroTrackMove node, long delta)
@@ -332,6 +345,19 @@ namespace WemobaLan
                 next.x += (int)(dir.x*step/distance);
                 next.y += (int)(dir.y*step/distance);
                 next.z += (int)(dir.z*step/distance);
+            }
+            if (IsCharge(node))
+            {
+                ag._chargeThisTick = true;
+                ag._steppedDxD4 += next.x-src.x;
+                ag._steppedDzD4 += next.z-src.z;
+                node.mActor.SetActorPosition(next);
+                if (step == remaining)
+                {
+                    LandCharge(node);
+                    node.OnArriveTarget();
+                }
+                return;
             }
             bool blocked = LanHooks.Nav.ClipBuildingD4(src.x,src.z,ref next.x,ref next.z);
             if (blocked || step == remaining) next = LanHooks.ProjectHeroD4(next);
@@ -400,7 +426,7 @@ namespace WemobaLan
         {
             _disableRefCount = 0;
             _forcedMoveThisTick = false;
-            _trackGuid = -1;
+            _trackGuid = _landedChargeGuid = -1;
             _hasPendingSpeed = false;
             _lastSpeed = -1f;
             _isStopped = true;
@@ -451,6 +477,7 @@ namespace WemobaLan
 
         private void SnapVisualBeforeTick()
         {
+            _chargeThisTick = false;
             _forcedMoveThisTick = _disableRefCount > 0;
             _steppedDxD4 = 0L;
             _steppedDzD4 = 0L;
@@ -540,7 +567,7 @@ namespace WemobaLan
             // small unit collisions & wall-sliding adjustments glide smoothly via the continuous visual controller.
             bool movedExternally = (unexpDx * unexpDx + unexpDz * unexpDz) > (15000L * 15000L);
             bool snap = !_hasVisualState || isCatchingUp || isDead || !_enabled || movedExternally ||
-                        (finalFloat - _visualPos).sqrMagnitude > 6.25f;
+                        (!_chargeThisTick && (finalFloat - _visualPos).sqrMagnitude > 6.25f);
             Vector3 forward = _hasLogicFaceDir ? _logicFaceDir.ToFloat().normalized : _visualForward;
             if (snap) _visualPos = finalFloat;
             if (snap || mActor.isLockMoveDir || _visualForward == Vector3.zero) _visualForward = forward;
@@ -1089,7 +1116,8 @@ namespace WemobaLan
                 // On the expiry tick the terminal has already cleared the active
                 // node, but its RunToPositon is still live until the next transition.
                 BevNode active = ai.m_BevRootNode.GetActiveNode() ?? ai.m_BevRootNode.mo_LastActiveNode;
-                if (active is BevActionSeekTarget && !mActor.mTomatoMgr.ImpactAiMove() &&
+                if (active is BevActionSeekTarget && mActor.mTomatoMgr.CanAISwitchTarget() &&
+                    !mActor.mTomatoMgr.ImpactAiMove() &&
                     !ai.GetAICmdSystem().HasDelayFrameCmd(Bev_Command.BEVCMD_CASTSKILL))
                 {
                     bool normal = ai.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL);

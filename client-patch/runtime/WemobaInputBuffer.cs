@@ -78,6 +78,8 @@ namespace WemobaLan
             internal BufferSource Source;
             internal int ActorId, SkillId, FingerIndex;
             internal bool IsManual, WasControlled;
+            internal float DragThreshold, WheelRadius;
+            internal Vector2 WheelCenter;
             internal LogicVector3 Pos, Dir;
             internal float EnqueueTime;
             internal int EnqueueFrame, RestCd, Charges;
@@ -211,20 +213,20 @@ namespace WemobaLan
             return play != null && play.m_SkillSprite != null && hit.IsChildOf(play.m_SkillSprite.transform);
         }
 
-        private static int RejectedSkillId(Vector2 position)
+        private static SkillFingerGestureBaseUI RejectedSkill(Vector2 position)
         {
             GameObject hovered = UICamera.hoveredObject;
-            if (hovered == null || hovered.collider == null || UICamera.currentCamera == null) return 0;
+            if (hovered == null || hovered.collider == null || UICamera.currentCamera == null) return null;
             RaycastHit hit;
-            if (!hovered.collider.Raycast(UICamera.currentCamera.ScreenPointToRay(position), out hit, Mathf.Infinity)) return 0;
+            if (!hovered.collider.Raycast(UICamera.currentCamera.ScreenPointToRay(position), out hit, Mathf.Infinity)) return null;
             Transform target = hovered.transform;
             AidSkillRecocgnize[] aids = WemobaSkillCancelFix.GetCachedAids();
             for (int i = 0; i < aids.Length; ++i)
-                if (Hit(aids[i], target)) return aids[i].SkillID;
+                if (Hit(aids[i], target)) return aids[i];
             SkillRecognize[] drags = WemobaSkillCancelFix.GetCachedDragRecs();
             for (int i = 0; i < drags.Length; ++i)
-                if (Hit(drags[i], target)) return drags[i].SkillID;
-            return 0;
+                if (Hit(drags[i], target)) return drags[i];
+            return null;
         }
 
         // BeginNormalFinger and the normal release paths also call ClearHoldNormalAttackState.
@@ -245,8 +247,9 @@ namespace WemobaLan
                 Clear("native_skill");
                 return;
             }
-            int id = RejectedSkillId(e.Position);
-            if (id <= 0) return;
+            SkillFingerGestureBaseUI rec = RejectedSkill(e.Position);
+            if (rec == null) return;
+            int id = rec.SkillID;
             Clear("new_skill");
             MobaSkill skill = EligibleSkill(actor, id);
             if (skill == null || skill.IsNormalSkill()) return;
@@ -254,6 +257,15 @@ namespace WemobaLan
             bool drag = type == MobaSkillData.TargetType.Dir || type == MobaSkillData.TargetType.Area;
             Capture(actor, skill, drag ? BufferSource.PendingRelease : BufferSource.UiRejectedSkill,
                 index, false, LogicVector3.Zero(), LogicVector3.Zero());
+            if (_slot.Source != BufferSource.PendingRelease) return;
+            AidSkillRecocgnize aid = rec as AidSkillRecocgnize;
+            if (aid == null) _slot.DragThreshold = ((SkillRecognize)rec).swipeTolerance;
+            else
+            {
+                _slot.DragThreshold = type == MobaSkillData.TargetType.Dir ? aid.dirValidRange : aid.swipeTolerance;
+                _slot.WheelRadius = aid.ZoneRadius;
+                _slot.WheelCenter = MAMI.UIManager.Instance.uiCamera.camera.WorldToScreenPoint(aid.aidLightRing.transform.position);
+            }
         }
 
         internal static void OnPreFingerUp(FingerEvent e)
@@ -266,7 +278,8 @@ namespace WemobaLan
         internal static void OnPostFingerUp(FingerEvent e)
         {
             InFingerEvent = false;
-            if (e == null || e.Finger == null || ActiveOwner() == null) return;
+            BattleActor actor = ActiveOwner();
+            if (e == null || e.Finger == null || actor == null) return;
             int index = e.Finger.Index;
             bool rejected = (_slot.Source == BufferSource.PendingRelease || _slot.Source == BufferSource.UiRejectedSkill) &&
                 _slot.FingerIndex == index;
@@ -290,8 +303,44 @@ namespace WemobaLan
             if (rejected)
             {
                 _slot.FingerIndex = -1;
-                if (_slot.Source == BufferSource.PendingRelease)
-                    Arm(BufferSource.UiRejectedSkill, BattleDriver.Instance.CurrentBattle.FrameCount);
+                if (_slot.Source != BufferSource.PendingRelease) return;
+                MobaSkill skill = EligibleSkill(actor, _slot.SkillId);
+                if (skill == null || actor.ActorId != _slot.ActorId) { Clear("skill_changed"); return; }
+                Vector2 delta = e.Position - e.Finger.StartPosition;
+                if (new Vector2(delta.x / VirtualScreen.xRatio, delta.y / VirtualScreen.yRatio).magnitude > _slot.DragThreshold)
+                {
+                    // Mirror the two native recognizers at the input boundary. Freeze
+                    // world coordinates on lift, before the camera or caster moves.
+                    Vector3 origin = actor.actorInfo.sceneObjTransform.position;
+                    Vector3 point;
+                    if (_slot.WheelRadius > 0f)
+                    {
+                        Vector2 axis = e.Position - _slot.WheelCenter;
+                        axis = new Vector2(axis.x / VirtualScreen.xRatio, axis.y / VirtualScreen.yRatio);
+                        int range = skill.GetAttackDistance();
+                        long offset = (long)DecimalMath.FloatD3ToIntD4(axis.magnitude) * range /
+                            DecimalMath.FloatD3ToIntD4(_slot.WheelRadius);
+                        Vector3 dir = BattleCamera.Instance.ChangeScreenDirToWorld(axis).normalized;
+                        point = origin + dir * DecimalMath.IntD4ToFloatD3((int)System.Math.Min(offset, range));
+                        _slot.Pos = SkillHandler.GetMaxPoint(LogicVector3.FromFloat(point), _slot.SkillId);
+                    }
+                    else
+                    {
+                        Ray ray = BattleCamera.Instance.camera.ScreenPointToRay(e.Position);
+                        float distance;
+                        if (!new Plane(Vector3.up, origin).Raycast(ray, out distance)) { Clear("off_ground"); return; }
+                        point = ray.GetPoint(distance);
+                        _slot.Pos = LogicVector3.FromFloat(point);
+                    }
+                    if (skill.skillData.targetType == MobaSkillData.TargetType.Dir)
+                    {
+                        Vector3 dir = point - origin;
+                        dir.y = 0f;
+                        _slot.Dir = LogicVector3.FromFloat(dir.normalized);
+                    }
+                    _slot.IsManual = true;
+                }
+                Arm(BufferSource.UiRejectedSkill, actor.OwnerBattle.FrameCount);
             }
         }
 
