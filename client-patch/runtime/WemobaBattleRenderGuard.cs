@@ -183,7 +183,7 @@ namespace WemobaLan
         private static bool ApplyFx(int pic)
         {
             LODManager manager = LODManager.Instance;
-            bool distort = pic == 3 && manager != null && FxOwner != null &&
+            bool distort = pic == 4 && manager != null && FxOwner != null &&
                 Supported(_fx.compositeShader) && _final != null && _final != _main &&
                 _final == _fx.finalCam && _final.gameObject.activeInHierarchy &&
                 _final.targetTexture == null && _fxFinal != null && _fxFinal == _fx.finalDistort;
@@ -195,7 +195,7 @@ namespace WemobaLan
             {
                 if (manager != null)
                     manager.SetLod(LOD_TYPE.DISTORT, distort ? LOD_STATE.ENABLE : LOD_STATE.DISABLE);
-                if (!distort) return pic != 3;
+                if (!distort) return pic != 4;
                 if (!_fx.enabled || _fx.cameraRenderTexture == null || _fx.distortRenderTexture == null)
                     _fx.SetEffectEnable(true);
                 FxOwner.SetValue(_fxFinal, _fx);
@@ -243,7 +243,7 @@ namespace WemobaLan
             _coveredTarget = _main.targetTexture;
             LODManager lod = LODManager.Instance;
             if (_fx == null && lod != null)
-                lod.SetLod(LOD_TYPE.DISTORT, pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE);
+                lod.SetLod(LOD_TYPE.DISTORT, pic == 4 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE);
             return WemobaBattleResolution.DirectHigh(pic) ? (_coveredTarget == null) : (_coveredTarget != null);
         }
 
@@ -271,10 +271,11 @@ namespace WemobaLan
             if (!FinalReady() || _hdFinal == null || !_hdFinal.enabled ||
                 !object.ReferenceEquals(_hdFinal.ppc, _hd)) return "hd-final";
             if ((!WemobaBattleResolution.Low(pic) && _hd.postProcessingMaterial == null) ||
-                _hd.toneMapping != (pic == 3) ||
-                (_hd.fastBloom && _hd.bloomBlurIterations != (pic == 3 ? 3 : 1))) return "hd-tier";
-            if (_fx == null && LODManager.Instance != null && LODManager.Instance.GetLod(LOD_TYPE.DISTORT) !=
-                (pic == 3 ? LOD_STATE.ENABLE : LOD_STATE.DISABLE)) return "hd-distort-lod";
+                _hd.toneMapping != (pic == 4) ||
+                (_hd.fastBloom && _hd.bloomBlurIterations != (pic == 4 ? 3 : 1))) return "hd-tier";
+            // HD can still composite Bloom and ToneMapping without distortion.
+            if (pic != 4 && _fx == null && LODManager.Instance != null &&
+                LODManager.Instance.GetLod(LOD_TYPE.DISTORT) != LOD_STATE.DISABLE) return "hd-distort-lod";
             RenderTexture rt = _hd._originRenderTexture;
             if (rt == null || _main.targetTexture != rt) return "hd-target";
             return rt.width != WemobaBattleResolution.Dimension(Screen.width, pic) ||
@@ -293,7 +294,7 @@ namespace WemobaLan
             LODManager lod = LODManager.Instance;
             if (rt == null || rt != _main.targetTexture || _fx.distortRenderTexture == null || lod == null)
                 return "fx-target";
-            if (pic != 3 || !_fx.enableDistort) return "fx-tier";
+            if (pic != 4 || !_fx.enableDistort) return "fx-tier";
             Vector2 size = lod.GetCameraRenderTextureSize(_main);
             Vector2 distort = lod.GetDistortTexSize();
             return rt.width != (int)size.x || rt.height != (int)size.y ||

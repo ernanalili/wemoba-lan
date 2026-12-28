@@ -12,11 +12,11 @@ namespace WemobaLan
         private const string PrefFrameRateKey = "Wemoba_FrameRate_v1";
 
         // PictureToggle values (matching original SystemSetingsCtrl.PictureLevel):
-        //   2 = Low (省电), 0 = Middle (流畅), 1 = High (清晰), 3 = HD (超清, default)
+        //   2 = Low (省电), 0 = Middle (流畅), 1 = High (清晰), 3 = 高清 (SD, default), 4 = HD
         private static bool _pictureToggleLoaded = false;
         private static int _cachedPictureToggle = 3;
 
-        private static bool _pendingHDSelection;
+        private static int _pendingPicture = -1;
         private static string _normalBattleScene, _visualBattleScene;
 
         private static bool _frameRateLoaded = false;
@@ -52,7 +52,7 @@ namespace WemobaLan
 
         private static int SanitizePictureToggle(int val)
         {
-            if (val == 0 || val == 1 || val == 2 || val == 3)
+            if (val >= 0 && val <= 4)
             {
                 return val;
             }
@@ -84,16 +84,16 @@ namespace WemobaLan
         {
             if (!_pictureToggleLoaded)
             {
+                bool migrate = !PlayerPrefs.HasKey(PrefPictureToggleKey) &&
+                               PlayerPrefs.HasKey(SystemSetingsConstant.PictureToggle);
+                int raw = PlayerPrefs.GetInt(migrate ? SystemSetingsConstant.PictureToggle : PrefPictureToggleKey, 3);
+                _cachedPictureToggle = SanitizePictureToggle(raw);
+                if (migrate)
+                {
+                    PlayerPrefs.SetInt(PrefPictureToggleKey, _cachedPictureToggle);
+                    PlayerPrefs.Save();
+                }
                 _pictureToggleLoaded = true;
-                try
-                {
-                    int raw = PlayerPrefs.GetInt(PrefPictureToggleKey, 3);
-                    _cachedPictureToggle = SanitizePictureToggle(raw);
-                }
-                catch
-                {
-                    _cachedPictureToggle = 3;
-                }
             }
             return _cachedPictureToggle;
         }
@@ -124,22 +124,24 @@ namespace WemobaLan
                 case 2: return "省电";
                 case 0: return "流畅";
                 case 1: return "清晰";
-                case 3:
-                default: return "超清";
+                case 4: return "HD";
+                default: return "高清";
             }
         }
 
         public static void SetPictureToggle(int val)
         {
-            // UpdateCallBack.OnSuccess also writes 3 after a resource update.
-            // Only OnPic immediately follows its setter with the patched 20141 prompt.
-            _pendingHDSelection = val == 3 && GetPictureToggle() != 3;
-            if (!_pendingHDSelection) CommitPictureToggle(SanitizePictureToggle(val));
+            // UpdateCallBack writes 3 and Init demotes 3 to 1 if the HD bundle
+            // is missing. Only an actual OnPic click follows with prompt 20141.
+            bool defer = val == 3 || (val == 1 && GetPictureToggle() == 3 && !HDSceneController.HDPackageExists());
+            _pendingPicture = defer ? val : -1;
+            if (!defer) CommitPictureToggle(SanitizePictureToggle(val));
         }
 
         private static void CommitPictureToggle(int clean)
         {
             _pictureToggleLoaded = true;
+            _pendingPicture = -1;
             _cachedPictureToggle = clean;
             try
             {
@@ -155,7 +157,7 @@ namespace WemobaLan
             if (IsInBattleScene())
             {
                 _pendingVisuals = true;
-                if ((clean == 1 || clean == 3) && WemobaBattleRenderGuard.HasDirectCamera)
+                if (clean == 4 && WemobaBattleRenderGuard.HasDirectCamera)
                     _notifyVisuals = true;
             }
             else
@@ -168,11 +170,7 @@ namespace WemobaLan
         {
             try
             {
-                if (_pendingHDSelection)
-                {
-                    _pendingHDSelection = false;
-                    CommitPictureToggle(3);
-                }
+                if (_pendingPicture >= 0) CommitPictureToggle(_pendingPicture);
                 int pic = GetPictureToggle();
                 Debug.Log("[WemobaGraphics] OnPic=" + pic + " battle=" + IsInBattleScene());
                 string tierName = GetPictureTierDisplayName(pic);
@@ -183,7 +181,7 @@ namespace WemobaLan
                 }
                 else
                 {
-                    WemobaLanNativeRoomUI.ShowToast("已切换至「" + tierName + "」画质（已保存，进战时应用完整画质）");
+                    WemobaLanNativeRoomUI.ShowToast("已切换至『" + tierName + "』画质，进战生效");
                 }
             }
             catch
@@ -218,33 +216,54 @@ namespace WemobaLan
             }
         }
 
+        private static readonly int[] PictureValues = { 2, 0, 1, 3, 4 };
+        private static readonly int[] PictureX = { -104, -5, 94, 216, 338 };
+
+        private static void OnSelectHD(GameObject go)
+        {
+            CommitPictureToggle(4);
+            OnPictureTogglePromptIntercept();
+        }
+
         public static void SyncSystemSettingsToggles(SystemSetingsCtrl ctrl)
         {
             if (ctrl == null) return;
-            try
+            int pic = GetPictureToggle();
+            UIToggle template = ctrl.m_picToggleList[3];
+            Transform row = template.transform.parent;
+            // Keep the clone outside Init's list: stock OnPic maps unknown names to Middle.
+            Transform extra = row.Find("5");
+            if (extra == null)
             {
-                int pic = GetPictureToggle();
-                if (ctrl.m_picToggleList != null)
-                {
-                    for (int i = 0; i < ctrl.m_picToggleList.Count; i++)
-                    {
-                        UIToggle t = ctrl.m_picToggleList[i];
-                        if (t == null) continue;
-                        bool want = false;
-                        if (i == 0) want = (pic == 2);
-                        else if (i == 1) want = (pic == 0);
-                        else if (i == 2) want = (pic == 1);
-                        else if (i == 3) want = (pic == 3);
-                        t.value = want;
-                    }
-                }
-
-                WemobaHighRefreshRate.SyncSystemSettingsFrameToggles(ctrl);
-                WemobaHighRefreshRate.RefreshAllLabels();
+                GameObject clone = NGUITools.AddChild(row.gameObject, template.gameObject);
+                clone.name = "5";
+                extra = clone.transform;
+                ((UILabel)extra.Find("Label").GetComponent(typeof(UILabel))).text = "HD";
             }
-            catch
+            UIToggle hd = (UIToggle)extra.GetComponent(typeof(UIToggle));
+            hd.group = template.group;
+            UIEventListener.Get(extra.gameObject).onClick = new UIEventListener.VoidDelegate(OnSelectHD);
+            // SystemSetting checkbox local bounds [-408,600]. Leave room for the
+            // 98px check glow, the two wider labels and the help link [389,588].
+            row.parent.Find("tips").localPosition = new Vector3(594f, 33f, 0f);
+            for (int i = 0; i < PictureValues.Length; ++i)
             {
+                UIToggle t = i == 4 ? hd : ctrl.m_picToggleList[i];
+                t.gameObject.SetActive(true);
+                t.transform.localPosition = new Vector3(PictureX[i], 31f, 0f);
+                t.transform.Find("Label").localPosition = new Vector3(i < 3 ? -52f : -62f, 0f, 0f);
+                t.transform.Find("check").localScale = new Vector3(0.66f, 0.66f, 1f);
+                BoxCollider hit = (BoxCollider)t.GetComponent(typeof(BoxCollider));
+                hit.center = new Vector3(i < 3 ? -20f : -30f, 0f, 0f);
+                hit.size = new Vector3(i < 3 ? 92f : 114f, 52f, 2f);
+                t.instantTween = true;
+                // A started grouped toggle ignores value=false unless this flag is set.
+                t.optionCanBeNone = true;
+                t.value = pic == PictureValues[i];
+                t.optionCanBeNone = false;
             }
+            WemobaHighRefreshRate.SyncSystemSettingsFrameToggles(ctrl);
+            WemobaHighRefreshRate.RefreshAllLabels();
         }
 
         public static int GetDefaultLodLevel()
@@ -393,15 +412,15 @@ namespace WemobaLan
         {
             if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "map1")
                 return null;
+            if (normal != "map1" && GetPictureToggle() == 4) return null;
             string theme = WemobaBattleMapTheme.BuiltIn(normal);
             if (theme != null) return theme;
-            // map1 has no HD counterpart.
-            if (normal != "map1" && GetPictureToggle() == 3) return null;
             return Application.CanStreamedLevelBeLoaded(normal) ? normal : null;
         }
 
         private static string DefaultScene(string normalized)
         {
+            if (GetPictureToggle() != 4) return normalized;
             string hd = HDSceneController.GetHDSceneName(normalized);
             return HDSceneController.IsHDScene(hd) && EnsureEmbeddedHdResources() ? hd : normalized;
         }
@@ -469,7 +488,7 @@ namespace WemobaLan
             }
             else
             {
-                // HD tier (超清): restore full pre-0f12b87 effect pool ceiling
+                // 高清 and HD: restore full pre-0f12b87 effect pool ceiling
                 V.MaxEffectInScene = 128;
                 V.MaxEffectInScene2 = 192;
                 V.MaxSingleEffectInScene = 32;
@@ -746,6 +765,7 @@ namespace WemobaLan
                 _nextSkinFrame = 0;
             }
             if (pic != 2) WemobaEffectSanitizer.RestoreEmission();
+            if (pic == 4) return;
             Battle battle = BattleUitls.CurrentBattle;
             if (battle == null || (!_pendingVisuals && Time.frameCount < _nextSkinFrame)) return;
             _nextSkinFrame = Time.frameCount + 24;
@@ -793,8 +813,8 @@ namespace WemobaLan
                 if (_notifyVisuals)
                 {
                     _notifyVisuals = false;
-                    if ((pic == 1 || pic == 3) && WemobaBattleRenderGuard.HasDirectCamera)
-                        WemobaLanNativeRoomUI.ShowToast("清晰/超清后处理下局生效，已加载模型和地图下局更新");
+                    if (pic == 4 && !HDSceneController.IsHDScene(Application.loadedLevelName))
+                        WemobaLanNativeRoomUI.ShowToast("已切换至『HD』画质，下一局切换至 HD 高清地图");
                     else WemobaLanNativeRoomUI.ShowToast("「" + GetPictureTierDisplayName(pic) +
                         (applied ? "」渲染设置已生效，已加载资源保持不变" : "」已保存，部分渲染设置下局生效"));
                 }

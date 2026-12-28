@@ -189,7 +189,7 @@ namespace WemobaLan
                 int id = r.GetInstanceID();
                 if (_hiddenByPosition.Remove(id) | _hiddenByNearClip.Remove(id))
                 {
-                    r.enabled = true;
+                    r.enabled = ep._rendererFlag;
                 }
             }
         }
@@ -472,14 +472,14 @@ namespace WemobaLan
                     // Position guard applies to every renderer, independent of the particle guard.
                     if (_hiddenByPosition.Remove(rid) && !_hiddenByNearClip.ContainsKey(rid))
                     {
-                        r.enabled = true;
+                        r.enabled = ep._rendererFlag;
                     }
 
                     ParticleSystemRenderer psr = r as ParticleSystemRenderer;
                     Material mat = psr != null ? psr.sharedMaterial : null;
                     if (psr == null || !IsSuspectFogOrTranslucentMaterial(mat))
                     {
-                        if (_hiddenByNearClip.Remove(rid)) r.enabled = true;
+                        if (_hiddenByNearClip.Remove(rid)) r.enabled = ep._rendererFlag;
                         continue;
                     }
 
@@ -504,7 +504,7 @@ namespace WemobaLan
                     }
                     else if (zDist >= NearClipRestoreZ && _hiddenByNearClip.Remove(rid))
                     {
-                        psr.enabled = true;
+                        psr.enabled = ep._rendererFlag;
                     }
                     if (_hiddenByNearClip.ContainsKey(rid)) state.Guarded = true;
                 }

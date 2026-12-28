@@ -13,7 +13,7 @@ namespace WemobaLan
 
         internal static bool Low(int pic) { return pic == 0 || pic == 2; }
 
-        internal static bool DirectHigh(int pic) { return pic == 1; }
+        internal static bool DirectHigh(int pic) { return pic == 1 || pic == 3; }
 
         internal static float ScaleForTier(int pic)
         {
@@ -32,11 +32,6 @@ namespace WemobaLan
                 float s = 0.62f;
                 if (shortEdge * s > 680f) s = 680f / shortEdge;
                 return s;
-            }
-            if (pic == 3)
-            {
-                // 超清 (HD): render at native screen resolution
-                return 1f;
             }
             return 1f;
         }
@@ -170,8 +165,8 @@ namespace WemobaLan
                 else next = Allocate(w, h, low ? 16 : 24);
             }
             ReleaseDistort(chain);
-            chain.toneMapping = pic == 3;
-            chain.bloomBlurIterations = pic == 3 ? 3 : 1;
+            chain.toneMapping = pic == 4;
+            chain.bloomBlurIterations = pic == 4 ? 3 : 1;
             if (chain.bloomRT0 != null && (old != next || low || directHigh || next == null))
             {
                 Object.Destroy(chain.bloomRT0);
@@ -179,9 +174,9 @@ namespace WemobaLan
             }
             // The stock bloom pass creates an unchecked RT during the final
             // draw. Preflight it now; a failed allocation still permits blit.
-            if (pic == 3 && next != null && chain.bloomRT0 == null)
+            if (pic == 4 && next != null && chain.bloomRT0 == null)
                 chain.bloomRT0 = Allocate(w / 4, h / 4, 0);
-            chain.fastBloom = pic == 3 && chain.bloomRT0 != null;
+            chain.fastBloom = pic == 4 && chain.bloomRT0 != null;
 
             // Commit only a complete main -> RT -> final pair, otherwise keep direct output.
             if (output != null && output != main)
@@ -238,33 +233,37 @@ namespace WemobaLan
                 return true;
             }
             int pic = WemobaGraphicsQuality.GetPictureToggle();
-            if (pic == 3 && chain.postProcessingMaterial != null)
+            if (pic == 4 && chain.postProcessingMaterial != null)
             {
                 // Native OnPreRender releases last frame's temporary texture.
                 if (chain.distortCamera != null) chain.distortCamera.targetTexture = null;
                 return false;
             }
             ReleaseDistort(chain);
-            if (pic == 1 && chain.postProcessingMaterial != null)
-            {
-                if (black == null)
-                {
-                    black = new Texture2D(1, 1, TextureFormat.RGBA32, false);
-                    black.SetPixel(0, 0, new Color(0, 0, 0, 0));
-                    black.Apply(false, true);
-                }
-                chain.postProcessingMaterial.SetTexture("_DistortTex", black);
-            }
             return true;
         }
 
         public static bool BlitLow(PostProcessChain chain, RenderTexture dest)
         {
             if (chain._originRenderTexture == null) return true;
-            int pic = WemobaGraphicsQuality.GetPictureToggle();
-            if (!Low(pic) && chain.postProcessingMaterial != null && chain.postProcessingShader != null &&
-                chain.postProcessingShader.isSupported && chain.coverTex != null &&
-                (pic != 3 || chain.distortRT != null) && chain.fastBloom && chain.bloomRT0 != null) return false;
+            if (WemobaGraphicsQuality.GetPictureToggle() == 4 && chain.postProcessingMaterial != null &&
+                chain.postProcessingShader != null && chain.postProcessingShader.isSupported &&
+                chain.fastBloom && chain.bloomRT0 != null)
+            {
+                // Stock PostProcess binds coverTex itself. Only OnPreRender binds
+                // _DistortTex, which may still reference a released temporary RT.
+                if (chain.distortRT == null)
+                {
+                    if (black == null)
+                    {
+                        black = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+                        black.SetPixel(0, 0, new Color(0, 0, 0, 0));
+                        black.Apply(false, true);
+                    }
+                    chain.postProcessingMaterial.SetTexture("_DistortTex", black);
+                }
+                return false;
+            }
             Graphics.Blit(chain._originRenderTexture, dest);
             return true;
         }
