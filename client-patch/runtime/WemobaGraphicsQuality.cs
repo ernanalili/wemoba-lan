@@ -469,11 +469,11 @@ namespace WemobaLan
             }
             else
             {
-                // HD tier (超清)
-                V.MaxEffectInScene = 76;
-                V.MaxEffectInScene2 = 112;
-                V.MaxSingleEffectInScene = 28;
-                V.MaxSingleEffectInScene2 = 44;
+                // HD tier (超清): restore full pre-0f12b87 effect pool ceiling
+                V.MaxEffectInScene = 128;
+                V.MaxEffectInScene2 = 192;
+                V.MaxSingleEffectInScene = 32;
+                V.MaxSingleEffectInScene2 = 48;
             }
         }
 

@@ -35,8 +35,8 @@ namespace WemobaLan
             }
             if (pic == 3)
             {
-                // 超清 (HD): cap offscreen post-process RT at 900p short edge on 1080p+/2K screens
-                return shortEdge > 900 ? (900f / shortEdge) : 1f;
+                // 超清 (HD): render at native screen resolution
+                return 1f;
             }
             return 1f;
         }
@@ -171,7 +171,7 @@ namespace WemobaLan
             }
             ReleaseDistort(chain);
             chain.toneMapping = pic == 3;
-            chain.bloomBlurIterations = pic == 3 ? 2 : 1;
+            chain.bloomBlurIterations = pic == 3 ? 3 : 1;
             if (chain.bloomRT0 != null && (old != next || low || directHigh || next == null))
             {
                 Object.Destroy(chain.bloomRT0);
