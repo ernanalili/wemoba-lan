@@ -48,6 +48,7 @@ namespace WemobaLan
         private void Update()
         {
             WemobaHighRefreshRate.TickDisplaySettings();
+            LanHooks.TickOfflineCrystalResult();
             LanHooks.TickPostBattleExitWatchdog();
             // During active online battles, WemobaLanLockstepDriver.OnUpdate() polls once per render frame
             // before stepping logic, avoiding redundant lock contention on WemobaLanSocket._sync.

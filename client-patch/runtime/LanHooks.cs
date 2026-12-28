@@ -1501,6 +1501,8 @@ namespace WemobaLan
             // Scene teardown can call UIInterface.DestroyImmediate without OnHide.
             WemobaHiddenSkinsAndAudio.UnbindSelectionVoice(null);
             _lateMenuPoster = null;
+            _pendingResultEfx = null;
+            _offlineCrystalResult = null;
             DisarmPostBattleExitWatchdog();
             WemobaHomeBgSwitcher.TrimCacheOnBattleEnter();
             WemobaHeroFixes.ResetMatchTransientState();
@@ -5571,6 +5573,15 @@ namespace WemobaLan
             }
             if (!WemobaLanSession.IsOnlineGame)
             {
+                BattleResult saved = CoreEntry.gameContext.battleInfo.BattleResult;
+                if (!WemobaLanSession.IsReplayMode && MobaGameType.gameType == GameType.SINGLE &&
+                    saved.BattleWinType == BattleWinType.KILL_BASE && !UIGlobalMethods.IsSchoolStatic())
+                {
+                    WemobaLanRoomOverlay.EnsureCreated();
+                    _offlineCrystalResult = saved;
+                    // Complete.OnEnter waits 6s for the explosion, then BattleResultEfx waits 6s.
+                    _offlineResultDeadline = Time.realtimeSinceStartup + 14f;
+                }
                 return;
             }
             int winTeam = 0;
@@ -5606,6 +5617,43 @@ namespace WemobaLan
             {
                 RecordCompletedOnlineMatchToCareer(winTeam);
             }
+        }
+
+        private static BattleResult _offlineCrystalResult;
+        private static float _offlineResultDeadline;
+        private static BattleResultEfx _pendingResultEfx;
+
+        public static void TickOfflineCrystalResult()
+        {
+            if (_offlineCrystalResult == null) return;
+            if (_postBattleExitArmed || WemobaLanSession.IsOnlineGame || WemobaLanSession.IsReplayMode ||
+                CoreEntry.transActionMgr.currentSceneType != SceneType.Battle ||
+                CoreEntry.gameContext.battleInfo.BattleResult != _offlineCrystalResult)
+            {
+                _offlineCrystalResult = null;
+                return;
+            }
+            if (Time.realtimeSinceStartup < _offlineResultDeadline || IsResultFrameOpenOrLoading()) return;
+
+            BattleResult saved = _offlineCrystalResult;
+            _offlineCrystalResult = null;
+            BattleServerLogicCtrl.PVPResult = saved;
+            UIManager ui = UIManager.Instance;
+            ui.DisableInterface("BattleResultEfxWin", null, false);
+            ui.DisableInterface("BattleResultEfxLose", null, false);
+            ui.DisableInterface("ShopingamePanel", null, false);
+            ui.DisableInterface("CombatInterface", null, false);
+            ui.DisableInterface("CombatInterface5v5", null, false);
+            ui.DisableInterface("HUDContainer", null, false);
+            ui.DisableInterface("MiniMap", null, false);
+            ui.EnableInterface("ResultFrame", null, saved, false);
+        }
+
+        public static void OnResultFrameShown()
+        {
+            if (_pendingResultEfx != null) _pendingResultEfx.m_bResultFrameShow = true;
+            _pendingResultEfx = null;
+            _offlineCrystalResult = null;
         }
 
         public static bool IsResultFrameOpenOrLoading()
@@ -5882,6 +5930,11 @@ namespace WemobaLan
                     if (rd.teamLineIndices != null) rd.teamLineIndices.Clear();
                 }
                 BattleInfo bi = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
+                // CleanBattle has already released the evaluator. Use the saved crystal result directly.
+                BattleResult saved = param as BattleResult;
+                if (!WemobaLanSession.IsOnlineGame && MobaGameType.gameType == GameType.SINGLE &&
+                    saved != null && saved.BattleWinType == BattleWinType.KILL_BASE && bi != null && saved == bi.BattleResult)
+                    return saved;
                 if (!WemobaLanSession.IsOnlineGame && bi != null && bi.GetPVCBattleStatistic() == null && BattleUitls.CurrentBattle != null)
                 {
                     BattleResult curBr = (param as BattleResult) ?? BattleUitls.CurrentBattle.GetBattleResult();
@@ -5916,8 +5969,8 @@ namespace WemobaLan
         public static bool GuardShowBattleResultFrame(BattleResultEfx efx)
         {
             if (efx == null) return false;
-            if (efx.m_bResultFrameShow) return true;
-            efx.m_bResultFrameShow = true;
+            if (efx.m_bResultFrameShow || IsResultFrameOpenOrLoading()) return true;
+            _pendingResultEfx = efx;
             try
             {
                 if (WemobaLanSession.IsOnlineGame || WemobaLanSession.MatchEndReported)
@@ -12289,15 +12342,18 @@ namespace WemobaLan
 
         private static GameType _savedOfflineGameType = GameType.SINGLE;
 
-        public static void OnPrePvcBattleFinished()
+        private static bool _offlineCrystalFinish;
+
+        public static void OnPrePvcBattleFinished(Moba.BattlePvcMobaResultEvaluator eval)
         {
             if (!WemobaLanSession.IsOnlineGame)
             {
                 WemobaPracticeSandbox.CleanupBeforeSettlement();
                 _savedOfflineGameType = MobaGameType.gameType;
-                PVCMobaBattle pvc = BattleUitls.CurrentBattle as PVCMobaBattle;
-                BattleResult result = pvc == null ? null : pvc.GetBattleResult();
-                _offlineSurrender = _savedOfflineGameType == GameType.SINGLE && result != null &&
+                BattleResult result = eval.Result;
+                _offlineCrystalFinish = _savedOfflineGameType == GameType.SINGLE &&
+                    result.BattleWinType == BattleWinType.KILL_BASE;
+                _offlineSurrender = _savedOfflineGameType == GameType.SINGLE &&
                     result.BattleWinType == BattleWinType.SURRENDER;
                 if (_offlineSurrender)
                 {
@@ -12311,6 +12367,17 @@ namespace WemobaLan
                 {
                     BattleServerLogicCtrl.Default = false;
                 }
+            }
+        }
+
+        public static void OnPvcStatisticsSaved()
+        {
+            // Default supplies KDA/MVP and roster names until SetPVCBattleStatistic returns.
+            // Its next use in OnBattleFinished switches to PVP and sends FinishPVPReq.
+            if (!WemobaLanSession.IsOnlineGame && _offlineCrystalFinish)
+            {
+                BattleServerLogicCtrl.Default = false;
+                BattleServerLogicCtrl.finishPvpBattleRes = null;
             }
         }
 
