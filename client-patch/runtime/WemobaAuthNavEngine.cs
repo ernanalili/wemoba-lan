@@ -361,6 +361,56 @@ namespace WemobaLan
             return true;
         }
 
+        // Clip the ray from an off-mesh aim against convex walkable faces.
+        // A zero-length interval only touches a vertex and cannot be a bank.
+        Hit FirstSurface(int x, int z, int tx, int tz)
+        {
+            Hit best = new Hit { N = 1, D = 1 };
+            Begin();
+            int left = Math.Max(0,(Math.Min(x,tx)-d.X0)/d.Cell);
+            int bottom = Math.Max(0,(Math.Min(z,tz)-d.Z0)/d.Cell);
+            int right = Math.Min(d.Width-1,(Math.Max(x,tx)-d.X0)/d.Cell);
+            int top = Math.Min(d.Height-1,(Math.Max(z,tz)-d.Z0)/d.Cell);
+            for (int row = bottom; row <= top; ++row)
+                for (int col = left; col <= right; ++col)
+                {
+                    int[] cell = d.Grid[row*d.Width+col];
+                    for (int j = 0; j < cell.Length; ++j)
+                    {
+                        int p = cell[j];
+                        if (!connected[p] || seen[p] == stamp) continue;
+                        seen[p] = stamp;
+                        Hit enter = new Hit { D = 1 }, exit = best;
+                        for (int i = d.Start[p]; i < d.Start[p+1]; ++i)
+                        {
+                            Edge e = d.Edges[i];
+                            long a = Side(e,x,z), b = Side(e,tx,tz);
+                            if (a > 0 && b > 0) { exit.N = 0; break; }
+                            if (a > 0 && Compare(a,a-b,enter.N,enter.D) > 0)
+                            { enter.N = a; enter.D = a-b; }
+                            if (b > 0 && Compare(-a,b-a,exit.N,exit.D) < 0)
+                            { exit.N = -a; exit.D = b-a; }
+                        }
+                        if (Compare(enter.N,enter.D,exit.N,exit.D) < 0) best = enter;
+                    }
+                }
+            return best;
+        }
+
+        internal bool TerrainBanksD4(int sx, int sz, int x, int z, int length, int range,
+            out int near, out int far)
+        {
+            Hit back = FirstSurface(x,z,sx,sz);
+            near = length-Scale(length,back.N,back.D);
+            far = 0;
+            if (range <= length) return false;
+            // Equal ray lengths let us compare exact fractions. Ties stay near.
+            Hit ahead = FirstSurface(x,z,x+(x-sx),z+(z-sz));
+            if (Compare(ahead.N,ahead.D,back.N,back.D) >= 0) return false;
+            far = length+Scale(length,ahead.N,ahead.D);
+            return far <= range;
+        }
+
         static bool Slab(long start, long delta, long half, int x, int z, ref Hit enter, ref Hit exit)
         {
             if (delta < 0) { delta = -delta; start = -start; x = -x; z = -z; }
