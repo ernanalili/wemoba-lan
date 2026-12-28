@@ -130,18 +130,30 @@ namespace WemobaLan
             return false;
         }
 
+        // Both ends of a walking step can clear a vertex while its interior clips it.
+        // Compare squared distances as fractions so the cross product isn't squared.
+        internal static bool ClipsVertex(int sx, int sz, int tx, int tz, int x, int z, int radius)
+        {
+            long dx = tx-sx, dz = tz-sz, u = x-sx, v = z-sz;
+            long dot = dx*u+dz*v, length = Sq(dx,dz);
+            if (dot <= 0 || dot >= length) return false;
+            long cross = Math.Abs(dx*v-dz*u);
+            return cross == 0 || Compare(cross,length,(long)radius*radius,cross) < 0;
+        }
+
         // A portal may be arbitrarily close to a real wall in another polygon.
-        // Check the whole disk via the WMAP grid, including both ends of each
-        // finite wall. Normals point OUT of the clockwise walkable polygons.
-        internal bool NearWallD4(int x, int z, int terrainInset, out int pushX, out int pushZ)
+        // For a step from a clear source, check the endpoint and both wall tips.
+        // Raycast2DD4 separately rejects actual edge crossings.
+        internal bool NearWallD4(int sx, int sz, int x, int z, int terrainInset, out int pushX, out int pushZ)
         {
             pushX = pushZ = 0;
             int reach = Math.Max(terrainInset, BuildingInset);
-            int u = x-d.X0, v = z-d.Z0;
-            int right = Math.Min(d.Width-1,(u+reach)/d.Cell);
-            int top = Math.Min(d.Height-1,(v+reach)/d.Cell);
-            for (int row = Math.Max(0,(v-reach)/d.Cell); row <= top; ++row)
-                for (int col = Math.Max(0,(u-reach)/d.Cell); col <= right; ++col)
+            int left = Math.Max(0,(Math.Min(sx,x)-d.X0-reach)/d.Cell);
+            int bottom = Math.Max(0,(Math.Min(sz,z)-d.Z0-reach)/d.Cell);
+            int right = Math.Min(d.Width-1,(Math.Max(sx,x)-d.X0+reach)/d.Cell);
+            int top = Math.Min(d.Height-1,(Math.Max(sz,z)-d.Z0+reach)/d.Cell);
+            for (int row = bottom; row <= top; ++row)
+                for (int col = left; col <= right; ++col)
                 {
                     int[] cell = d.Grid[row*d.Width+col];
                     for (int j = 0; j < cell.Length; ++j)
@@ -154,6 +166,8 @@ namespace WemobaLan
                             if (e.Next >= 0) continue;
                             int radius = buildingWall[i] ? BuildingInset : terrainInset;
                             int a = d.X[e.A], b = d.Z[e.A], c = d.X[e.B], f = d.Z[e.B];
+                            if ((sx != x || sz != z) &&
+                                (ClipsVertex(sx,sz,x,z,a,b,radius) || ClipsVertex(sx,sz,x,z,c,f,radius))) return true;
                             if (x+radius < Math.Min(a,c) || x-radius > Math.Max(a,c) ||
                                 z+radius < Math.Min(b,f) || z-radius > Math.Max(b,f)) continue;
                             long dot = (long)(x-a)*(c-a)+(long)(z-b)*(f-b);

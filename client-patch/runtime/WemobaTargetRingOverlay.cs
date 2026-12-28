@@ -105,22 +105,46 @@ namespace WemobaLan
         private static void SyncSelection(ActorInfo owner, ActorInfo target)
         {
             GameObject model = target != null ? target.sceneObj : null;
-            if (target != _hudTarget || model != _hudModel || (target != null && owner != _hudOwner))
+            BattleActor clicked = BattleActorPicker.ClickSelectedActor;
+            if (clicked != null && (target == null || clicked != target.battleActor))
+                BattleActorPicker.ClickSelectedActor = null;
+
+            bool changed = target != _hudTarget || model != _hudModel || (target != null && owner != _hudOwner);
+            if (changed && _hudTarget != null && !_hudTarget.IsCleanUP && _hudTarget.battleActor != null &&
+                _hudTarget.battleActor.m_HideController != null)
+                BattleActorPicker.HighLightTarget(_hudTarget, false);
+
+            // InitHalo installs IndicatorFollow for minions and parents hero rings
+            // to the model. Neither stops itself when the actor dies or is pooled.
+            GameObject hero = BattleIndicator.mTargetHeroHalo;
+            GameObject unit = BattleIndicator.mTargetHalo;
+            bool heroTarget = target != null && target.battleActor.ActorType == 0;
+            if (!heroTarget && hero != null && hero.activeSelf)
             {
-                if (_hudTarget != null && _hudTarget.battleActor != null && !_hudTarget.battleActor.IsInvalid)
-                    BattleActorPicker.HighLightTarget(_hudTarget, false);
-                if (target == null || BattleActorPicker.ClickSelectedActor != target.battleActor)
-                    BattleActorPicker.ClickSelectedActor = null;
-                if (target != null)
+                hero.SetActive(false);
+                hero.transform.parent = null;
+            }
+            if ((target == null || heroTarget) && unit != null && unit.activeSelf)
+            {
+                unit.SetActive(false);
+                IndicatorFollow follow = unit.GetComponent(typeof(IndicatorFollow)) as IndicatorFollow;
+                if (follow != null) follow.parent = null;
+            }
+            if (BattleIndicator.mFriendHalo != null && BattleIndicator.mFriendHalo.activeSelf)
+                BattleIndicator.mFriendHalo.SetActive(false);
+            if (target != null)
+            {
+                GameObject halo = heroTarget ? hero : unit;
+                if (changed || (halo != null && !halo.activeSelf))
                 {
                     BattleIndicator.InitHalo(target, BattleIndicator.HaloType.HT_ENEMY);
-                    BattleActorPicker.HighLightTarget(target, true);
+                    if (!heroTarget && BattleIndicator.mTargetHalo != null)
+                        BattleIndicator.mTargetHalo.transform.position = model.transform.position + Vector3.up * .4f;
                 }
-                else
-                {
-                    if (BattleIndicator.mTargetHeroHalo != null) BattleIndicator.mTargetHeroHalo.SetActive(false);
-                    if (BattleIndicator.mTargetHalo != null) BattleIndicator.mTargetHalo.SetActive(false);
-                }
+                if (changed) BattleActorPicker.HighLightTarget(target, true);
+            }
+            if (changed)
+            {
                 LanHooks.BroadcastSelectTargetZeroSpec(owner ?? _hudOwner, target);
                 _hudOwner = target != null ? owner : null;
                 _hudTarget = target;
@@ -148,26 +172,26 @@ namespace WemobaLan
 
         internal static void Tick(BattleActor owner, BattleActor target)
         {
-            bool managed = WemobaWildRiftTargeting.InBattle;
-            if (managed || _hudOwner != null)
+            if (!WemobaWildRiftTargeting.InBattle)
             {
-                ActorInfo info = managed && owner != null && !owner.IsInvalid ? owner.actorInfo : null;
-                SyncSelection(info, info != null && target != null ? target.actorInfo : null);
-            }
-            if (owner == null || owner.IsInvalid || owner.actorInfo == null || owner.actorInfo.IsDead())
-            {
+                if (_hudOwner != null) SyncSelection(null, null);
                 Hide();
                 return;
             }
 
-            if (target == null || target.IsInvalid || target.actorInfo == null ||
-                target.actorInfo.IsDead() || target.actorInfo.sceneObj == null || !target.actorInfo.sceneObj.activeInHierarchy)
+            bool alive = WemobaLanLockstepDriver.IsAliveForTargeting(owner);
+            GameObject self = BattleIndicator.mHeroHalo;
+            if (self != null)
             {
-                Hide();
-                return;
+                bool show = alive && owner.actorInfo.sceneObj.activeInHierarchy;
+                if (self.activeSelf != show) self.SetActive(show);
+                if (show) self.transform.position = owner.actorInfo.sceneObj.transform.position + Vector3.up * .4f;
             }
+            if (!alive && owner != null) BattleIndicator.HideAllIndicator();
+            SyncSelection(alive ? owner.actorInfo : null, target != null ? target.actorInfo : null);
 
-            if (owner.Team != null && target.Team != null && owner.Team.m_TeamType == target.Team.m_TeamType)
+            // Only the extra coloured quad belongs to the optional control style.
+            if (!WemobaWildRiftTargeting.Enabled || target == null)
             {
                 Hide();
                 return;

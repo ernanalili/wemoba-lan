@@ -414,6 +414,7 @@ namespace WemobaLan
             if (WemobaHighRefreshRate.DeferWindowChangesForInput()) return;
             _lastAdaptedScreenW = curW;
             _lastAdaptedScreenH = curH;
+            _refreshArtworkAt = Time.realtimeSinceStartup + .45f;
             ReassertAndroidFullscreenAndCutout(false);
 
             try
@@ -2638,7 +2639,7 @@ namespace WemobaLan
             {
                 return false;
             }
-            if (target == null)
+            if (target == null || !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
             {
                 return true;
             }
@@ -2661,8 +2662,7 @@ namespace WemobaLan
                 BattleActor hero = members[i];
                 if (hero != null && hero.ActorType == 0 && hero.curAim == target)
                 {
-                    BattleActorPicker.SetTarget(hero, null, true);
-                    BattleActorPicker.ClearSelectedFlag(hero, target);
+                    ClearActorAim(hero, false, false);
                 }
             }
         }
@@ -3389,32 +3389,17 @@ namespace WemobaLan
             BattleInputArgs_MoveForward move = input.args as BattleInputArgs_MoveForward;
             if (move == null || move.mode != 1 || (move.screenDir.x == 0 && move.screenDir.z == 0)) return false;
 
-            long turnSq = (move.screenDir - ai.m_lastScreenDir).magnitudeSq;
-            if (owner.IsCmdMoving() && turnSq <= 300L * 300L)
-            {
-                LogicVector3 travel = move.dst - owner.actorInfo.Position;
-                bool stationary = travel.x == 0 && travel.z == 0;
-                BattleActor target = owner.AIActorAIVisual.GetTarget();
-                if (target != null && target.actorInfo != null)
-                {
-                    LogicVector3 toward = target.actorInfo.Position - owner.actorInfo.Position;
-                    LogicVector3 dir = stationary ? move.screenDir : travel;
-                    long dot = (long)dir.x * toward.x + (long)dir.z * toward.z;
-                    // A steady push or a lateral/retreat command must still cancel windup.
-                    if (dot > 0 && stationary && turnSq > 0 && turnSq <= 50L * 50L) return true;
-                }
-            }
+            // HasSkillStart identifies a live normal windup. SetScreenPointChanged(true)
+            // would clear the cast. Cancel pursuit only, leaving MoveEnd and the first
+            // post-windup MoveForward to AISystem.
             ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, false);
-            owner.SetScreenPointChanged(true);
-            ai.m_lastScreenDir = move.screenDir;
-            return false;
+            return true;
         }
 
         public static bool AllowMoveDuringNormalWindup(BattleActor owner, MAMI_Logic.SkillLS.OpMethod skill)
         {
-            if (!owner.screenPointChanged) return false;
-            SkillInfoCarrier carrier = skill.GetSkillInfoCarrier();
-            return carrier != null && carrier.mobaSkill != null && carrier.mobaSkill.IsNormalSkill();
+            // v21 ABI. This branch is reached only inside the stock IsInQianYao guard.
+            return false;
         }
 
         public static bool IsLogicRunAttack(BattleActor owner)
@@ -3588,37 +3573,21 @@ namespace WemobaLan
 
         public static bool ShouldRejectSetTarget(BattleActor controlActor, ActorInfo targetInfo)
         {
+            if (WemobaLanSession.IsOnlineGame && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
+                return true;
             if (targetInfo == null) return false;
             BattleActor target = targetInfo.battleActor;
-            if (target == null || target.IsInvalid)
+            if (controlActor == null || controlActor.IsInvalid || target == null ||
+                !object.ReferenceEquals(target.actorInfo, targetInfo)) return true;
+            if (IsOfflineNonPvpMode(controlActor.OwnerBattle))
             {
-                return true;
+                return !WemobaLanLockstepDriver.IsAliveForTargeting(target) || target.ActorId == controlActor.ActorId ||
+                    (controlActor.Team != null && target.Team != null && controlActor.Team.m_TeamType == target.Team.m_TeamType) ||
+                    (controlActor.mTomatoMgr != null && !controlActor.mTomatoMgr.CanAISwitchTarget());
             }
-            if (targetInfo.IsDead() || (targetInfo.attrib != null && targetInfo.attrib.bIsDead))
-            {
-                return true;
-            }
-            if (controlActor != null && !controlActor.IsInvalid)
-            {
-                if (target.ActorId == controlActor.ActorId)
-                {
-                    return true;
-                }
-                if (controlActor.Team != null && target.Team != null &&
-                    controlActor.Team.m_TeamType == target.Team.m_TeamType)
-                {
-                    return true;
-                }
-                // RC-3: When controlActor is taunted/charmed (!CanAISwitchTarget()), native BattleActorPicker::SetTarget
-                // calls AIActorAIVisual.LockTarget (silently ignored) then dereferences GetTarget().actorInfo (NRE if null,
-                // or silent hijack back to stale target). Reject non-null SetTarget symmetrically on all clients.
-                if (controlActor.mTomatoMgr != null && !controlActor.mTomatoMgr.CanAISwitchTarget())
-                {
-                    return true;
-                }
-                if (WemobaLanSession.IsOnlineGame)
-                    WemobaLanDesyncBlackbox.NotifyHookContext(controlActor.ActorId, 4, target.ActorId, 0);
-            }
+            if (!WemobaLanLockstepDriver.CanPick(controlActor, target)) return true;
+            if (WemobaLanSession.IsOnlineGame)
+                WemobaLanDesyncBlackbox.NotifyHookContext(controlActor.ActorId, 4, target.ActorId, 0);
             return false;
         }
 
@@ -3952,7 +3921,13 @@ namespace WemobaLan
             {
                 if (WemobaLanLockstepDriver.UnlockInFlight || WemobaLanSession.MatchEndReported) return null;
                 if (WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId))
-                    target = owner.OwnerBattle.ActorManager.GetActorById(_lastRequestedOnlineLockTargetId);
+                {
+                    BattleActor pending = owner.OwnerBattle.ActorManager.GetActorById(_lastRequestedOnlineLockTargetId);
+                    if (WemobaLanLockstepDriver.IsRetainableAim(owner, pending))
+                        target = pending;
+                    else
+                        RejectLocalPick(owner, _lastRequestedOnlineLockTargetId);
+                }
             }
             return WemobaLanLockstepDriver.IsRetainableAim(owner, target) &&
                 target.actorInfo.sceneObj.activeInHierarchy ? target : null;
@@ -3986,7 +3961,7 @@ namespace WemobaLan
         {
             if (!BasicTargetEligible(owner, target)) return false;
             Moba.Skill.MobaSkill normal = GetBasicAttack(owner);
-            return normal != null && GetCenterDistanceD4(owner, target) < normal.GetAttackDistance(target);
+            return normal != null && ActorAIUtils.GetTargetDistance(owner, target) <= normal.GetAttackDistance(target);
         }
 
         private static bool IsNeutralMonster(BattleActor target)
@@ -4021,7 +3996,7 @@ namespace WemobaLan
             // soldiers) gets the full leash. Passive acquisition uses the shorter range.
             if (target.ActorType == (int)BattleActorType.BattleActorTypeDogface && range < BasicSeekCapD4)
                 range = BasicSeekCapD4;
-            return GetCenterDistanceD4(owner, target) <= range;
+            return ActorAIUtils.GetTargetDistance(owner, target) <= range;
         }
 
         private static void FindNearestBasicInTeam(BattleActor owner, BattleTeam team, Moba.Skill.MobaSkill normal,
@@ -4032,9 +4007,9 @@ namespace WemobaLan
             {
                 BattleActor candidate = team.Members[i];
                 if (!BasicTargetEligible(owner, candidate)) continue;
-                int distance = GetCenterDistanceD4(owner, candidate);
+                int distance = ActorAIUtils.GetTargetDistance(owner, candidate);
                 int atkDist = normal.GetAttackDistance(candidate);
-                bool inRange = distance < atkDist;
+                bool inRange = distance <= atkDist;
                 if (!inRange && (bestInRange || atkDist <= 0 || distance > BasicSeekRangeD4(normal, candidate, atkDist))) continue;
                 if (best == null || (inRange && !bestInRange) || distance < bestDistance ||
                     (distance == bestDistance && candidate.ActorId < best.ActorId))
@@ -4091,10 +4066,25 @@ namespace WemobaLan
             }
         }
 
+        // Active GameObjects are a local input constraint only, never a replay predicate.
+        private static bool CanPickLocally(BattleActor owner, BattleActor target)
+        {
+            return WemobaLanLockstepDriver.CanPick(owner, target) && target.actorInfo.sceneObj.activeInHierarchy;
+        }
+
         public static bool InterceptOnlineCreatePickInput(Mediator mediator, int actorId)
         {
             if (!WemobaLanSession.IsOnlineGame)
             {
+                if (actorId <= 0 || !WemobaWildRiftTargeting.InBattle) return false;
+                BattleActor owner = BattleUitls.GetOwnerControlledActor();
+                BattleActor picked = BattleUitls.CurrentBattle.ActorManager.GetActorById(actorId);
+                if (!CanPickLocally(owner, picked))
+                {
+                    BattleActorPicker.ClickSelectedActor = null;
+                    return true;
+                }
+                if (BattleActorPicker.ClickSelectedActor == picked) _explicitUserLockedTargetId = actorId;
                 return false;
             }
             if (mediator == null || actorId < 0 || WemobaLanSession.MatchEndReported || WemobaLanSession.IsReplayMode)
@@ -4123,8 +4113,7 @@ namespace WemobaLan
             }
 
             BattleActor target = FindBattleActorByIdInBattle(battle, actorId);
-            if (target == null || target.actorInfo == null ||
-                !WemobaLanLockstepDriver.CanPick(myActor, target))
+            if (!CanPickLocally(myActor, target))
             {
                 RejectLocalPick(myActor, actorId);
                 return true;
@@ -4299,7 +4288,7 @@ namespace WemobaLan
                     {
                         BattleActor cand = em[i];
                         if (cand != null && IsHeroCandidateType(cand.ActorType) &&
-                            WemobaLanLockstepDriver.CanPick(myActor, cand) &&
+                            CanPickLocally(myActor, cand) &&
                             GetEdgeDistanceD4(myActor, cand) <= visRange)
                         {
                             AddUniqueCandidate(_lockCandidateScratch, cand);
@@ -4311,7 +4300,7 @@ namespace WemobaLan
                     ActorInfo ai = _quadRangeScratch[i];
                     BattleActor cand = (ai != null) ? ai.battleActor : null;
                     if (cand != null && IsHeroCandidateType(cand.ActorType) &&
-                        WemobaLanLockstepDriver.CanPick(myActor, cand) &&
+                        CanPickLocally(myActor, cand) &&
                         GetEdgeDistanceD4(myActor, cand) <= visRange)
                     {
                         AddUniqueCandidate(_lockCandidateScratch, cand);
@@ -4335,7 +4324,7 @@ namespace WemobaLan
                     for (int i = 0; i < em.Count; i++)
                     {
                         BattleActor cand = em[i];
-                        if (cand == null || !WemobaLanLockstepDriver.CanPick(myActor, cand)) continue;
+                        if (cand == null || !CanPickLocally(myActor, cand)) continue;
                         if (GetEdgeDistanceD4(myActor, cand) > visRange) continue;
                         if (IsTowerOrBaseType(cand.ActorType))
                         {
@@ -4351,7 +4340,7 @@ namespace WemobaLan
                 {
                     ActorInfo ai = _quadRangeScratch[i];
                     BattleActor cand = (ai != null) ? ai.battleActor : null;
-                    if (cand == null || !WemobaLanLockstepDriver.CanPick(myActor, cand)) continue;
+                    if (cand == null || !CanPickLocally(myActor, cand)) continue;
                     bool isNeutral = (cand.Team != null && cand.Team.m_TeamType == BattleTeamType.TeamType_White);
                     int maxR = isNeutral ? whiteLimit : visRange;
                     if (GetEdgeDistanceD4(myActor, cand) > maxR) continue;
@@ -4370,7 +4359,7 @@ namespace WemobaLan
                     for (int i = 0; i < wm.Count; i++)
                     {
                         BattleActor cand = wm[i];
-                        if (cand == null || !WemobaLanLockstepDriver.CanPick(myActor, cand)) continue;
+                        if (cand == null || !CanPickLocally(myActor, cand)) continue;
                         if (GetEdgeDistanceD4(myActor, cand) > whiteLimit) continue;
                         if (IsMinionOrMonsterType(cand.ActorType))
                         {
@@ -4569,6 +4558,8 @@ namespace WemobaLan
             _savedCameraMoveMode = BattleCamera.eCameraMoveMode.StapMoveMode;
             _origUiLocalPositions.Clear();
             _origUiStretchRelSizes.Clear();
+            _originalArtworkSize.Clear();
+            _lastArtworkEntry = null;
             WemobaTargetRingOverlay.Reset();
             WemobaSkillCancelFix.ResetMatchState();
             WemobaShopAndGems.ResetInBattlePreOrder();
@@ -5106,7 +5097,7 @@ namespace WemobaLan
             try
             {
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
-                if (WemobaWildRiftTargeting.Enabled) WemobaTargetRingOverlay.Tick(owner, LocalTarget(owner));
+                WemobaTargetRingOverlay.Tick(owner, LocalTarget(owner));
             }
             catch (Exception ex) { CameraModuleError(6, "ring", ex); }
             if (cam == null) return;
@@ -5537,6 +5528,8 @@ namespace WemobaLan
             _savedCameraMoveMode = BattleCamera.eCameraMoveMode.StapMoveMode;
             _origUiLocalPositions.Clear();
             _origUiStretchRelSizes.Clear();
+            _originalArtworkSize.Clear();
+            _lastArtworkEntry = null;
             WemobaTargetRingOverlay.Reset();
             WemobaSkillCancelFix.ResetMatchState();
             try
@@ -6773,174 +6766,180 @@ namespace WemobaLan
             return false;
         }
 
+        private static readonly Dictionary<int, Vector2> _originalArtworkSize = new Dictionary<int, Vector2>();
+        private static UIEntryLogic _lastArtworkEntry;
+        private static float _refreshArtworkAt;
+        private static PVPSystemCtrl _pvpSystem;
+
+        private static void FitPvpSystemArtwork(PVPSystemCtrl ctrl)
+        {
+            // The same panel is reused by PVP_BATTLE_ENTRY and FUNMODE_ENTRY.
+            // Its footer starts 620 units below its final position. Fit the
+            // actual art independently of the animation and leave all controls alone.
+            Transform panel = ctrl.transform;
+            UIRoot root = FindParentUIRoot(panel);
+            if (root == null || Screen.height <= 0 || Screen.width <= 0) return;
+            float aspect = (float)Screen.width / Screen.height;
+            int span = aspect > 1.85f ? Mathf.CeilToInt(root.activeHeight * aspect) + 12 : 0;
+            Transform art = panel.Find("main/Texture");
+            if (art != null)
+            {
+                UITexture background = art.GetComponent(typeof(UITexture)) as UITexture;
+                if (background != null)
+                {
+                    int width = Mathf.Max(1140, span);
+                    SetArtworkSize(background, width, Mathf.CeilToInt(856f * width / 1140f));
+                }
+            }
+
+            Transform footer = panel.Find("main/Buttom_logic/Buttom_logic/bg");
+            if (footer == null) return;
+            UISprite bar = footer.GetComponent(typeof(UISprite)) as UISprite;
+            int length = Mathf.Max(1150, span);
+            if (bar != null) SetArtworkSize(bar, length, bar.height);
+            // Three children share the name bg. Only the rotated gradient
+            // spans the panel. The two 334x98 decorative highlights stay fixed.
+            for (int i = 0; i < footer.childCount; ++i)
+            {
+                UISprite edge = footer.GetChild(i).GetComponent(typeof(UISprite)) as UISprite;
+                if (edge != null && edge.width == 32 && edge.height >= 1150)
+                    SetArtworkSize(edge, edge.width, length);
+            }
+        }
+
+        // OnStart runs once. Cached panels re-enter without it, and the 0.3s
+        // entrance tweens can put a bar outside the viewport during OnStart.
+        private static void RefreshNonBattleArtwork(float now)
+        {
+            UIEntryMgr mgr = UIEntryMgr.Instance;
+            if (mgr == null) return;
+            UIEntryLogic entry = mgr.CurrentEntryLogic;
+            if (entry != _lastArtworkEntry)
+            {
+                _lastArtworkEntry = entry;
+                _refreshArtworkAt = now + .45f;
+            }
+            if (_refreshArtworkAt <= 0f || now < _refreshArtworkAt) return;
+            _refreshArtworkAt = 0f;
+            if (_pvpSystem != null && _pvpSystem.gameObject.activeInHierarchy)
+                FitPvpSystemArtwork(_pvpSystem);
+            if (_moneyBackground != null && _moneyBackground.gameObject.activeInHierarchy)
+                AdaptMoneyBar21x9(_moneyBar);
+            for (int i = 0; i < UIPanel.list.size; ++i)
+            {
+                UIPanel panel = UIPanel.list.buffer[i];
+                if (panel == null || !panel.gameObject.activeInHierarchy) continue;
+                for (int k = 0; k < panel.widgets.size; ++k)
+                    AdaptNonBattleFullScreenWidget(panel.widgets.buffer[k]);
+            }
+        }
+
+        private static void SetArtworkSize(UIWidget widget, int w, int h)
+        {
+            if (widget.width == w && widget.height == h) return;
+            // NGUI SetDimensions calls ResizeCollider even for passive artwork.
+            bool auto = widget.autoResizeBoxCollider;
+            widget.autoResizeBoxCollider = false;
+            try { widget.SetDimensions(w, h); }
+            finally { widget.autoResizeBoxCollider = auto; }
+        }
+
         public static void AdaptNonBattleFullScreenWidget(UIWidget widget)
         {
-            if (widget == null || Moba.BattleUitls.CurrentBattle != null)
-            {
-                return;
-            }
-            if (widget.transform != null && IsInsideHomeActivityBg(widget.transform))
-            {
-                return;
-            }
-            if (Screen.height <= 0 || Screen.width <= 0)
-            {
-                return;
-            }
-            float aspect = (float)Screen.width / (float)Screen.height;
+            if (!(widget is UITexture || widget is UISprite) || widget == null ||
+                BattleUitls.CurrentBattle != null || Screen.height <= 0 || Screen.width <= 0) return;
+            int id = widget.GetInstanceID();
+            Vector2 original;
+            bool known = _originalArtworkSize.TryGetValue(id, out original);
+            int w = known ? (int)original.x : widget.width;
+            int h = known ? (int)original.y : widget.height;
+            bool texture = widget is UITexture;
+            bool full = texture ? w >= 1000 && w <= 1600 && h >= 576 && h <= 1300
+                                : w >= 1120 && w <= 1600 && h >= 620 && h <= 1100;
+            bool rotated = h >= 1120 && h <= 1366 && w >= 16 && w <= 128;
+            bool strip = rotated || (w >= 1120 && w <= 1366 && h >= 16 && h <= 256);
+            if (!full && !strip) return;
+            float aspect = (float)Screen.width / Screen.height;
             if (aspect <= 1.85f)
             {
+                if (known) SetArtworkSize(widget, w, h);
                 return;
             }
-            try
+
+            Transform tr = widget.transform;
+            if ((_pvpSystem != null && tr.IsChildOf(_pvpSystem.transform)) || widget == _moneyBackground ||
+                IsInsideHomeActivityBg(tr) || IsInsideScrollOrLayoutContainer(tr) || HasLightspeedLogoAncestor(tr)) return;
+            UIStretch stretch = tr.GetComponent(typeof(UIStretch)) as UIStretch;
+            if (stretch != null && stretch.style != UIStretch.Style.None &&
+                stretch.style != UIStretch.Style.Vertical) return;
+            UIRoot root = FindParentUIRoot(tr);
+            if (root == null) return;
+            Transform plane = root.transform;
+            Vector2 pivot = widget.pivotOffset;
+            Vector3 pos = plane.InverseTransformPoint(tr.position);
+            Vector3 xAxis = plane.InverseTransformVector(tr.TransformVector(Vector3.right));
+            Vector3 yAxis = plane.InverseTransformVector(tr.TransformVector(Vector3.up));
+            Vector3 center = pos + xAxis * ((.5f - pivot.x) * w) + yAxis * ((.5f - pivot.y) * h);
+            float scale = Mathf.Abs(rotated ? yAxis.x : xAxis.x);
+            if (scale < .85f || scale > 1.15f || Mathf.Abs(center.x) > 80f ||
+                (full && Mathf.Abs(yAxis.y) < .85f)) return;
+            int activeH = root.activeHeight;
+            if (strip)
             {
-                UITexture tex = widget as UITexture;
-                UISprite sp = (tex == null) ? (widget as UISprite) : null;
-                if (tex == null && sp == null)
+                // Require a full design-width strip at an edge. A centered row
+                // or a vertical divider is not a screen background.
+                float edge = Mathf.Abs(center.y) + (rotated ? w : h) * .5f;
+                if (edge < activeH * .42f || edge > activeH * .65f)
                 {
-                    return;
+                    if (!rotated || tr.parent == null || tr.parent.GetComponent(typeof(UISprite)) == null) return;
                 }
-
-                int w = widget.width;
-                int h = widget.height;
-                if (tex != null)
-                {
-                    if (w < 1000 || w > 1600 || h < 576 || h > 1300)
-                    {
-                        return;
-                    }
-                }
-                else
-                {
-                    if (w < 1120 || w > 1600 || h < 620 || h > 1100)
-                    {
-                        return;
-                    }
-                }
-
-                GameObject go = widget.gameObject;
-                Transform tr = widget.transform;
-                if (go == null || tr == null)
-                {
-                    return;
-                }
-                if (go.GetComponent(typeof(UIStretch)) != null || IsInsideScrollOrLayoutContainer(tr))
-                {
-                    return;
-                }
-                if (sp != null)
-                {
-                    if (HasLightspeedLogoAncestor(tr))
-                    {
-                        return;
-                    }
-                    if (widget.depth > 2 && !IsFullScreenBgOrMaskName(go.name))
-                    {
-                        return;
-                    }
-                }
-
-                UIRoot root = widget.root;
-                if (root == null)
-                {
-                    root = FindParentUIRoot(tr);
-                }
-                int activeH = (root != null && root.activeHeight > 0) ? root.activeHeight : 640;
-                if (root != null && root.transform != null)
-                {
-                    Vector3 ls = tr.localScale;
-                    if (ls.x > 1.15f && (float)w * ls.x >= (float)activeH * aspect)
-                    {
-                        return;
-                    }
-                    Vector3 rootPos = root.transform.InverseTransformPoint(tr.position);
-                    Vector2 piv = widget.pivotOffset;
-                    float centerX = rootPos.x + (0.5f - piv.x) * (float)w;
-                    float centerY = rootPos.y + (0.5f - piv.y) * (float)h;
-                    if (Mathf.Abs(centerX) > 80f || Mathf.Abs(centerY) > 120f)
-                    {
-                        return;
-                    }
-                }
-
-                int targetW = Mathf.CeilToInt((float)activeH * aspect) + 8;
-                int targetH = activeH + 8;
-                if (w >= targetW && h >= targetH)
-                {
-                    return;
-                }
-
-                if (tex != null)
-                {
-                    int newW = Mathf.Max(w, targetW);
-                    int scaledH = Mathf.CeilToInt((float)h * ((float)newW / (float)w));
-                    int newH = Mathf.Max(h, Mathf.Max(targetH, scaledH));
-                    widget.width = newW;
-                    widget.height = newH;
-                }
-                else
-                {
-                    widget.width = Mathf.Max(w, targetW);
-                    if (h < targetH)
-                    {
-                        widget.height = targetH;
-                    }
-                }
-
-                // Do NOT expand BoxCollider on non-battle background/mask/blur widgets:
-                // keeping visual 21:9 full-bleed scaling without enlarging passive colliders prevents
-                // swallowing clicks on home screen buttons (matches 10:07 working behavior).
             }
-            catch
+            else if (Mathf.Abs(center.y) > 120f ||
+                (!texture && widget.depth > 2 && !IsFullScreenBgOrMaskName(tr.name))) return;
+
+            if (!known) _originalArtworkSize[id] = new Vector2(w, h);
+            int span = Mathf.CeilToInt((activeH * aspect + 2f * Mathf.Abs(center.x) + 8f) / scale);
+            int newW = rotated ? w : Mathf.Max(w, span);
+            int newH = rotated ? Mathf.Max(h, span) : h;
+            if (full && (stretch == null || stretch.style == UIStretch.Style.None))
             {
+                int coverH = Mathf.CeilToInt((activeH + 2f * Mathf.Abs(center.y) + 8f) / Mathf.Abs(yAxis.y));
+                if (texture)
+                {
+                    newW = Mathf.Max(newW, Mathf.CeilToInt((float)w * coverH / h));
+                    newH = Mathf.CeilToInt((float)h * newW / w);
+                }
+                else newH = Mathf.Max(h, coverH);
             }
+            SetArtworkSize(widget, newW, newH);
         }
 
         public static void AdaptNonBattleUIStretch(UIStretch stretch)
         {
-            if (stretch == null)
+            if (stretch == null || stretch.style != UIStretch.Style.BasedOnHeight ||
+                BattleUitls.CurrentBattle != null || Screen.height <= 0 || Screen.width <= 0) return;
+            int id = stretch.GetInstanceID();
+            Vector2 origRel;
+            if (!_origUiStretchRelSizes.TryGetValue(id, out origRel))
             {
-                return;
+                origRel = stretch.relativeSize;
+                if (origRel.x < 1.70f || IsInsideScrollOrLayoutContainer(stretch.transform)) return;
+                if (origRel.y < .95f)
+                {
+                    UIAnchor anchor = stretch.GetComponent(typeof(UIAnchor)) as UIAnchor;
+                    if (anchor == null || (anchor.side != UIAnchor.Side.Top && anchor.side != UIAnchor.Side.Bottom)) return;
+                }
+                _origUiStretchRelSizes[id] = origRel;
             }
-            try
+            float aspect = (float)Screen.width / Screen.height;
+            float wantX = aspect > 1.85f ? Mathf.Max(origRel.x, aspect + .04f) : origRel.x;
+            if (Mathf.Abs(stretch.relativeSize.x - wantX) > .001f)
             {
-                int id = stretch.GetInstanceID();
-                Vector2 origRel;
-                bool hadCached = _origUiStretchRelSizes.TryGetValue(id, out origRel);
-
-                if (Moba.BattleUitls.CurrentBattle != null || Screen.height <= 0 || Screen.width <= 0)
-                {
-                    if (hadCached && Mathf.Abs(stretch.relativeSize.x - origRel.x) > 0.001f)
-                    {
-                        stretch.relativeSize = origRel;
-                    }
-                    return;
-                }
-
-                if (stretch.style != UIStretch.Style.BasedOnHeight)
-                {
-                    return;
-                }
-
-                if (!hadCached)
-                {
-                    if (stretch.relativeSize.x < 1.70f || stretch.relativeSize.y < 0.95f)
-                    {
-                        return;
-                    }
-                    origRel = stretch.relativeSize;
-                    _origUiStretchRelSizes[id] = origRel;
-                }
-
-                float aspect = (float)Screen.width / (float)Screen.height;
-                float wantX = (aspect > 1.85f) ? Mathf.Max(origRel.x, aspect + 0.04f) : origRel.x;
-                if (Mathf.Abs(stretch.relativeSize.x - wantX) > 0.001f)
-                {
-                    stretch.relativeSize = new Vector2(wantX, origRel.y);
-                }
-            }
-            catch
-            {
+                // UIStretch.Update writes the dimensions after this prefix returns.
+                UIWidget art = stretch.GetComponent(typeof(UIWidget)) as UIWidget;
+                if (art != null && art.autoResizeBoxCollider && art.collider is BoxCollider)
+                    art.autoResizeBoxCollider = false;
+                stretch.relativeSize = new Vector2(wantX, origRel.y);
             }
         }
 
@@ -6996,68 +6995,73 @@ namespace WemobaLan
             }
         }
 
+        private static MoneyBarCtrl _moneyBar;
+        private static UISprite _moneyBackground;
+        private static int _moneyDesignWidth;
+
         private static void AdaptMoneyBar21x9(MoneyBarCtrl ctrl)
         {
             if (ctrl == null || ctrl.transform == null || Moba.BattleUitls.CurrentBattle != null)
             {
                 return;
             }
-            try
+            float edgeDelta = ComputeNonBattleEdgeDelta(ctrl.transform);
+            if (ctrl.Back != null)
             {
-                float edgeDelta = ComputeNonBattleEdgeDelta(ctrl.transform);
-                if (ctrl.Back != null)
-                {
-                    ApplyLocalPositionOffsetX(ctrl.Back.transform, -edgeDelta);
-                }
-                if (ctrl.LabelTitle != null)
-                {
-                    ApplyLocalPositionOffsetX(ctrl.LabelTitle.transform, -edgeDelta);
-                }
-                if (ctrl.RoleHeadCtrl != null)
-                {
-                    ApplyLocalPositionOffsetX(ctrl.RoleHeadCtrl.transform, -edgeDelta);
-                }
+                ApplyLocalPositionOffsetX(ctrl.Back.transform, -edgeDelta);
+            }
+            if (ctrl.LabelTitle != null)
+            {
+                ApplyLocalPositionOffsetX(ctrl.LabelTitle.transform, -edgeDelta);
+            }
+            if (ctrl.RoleHeadCtrl != null)
+            {
+                ApplyLocalPositionOffsetX(ctrl.RoleHeadCtrl.transform, -edgeDelta);
+            }
 
-                if (ctrl.Main != null && ctrl.Main.transform != null)
+            if (ctrl.Main != null && ctrl.Main.transform != null)
+            {
+                Transform mainTr = ctrl.Main.transform;
+                Transform titleTr = (ctrl.LabelTitle != null) ? ctrl.LabelTitle.transform : null;
+                Transform headTr = (ctrl.RoleHeadCtrl != null) ? ctrl.RoleHeadCtrl.transform : null;
+                int childCount = mainTr.childCount;
+                for (int i = 0; i < childCount; i++)
                 {
-                    Transform mainTr = ctrl.Main.transform;
-                    Transform titleTr = (ctrl.LabelTitle != null) ? ctrl.LabelTitle.transform : null;
-                    Transform headTr = (ctrl.RoleHeadCtrl != null) ? ctrl.RoleHeadCtrl.transform : null;
-                    int childCount = mainTr.childCount;
-                    for (int i = 0; i < childCount; i++)
+                    Transform child = mainTr.GetChild(i);
+                    if (child == null || child == titleTr || child == headTr ||
+                        (ctrl.Bg != null && ctrl.Bg.transform.IsChildOf(child)))
                     {
-                        Transform child = mainTr.GetChild(i);
-                        if (child == null || child == titleTr || child == headTr)
-                        {
-                            continue;
-                        }
-                        ApplyLocalPositionOffsetX(child, edgeDelta);
+                        continue;
                     }
-                }
-
-                if (ctrl.Bg != null && ctrl.Bg.transform != null && ctrl.ChangeLenth > ctrl.InitLenth)
-                {
-                    GetOrCacheOrigLocalPosition(ctrl.Bg.transform);
-                    if (ctrl.Bg.width >= ctrl.ChangeLenth)
-                    {
-                        int extraW = Mathf.RoundToInt(2f * edgeDelta);
-                        int targetW = ctrl.ChangeLenth + extraW;
-                        if (ctrl.Bg.width != targetW)
-                        {
-                            ctrl.Bg.width = targetW;
-                        }
-                        float px = ctrl.Bg.pivotOffset.x;
-                        ApplyLocalPositionOffsetX(ctrl.Bg.transform, -(1f - px) * (float)extraW);
-                    }
-                    else
-                    {
-                        ApplyLocalPositionOffsetX(ctrl.Bg.transform, 0f);
-                    }
+                    ApplyLocalPositionOffsetX(child, edgeDelta);
                 }
             }
-            catch
+
+            // Money/Anchor/main/money/Bg/TopBG has a right pivot under
+            // an offset parent. FUNMODE_ENTRY uses InitLenth, not ChangeLenth.
+            UISprite bg = ctrl.Bg;
+            if (bg == null) return;
+            if (bg != _moneyBackground || bg.width == ctrl.InitLenth || bg.width == ctrl.ChangeLenth)
             {
+                _moneyBar = ctrl;
+                _moneyBackground = bg;
+                _moneyDesignWidth = bg.width;
             }
+            Transform tr = bg.transform;
+            UIRoot root = FindParentUIRoot(tr);
+            if (edgeDelta <= 0f || root == null || tr.parent == null || Mathf.Abs(tr.localScale.x) < 0.001f)
+            {
+                SetArtworkSize(bg, _moneyDesignWidth, bg.height);
+                ApplyLocalPositionOffsetX(tr, 0f);
+                return;
+            }
+            float half = root.activeHeight * .5f * Screen.width / Screen.height + 4f;
+            Vector3 left = tr.parent.InverseTransformPoint(root.transform.TransformPoint(-half, 0f, 0f));
+            Vector3 right = tr.parent.InverseTransformPoint(root.transform.TransformPoint(half, 0f, 0f));
+            int width = Mathf.CeilToInt((right.x - left.x) / tr.localScale.x);
+            SetArtworkSize(bg, width, bg.height);
+            float x = Mathf.Lerp(left.x, right.x, bg.pivotOffset.x);
+            ApplyLocalPositionOffsetX(tr, x - GetOrCacheOrigLocalPosition(tr).x);
         }
 
         // ---------------- In-Battle Customizable Skill Side-Margin (0% ~ 8%, <=160px cap) ----------------
@@ -8182,6 +8186,7 @@ namespace WemobaLan
                     if (BattleUitls.CurrentBattle == null)
                     {
                         RefreshNonBattleFullscreenOnResize();
+                        RefreshNonBattleArtwork(now);
                         if (now >= _nextLobbyChatGuardCheckTime)
                         {
                             _nextLobbyChatGuardCheckTime = now + 5.0f;
@@ -8746,7 +8751,7 @@ namespace WemobaLan
         {
             // The existing IL guards skip only ClickSelectedActor, halo/highlight and
             // SelectTarget. Render those together once per frame, after all Pick echoes.
-            return WemobaWildRiftTargeting.Enabled ||
+            return WemobaWildRiftTargeting.InBattle ||
                 (WemobaLanSession.IsOnlineGame && controlActor != null && !BattleUitls.isPlayer(controlActor));
         }
 
@@ -8914,20 +8919,23 @@ namespace WemobaLan
         {
             BattleInputArgs_Pick pick = input != null ? input.args as BattleInputArgs_Pick : null;
             if (pick == null) return false;
+            if (WemobaLanSession.IsOnlineGame && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame) return true;
             Moba.BattlePlayer player = battle != null && battle.PlayerManager != null ?
                 battle.PlayerManager.GetPlayerById(input.playerID) : null;
             BattleActor hero = player != null ? player.GetControlledActor() : null;
+            if (hero == null) return true;
             if (pick.actorID != 0)
             {
+                // Native HandlePick enqueues the AI command before its SetTarget guard.
+                BattleActor selected = battle.ActorManager.GetActorById(pick.actorID);
+                if (ShouldRejectPickTarget(hero, selected)) return true;
                 // Pick by itself must never inherit a chase from the previous enemy.
                 // A following explicit normal command will arm pursuit again.
-                if (hero != null && hero.ActorType == 0 && IsHumanControlledOperationActor(hero) &&
-                    battle.ActorManager != null && hero.m_AISystem != null &&
+                if (hero.ActorType == 0 && IsHumanControlledOperationActor(hero) && hero.m_AISystem != null &&
                     hero.m_AISystem.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL) &&
-                    (WemobaLanSession.IsOnlineGame ? WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame :
+                    (WemobaLanSession.IsOnlineGame ||
                      (!IsOfflineNonPvpMode(battle) && !battle.IsAutoBattle() && !BattleUitls.IsArenaMode())))
                 {
-                    BattleActor selected = battle.ActorManager.GetActorById(pick.actorID);
                     if (!object.ReferenceEquals(selected, hero.curAim) && !CanBasicAttackNow(hero, selected))
                         StopBasicAttackIntent(hero);
                 }
@@ -8954,12 +8962,12 @@ namespace WemobaLan
         public static void DetachPortraits(EnemyListCtrl list) { WemobaWildRiftTargeting.Detach(list); }
         public static bool SkipDuplicatePortrait(EnemyListCtrl list, ActorInfo info)
         {
-            return WemobaWildRiftTargeting.Enabled && WemobaWildRiftTargeting.Skip(list, info);
+            return WemobaWildRiftTargeting.InBattle && WemobaWildRiftTargeting.Skip(list, info);
         }
 
         public static bool InterceptOnlineEnemyItemSelect(Moba.EnemyItem item)
         {
-            bool toggle = WemobaWildRiftTargeting.Enabled;
+            bool toggle = WemobaWildRiftTargeting.InBattle;
             if (!toggle && !WemobaLanSession.IsOnlineGame)
             {
                 return false;
@@ -8970,20 +8978,8 @@ namespace WemobaLan
                 return true;
             }
             BattleActor target = item.actorInfo.battleActor;
-            if (target.IsInvalid || !item.CanbeSelect())
-            {
-                return true;
-            }
             BattleActor myActor = BattleUitls.GetOwnerControlledActor();
-            if (myActor == null || myActor.IsInvalid || myActor.actorInfo == null || myActor.actorInfo.IsDead() ||
-                !WemobaLanLockstepDriver.CanPick(myActor, target))
-            {
-                return true;
-            }
-            if (V.M == null)
-            {
-                return true;
-            }
+            if (!CanPickLocally(myActor, target) || !item.CanbeSelect() || V.M == null) return true;
             _lastOnlinePickInputTargetId = 0;
             if (toggle && object.ReferenceEquals(LocalTarget(myActor), target))
             {
@@ -9009,10 +9005,23 @@ namespace WemobaLan
 
         public static void OnPreEnemyItemLateUpdate(Moba.EnemyItem item)
         {
-            if (!WemobaWildRiftTargeting.Enabled || item == null) return;
-            BattleActor target = LocalTarget(BattleUitls.GetOwnerControlledActor());
-            bool selected = target != null && !target.IsInvalid && item.actorInfo == target.actorInfo && item.CanbeSelect();
-            if (item.transform.localScale != Vector3.one)
+            if (!WemobaWildRiftTargeting.InBattle || item == null) return;
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            ActorInfo info = item.actorInfo;
+            bool selectable = info != null && CanPickLocally(owner, info.battleActor) && item.CanbeSelect();
+            bool selected = selectable && LocalTarget(owner) == info.battleActor;
+            if (!WemobaWildRiftTargeting.Enabled)
+            {
+                Collider hit = item.collider;
+                if (hit == null && selectable)
+                {
+                    BoxCollider box = item.gameObject.AddComponent(typeof(BoxCollider)) as BoxCollider;
+                    box.size = new Vector3(item.blood.width, item.blood.height, 1f);
+                    hit = box;
+                }
+                if (hit != null && hit.enabled != selectable) hit.enabled = selectable;
+            }
+            else if (item.transform.localScale != Vector3.one)
                 item.transform.localScale = Vector3.one;
             item.bSelected = selected;
             if (item.highlight != null && item.highlight.enabled != selected) item.highlight.enabled = selected;
@@ -9026,7 +9035,7 @@ namespace WemobaLan
 
         public static bool InterceptEnemyItemUpdateLinkTarget(Moba.EnemyItem item)
         {
-            if (!WemobaWildRiftTargeting.Enabled) return false;
+            if (!WemobaWildRiftTargeting.InBattle) return false;
             if (item == null || item.Mode != 0) return true;
             Transform anchor = WemobaTargetRingOverlay.Spine(item.actorInfo);
             Camera mainCam = WemobaEffectSanitizer.FrameBattleCamera();
@@ -9789,6 +9798,7 @@ namespace WemobaLan
 
         public static void ClearActorAim(BattleActor hero, bool ownerDead, bool resetAll)
         {
+            if (WemobaLanSession.IsOnlineGame && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame) return;
             if (hero == null || hero.IsInvalid || hero.actorInfo == null) return;
             bool human = hero.ActorType == 0 && IsHumanControlledOperationActor(hero);
             bool canSwitch = hero.mTomatoMgr == null || hero.mTomatoMgr.CanAISwitchTarget();
@@ -9802,8 +9812,7 @@ namespace WemobaLan
             bool local = object.ReferenceEquals(hero, BattleUitls.GetOwnerControlledActor());
             if (old != null)
             {
-                try { BattleActorPicker.SetTarget(hero, null, false); }
-                catch (Exception ex) { Debug.LogWarning("[LAN] clear target UI: " + ex.Message); }
+                BattleActorPicker.SetTarget(hero, null, false);
                 if (!resetAll)
                 {
                     for (int i = 0; i < hero.mTargetList.Count; i++)
@@ -9819,7 +9828,8 @@ namespace WemobaLan
             hero.LastSelAim = null;
             if (visual != null)
             {
-                if (ownerDead || canSwitch)
+                if (ownerDead || canSwitch || (visual.IsLockTarget() &&
+                    !WemobaLanLockstepDriver.IsRetainableAim(hero, visual.GetTarget())))
                 {
                     visual.UnLockTarget();
                     visual.m_LastCmdTarget = null;
@@ -10817,47 +10827,13 @@ namespace WemobaLan
 
         public static bool InterceptOnlineUpdateHalo()
         {
+            // Battle.OnFixedUpdate calls this after team logic. The online driver
+            // sanitizes both teams. Local visuals run in BattleCamera.LateUpdate.
+            if (WemobaLanSession.IsOnlineGame) return true;
+            if (!WemobaWildRiftTargeting.InBattle) return false;
             BattleActor owner = BattleUitls.GetOwnerControlledActor();
-            if (!WemobaLanSession.IsOnlineGame)
-            {
-                if (WemobaWildRiftTargeting.InBattle && owner != null && !owner.IsInvalid && owner.curAim != null &&
-                    !WemobaLanLockstepDriver.IsRetainableAim(owner, owner.curAim))
-                    ClearActorAim(owner, owner.actorInfo.IsDead(), true);
-                return false;
-            }
-            if (owner == null || owner.IsInvalid || owner.actorInfo == null)
-            {
-                return true;
-            }
-            bool isDead = owner.actorInfo.IsDead();
-            if (!isDead && owner.actorInfo.behavior != null &&
-                owner.actorInfo.behavior.logicMovement != null &&
-                owner.actorInfo.behavior.logicMovement.state != null &&
-                owner.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Dead)
-            {
-                isDead = true;
-            }
-            if (isDead)
-            {
-                if (BattleIndicator.mHeroHalo != null && BattleIndicator.mHeroHalo.activeSelf)
-                {
-                    BattleIndicator.mHeroHalo.SetActive(false);
-                }
-                if (BattleIndicator.mFriendHalo != null && BattleIndicator.mFriendHalo.activeSelf)
-                {
-                    BattleIndicator.mFriendHalo.SetActive(false);
-                }
-                if (BattleIndicator.mTargetHalo != null && BattleIndicator.mTargetHalo.activeSelf)
-                {
-                    BattleIndicator.mTargetHalo.SetActive(false);
-                }
-                if (BattleIndicator.mTargetHeroHalo != null)
-                {
-                    BattleIndicator.mTargetHeroHalo.SetActive(false);
-                }
-                BattleIndicator.HideAllIndicator();
-                return true;
-            }
+            if (owner != null && !owner.IsInvalid)
+                WemobaLanLockstepDriver.SanitizeHeroAim(owner);
             return true;
         }
 
@@ -11352,6 +11328,11 @@ namespace WemobaLan
             if (picked != null)
             {
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
+                if (!CanPickLocally(owner, picked))
+                {
+                    BattleActorPicker.ClickSelectedActor = null;
+                    return true;
+                }
                 if (object.ReferenceEquals(LocalTarget(owner), picked))
                 {
                     V.M.CreateLockInput(BattleInputArgs_Lock.LockType.LockAny);
@@ -11523,6 +11504,10 @@ namespace WemobaLan
         public static void OnPvpSystemRefresh(PVPSystemCtrl ctrl)
         {
             WemobaOfflineCustomRoom.OnPvpSystemRefresh(ctrl);
+            if (ctrl == null || BattleUitls.CurrentBattle != null) return;
+            _pvpSystem = ctrl;
+            FitPvpSystemArtwork(ctrl);
+            _refreshArtworkAt = Time.realtimeSinceStartup + .45f;
         }
 
         public static bool OnClickOfflineCustom1v1()
@@ -12446,7 +12431,7 @@ namespace WemobaLan
                 owner.m_AISystem != null && owner.AIActorAIVisual != null &&
                 IsHumanControlledOperationActor(owner))
             {
-                bool eligible = WemobaLanSession.IsOnlineGame
+                bool eligible = ShouldUseAuthoritativeNav()
                     ? WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame
                     : (!IsOfflineNonPvpMode(owner.OwnerBattle) &&
                        !owner.OwnerBattle.IsAutoBattle() &&
@@ -12476,6 +12461,7 @@ namespace WemobaLan
                             StopBasicAttackIntent(owner);
                             return 0;
                         }
+                        if (owner.AIActorAIVisual.IsTargetInNormalAttackRange(target)) return 0;
                         return -1;
                     }
                 }

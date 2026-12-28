@@ -129,21 +129,10 @@ namespace WemobaLan
 
         internal static bool IsAliveForTargeting(BattleActor actor)
         {
-            if (actor == null || actor.IsInvalid ||
-                actor.actorInfo == null ||
-                actor.actorInfo.Transform == null ||
-                actor.actorInfo.attrib == null ||
-                actor.actorInfo.IsDead())
-            {
-                return false;
-            }
+            if (actor == null || actor.IsInvalid) return false;
             ActorInfo info = actor.actorInfo;
-            if (info.attrib.bIsDead ||
-                info.attrib.bIsReborn ||
-                info.attrib.bIsDyingSkill)
-            {
-                return false;
-            }
+            // IsAlive covers HP <= 0 before bIsDead, rebirth and death skills.
+            if (info.IsCleanUP || info.Transform == null || !info.attrib.IsAlive()) return false;
             if (info.behavior != null &&
                 info.behavior.logicMovement != null &&
                 info.behavior.logicMovement.state != null &&
@@ -162,32 +151,9 @@ namespace WemobaLan
 
         internal static bool IsRetainableAim(BattleActor owner, BattleActor target)
         {
-            if (!IsAliveForTargeting(owner) || !IsAliveForTargeting(target))
-            {
-                return false;
-            }
-            if (owner.Team == null || target.Team == null ||
-                owner.m_HideController == null || target.m_HideController == null)
-            {
-                return false;
-            }
-            Battle battle = owner.OwnerBattle;
-            if (battle == null || battle.ActorManager == null ||
-                !object.ReferenceEquals(target.OwnerBattle, battle) ||
-                !object.ReferenceEquals(battle.ActorManager.GetActorById(target.ActorId), target))
-            {
-                return false;
-            }
-            if (!IsValidEnemyAimTarget(owner, target))
-            {
-                return false;
-            }
+            if (!IsValidEnemyAimTarget(owner, target)) return false;
             int distance = (target.actorInfo.Transform.position - owner.actorInfo.Transform.position).magnitudeD4;
-            if (distance >= BattleActorPicker.outViewRange)
-            {
-                return false;
-            }
-            return true;
+            return distance < BattleActorPicker.outViewRange;
         }
 
         private float _pendingExplicitPickSentTime = -10f;
@@ -813,7 +779,7 @@ namespace WemobaLan
             {
                 if (a == null || a.actorInfo == null) continue;
                 ActorInfo info = a.actorInfo;
-                if (!IsAliveForTargeting(a) || info.IsCleanUP || info.behavior == null ||
+                if (!IsAliveForTargeting(a) || info.behavior == null ||
                     info.behavior.actorMovement == null || info.sceneObjTransform == null) continue;
                 // Re-evaluate native visibility without ticking grass timers or AI.
                 HideController view = a.m_HideController;
@@ -881,43 +847,28 @@ namespace WemobaLan
 
         public static bool CanPick(BattleActor owner, BattleActor target)
         {
-            return CanUnlock(owner) && IsRetainableAim(owner, target);
+            return IsRetainableAim(owner, target) &&
+                (owner.mTomatoMgr == null || owner.mTomatoMgr.CanAISwitchTarget());
         }
 
         public static bool IsValidEnemyAimTarget(BattleActor self, BattleActor target)
         {
-            if (self == null || target == null || self.IsInvalid || target.IsInvalid)
-            {
+            if (!IsAliveForTargeting(self) || !IsAliveForTargeting(target) ||
+                target.ActorId <= 0 || target.ActorId == self.ActorId ||
+                self.Team == null || target.Team == null || self.Team.m_TeamType == target.Team.m_TeamType ||
+                self.m_HideController == null || target.m_HideController == null)
                 return false;
-            }
-            if (WemobaLanSession.IsOnlineGame && (self.OwnerBattle == null || self.OwnerBattle.ActorManager == null ||
-                !object.ReferenceEquals(self.OwnerBattle.ActorManager.GetActorById(target.ActorId), target))) return false;
-            if (target.ActorId <= 0 || target.ActorId == self.ActorId)
-            {
+
+            Battle battle = self.OwnerBattle;
+            if (battle == null || battle.ActorManager == null ||
+                !object.ReferenceEquals(target.OwnerBattle, battle) ||
+                !object.ReferenceEquals(battle.ActorManager.GetActorById(target.ActorId), target) ||
+                (target.BuffCtrl != null && target.BuffCtrl.IsInStory()) || !target.CanBeSelect(self))
                 return false;
-            }
-            if (target.actorInfo == null || target.actorInfo.IsDead() ||
-                (target.actorInfo.attrib != null &&
-                 (target.actorInfo.attrib.bIsDead ||
-                  target.actorInfo.attrib.bIsReborn ||
-                  target.actorInfo.attrib.bIsDyingSkill)))
-            {
-                return false;
-            }
-            if (self.Team != null && target.Team != null &&
-                self.Team.m_TeamType == target.Team.m_TeamType)
-            {
-                return false;
-            }
-            if (target.BuffCtrl != null && target.BuffCtrl.IsInStory())
-            {
-                return false;
-            }
-            if (!target.CanBeSelect(self))
-            {
-                return false;
-            }
-            return true;
+
+            // Online CanBeSelect already ignores the client-side grass fade (patch B.9).
+            return WemobaLanSession.IsOnlineGame || !target.m_HideController.isFading ||
+                target.m_HideController.GetHideStateWithOutGrassDelay(self) != HiddinState.Hiddin;
         }
 
         private bool IsActorInRunAttackState(BattleActor actor)
@@ -1936,7 +1887,7 @@ namespace WemobaLan
             {
                 WemobaLanDesyncBlackbox.SampleSubPhaseCrc(CurrentBattle, fb.FrameNo, 0);
                 WemobaLanDeterministicMoveAgent.SnapAllVisualsToLogicBeforeTick();
-                SanitizeAllHeroesInvalidAims();
+                SanitizeAllHeroesInvalidAims(true);
 
                 for (int s = 0; s < 16; s++)
                 {
@@ -2088,6 +2039,8 @@ namespace WemobaLan
                 _syncCmd.mSyncCmd.BeforeLogicUpdate();
                 LanHooks.PreSyncOnlineBattleTimerElapsedSec(CurrentBattle, (int)fb.FrameNo);
                 CurrentBattle.OnFixedUpdate((int)_currFrameInterval, 1, mLastInputCollection);
+                // Movement, grass and skills can invalidate a Pick within this same tick.
+                SanitizeAllHeroesInvalidAims(false);
                 // v9.6: Immediately disable async C++ NavMeshObstacle carving on any BattleObstruct (LvBu 2000 / Frostwolf 2001)
                 // spawned during this tick BEFORE Unity's render Update() can carve, and refresh pure-D4 deterministic wall colliders.
                 LanHooks.ScanAndSanitizeActiveBattleObstructs(CurrentBattle);
@@ -2226,92 +2179,71 @@ namespace WemobaLan
             }
         }
 
-        private void SanitizeAllHeroesInvalidAims()
+        private void SanitizeAllHeroesInvalidAims(bool restoreLock)
         {
             if (CurrentBattle == null) return;
-            SanitizeTeamHeroesInvalidAims(CurrentBattle.BlueTeam);
-            SanitizeTeamHeroesInvalidAims(CurrentBattle.RedTeam);
+            SanitizeTeamHeroesInvalidAims(CurrentBattle.BlueTeam, restoreLock);
+            SanitizeTeamHeroesInvalidAims(CurrentBattle.RedTeam, restoreLock);
         }
 
-        private void SanitizeTeamHeroesInvalidAims(BattleTeam team)
+        private static void SanitizeTeamHeroesInvalidAims(BattleTeam team, bool restoreLock)
         {
             if (team == null || team.Members == null) return;
-            int outViewRangeD4 = BattleActorPicker.outViewRange;
-            List<BattleActor> members = team.Members;
-            for (int i = 0; i < members.Count; i++)
+            for (int i = 0; i < team.Members.Count; i++)
             {
-                BattleActor hero = members[i];
+                BattleActor hero = team.Members[i];
                 if (hero == null || hero.IsInvalid || hero.ActorType != 0) continue;
-
-                // v8.1 Symmetric Replacement for BattleIndicator::UpdateHalo() local-only clearing:
-                // 1) Dead hero clears curAim / LastSelAim symmetrically across all 10 clients.
-                bool heroDead = (hero.actorInfo != null && (hero.actorInfo.IsDead() ||
-                    (hero.actorInfo.behavior != null && hero.actorInfo.behavior.logicMovement != null &&
-                     hero.actorInfo.behavior.logicMovement.state != null &&
-                     hero.actorInfo.behavior.logicMovement.state.stateId == ActorStateId.Dead)));
-                BattleActor prevAim = hero.curAim;
-                if (heroDead)
+                SanitizeHeroAim(hero);
+                if (!restoreLock) continue;
+                BattleActor aim = hero.curAim;
+                ActorAIVisual visual = hero.AIActorAIVisual;
+                // Keep semi-auto vision on the authoritative human selection unless taunted.
+                if (aim != null && visual != null && !WemobaLanSession.ShouldActorUseAutoAI(hero) &&
+                    (hero.mTomatoMgr == null || hero.mTomatoMgr.CanAISwitchTarget()) &&
+                    (visual.GetTarget() != aim || visual.m_LockTargetType != AILockTargetType.LOCK_OUTVISUAL))
                 {
-                    // Symmetrically clear any leaked BuffFlashEffect flashHide on dead heroes across all clients
-                    if (hero.m_HideController != null && hero.m_HideController.flashHide)
-                    {
-                        hero.m_HideController.flashHide = false;
-                    }
-                    if (prevAim != null || hero.LastSelAim != null || (hero.AIActorAIVisual != null &&
-                        (hero.AIActorAIVisual.GetTarget() != null || hero.AIActorAIVisual.IsLockTarget() ||
-                        hero.AIActorAIVisual.m_LastCmdTarget != null)))
-                        LanHooks.ClearActorAim(hero, true, true);
-                    continue;
-                }
-
-                if (prevAim == null)
-                {
-                    ActorAIVisual visual = hero.AIActorAIVisual;
-                    if (visual != null && visual.m_LastCmdTarget != null &&
-                        !IsRetainableAim(hero, visual.m_LastCmdTarget))
-                    {
-                        visual.m_LastCmdTarget = null;
-                        visual.m_bTrigLockCmdTarget = false;
-                    }
-                    if (hero.LastSelAim != null || (visual != null && visual.IsLockTarget() &&
-                        !IsValidEnemyAimTarget(hero, visual.GetTarget())))
-                        LanHooks.ClearActorAim(hero, false, false);
-                    continue;
-                }
-
-                // 2) Unselectable / dead / stealthed OR outViewRange (>= 26m) target clears symmetrically for all 10 heroes.
-                bool humanHero = !WemobaLanSession.ShouldActorUseAutoAI(hero);
-                bool invalidAim = humanHero ? !IsRetainableAim(hero, prevAim) : !IsValidEnemyAimTarget(hero, prevAim);
-                bool outOfView = false;
-                if (!invalidAim && hero.actorInfo != null && hero.actorInfo.Transform != null &&
-                    prevAim.actorInfo != null && prevAim.actorInfo.Transform != null)
-                {
-                    int distD4 = (prevAim.actorInfo.Transform.position - hero.actorInfo.Transform.position).magnitudeD4;
-                    if (distD4 >= outViewRangeD4)
-                    {
-                        outOfView = true;
-                    }
-                }
-                if (invalidAim || outOfView)
-                {
-                    LanHooks.ClearActorAim(hero, false, outOfView);
-                }
-                else if (!WemobaLanSession.ShouldActorUseAutoAI(hero) && hero.AIActorAIVisual != null)
-                {
-                    // v15 Authoritative Sync: Keep human heroes' AIActorAIVisual locked onto their authoritative
-                    // curAim unless taunted, preventing BEV_SEMI_AUTO vision drift from swinging basic attacks at
-                    // nearby minions while locked onto an enemy hero.
-                    bool canSwitch = (hero.mTomatoMgr == null) || hero.mTomatoMgr.CanAISwitchTarget();
-                    if (canSwitch &&
-                        (hero.AIActorAIVisual.GetTarget() != prevAim ||
-                         hero.AIActorAIVisual.m_LockTargetType != AILockTargetType.LOCK_OUTVISUAL))
-                    {
-                        hero.AIActorAIVisual.LockTarget(prevAim, AILockTargetType.LOCK_OUTVISUAL, AITargetInputType.TARGET_INTPUT_NONE);
-                        hero.AIActorAIVisual.m_LastCmdTarget = prevAim;
-                        hero.AIActorAIVisual.m_bTrigLockCmdTarget = false;
-                    }
+                    visual.LockTarget(aim, AILockTargetType.LOCK_OUTVISUAL, AITargetInputType.TARGET_INTPUT_NONE);
+                    visual.m_LastCmdTarget = aim;
+                    visual.m_bTrigLockCmdTarget = false;
                 }
             }
+        }
+
+        // Called only from the symmetric logic tick online, or for the offline player.
+        internal static void SanitizeHeroAim(BattleActor hero)
+        {
+            ActorAIVisual visual = hero.AIActorAIVisual;
+            BattleActor aim = hero.curAim;
+            if (!IsAliveForTargeting(hero))
+            {
+                if (hero.m_HideController != null && hero.m_HideController.flashHide)
+                    hero.m_HideController.flashHide = false;
+                if (aim != null || hero.LastSelAim != null || (visual != null &&
+                    (visual.GetTarget() != null || visual.IsLockTarget() || visual.m_LastCmdTarget != null)))
+                    LanHooks.ClearActorAim(hero, true, true);
+                return;
+            }
+            if (aim != null && !IsRetainableAim(hero, aim))
+            {
+                LanHooks.ClearActorAim(hero, false, true);
+                return;
+            }
+            if (aim != null && hero.LastSelAim != null && hero.LastSelAim != aim &&
+                !IsRetainableAim(hero, hero.LastSelAim))
+                hero.LastSelAim = aim;
+            if (visual != null && visual.m_LastCmdTarget != null && visual.m_LastCmdTarget != aim &&
+                !IsRetainableAim(hero, visual.m_LastCmdTarget))
+            {
+                visual.m_LastCmdTarget = null;
+                visual.m_bTrigLockCmdTarget = false;
+            }
+            bool staleLock = visual != null && visual.IsLockTarget() &&
+                (aim == null || visual.GetTarget() != aim) && !IsRetainableAim(hero, visual.GetTarget());
+            if (aim == null && (hero.LastSelAim != null || staleLock))
+                LanHooks.ClearActorAim(hero, false, false);
+            else if (staleLock)
+                // A new valid Pick can coexist with a previous, now invalid AI lock.
+                visual.UnLockTarget();
         }
 
         public static string BuildHeroDesyncDiagJson(uint frameNo)

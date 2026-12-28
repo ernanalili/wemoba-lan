@@ -64,7 +64,9 @@ namespace WemobaLan
         private int _minDistD4;
 
         private bool _hasLastTarget;
-        private bool _shortSlide;
+        private bool _stick;
+        private int _slideSide;
+        private LogicVector3 _contactDir;
         private LogicVector3 _lastRequestedTarget, _plannedTarget;
         private int _plannedFrame;
         private bool _exactPath, _adjustedTail;
@@ -115,6 +117,7 @@ namespace WemobaLan
                 WemobaLanDeterministicMoveAgent ag = sActiveAgents[i];
                 if (ag != null)
                 {
+                    ag.ClearPath();
                     ag._registered = false;
                 }
             }
@@ -385,7 +388,9 @@ namespace WemobaLan
         {
             _pathCount = 0;
             _pathIndex = 0;
-            _shortSlide = false;
+            _stick = false;
+            _slideSide = 0;
+            _contactDir = default(LogicVector3);
             _hasLastTarget = false;
             _hasPathAnchorPos = false;
             _stepRemainder = 0;
@@ -899,32 +904,31 @@ namespace WemobaLan
             int effMinDistD4 = ComputeEffectiveStopDistD4(minDistD4);
             long directDx = (long)dstLogic.x - (long)srcLogic.x;
             long directDz = (long)dstLogic.z - (long)srcLogic.z;
-            // RunBehaviorMesh ticks the driver before RunByPath's arrival
-            // check. Only bypass its stop radius for a matching stick contact.
             long directSq = directDx*directDx + directDz*directDz;
-            _shortSlide = false;
-            if (minDistD4 == 5000 && directSq <= 5004L*5004 && mActor.ActorType == 0 &&
+            // Only the matching manual RunByPath or RunAttack waypoint represents
+            // stick input. A seek, tap or bot must retain normal funnel routing.
+            if (mActor.ActorType == 0 && (minDistD4 == 5000 || (minDistD4 == 0 && LanHooks.IsLogicRunAttack(mActor))) &&
                 LanHooks.IsHumanControlledOperationActor(mActor))
             {
                 CmdMoveForwardParam cmd = mActor.m_AISystem.m_BevTreeInputData.moveForwardParam;
-                if (cmd.capture && cmd.opmode != 2)
+                if (cmd.capture && cmd.opmode == 1 && (cmd.dir.x != 0 || cmd.dir.z != 0))
                 {
-                    bool shortSlide;
-                    LogicVector3 end = LanHooks.AdjustStickD4(srcLogic,cmd.targetPos,out shortSlide);
-                    if (shortSlide && Math.Abs(end.x-dstLogic.x) <= 2 && Math.Abs(end.z-dstLogic.z) <= 2)
+                    LogicVector3 end = LanHooks.DoMeshAdjust(srcLogic,cmd.targetPos);
+                    if (Math.Abs(end.x-dstLogic.x) <= 2 && Math.Abs(end.z-dstLogic.z) <= 2)
                     {
                         EnsureCornerCapacity(2);
                         _pathCorners[0] = srcLogic;
-                        _pathCorners[1] = end;
+                        _pathCorners[1] = cmd.targetPos;
                         _pathCount = 2;
                         _pathIndex = 1;
                         _minDistD4 = 0;
                         _hasLastTarget = _isStopped = false;
-                        _shortSlide = true;
+                        _stick = true;
                         return true;
                     }
                 }
             }
+            if (_stick) ClearPath();
             if (directSq <= (long)effMinDistD4 * (long)effMinDistD4)
             {
                 _minDistD4 = effMinDistD4;
@@ -1076,6 +1080,29 @@ namespace WemobaLan
                 return;
             }
 
+            // A running SeekTarget skips its precondition for up to 200 ms.
+            // RunToPositon has no arrival check and its stopping radius is the
+            // target's body, not our attack distance. Recheck before consuming a step.
+            if (mActor.ActorType == 0 && !_stick && LanHooks.IsHumanControlledOperationActor(mActor))
+            {
+                AISystem ai = mActor.m_AISystem;
+                // On the expiry tick the terminal has already cleared the active
+                // node, but its RunToPositon is still live until the next transition.
+                BevNode active = ai.m_BevRootNode.GetActiveNode() ?? ai.m_BevRootNode.mo_LastActiveNode;
+                if (active is BevActionSeekTarget && !mActor.mTomatoMgr.ImpactAiMove() &&
+                    !ai.GetAICmdSystem().HasDelayFrameCmd(Bev_Command.BEVCMD_CASTSKILL))
+                {
+                    bool normal = ai.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL);
+                    ActorAIVisual visual = mActor.AIActorAIVisual;
+                    if (!ai.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET) ||
+                        (normal && (mActor.IsCmdMoving() || visual.IsTargetInNormalAttackRange(visual.GetTarget()))))
+                    {
+                        StopMove();
+                        return;
+                    }
+                }
+            }
+
             LogicVector3 curPos = mActor.actorInfo.Transform.position;
             int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : LOGIC_FPS;
             long jumpThreshD4 = ((long)_speedD4 / (long)fps) * 2L + 500L;
@@ -1132,6 +1159,7 @@ namespace WemobaLan
 
             if (totalRemD4 <= (long)_minDistD4)
             {
+                if (_stick) ClearPath();
                 _isStopped = true;
                 return;
             }
@@ -1176,7 +1204,20 @@ namespace WemobaLan
                 LogicVector3 segBasePos = curPos;
                 LogicVector3 nextSegPos = curPos;
                 bool reachedCorner = (moveD4 >= segLen);
-                if (reachedCorner)
+                if (_stick)
+                {
+                    CmdMoveForwardParam cmd = mActor.m_AISystem.m_BevTreeInputData.moveForwardParam;
+                    if (!cmd.capture || cmd.opmode != 1 || dx*cmd.dir.x+dz*cmd.dir.z <= 0)
+                    {
+                        StopMove();
+                        return;
+                    }
+                    nextSegPos = LanHooks.AdjustStickD4(segBasePos,cmd.dir,moveD4,ref _slideSide,ref _contactDir);
+                    lastDx = nextSegPos.x-segBasePos.x;
+                    lastDz = nextSegPos.z-segBasePos.z;
+                    if (lastDx == 0 && lastDz == 0) return;
+                }
+                else if (reachedCorner)
                 {
                     nextSegPos = corner;
                 }
@@ -1187,20 +1228,6 @@ namespace WemobaLan
                     nextSegPos.z += (int)((dz * moveD4) / segLen);
                 }
 
-                if (_shortSlide)
-                {
-                    // Recheck the actual budget-limited step after integer rounding.
-                    CmdMoveForwardParam cmd = mActor.m_AISystem.m_BevTreeInputData.moveForwardParam;
-                    long sx = nextSegPos.x-segBasePos.x, sz = nextSegPos.z-segBasePos.z;
-                    if (!cmd.capture || cmd.opmode == 2 ||
-                        sx*(cmd.targetPos.x-segBasePos.x)+sz*(cmd.targetPos.z-segBasePos.z) <= 0 ||
-                        !LanHooks.ValidSlideStep(segBasePos,nextSegPos))
-                    {
-                        _isStopped = true;
-                        ClearPath();
-                        return;
-                    }
-                }
                 if (posFilter != null)
                 {
                     LogicVector3 filteredSegPos = posFilter(mActor, segBasePos, nextSegPos);
@@ -1277,6 +1304,7 @@ namespace WemobaLan
 
             if (_pathIndex >= _pathCount || (totalRemD4 - budgetD4) <= (long)_minDistD4)
             {
+                if (_stick) ClearPath();
                 _isStopped = true;
             }
         }

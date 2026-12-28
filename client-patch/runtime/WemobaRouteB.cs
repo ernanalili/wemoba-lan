@@ -81,7 +81,7 @@ namespace WemobaLan
         private static bool ClearForHero(int x, int z)
         {
             int dx, dz;
-            return !Nav.NearWallD4(x,z,HeroInset,out dx,out dz) && !Covered(x,z,0,0,HeroInset);
+            return !Nav.NearWallD4(x,z,x,z,HeroInset,out dx,out dz) && !Covered(x,z,0,0,HeroInset);
         }
 
         // Keep N02's exact existence query. For corner/obstacle recovery sample
@@ -130,7 +130,7 @@ namespace WemobaLan
                 !Nav.NearestPointD4(pos.x,pos.z,int.MaxValue,out x,out z,out poly))
                 throw new InvalidOperationException("No WMAP surface for hero");
             int dx, dz;
-            bool near = Nav.NearWallD4(x,z,HeroInset,out dx,out dz);
+            bool near = Nav.NearWallD4(x,z,x,z,HeroInset,out dx,out dz);
             if (!near && !Covered(x,z,0,0,HeroInset))
                 return new LogicVector3(x,pos.y,z);
 
@@ -274,98 +274,108 @@ namespace WemobaLan
 
         public static LogicVector3 DoMeshAdjust(LogicVector3 src, LogicVector3 dst)
         {
-            bool shortSlide;
-            return AdjustStickD4(src, dst, out shortSlide);
+            // PathMgr.SetPath samples its waypoint within 5 m. Keep that waypoint
+            // stable across the Vector3 bridge. Steering needs the actor's actual
+            // tick budget and world direction, available in the move agent.
+            int x, z, poly;
+            if (Nav.NearestPointD4(dst.x,dst.z,50000,out x,out z,out poly))
+                return new LogicVector3(x,Ground,z);
+            return dst;
         }
 
-        internal static LogicVector3 AdjustStickD4(LogicVector3 src, LogicVector3 dst, out bool shortSlide)
-        {
-            shortSlide = false;
-            src = ProjectHeroD4(src);
-            src.y = Ground;
-            int hx, hz, nx, nz, dist;
-            bool wall = Nav.Raycast2DD4(src.x,src.z,dst.x,dst.z,out hx,out hz,out nx,out nz,out dist);
-            LogicVector3 hit;
-            if (RaycastOnlineDynamicObstructs(src,new LogicVector3(hx,Ground,hz),out hit))
-            {
-                nx = nz = 0;
-                dist = (int)ISqrt64Hooks((hit-src).magnitudeSq);
-            }
-            else if (!wall) return ProjectHeroD4(dst);
-            if (dist > 10000) return ProjectHeroD4(hit);
+        // cos(0..90 degrees) in 11.25 degree increments, D4.
+        private static readonly int[] SlideOffsets = { 10000,9808,9239,8315,7071,5556,3827,1951,0 };
 
-            // A 4 m tangent can run straight through the next corner. Clip it
-            // before pathfinding, so the funnel never detours around that wall.
-            long dx = dst.x-src.x, dz = dst.z-src.z;
-            long normal = ISqrt64Hooks((long)nx*nx + (long)nz*nz);
+        internal static LogicVector3 AdjustStickD4(LogicVector3 src, LogicVector3 dir, long step,
+            ref int side, ref LogicVector3 contactDir)
+        {
+            long dx = dir.x, dz = dir.z;
             long len = ISqrt64Hooks(dx*dx+dz*dz);
-            if (len == 0) return src;
-            long tangent = nx*dz < nz*dx ? -40000L : 40000L;
-            LogicVector3 best = src;
-            long progress = 0, alignment = 0;
-            bool hasLongBest = false;
-            LogicVector3 longBest = src;
-            long longAlign = -1, longProgress = 0;
-            // Pick the forward-aligned ray closest to the player's joystick direction
-            // (never pick a 90-degree sideways or backward ray around towers/jungle walls).
-            for (int pass = 0; pass < 2; ++pass)
+            // Use the original input threshold against the direction at contact,
+            // not against the previous packet (slow turns must release the side too).
+            if (side != 0 && (dir-contactDir).magnitudeSq > 200L*200) side = 0;
+            LogicVector3 end = new LogicVector3(src.x+(int)(dx*step/len),Ground,src.z+(int)(dz*step/len));
+            if (ValidSlideStep(src,end))
             {
-                for (int i = normal == 0 ? 1 : 0; i <= 8; ++i)
+                if (side != 0 && ValidSlideStep(src,new LogicVector3(src.x+(int)(dx*10000/len),
+                    Ground,src.z+(int)(dz*10000/len)))) side = 0;
+                return end;
+            }
+
+            // Use the stock tangent sign only to choose the initial side. A raw
+            // ray can miss the clearance disk, so only a swept step grants motion.
+            int first = side;
+            if (first == 0)
+            {
+                int hx, hz, nx, nz, dist;
+                bool wall = Nav.Raycast2DD4(src.x,src.z,src.x+dir.x,src.z+dir.z,out hx,out hz,out nx,out nz,out dist);
+                if (wall) first = nx*dz < nz*dx ? -1 : 1;
+            }
+            // Never reverse along the wall inside a concavity. Try shorter steps
+            // down to the existing 3 cm threshold, then hold the valid position.
+            for (long distance = step; distance > 0; distance /= 2)
+            {
+                if (distance < 300 && distance != step) break;
+                for (int i = distance == step ? 1 : 0; i <= 8; ++i)
                 {
-                    int k = (i+1)/2;
-                    long forward = SlideOffsets[k], side = (i%2 == 1 ? 1 : -1)*SlideOffsets[4-k];
-                    int u = (int)(i == 0 ? -nz*tangent/normal : (dx*forward-dz*side)/len);
-                    int v = (int)(i == 0 ? nx*tangent/normal : (dz*forward+dx*side)/len);
-                    LogicVector3 end;
-                    TraceD4(src,new LogicVector3(src.x+u,Ground,src.z+v),out end);
-                    long x = end.x-src.x, z = end.z-src.z;
-                    if (pass == 0 && x*x+z*z <= 5000L*5000) continue;
-                    LogicVector3 contact = end;
-                    end = ProjectHeroD4(end);
-                    x = end.x-src.x; z = end.z-src.z;
-                    long sq = x*x+z*z;
-                    long dot = x*dx+z*dz;
-                    if (dot <= 0) continue;
-                    if (pass == 0)
+                    for (int sign = 1; sign >= -1; sign -= 2)
                     {
-                        if (sq > 5000L*5000 &&
-                            ((end.x == contact.x && end.z == contact.z) || !WallD4(src,end)))
+                        if (first != 0 && sign != first) continue;
+                        long forward = SlideOffsets[i], lateral = sign*SlideOffsets[8-i];
+                        int x = (int)((dx*forward-dz*lateral)*distance/(len*10000));
+                        int z = (int)((dz*forward+dx*lateral)*distance/(len*10000));
+                        // Round a tangent toward the forward half-plane.
+                        if (x*dx+z*dz < 0)
                         {
-                            long rayLen = ISqrt64Hooks(sq);
-                            long align = rayLen > 0 ? dot / rayLen : 0;
-                            if (!hasLongBest || align > longAlign || (align == longAlign && dot > longProgress))
-                            {
-                                hasLongBest = true;
-                                longAlign = align;
-                                longProgress = dot;
-                                longBest = end;
-                            }
+                            if (Math.Abs(dx) >= Math.Abs(dz)) x += dx > 0 ? 1 : -1;
+                            else z += dz > 0 ? 1 : -1;
                         }
-                        continue;
-                    }
-                    if (sq < 300L*300 || sq > 5000L*5000 || WallD4(src,end)) continue;
-                    // Prefer forward progress over long lateral zigzags in a V.
-                    // For equal progress prefer closer alignment to the tangent.
-                    long along = Math.Abs(x*nz-z*nx)/ISqrt64Hooks(sq);
-                    if (dot > progress || (dot == progress && along > alignment))
-                    {
-                        progress = dot;
-                        alignment = along;
-                        best = end;
+                        if (x == 0 && z == 0) continue;
+                        end = new LogicVector3(src.x+x,Ground,src.z+z);
+                        if (!ValidSlideStep(src,end)) continue;
+                        if (i != 0 && side == 0)
+                        {
+                            side = sign;
+                            contactDir = dir;
+                        }
+                        return end;
                     }
                 }
-                if (pass == 0 && hasLongBest) return longBest;
             }
-            shortSlide = progress != 0;
-            return shortSlide ? best : ProjectHeroD4(hit);
+            return src;
         }
 
-        private static readonly int[] SlideOffsets = { 40000, 36955, 28284, 15307, 0 };
-
-        internal static bool ValidSlideStep(LogicVector3 src, LogicVector3 dst)
+        private static bool ValidSlideStep(LogicVector3 src, LogicVector3 dst)
         {
-            int poly;
-            return Nav.ContainsPointD4(dst.x,dst.z,out poly) && ClearForHero(dst.x,dst.z) && !WallD4(src,dst);
+            int poly, dx, dz;
+            if (!Nav.ContainsPointD4(dst.x,dst.z,out poly) ||
+                Nav.NearWallD4(src.x,src.z,dst.x,dst.z,HeroInset,out dx,out dz)) return false;
+            int hx, hz, dist;
+            if (Nav.Raycast2DD4(src.x,src.z,dst.x,dst.z,out hx,out hz,out dx,out dz,out dist)) return false;
+            for (int i = 0; i < _activeOnlineObstructs.Count; ++i)
+            {
+                OnlineDynamicObstruct wall = _activeOnlineObstructs[i];
+                if (wall.IsRing)
+                {
+                    long x = src.x-wall.CenterX, z = src.z-wall.CenterZ;
+                    long u = dst.x-wall.CenterX, v = dst.z-wall.CenterZ;
+                    long inner = Math.Max(0,wall.InnerR-HeroInset), outer = wall.OuterR+HeroInset;
+                    if (x*x+z*z < inner*inner)
+                    {
+                        if (u*u+v*v >= inner*inner) return false;
+                    }
+                    else if (u*u+v*v <= outer*outer || WemobaAuthNavEngine.ClipsVertex(
+                        src.x,src.z,dst.x,dst.z,wall.CenterX,wall.CenterZ,(int)outer+1)) return false;
+                    continue;
+                }
+                OnlineDoorObb b = wall.Obb;
+                long sx = src.x-b.CenterX, sz = src.z-b.CenterZ;
+                long tx = dst.x-b.CenterX, tz = dst.z-b.CenterZ;
+                if (SegmentIntersectsObb2D((sx*b.AxisUX+sz*b.AxisUZ)/10000,(sx*b.AxisVX+sz*b.AxisVZ)/10000,
+                    (tx*b.AxisUX+tz*b.AxisUZ)/10000,(tx*b.AxisVX+tz*b.AxisVZ)/10000,
+                    b.HalfExtU+HeroInset,b.HalfExtV+HeroInset)) return false;
+            }
+            return true;
         }
     }
 }
