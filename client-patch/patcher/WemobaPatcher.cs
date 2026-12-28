@@ -5761,9 +5761,11 @@ namespace WemobaPatcher
             }
 
             // B.9: HideController::GetHideState(BattleTeam AND BattleActor) bypass view-dependent isFading in online mode
+            // and allow aggroed neutral monsters to keep tracking their locked target into grass within leash range.
             {
                 TypeDefinition hcType = RequireType(mod, "MAMI_Logic.HideController");
                 MethodReference ignoreFadeHook = ImportHook(mod, hooksType, "ShouldIgnoreHideFadeInLogic", 1);
+                MethodReference watcherGrassHook = ImportHook(mod, hooksType, "ShouldSuppressGrassHideForWatcher", 3);
                 int hideFadePatched = 0;
                 foreach (MethodDefinition m in hcType.Methods)
                 {
@@ -5771,6 +5773,7 @@ namespace WemobaPatcher
                         (m.Parameters[0].ParameterType.FullName == "Moba.BattleTeam" ||
                          m.Parameters[0].ParameterType.FullName == "Moba.BattleActor"))
                     {
+                        bool isWatcherOverload = m.Parameters[0].ParameterType.FullName == "Moba.BattleActor";
                         ExpandShortBranches(m.Body);
                         ILProcessor il = m.Body.GetILProcessor();
                         for (int i = 0; i < m.Body.Instructions.Count; i++)
@@ -5778,7 +5781,20 @@ namespace WemobaPatcher
                             FieldReference fr = m.Body.Instructions[i].Operand as FieldReference;
                             if (fr != null && fr.Name == "isFading")
                             {
-                                il.InsertAfter(m.Body.Instructions[i], il.Create(OpCodes.Call, ignoreFadeHook));
+                                Instruction ins = m.Body.Instructions[i];
+                                if (isWatcherOverload)
+                                {
+                                    Instruction ldThis = il.Create(OpCodes.Ldarg_0);
+                                    Instruction ldWatcher = il.Create(OpCodes.Ldarg_1);
+                                    Instruction callHook = il.Create(OpCodes.Call, watcherGrassHook);
+                                    il.InsertAfter(ins, ldThis);
+                                    il.InsertAfter(ldThis, ldWatcher);
+                                    il.InsertAfter(ldWatcher, callHook);
+                                }
+                                else
+                                {
+                                    il.InsertAfter(ins, il.Create(OpCodes.Call, ignoreFadeHook));
+                                }
                                 hideFadePatched++;
                                 break;
                             }
