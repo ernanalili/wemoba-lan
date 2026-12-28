@@ -627,6 +627,16 @@ namespace WemobaLan
             }
             if (skill != null && !skill.IsNormalSkill())
             {
+                if (!args.bManual && args.skillID == LanHooks.FlashId && LanHooks.IsHumanControlledOperationActor(ai.m_Owner))
+                {
+                    CmdCastSkillParam cast = ai.GetBevCmdCastSkillParam();
+                    if (cast != null && cast.mobaSkill == skill)
+                    {
+                        cast.targetPos = args.dst;
+                        if (ai.m_AICmdSystem.HasCurFrameCmd(Bev_Command.BEVCMD_SEEKCASTSKILLPOS))
+                            ai.m_BevTreeInputData.seekCastSkillPosParam.targetPos = args.dst;
+                    }
+                }
                 if (!args.bManual && args.skillID >= 1480200 && args.skillID <= 1480204)
                     AimGeminiTap(ai, skill);
                 ai.m_AICmdSystem.RemoveCurCmd(Bev_Command.BEVCMD_MOVEPOS);

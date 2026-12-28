@@ -3413,8 +3413,9 @@ namespace WemobaLan
             if (move == null || move.mode != 1 || (move.screenDir.x == 0 && move.screenDir.z == 0)) return false;
 
             // HasSkillStart identifies a live normal windup. SetScreenPointChanged(true)
-            // would clear the cast. Cancel pursuit only, leaving MoveEnd and the first
-            // post-windup MoveForward to AISystem.
+            // would clear the cast. Disarm follow-up attacks and pursuit without
+            // interrupting the current swing or consuming the next MoveEnd.
+            ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL, false);
             ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, false);
             return true;
         }
@@ -3980,7 +3981,7 @@ namespace WemobaLan
             return skill;
         }
 
-        private const int BasicSeekCapD4 = 105000;
+        private const int BasicSeekCapD4 = 150000;
 
         private static bool BasicTargetEligible(BattleActor owner, BattleActor target)
         {
@@ -4003,36 +4004,17 @@ namespace WemobaLan
                  target.ActorType == (int)BattleActorType.BattleActorTypeBoss);
         }
 
-        private static int BasicSeekRangeD4(Moba.Skill.MobaSkill normal, BattleActor target, int atkDist)
-        {
-            if (atkDist <= 0) return 0;
-            bool melee = normal.GetAttackDistance() <= 20000;
-            int range = atkDist + (melee ? 65000 : 40000);
-            // LockDogFace measures whiteDis to the edge. Convert only the seek cap
-            // to center distance; GetAttackDistance(target) already includes radius.
-            int cap = BasicSeekCapD4;
-            if (!melee && IsNeutralMonster(target))
-                cap = Math.Max(cap, BattleActorPicker.whiteDis + (int)target.radius);
-            if (range > cap) range = cap;
-            return range < atkDist ? atkDist : range;
-        }
-
         internal static bool CanBasicAttackSeek(BattleActor owner, BattleActor target)
         {
             if (!BasicTargetEligible(owner, target)) return false;
             Moba.Skill.MobaSkill normal = GetBasicAttack(owner);
             if (normal == null) return false;
-            int range = BasicSeekRangeD4(normal, target, normal.GetAttackDistance(target));
-            if (range <= 0) return false;
-            // A directed attack on a lane unit (including pooled cannon/upgraded
-            // soldiers) gets the full leash. Passive acquisition uses the shorter range.
-            if (target.ActorType == (int)BattleActorType.BattleActorTypeDogface && range < BasicSeekCapD4)
-                range = BasicSeekCapD4;
-            return ActorAIUtils.GetTargetDistance(owner, target) <= range;
+            int attack = normal.GetAttackDistance(target);
+            return attack > 0 && ActorAIUtils.GetTargetDistance(owner, target) <= Math.Max(attack, BasicSeekCapD4);
         }
 
         private static void FindNearestBasicInTeam(BattleActor owner, BattleTeam team, Moba.Skill.MobaSkill normal,
-            ref BattleActor best, ref int bestDistance, ref bool bestInRange)
+            ref BattleActor best, ref int bestDistance, ref int bestTier)
         {
             if (team == null || team.Members == null) return;
             for (int i = 0; i < team.Members.Count; ++i)
@@ -4041,12 +4023,15 @@ namespace WemobaLan
                 if (!BasicTargetEligible(owner, candidate)) continue;
                 int distance = ActorAIUtils.GetTargetDistance(owner, candidate);
                 int atkDist = normal.GetAttackDistance(candidate);
-                bool inRange = distance <= atkDist;
-                if (!inRange && (bestInRange || atkDist <= 0 || distance > BasicSeekRangeD4(normal, candidate, atkDist))) continue;
-                if (best == null || (inRange && !bestInRange) || distance < bestDistance ||
-                    (distance == bestDistance && candidate.ActorId < best.ActorId))
+                if (atkDist <= 0 || distance > Math.Max(atkDist, BasicSeekCapD4)) continue;
+                bool hero = IsHeroCandidateType(candidate.ActorType);
+                int tier = distance <= atkDist ? (hero ? 0 : 2) : 3;
+                if (tier == 3 && hero && distance <= atkDist + (normal.GetAttackDistance() <= 20000 ? 55000 : 20000))
+                    tier = 1;
+                if (tier < bestTier || (tier == bestTier && (distance < bestDistance ||
+                    (distance == bestDistance && candidate.ActorId < best.ActorId))))
                 {
-                    bestInRange = inRange;
+                    bestTier = tier;
                     best = candidate;
                     bestDistance = distance;
                 }
@@ -4064,9 +4049,9 @@ namespace WemobaLan
             int distance = int.MaxValue;
             Moba.Skill.MobaSkill normal = GetBasicAttack(owner);
             if (normal == null) return null;
-            bool inRange = false;
-            FindNearestBasicInTeam(owner, battle.GetOppositeTeam(owner.Team), normal, ref best, ref distance, ref inRange);
-            FindNearestBasicInTeam(owner, battle.WhiteTeam, normal, ref best, ref distance, ref inRange);
+            int tier = int.MaxValue;
+            FindNearestBasicInTeam(owner, battle.GetOppositeTeam(owner.Team), normal, ref best, ref distance, ref tier);
+            FindNearestBasicInTeam(owner, battle.WhiteTeam, normal, ref best, ref distance, ref tier);
             return best;
         }
 
@@ -4213,9 +4198,9 @@ namespace WemobaLan
                 if (offActor.m_BuffCtrlEffect != null && offActor.m_BuffCtrlEffect.IsNoNormalAttInDebuff()) return true;
 
                 BattleActor locked = LocalTarget(offActor);
-                if (locked != null && locked.ActorId == _explicitUserLockedTargetId && !CanBasicAttackSeek(offActor, locked))
-                    return true;
-                BattleActor offNext = ResolveBasicAttackTarget(offActor);
+                bool explicitLock = locked != null && locked.ActorId == _explicitUserLockedTargetId;
+                if (explicitLock && !CanBasicAttackSeek(offActor, locked)) return true;
+                BattleActor offNext = explicitLock ? locked : FindNearestBasicTarget(offActor);
                 if (offNext == null)
                 {
                     if (WemobaLanLockstepDriver.IsRetainableAim(offActor, offActor.curAim))
@@ -4438,7 +4423,7 @@ namespace WemobaLan
                 }
                 else
                 {
-                    chosen = ResolveBasicAttackTarget(myActor);
+                    chosen = FindNearestBasicTarget(myActor);
                 }
 
                 // A failed attack search is not a Pick(0). Invalid aims are retired
@@ -9205,23 +9190,36 @@ namespace WemobaLan
             Transform anchor = WemobaTargetRingOverlay.Spine(item.actorInfo);
             Camera mainCam = WemobaEffectSanitizer.FrameBattleCamera();
             Camera uiCam = UiCameraForLayer(item.gameObject.layer);
-            if (anchor == null || mainCam == null || uiCam == null || item.dir == null || item.line == null)
+            if (!item.bSelected || anchor == null || mainCam == null || uiCam == null || item.dir == null || item.line == null)
             {
                 item.DisableLinkTarget();
                 return true;
             }
 
+            Transform basis = item.cachedTransform;
+            Vector3 start = uiCam.WorldToScreenPoint(basis.position);
             Vector3 end = WemobaBattleResolution.WorldToScreenPoint(mainCam, anchor.position);
             if (end.z <= 0f || end.x < 0f || end.x > Screen.width || end.y < 0f || end.y > Screen.height)
             {
-                item.DisableLinkTarget();
-                return true;
+                // Behind the camera the perspective projection is mirrored about screen centre.
+                if (end.z <= 0f)
+                {
+                    end.x = Screen.width - end.x;
+                    end.y = Screen.height - end.y;
+                }
+                float dx = end.x - start.x;
+                float dy = end.y - start.y;
+                float tx = dx == 0f ? float.PositiveInfinity : ((dx > 0f ? Screen.width : 0f) - start.x) / dx;
+                float ty = dy == 0f ? float.PositiveInfinity : ((dy > 0f ? Screen.height : 0f) - start.y) / dy;
+                float t = Mathf.Min(tx, ty);
+                if (t < float.PositiveInfinity)
+                {
+                    end.x = start.x + dx * t;
+                    end.y = start.y + dy * t;
+                }
             }
 
-            // EnemyItem/dir/line starts 45 local units up from the portrait pivot.
-            // Project onto that UI plane before measuring or rotating the line.
-            Transform basis = item.cachedTransform;
-            end.z = uiCam.WorldToScreenPoint(basis.position).z;
+            end.z = start.z;
             Vector3 delta = basis.InverseTransformPoint(uiCam.ScreenToWorldPoint(end));
             delta.z = 0f;
             float width = delta.magnitude - item.line.cachedTransform.localPosition.y;
@@ -11635,10 +11633,11 @@ namespace WemobaLan
 
         public static void OnPostGetPositionRoleToward(Moba.Skill.GetPositionRoleToward node, LogicTransform targetTrans, LogicTransform outTrans)
         {
-            // Caster-relative displacements (including flash) are sampled within 4 m
-            // by stock code. Preserve the signed direction before rotToHit changes it.
-            // HeroTimeMove still applies its own isJudgeObstruct ray.
-            if (ShouldUseAuthoritativeNav() && node.target == "Attacker" && node.posName == "TargetPos")
+            if (node.owner.skill != null && node.owner.skillData.iSkillId == FlashId)
+                outTrans.position = FlashLanding(targetTrans.position, targetTrans.faceToD4);
+            else if (ShouldUseAuthoritativeNav() && node.target == "Attacker" && node.posName == "TargetPos")
+                // Caster-relative displacements are sampled within 4 m by stock code.
+                // Preserve the signed direction before rotToHit changes it; HeroTimeMove applies isJudgeObstruct.
                 outTrans.position = targetTrans.position + outTrans.faceToD4.ProductD4(node.deltaDist);
             WemobaHeroFixes.OnPostGetPositionRoleToward(node, targetTrans, outTrans);
         }
@@ -11885,6 +11884,8 @@ namespace WemobaLan
         public static bool TryConsumeRunAttackSummonerCmd(Moba.AISystem ai, Moba.BattleInput input)
         {
             if (!WemobaLanSession.IsOnlineGame && WemobaInputBuffer.InFingerEvent && input != null && input.cmdId == 4 && ai != null && ai.m_Owner == BattleUitls.GetOwnerControlledActor()) WemobaInputBuffer.ObserveOutgoingPlaySkill((BattleInputArgs_PlaySkill)input.args, input.mExtFriendActor);
+            BattleInputArgs_PlaySkill args = input != null && input.cmdId == 4 ? input.args as BattleInputArgs_PlaySkill : null;
+            if (args != null && args.skillID == FlashId) return ConsumeFlash(ai, args);
             if (WemobaHeroFixes.TryConsumeRunAttackSummonerCmd(ai, input))
             {
                 return true;
@@ -11909,7 +11910,6 @@ namespace WemobaLan
             {
                 return false;
             }
-            BattleInputArgs_PlaySkill args = input.args as BattleInputArgs_PlaySkill;
             if (args == null) return false;
             Moba.Skill.MobaSkill skill = owner.behavior.FindSkillById(args.skillID);
             if (skill == null || !skill.IsNormalSkill()) return false;
@@ -12666,6 +12666,13 @@ namespace WemobaLan
                             return 0;
                         }
                         if (owner.AIActorAIVisual.IsTargetInNormalAttackRange(target)) return 0;
+                        // MoveEnd clears SEEK. Only a still-pending directed opener may re-arm it.
+                        if (autoNormal && owner.skillInMove && cast != null &&
+                            cast.castState == Bev_SkillCastState.BEVSKILL_CAST_START &&
+                            object.ReferenceEquals(cast.lockTarget, target) && object.ReferenceEquals(owner.curAim, target) &&
+                            cast.mobaSkill.IsNormalSkill() && !ai.HasSkillStart() &&
+                            !ai.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET))
+                            ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, true);
                         return -1;
                     }
                 }

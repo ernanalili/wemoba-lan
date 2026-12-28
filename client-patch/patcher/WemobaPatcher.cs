@@ -8234,6 +8234,11 @@ namespace WemobaPatcher
                 il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
             }
 
+            // Drag gestures otherwise reject windup Flash before CmdPre can see the command.
+            Instruction preClick = EconomyCall(RequireMethod(RequireType(mod, "SkillFingerGestureBaseUI"), "SkillCanCast", 3), "PreClick");
+            preClick.OpCode = OpCodes.Call;
+            preClick.Operand = ImportHook(mod, hooksType, "FlashGesturePreClick", 3);
+
             // Bugfix #6B: AISystem::CmdPre(BattleInput) -> consume RunAttack targeted summoner skills cleanly
             MethodDefinition cmdPreMd = RequireMethod(RequireType(mod, "Moba.AISystem"), "CmdPre", 1);
             MethodReference consumeRunAtkRef = ImportHook(mod, hooksType, "TryConsumeRunAttackSummonerCmd", 2);

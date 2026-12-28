@@ -162,6 +162,8 @@ namespace WemobaLan
 
         private static bool Blocked(BattleActor actor, MobaSkill skill)
         {
+            if (skill.skillData.iSkillId == LanHooks.FlashId && LanHooks.FlashComboWindow(actor.behavior.logicMovement.state))
+                return skill.iRestCoolDownFrames > 0;
             if (skill.iRestCoolDownFrames > 0 || (skill.skillData.StatusChange == 0 &&
                 actor.mCommCD.IsInCDByCapIndex(skill.skillData.iCapIndex))) return true;
             // CmdPre handles direct casts before the windup and RunAttack checks.
@@ -409,7 +411,8 @@ namespace WemobaLan
                 (_slot.Source == BufferSource.LogicBlockedSkill && age < 0.050f) || Blocked(actor, skill)) return;
             string failure = string.Empty;
             if (skill.IsNormalSkill() ? !actor.m_BuffCtrlEffect.IsCanCastNormalSkill(ref failure)
-                : !skill.IsDirectCast() && !actor.m_BuffCtrlEffect.IsCanCastSkill(ref failure, false)) return;
+                : !skill.IsDirectCast() && !actor.m_BuffCtrlEffect.IsCanCastSkill(ref failure,
+                    _slot.SkillId == LanHooks.FlashId && LanHooks.FlashComboWindow(actor.behavior.logicMovement.state))) return;
 
             BattleDriver driver = BattleDriver.Instance;
             BattleInput input = V.M.CreateSkillInput(_slot.SkillId, _slot.IsManual, _slot.Pos, _slot.Dir, -1);
