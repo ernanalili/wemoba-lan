@@ -31,6 +31,7 @@ namespace WemobaLan
         // Submission is not proof of physical refresh. API 30+ needs both votes.
         private static volatile int _submittedFps = -1;
         private static volatile int _lastRequestedFps = -1;
+        private static int _refreshRetries;
         private static float _lastApplyRealtime = -999f;
         private static float _nextDisplayCheck;
         private static bool _reapplyAfterTransition;
@@ -300,9 +301,10 @@ namespace WemobaLan
             }
             if (targetFps == _lastRequestedFps)
             {
-                if (!force && _submittedFps == targetFps) return;
-                if (now - _lastApplyRealtime < (force ? 0.05f : 3f)) return;
+                if (!force && (_submittedFps == targetFps || _refreshRetries >= 3)) return;
+                if (now - _lastApplyRealtime < (force ? 0.05f : 3f * (1 << _refreshRetries))) return;
             }
+            _refreshRetries = force || targetFps != _lastRequestedFps ? 0 : _refreshRetries + 1;
             _lastRequestedFps = targetFps;
             _lastApplyRealtime = now;
             _submittedFps = -1;

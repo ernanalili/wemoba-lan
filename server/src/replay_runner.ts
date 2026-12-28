@@ -1646,10 +1646,9 @@ export class ReplayRunner {
       return;
     }
 
-    const effectiveTickMs = Math.max(
-      10,
-      Math.floor(vroom.baseTickMs / Math.max(1, vroom.speedMult)),
-    );
+    // Match live rooms. Keep the wire tick integer and round only timer delays.
+    const exactTickMs = vroom.baseTickMs === 66 ? 1000 / 15 : vroom.baseTickMs;
+    const effectiveTickMs = exactTickMs / Math.max(1, vroom.speedMult);
 
     if (
       vroom.session &&
@@ -1658,7 +1657,7 @@ export class ReplayRunner {
         VIRTUAL_REPLAY_BACKPRESSURE_BYTES
     ) {
       vroom.nextTickDeadlinePerf = performance.now() + effectiveTickMs;
-      this.scheduleNextVirtualTick(vroom, effectiveTickMs);
+      this.scheduleNextVirtualTick(vroom, Math.max(1, Math.round(effectiveTickMs)));
       return;
     }
 

@@ -174,7 +174,9 @@ namespace WemobaLan
         private int _lastStepRenderFrame = -1;
         private int _stepsThisRenderFrame = 0;
         private float _renderFrameStepElapsedSec = 0f;
-        private float _lastLogicStepWallTime = -1f;
+        private double _nextStepDeadline;
+        internal static int VisualStepHz = 15;
+        internal static float VisualFrameSec;
         private int _lastPollRenderFrame = -1;
 
         // Local 15Hz tick accumulator used once MatchEndReported == true so PvcMobaPhase_Complete
@@ -232,7 +234,7 @@ namespace WemobaLan
             _lastStepRenderFrame = -1;
             _stepsThisRenderFrame = 0;
             _renderFrameStepElapsedSec = 0f;
-            _lastLogicStepWallTime = -1f;
+            _nextStepDeadline = 0.0;
             _lastPollRenderFrame = -1;
 
             _lastMoveForwardSendTime = 0f;
@@ -292,7 +294,7 @@ namespace WemobaLan
             _lastStepRenderFrame = -1;
             _stepsThisRenderFrame = 0;
             _renderFrameStepElapsedSec = 0f;
-            _lastLogicStepWallTime = -1f;
+            _nextStepDeadline = 0.0;
             _lastPollRenderFrame = -1;
             _lastMoveForwardSendTime = 0f;
             _lastLocalNonNormalSkillSendTime = -10f;
@@ -1400,6 +1402,8 @@ namespace WemobaLan
             // animation and opens the native Victory/Defeat settlement panel!
             if (WemobaLanSession.MatchEndReported)
             {
+                VisualStepHz = 15;
+                VisualFrameSec = 1f / WemobaGraphicsQuality.ResolveTargetFps();
                 if (_currFrame == 0L && WemobaLanSession.LastMatchWinningTeam == 0)
                 {
                     ForceExitBattleToLobby();
@@ -1596,8 +1600,6 @@ namespace WemobaLan
                 return;
             }
 
-            // Smooth 4-tier adaptive catch-up capped STRICTLY per render frame (<= 10 steps & 12/14ms budget in catch-up,
-            // one step in normal following) so multiple Unity FixedUpdate ticks in one render frame NEVER spiral into ANR.
             long backlog = (long)WemobaLanSession.HighestReceivedFrame - _currFrame;
             if (backlog <= 0L)
             {
@@ -1619,40 +1621,26 @@ namespace WemobaLan
                 {
                 }
             }
-            int normalQuota = replayFast ? Math.Min(MAX_CATCHUP_STEPS_PER_RENDER_FRAME, Math.Max(4, rCtrl.SpeedMult + 1)) : MAX_NORMAL_STEPS_PER_RENDER_FRAME;
-            int renderFrameQuota = (backlog >= 6L || (replayFast && backlog > (long)normalQuota))
-                ? MAX_CATCHUP_STEPS_PER_RENDER_FRAME
-                : normalQuota;
-            if (_stepsThisRenderFrame >= renderFrameQuota)
-            {
-                return;
-            }
+            // Reserve burst processing for reconnect history or a multi-second stall.
+            // Once recovery begins, finish the original batch even as the queue shrinks.
+            bool isCatchingUp = replayFast ? backlog > 90L :
+                (backlog > 45L || _currFrame < _catchUpTarget ||
+                 (backlog >= 10L && _currFrame < WemobaLanSession.ReconnectViewFrame));
+            if (isCatchingUp && _currFrame >= _catchUpTarget)
+                _catchUpTarget = WemobaLanSession.HighestReceivedFrame;
 
-            // Gentle jitter-buffer pacing for 1..5 frame micro-bursts so 2-packet TCP coalescing never
-            // runs 2 full logic ticks in one 16.6ms render frame or snaps visual velocity across a cliff.
-            if (!replayFast && backlog <= 5L && _lastLogicStepWallTime > 0f)
-            {
-                float nowWall = Time.realtimeSinceStartup;
-                float elapsedSinceStep = nowWall - _lastLogicStepWallTime;
-                float minStepInterval = (backlog == 1L) ? 0.056f
-                    : ((backlog == 2L) ? 0.050f
-                    : ((backlog == 3L) ? 0.036f : 0.020f));
-                if (elapsedSinceStep >= 0f && elapsedSinceStep < minStepInterval)
-                {
-                    return;
-                }
-            }
+            bool paced = !isCatchingUp && !replayFast;
+            int stepHz = paced ? 15 + (int)Math.Min(15L, backlog - 1L) : 15;
+            double batchStart = Time.realtimeSinceStartup;
+            if (paced && batchStart < _nextStepDeadline) return;
 
-            int tierMaxSteps = backlog > 45L ? MAX_CATCHUP_STEPS_PER_RENDER_FRAME
-                : (replayFast ? normalQuota : (backlog >= 10L ? 8 : (backlog >= 6L ? 2 : 1)));
-            int remainingQuota = renderFrameQuota - _stepsThisRenderFrame;
-            int maxSteps = (tierMaxSteps < remainingQuota) ? tierMaxSteps : remainingQuota;
-            // Audit #1 [P2-2]: Only disable visual smoothing during real catch-up (>=10 frames),
-            // never on normal 2..3-frame WiFi micro-jitter; during replay fast-forward keep isCatchingUp=false
-            // when stepping within normalQuota so regular smooth interpolation paths are exercised.
-            bool isCatchingUp = replayFast ? (backlog > 90L) : (backlog >= 10L);
-            if (isCatchingUp) _catchUpTarget = WemobaLanSession.HighestReceivedFrame;
-            float frameStepBudgetSec = (backlog > 45L) ? 0.014f : MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC;
+            int quota = isCatchingUp ? MAX_CATCHUP_STEPS_PER_RENDER_FRAME :
+                (replayFast ? Math.Min(MAX_CATCHUP_STEPS_PER_RENDER_FRAME, Math.Max(4, rCtrl.SpeedMult + 1))
+                            : MAX_NORMAL_STEPS_PER_RENDER_FRAME);
+            int maxSteps = quota - _stepsThisRenderFrame;
+            VisualFrameSec = 1f / WemobaGraphicsQuality.ResolveTargetFps();
+            float frameStepBudgetSec = isCatchingUp ? MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC :
+                Mathf.Min(MAX_STEP_BUDGET_PER_RENDER_FRAME_SEC, 0.6f * VisualFrameSec);
             // Stop between steps even when a single expensive step exhausts the budget.
             int stepped = 0;
             while (stepped < maxSteps && !m_bWillEndBattle && !m_bBattleIsFinished)
@@ -1674,9 +1662,15 @@ namespace WemobaLan
                 }
 
                 float stepT0 = Time.realtimeSinceStartup;
+                // Carry render quantization forward, but never bank a burst during a
+                // network gap. Advance only after acquiring the next contiguous frame.
+                double period = 1.0 / stepHz;
+                if (!paced || batchStart - _nextStepDeadline > period * 0.5)
+                    _nextStepDeadline = batchStart;
+                _nextStepDeadline += period;
+                VisualStepHz = stepHz;
                 ExecuteSingleAuthoritativeFrame(fb, isCatchingUp);
                 float stepEnd = Time.realtimeSinceStartup;
-                _lastLogicStepWallTime = stepEnd;
                 float stepDt = stepEnd - stepT0;
                 if (stepDt > 0f)
                 {

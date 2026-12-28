@@ -93,6 +93,7 @@ namespace WemobaLan
         private Vector3 _visualStart, _visualTarget;
         private Quaternion _turnStart, _turnTarget;
         private float _visualProgress;
+        private bool _visualPending;
         private bool _turnActive;
         private bool _hasVisualState;
         private bool _visualGlideActive;
@@ -574,16 +575,15 @@ namespace WemobaLan
 
             // Rebase early arrivals on the last displayed pose, never on the
             // temporary logic Transform installed by SnapVisualBeforeTick.
-            _visualStart = _visualPos;
             _visualTarget = finalFloat;
-            _visualProgress = 0f;
+            _visualPending = true;
             _turnActive = !mActor.isLockMoveDir && _hasLogicFaceDir && _visualForward != forward;
             if (_turnActive)
             {
                 _turnStart = Quaternion.LookRotation(_visualForward);
                 _turnTarget = Quaternion.LookRotation(forward);
             }
-            _visualGlideActive = _visualStart != _visualTarget || _turnActive;
+            _visualGlideActive = _visualPos != _visualTarget || _turnActive;
             _hasVisualState = true;
             if (trans != null && !isDead)
             {
@@ -1351,8 +1351,17 @@ namespace WemobaLan
             // RunDriver.Update runs once per render frame, after lockstep. A short
             // slide and a full walk step occupy the same interval (6/8 frames at
             // 90/120 Hz). Scaled delta also follows replay speed and pause.
-            int fps = DecimalMath.iFramesPerSecond > 0 ? DecimalMath.iFramesPerSecond : LOGIC_FPS;
-            _visualProgress = Mathf.Clamp01(_visualProgress + Time.deltaTime * fps);
+            // Multiple ticks may publish targets before this render. Start just
+            // one glide to the final pose, without charging a preceding long stall.
+            float delta = Time.deltaTime;
+            if (_visualPending)
+            {
+                _visualPending = false;
+                _visualStart = _visualPos;
+                _visualProgress = 0f;
+                delta = Mathf.Min(delta, Time.timeScale * WemobaLanLockstepDriver.VisualFrameSec);
+            }
+            _visualProgress = Mathf.Clamp01(_visualProgress + delta * WemobaLanLockstepDriver.VisualStepHz);
             _visualPos = Vector3.Lerp(_visualStart, _visualTarget, _visualProgress);
             if (_disableRefCount > 0) _visualPos.y = trans.position.y;
             trans.position = _visualPos;

@@ -10335,8 +10335,11 @@ namespace WemobaLan
             }
             if (arrow.mNowSpeed == arrow.mArrowSpeed)
             {
-                arrow.mGraphicTime += DecimalMath.FloatD3ToIntD4(fGraphicDeltaTime);
-                long dist = arrow.mArrowSpeed * arrow.mGraphicTime / 10000L + arrow.mAccDistance;
+                // Online owns this visual-only counter until the arrow resets it
+                // to zero. Keep nanoseconds per arrow and convert the total to D4.
+                arrow.mGraphicTime += (long)((double)fGraphicDeltaTime * 1000000000.0 + 0.5);
+                long graphicD4 = arrow.mGraphicTime / 100000L;
+                long dist = arrow.mArrowSpeed * graphicD4 / 10000L + arrow.mAccDistance;
                 LogicVector3 offset = default(LogicVector3);
                 offset.x = (int)((long)arrow.mFace.x * dist / 10000L);
                 offset.y = (int)((long)arrow.mFace.y * dist / 10000L);

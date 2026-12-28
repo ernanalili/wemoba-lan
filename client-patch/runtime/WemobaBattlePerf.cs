@@ -98,7 +98,7 @@ namespace WemobaLan
             portraitDue = Due(ref portrait, (int)(time * 10));
             portraitHighDue = Due(ref portraitHigh, (int)(time * 15));
             highRefresh = WemobaGraphicsQuality.ResolveTargetFps() > 60;
-            hudDue = highRefresh || Due(ref hud, (int)(time * 30));
+            hudDue = Due(ref hud, (int)(time * (highRefresh ? 60 : 30)));
         }
 
         private static bool Reduced()
@@ -169,18 +169,14 @@ namespace WemobaLan
         {
             if (text.mList.Count == 0) return true;
             Sample();
-            return Reduced() && !hudDue;
+            return (highRefresh || Reduced()) && !hudDue;
         }
 
         public static void UpdatePanel(UIPanel panel)
         {
-            if (Reduced())
-            {
-                Sample();
-                // One clock only. A second frame-divisor gate can discard a
-                // whole time bucket. Moving panels follow every high-FPS frame.
-                if (!hudDue && panel.drawCalls.size != 0 && WemobaHudPerf.IsMovingPanel(panel)) return;
-            }
+            Sample();
+            if (!hudDue && (highRefresh || Reduced()) && panel.drawCalls.size != 0 &&
+                WemobaHudPerf.IsMovingPanel(panel)) return;
             panel.UpdateSelf();
         }
 
@@ -205,8 +201,9 @@ namespace WemobaLan
                     Vector3 pos = parent == null ? h.posInRange : parent.InverseTransformPoint(h.posInRange);
                     pos.z = 0;
                     Sample();
-                    if (wasVisible && !highRefresh && h.attachedActor.battleActor != null &&
-                        h.attachedActor.battleActor.ActorType != 0 && (pos - h.trans.localPosition).sqrMagnitude <= 0.25f)
+                    if (wasVisible && h.attachedActor.battleActor != null &&
+                        h.attachedActor.battleActor.ActorType != 0 &&
+                        (!hudDue || (pos - h.trans.localPosition).sqrMagnitude <= 0.25f))
                     {
                         h.UpdateVisible();
                         return;
