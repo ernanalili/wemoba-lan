@@ -1754,8 +1754,22 @@ namespace WemobaPatcher
             InsertBeforeEveryRet(completeOnEnter, onBattleComplete, il => new Instruction[] { il.Create(OpCodes.Ldarg_1) });
 
             // H-07b: Crystal Settlement Re-entrancy & Rapid-Click Crash Guards
+            TypeDefinition resultEfx = RequireType(mod, "Moba.BattleResultEfx");
+            MethodDefinition showResult = RequireMethod(resultEfx, "ShowBattleResultFrame", 0);
+            MethodDefinition updateResult = RequireMethod(resultEfx, "Update", 0);
+            Instruction storeShown = updateResult.Body.Instructions[updateResult.Body.Instructions.Count - 2];
+            if (storeShown.OpCode != OpCodes.Stfld || storeShown.Operand != RequireField(resultEfx, "m_bResultFrameShow") ||
+                storeShown.Previous.OpCode != OpCodes.Ldc_I4_1 || storeShown.Previous.Previous.OpCode != OpCodes.Ldarg_0 ||
+                storeShown.Previous.Previous.Previous.Operand != showResult)
+                throw new InvalidOperationException("Unexpected BattleResultEfx.Update completion store");
+            ILProcessor resultIL = updateResult.Body.GetILProcessor();
+            resultIL.Remove(storeShown.Previous);
+            resultIL.Remove(storeShown.Previous);
+            resultIL.Remove(storeShown);
+            InsertBeforeEveryRet(RequireMethod(RequireType(mod, "ResultFrameCtrl"), "OnShow", 1),
+                ImportHook(mod, hooksType, "OnResultFrameShown", 0), null);
             PrependBoolInterceptVoid(
-                RequireMethod(RequireType(mod, "Moba.BattleResultEfx"), "ShowBattleResultFrame", 0),
+                showResult,
                 ImportHook(mod, hooksType, "GuardShowBattleResultFrame", 1),
                 Instruction.Create(OpCodes.Ldarg_0)
             );
@@ -9651,7 +9665,9 @@ namespace WemobaPatcher
             verifiedPkg3.Add(sendSig);
 
             MethodDefinition pvcFinish = RequireMethod(RequireType(mod, "Moba.BattlePvcMobaResultEvaluator"), "OnBattleFinished", 0);
-            PrependVoidCall(pvcFinish, ImportHook(mod, hooksType, "OnPrePvcBattleFinished", 0));
+            PrependVoidCall(pvcFinish, ImportHook(mod, hooksType, "OnPrePvcBattleFinished", 1), Instruction.Create(OpCodes.Ldarg_0));
+            InsertBeforeEveryRet(RequireMethod(pvcFinish.DeclaringType, "SetPVCBattleStatistic", 1),
+                ImportHook(mod, hooksType, "OnPvcStatisticsSaved", 0), null);
             InsertBeforeEveryRet(pvcFinish, ImportHook(mod, hooksType, "OnPostPvcBattleFinished", 1), il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
             verifiedPkg3.Add(pvcFinish);
 
