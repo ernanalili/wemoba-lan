@@ -2749,6 +2749,27 @@ namespace WemobaLan
             return isFading;
         }
 
+        // B.9: HideController::GetHideState(BattleActor) allow aggroed neutral monsters to chase locked target into grass
+        public static bool ShouldSuppressGrassHideForWatcher(bool isFading, HideController hc, BattleActor watcher)
+        {
+            if (hc != null && watcher != null && IsMobaNeutral(watcher) &&
+                watcher.m_AISystem != null && watcher.AIActorAIVisual != null)
+            {
+                BattleActor owner = hc.owner;
+                ActorAIVisual vis = watcher.AIActorAIVisual;
+                if (owner != null && owner.actorInfo != null && vis.IsLockTarget() && vis.GetTarget() == owner)
+                {
+                    LogicVector3 spawn = watcher.m_AISystem.m_BevTreeInputData.backSpwanParam.spwanPos;
+                    long reach = watcher.m_AISystem.GetTraceRadius() + 35000L;
+                    if (SpawnDistanceSq(owner, spawn) <= reach * reach)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return ShouldIgnoreHideFadeInLogic(isFading);
+        }
+
         // C.11 + Stage B Offline Custom Red-Team: Guard GodxBotRoster::Result online & remap Red-team offline custom
         public static bool ShouldSkipOfflineBotRosterResult(PvpBattleStatistic stats)
         {
@@ -10051,11 +10072,11 @@ namespace WemobaLan
             return result > uint.MaxValue ? uint.MaxValue : (uint)result;
         }
 
-        // Called after sharing, once per recipient. Never scale buildings or timed grants.
+        // Called after sharing, once per recipient. Never scale neutral monsters, buildings, or timed grants.
         public static uint CatchUpCombatExp(uint exp, BattleRecordSystem record, ActorInfo from, ActorInfo to)
         {
             if (exp == 0 || !(record is BattlePvcMobaRecordSystem) || from == null || from.battleActor == null ||
-                from.battleActor.ActorType < 0 || from.battleActor.ActorType > 3 || to == null || to.RoleData == null ||
+                from.battleActor.ActorType < 0 || from.battleActor.ActorType > 1 || to == null || to.RoleData == null ||
                 to.RoleData.Level >= 10 || to.battleActor == null || to.battleActor.ActorType != 0 ||
                 to.battleActor.Team == null || record.mBattle == null) return exp;
             FightDistributeDesc row = record.GetFightDistribute(record.GetFightMode());
