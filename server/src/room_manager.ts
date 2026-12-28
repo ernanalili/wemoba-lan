@@ -5189,6 +5189,13 @@ export class RoomManager {
   private applyBpPickChoice(room: Room, targetPlayer: RoomPlayer, heroId: number, skinId: number): void {
     const bp = room.bpState;
     if (!bp || bp.stage !== 'PICK') return;
+    if (
+      !bp.activeSlots.includes(targetPlayer.slot) ||
+      bp.lockedSlots.has(targetPlayer.slot) ||
+      bp.stepDoneSlots.has(targetPlayer.slot)
+    ) {
+      return;
+    }
     targetPlayer.heroId = heroId;
     targetPlayer.skinId = skinId > 0 ? skinId : defaultSkinIdForHero(heroId);
     targetPlayer.ready = true;
@@ -5347,8 +5354,9 @@ export class RoomManager {
       return;
     }
     if (bp.stage === 'PICK') {
+      const timeoutStepIndex = bp.stepIndex;
       for (const s of Array.from(bp.activeSlots)) {
-        if (bp.stepDoneSlots.has(s)) continue;
+        if (bp.stepDoneSlots.has(s) || bp.lockedSlots.has(s)) continue;
         const p = room.slots.get(s);
         if (!p) continue;
         const hover = bp.hoverBySlot.get(s) ?? 0;
@@ -5364,7 +5372,12 @@ export class RoomManager {
           const chosen = this.pickDeterministicBpHero(room, bp);
           this.applyBpPickChoice(room, p, chosen.heroId, chosen.defaultSkinId);
         }
-        if (room.state !== 'BP_DRAFT' || !room.bpState || room.bpState.stage !== 'PICK') {
+        if (
+          room.state !== 'BP_DRAFT' ||
+          room.bpState !== bp ||
+          bp.stage !== 'PICK' ||
+          bp.stepIndex !== timeoutStepIndex
+        ) {
           return;
         }
       }

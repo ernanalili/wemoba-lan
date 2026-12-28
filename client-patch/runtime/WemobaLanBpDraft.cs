@@ -300,7 +300,7 @@ namespace WemobaLan
             else if (bp.Stage == "PICK")
             {
                 bool locked = bp.IsSlotLocked(mySlot);
-                title = isMyTurn ? "轮到你选人！" : "等待" + side + "选人" + (locked ? "" : "（可预选）");
+                title = isMyTurn ? "轮到你选人！超时将锁定预选或随机分配" : "等待" + side + "选人" + (locked ? "" : "（可预选，超时将锁预选或随机）");
                 button = isMyTurn ? "锁定英雄" : (locked ? "已锁定" : "等待选人");
             }
             else
@@ -315,7 +315,7 @@ namespace WemobaLan
                     if (player.Ready) ready++;
                     if (player.Slot == mySlot) mine = player.Ready;
                 }
-                title = "最终调整：可换英雄、皮肤和技能";
+                title = "最终调整：可换皮肤/技能，点队友「换」互换英雄";
                 button = (!mine ? "确认就绪" : (isHost ? "立即开战" : "已就绪")) + "(" + ready + "/" + total + ")";
                 enabled = !mine || isHost;
             }
@@ -733,12 +733,21 @@ namespace WemobaLan
                 WemobaLanNativeRoomUI.ShowToast("当前不是你的禁用回合");
                 return true;
             }
-            if (bp.IsSlotLocked(WemobaLanSession.MySlot)) return true;
-            _localBpHoverHeroId = clickedHeroId;
-            if (bp.Stage == "PICK" && ctrl != null)
+            if (bp.IsSlotLocked(WemobaLanSession.MySlot))
             {
-                try { ctrl.SelectHeroFuc(go); } catch { }
+                WemobaLanNativeRoomUI.ShowToast("英雄已锁定，调整阶段可与队友交换");
+                return true;
             }
+            if (bp.Stage == "PICK")
+            {
+                if (ctrl == null) return true;
+                ctrl.SelectHeroFuc(go);
+                if (ctrl.heroModel == null || ctrl.heroModel.heroId != clickedHeroId)
+                {
+                    return true;
+                }
+            }
+            _localBpHoverHeroId = clickedHeroId;
             WemobaLanSession.RequestBpHover(clickedHeroId);
             RefreshHeroSelectBp(ctrl, snap);
             return true;
