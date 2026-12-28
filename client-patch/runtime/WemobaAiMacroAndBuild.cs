@@ -954,7 +954,7 @@ namespace WemobaLan
                 {
                     BattleActor e = enemies[i];
                     if (!IsAliveActor(e)) continue;
-                    if (e.ActorType == 0 || e.ActorType == 1)
+                    if (e.ActorType == 0 || e.ActorType == 1 || WemobaSmartAiV2.IsLaneBaron(e))
                     {
                         if (DistSqXZ(basePos, e.GetPosition()) <= DIST_BASE_CRISIS_SQ)
                         {
@@ -964,7 +964,7 @@ namespace WemobaLan
                     }
                 }
 
-                // Only trigger base-defense recall when an enemy hero/minion is ACTUALLY threatening the base!
+                // Only trigger base-defense recall when an enemy hero/minion/baron is ACTUALLY threatening the base!
                 // Never permanently loop 2 bots in recall simply because base HP previously dropped below 80%.
                 if (enemyThreatNearBase)
                 {
