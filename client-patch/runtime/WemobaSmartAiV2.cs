@@ -369,6 +369,47 @@ namespace WemobaLan
 
         // ==================== Module 1: Utility Target Scoring & Anti-Jitter Vision ====================
 
+        internal static bool ForcedTarget(BattleActor owner)
+        {
+            return !owner.mTomatoMgr.CanAISwitchTarget() || owner.mTomatoMgr.HasTomato(Moba.Tomato.TomatoDef.Taunt);
+        }
+
+        internal static bool IsLaneBaron(BattleActor actor)
+        {
+            if (actor.ActorType != 2 || (actor.Team.m_TeamType != BattleTeamType.TeamType_Red &&
+                actor.Team.m_TeamType != BattleTeamType.TeamType_Blue)) return false;
+            int id = actor.actorInfo.iRole;
+            return id == 2537 || id == 2538 || id == 2734 || id == 2735;
+        }
+
+        // Called after the monster visual's own lock checks, before it retains a building.
+        internal static bool KeepMonsterTarget(ActorAIVisual visual, BattleActor target)
+        {
+            BattleActor owner = visual.m_Owner;
+            if (target != null && target.ActorType >= 4 && target.ActorType <= 6 &&
+                IsLaneBaron(owner) && !ForcedTarget(owner))
+            {
+                List<BattleActor> enemies = owner.OwnerBattle.GetOppositeTeam(owner.Team).Members;
+                BattleActor nearest = null;
+                long best = RangeSq(visual.m_VisualRange);
+                for (int i = 0; i < enemies.Count; i++)
+                {
+                    BattleActor m = enemies[i];
+                    if (m == null || m.ActorType != 1 || !visual.IsTargetValid(m)) continue;
+                    long d = DistanceSq(owner, m);
+                    if (d > best || (d == best && nearest != null && m.ActorId >= nearest.ActorId)) continue;
+                    nearest = m;
+                    best = d;
+                }
+                if (nearest != null)
+                {
+                    visual.m_Target = nearest;
+                    return true;
+                }
+            }
+            return visual.LastTargetValid(target);
+        }
+
         public static bool InterceptHeroUpdateVision(ActorAIHeroVisual visual)
         {
             if (visual == null || visual.m_Owner == null) return false;
@@ -419,7 +460,7 @@ namespace WemobaLan
                 }
             }
 
-            if (visual.m_LockTargetType != AILockTargetType.LOCK_NONE)
+            if (visual.m_LockTargetType != AILockTargetType.LOCK_NONE || ForcedTarget(owner))
             {
                 visual.OnCheckTargetChange();
                 return true;
@@ -477,6 +518,8 @@ namespace WemobaLan
             long bestBuildingDistSq = long.MaxValue;
 
             BattleActor bestMinion = null;
+            BattleActor baron = null;
+            long baronSq = long.MaxValue;
             int bestMinionScore = int.MinValue;
 
             List<BattleActor> oppMembers = oppTeam.Members;
@@ -528,6 +571,14 @@ namespace WemobaLan
                         bestMinion = cand;
                     }
                 }
+                else if (IsLaneBaron(cand))
+                {
+                    if (distSq < baronSq || (distSq == baronSq && cand.ActorId < baron.ActorId))
+                    {
+                        baron = cand;
+                        baronSq = distSq;
+                    }
+                }
                 else if (cType == 6)
                 {
                     // Base Crystal: NEVER target while shielded by unbroken lane towers (mKBNode.HasBefore / !CanBeDoHurt)
@@ -562,7 +613,7 @@ namespace WemobaLan
 
             // Decision hierarchy:
             // 1) Immediate execute hero <= 18% HP
-            // 2) Guaranteed 1-hit last-hit minion
+            // 2) Lane baron, then guaranteed 1-hit last-hit minion
             // 3) Exposed Base Crystal when oppDead >= 2 or minions tanking
             // 4) High-value enemy hero with 650ms / +1200 hysteresis protection
             // 5) Minion-tanked Tower/Building
@@ -575,6 +626,11 @@ namespace WemobaLan
             {
                 chosen = bestImmExecHero;
                 chosenScore = bestImmExecScore;
+            }
+            else if (baron != null)
+            {
+                chosen = baron;
+                chosenScore = 16000;
             }
             else if (bestLastHitMinion != null)
             {
@@ -955,6 +1011,7 @@ namespace WemobaLan
         // Reject crossing the protected disk even if both endpoints are outside it.
         internal static bool BlocksAdvance(BattleActor owner, LogicVector3 dest)
         {
+            if (ForcedTarget(owner)) return false;
             int idx = GetSlotIndex(owner);
             if (_slots[idx].InTowerRetreat) return true;
             BattleActor t = RetreatBuilding(owner, ref _slots[idx]);
@@ -1023,6 +1080,7 @@ namespace WemobaLan
         public static int OverrideCheckUnderTowerEscape(BattleActor actor)
         {
             if (ResolveHeroAiTier(actor) == TIER_VANILLA && !IsOfflineEasyBotHero(actor)) return -1;
+            if (ForcedTarget(actor)) return 0;
             Battle battle = actor.OwnerBattle;
             EnsureBattleFresh(battle);
             int idx = GetSlotIndex(actor);
@@ -1078,6 +1136,7 @@ namespace WemobaLan
             BattleActor owner = input.owner;
             int tier = ResolveHeroAiTier(owner);
             if (tier == TIER_VANILLA) return -1;
+            if (ForcedTarget(owner)) return 0;
 
             if (owner.m_BuffCtrlEffect == null || !owner.m_BuffCtrlEffect.IsCanMove()) return 0;
 
@@ -1219,6 +1278,7 @@ namespace WemobaLan
             int tier = ResolveHeroAiTier(owner);
             bool easyBotSafeTp = (tier == TIER_VANILLA) && IsOfflineEasyBotHero(owner);
             if (tier == TIER_VANILLA && !easyBotSafeTp) return -1;
+            if (ForcedTarget(owner)) return 0;
 
             if (owner.mAutoCtrl == null || owner.m_AISystem == null ||
                 !TpPermission.CheckBevTomatoOrConfig(owner, Bev_AIAutoControlType.BEV_AUTO_TP)) return 0;
@@ -1355,10 +1415,186 @@ namespace WemobaLan
 
         // ==================== Module 3: Armor-Mitigated Last-Hit, Power-Play Push & Optimal Skill Level-Up ====================
 
+        // Shared scratch, like _kitePathBuf. MoveByPath consumes the list synchronously.
+        internal static readonly List<LogicVector3> EscapePath = new List<LogicVector3>(32);
+        private static readonly int[] escapeX = new int[1152], escapeZ = new int[1152];
+
+        private struct TowerZone
+        {
+            public LogicVector3 Center;
+            public int Radius;
+            public int Id;
+        }
+
+        private static readonly List<TowerZone> escapeZones = new List<TowerZone>(12);
+
+        // ClipsVertex compares cross^2 / length^2 with radius^2 without overflowing Int64.
+        // A hero already inside may only move monotonically outward.
+        private static int BlockingTower(LogicVector3 a, LogicVector3 b)
+        {
+            int hit = -1;
+            long nearest = long.MaxValue;
+            for (int i = 0; i < escapeZones.Count; i++)
+            {
+                TowerZone zone = escapeZones[i];
+                LogicVector3 c = zone.Center;
+                long d = DistanceSq(a, c);
+                long radiusSq = RangeSq(zone.Radius);
+                if (d < radiusSq)
+                {
+                    if (((long)a.x-c.x)*(b.x-a.x) + ((long)a.z-c.z)*(b.z-a.z) >= 0) continue;
+                }
+                else if (DistanceSq(b, c) >= radiusSq &&
+                    !WemobaAuthNavEngine.ClipsVertex(a.x,a.z,b.x,b.z,c.x,c.z,zone.Radius)) continue;
+                if (hit < 0 || d < nearest || (d == nearest && zone.Id < escapeZones[hit].Id))
+                {
+                    hit = i;
+                    nearest = d;
+                }
+            }
+            return hit;
+        }
+
+        private static bool EscapeLeg(LogicVector3 a, LogicVector3 b, ref long length, out int hit)
+        {
+            hit = BlockingTower(a, b);
+            if (hit >= 0) return false;
+            int count;
+            bool partial;
+            if (!LanHooks.Nav.FindPathD4(a.x, a.z, b.x, b.z, escapeX, escapeZ, escapeX.Length,
+                out count, out partial) || partial || count == 0) return false;
+            for (int i = 1; i < count; i++)
+            {
+                LogicVector3 next = new LogicVector3(escapeX[i], a.y, escapeZ[i]);
+                hit = BlockingTower(a, next);
+                if (hit >= 0 || LanHooks.WallD4(a, next)) return false;
+                length += IntSqrt64(DistanceSq(a, next));
+                a = next;
+            }
+            return DistanceSq(a, b) == 0;
+        }
+
+        private static LogicVector3 TowerOffset(TowerZone zone, LogicVector3 direction)
+        {
+            NormalizeXZ(ref direction);
+            // RunByPath may advance to the next waypoint within 3m of this one.
+            long radius = zone.Radius + 32000L;
+            LogicVector3 p = zone.Center;
+            p.x += (int)(direction.x * radius / 10000);
+            p.z += (int)(direction.z * radius / 10000);
+            return LanHooks.ProjectHeroD4(p);
+        }
+
+        private static bool EscapeAroundTower(LogicVector3 a, LogicVector3 b, TowerZone zone, int preferred)
+        {
+            LogicVector3 axis = b - a;
+            if (!NormalizeXZ(ref axis)) return false;
+            long best = long.MaxValue;
+            LogicVector3 first = a, last = a;
+            LogicVector3 shift = new LogicVector3((int)((long)axis.x * zone.Radius / 10000), 0,
+                (int)((long)axis.z * zone.Radius / 10000));
+            for (int i = 0; i < 2; i++)
+            {
+                int side = i == 0 ? preferred : -preferred;
+                LogicVector3 mid = TowerOffset(zone, new LogicVector3(-axis.z * side, 0, axis.x * side));
+                // Try a single apex, then two shoulders for near-diameter crossings.
+                for (int wide = 0; wide <= 1; wide++)
+                {
+                    LogicVector3 p = wide == 0 ? mid : LanHooks.ProjectHeroD4(mid - shift);
+                    LogicVector3 q = wide == 0 ? mid : LanHooks.ProjectHeroD4(mid + shift);
+                    long length = 0;
+                    int hit;
+                    if (!EscapeLeg(a, p, ref length, out hit) ||
+                        (wide != 0 && !EscapeLeg(p, q, ref length, out hit)) ||
+                        !EscapeLeg(q, b, ref length, out hit) || length >= best) continue;
+                    first = p;
+                    last = q;
+                    best = length;
+                }
+            }
+            if (best == long.MaxValue) return false;
+            EscapePath.Add(first);
+            if (DistanceSq(first, last) != 0) EscapePath.Add(last);
+            return true;
+        }
+
+        internal static List<LogicVector3> SafeEscapePath(BattleActor owner, List<LogicVector3> path)
+        {
+            BattleTeam enemy = owner.OwnerBattle.GetOppositeTeam(owner.Team);
+            List<BattleActor> towers = WemobaAiVisionAndDodge.Alive(enemy, 5);
+            escapeZones.Clear();
+            for (int i = 0; i < towers.Count; i++)
+            {
+                BattleActor t = towers[i];
+                if (t.ActorType != 5 || t.actorInfo.IsDead()) continue;
+                escapeZones.Add(new TowerZone { Center = t.actorInfo.Position, Id = t.ActorId,
+                    Radius = GetSpecificTowerRangeD4(t, owner) + 8000 });
+            }
+            if (escapeZones.Count == 0) return path;
+
+            EscapePath.Clear();
+            int preferred = (owner.ActorId & 1) == 0 ? 1 : -1;
+            LogicVector3 a = owner.actorInfo.Position;
+            int hit;
+            for (int i = 0; i < escapeZones.Count; i++)
+            {
+                TowerZone zone = escapeZones[i];
+                if (DistanceSq(a, zone.Center) >= RangeSq(zone.Radius)) continue;
+                LogicVector3 outward = a - zone.Center;
+                if (!NormalizeXZ(ref outward)) outward = owner.actorInfo.m_SpawnPos - a;
+                LogicVector3 exit = a;
+                long best = long.MaxValue;
+                for (int j = 0; j < 5; j++)
+                {
+                    int side = (j & 1) == 0 ? -preferred : preferred;
+                    LogicVector3 dir = j < 3 ? outward : LogicVector3.zero;
+                    if (j != 0) dir += new LogicVector3(-outward.z * side, 0, outward.x * side);
+                    LogicVector3 p = TowerOffset(zone, dir);
+                    long length = 0;
+                    if (DistanceSq(p, zone.Center) < RangeSq(zone.Radius) ||
+                        !EscapeLeg(a, p, ref length, out hit) || length >= best) continue;
+                    exit = p;
+                    best = length;
+                }
+                if (best == long.MaxValue)
+                {
+                    if (EscapePath.Count == 0) StopRun(owner);
+                    return EscapePath;
+                }
+                EscapePath.Add(exit);
+                a = exit;
+            }
+
+            // Discard lane nodes inside live tower circles and rejoin beyond them.
+            for (int i = 0; i < path.Count; i++)
+            {
+                LogicVector3 b = path[i];
+                if (DistanceSq(b, owner.actorInfo.Position) == 0) continue;
+                b = LanHooks.ProjectHeroD4(b);
+                long length = 0;
+                if (!EscapeLeg(a, b, ref length, out hit))
+                {
+                    if (hit < 0) break;
+                    TowerZone zone = escapeZones[hit];
+                    if (DistanceSq(b, zone.Center) < RangeSq(zone.Radius)) continue;
+                    if (!EscapeAroundTower(a, b, zone, preferred)) break;
+                }
+                EscapePath.Add(b);
+                a = b;
+            }
+            if (EscapePath.Count == 0) StopRun(owner);
+            return EscapePath;
+        }
+
         public static void TickEscapeStallRecovery(BevActionEscape node, BevNodeInputParam input)
         {
             if (node == null || input == null || input.owner == null) return;
             BattleActor owner = input.owner;
+            if (ForcedTarget(owner))
+            {
+                node.m_RunningStatus = BevRunningStatus.k_BRS_Finish;
+                return;
+            }
             int tier = ResolveHeroAiTier(owner);
             if (tier == TIER_VANILLA && !IsOfflineEasyBotHero(owner)) return;
             if (node.m_RunningStatus != BevRunningStatus.k_BRS_Executing) return;
@@ -1412,7 +1648,7 @@ namespace WemobaLan
             {
                 _kitePathBuf.Clear();
                 _kitePathBuf.Add(ownSpawn);
-                owner.behavior.logicMovement.MoveByPath(_kitePathBuf, node.OnLeaveFinished);
+                LanHooks.MoveEscapePath(owner.behavior.logicMovement, _kitePathBuf, node.OnLeaveFinished, input);
                 _slots[slotIdx].EscapeReissueMs = nowMs;
                 return;
             }
@@ -1448,7 +1684,7 @@ namespace WemobaLan
                     _kitePathBuf.Clear();
                     _kitePathBuf.Add(myPos);
                     _kitePathBuf.Add(ownSpawn);
-                    owner.behavior.logicMovement.MoveByPath(_kitePathBuf, node.OnLeaveFinished);
+                    LanHooks.MoveEscapePath(owner.behavior.logicMovement, _kitePathBuf, node.OnLeaveFinished, input);
                     _slots[slotIdx].EscapeReissueMs = nowMs;
                     return;
                 }
@@ -1519,7 +1755,7 @@ namespace WemobaLan
                     _kitePathBuf.Clear();
                     _kitePathBuf.Add(myPos);
                     _kitePathBuf.Add(dest);
-                    owner.behavior.logicMovement.MoveByPath(_kitePathBuf, node.OnLeaveFinished);
+                    LanHooks.MoveEscapePath(owner.behavior.logicMovement, _kitePathBuf, node.OnLeaveFinished, input);
                     _slots[slotIdx].EscapeReissueMs = nowMs;
                 }
             }
@@ -1584,6 +1820,7 @@ namespace WemobaLan
         {
             if (cond == null || input == null || input.owner == null) return -1;
             BattleActor owner = input.owner;
+            if (ForcedTarget(owner)) return -1;
             int tier = ResolveHeroAiTier(owner);
             if (tier == TIER_VANILLA && !IsOfflineEasyBotHero(owner)) return -1;
             EnsureBattleFresh(owner.OwnerBattle);
@@ -1593,7 +1830,8 @@ namespace WemobaLan
             if (owner.AIActorAIVisual == null || !owner.AIActorAIVisual.IsTargetValid()) return -1;
             BattleActor target = owner.AIActorAIVisual.GetTarget();
             if (target != null && BlocksAdvance(owner, target.GetPosition())) return 0;
-            if (target == null || (target.ActorType != 2 && target.ActorType != 3))
+            if (target == null || (target.ActorType != 2 && target.ActorType != 3) ||
+                target.Team.m_TeamType != BattleTeamType.TeamType_White)
             {
                 return -1;
             }
@@ -1619,6 +1857,12 @@ namespace WemobaLan
             EnsureBattleFresh(owner.OwnerBattle);
             int nowMs = owner.OwnerBattle.AccuTime;
             int slotIdx = GetSlotIndex(owner);
+            if (ForcedTarget(owner))
+            {
+                HoldLane(owner, ref _slots[slotIdx], false);
+                _slots[slotIdx].DetourUntilMs = _slots[slotIdx].RunSinceMs = 0;
+                return true;
+            }
             // Recall does not increment DeathNum. Drop field retreat/escape
             // state on arrival, before GuardLane can suppress the lane again.
             bool atSpawn = !owner.actorInfo.IsDead() &&
@@ -1662,7 +1906,7 @@ namespace WemobaLan
             LogicVector3 dodgeDest;
             bool isLethalThreat;
             // NEVER overwrite BevActionEscape's MoveByPath(..., OnLeaveFinished) with a null-callback dodge!
-            if (!isEscaping && owner.behavior != null && owner.behavior.logicMovement != null &&
+            if (!isEscaping && owner.BuffCtrl.IsCanMove() && owner.behavior != null && owner.behavior.logicMovement != null &&
                 WemobaAiVisionAndDodge.TryComputeSkillshotDodge(owner, tier, out dodgeDest, out isLethalThreat) &&
                 !BlocksAdvance(owner, dodgeDest))
             {
@@ -1710,7 +1954,7 @@ namespace WemobaLan
                     }
                 }
 
-                if (killableMinion != null)
+                if (killableMinion != null && (curVisTarget == null || !IsLaneBaron(curVisTarget)))
                 {
                     _slots[slotIdx].HoldAaUntilMs = 0;
                     owner.m_AISystem.SetLastHitParam(true, killableMinion);
@@ -1749,7 +1993,7 @@ namespace WemobaLan
                         owner.m_AISystem.SetGrindBloodParamParam(true, pokeTarget);
                     }
                 }
-                else if (!isEscaping && owner.behavior != null && owner.behavior.logicMovement != null &&
+                else if (!isEscaping && owner.BuffCtrl.IsCanMove() && owner.behavior != null && owner.behavior.logicMovement != null &&
                          (nowMs < _slots[slotIdx].LastKiteMs || (nowMs - _slots[slotIdx].LastKiteMs >= 600)))
                 {
                     // Idle out-of-combat: consume team macro DIRECTIVE_CONTEST_DRAGON(3) directly;
@@ -2214,6 +2458,7 @@ namespace WemobaLan
         {
             if (cond == null || input == null || input.owner == null) return -1;
             BattleActor owner = input.owner;
+            if (ForcedTarget(owner)) return -1;
             int tier = ResolveHeroAiTier(owner);
             if (tier == TIER_VANILLA) return -1;
 
@@ -2266,7 +2511,8 @@ namespace WemobaLan
             {
                 int cType = (int)target.ActorType;
                 // Do not cast skills at neutral camps from outside leash range or across pit walls
-                if ((cType == 2 || cType == 3) && !IsInsideJungleLeashSafeZone(owner, target))
+                if ((cType == 2 || cType == 3) && target.Team.m_TeamType == BattleTeamType.TeamType_White &&
+                    !IsInsideJungleLeashSafeZone(owner, target))
                 {
                     return 0;
                 }
@@ -2592,6 +2838,7 @@ namespace WemobaLan
         {
             if (input == null || input.owner == null) return -1;
             BattleActor owner = input.owner;
+            if (ForcedTarget(owner)) return -1;
             int tier = ResolveHeroAiTier(owner);
             if (tier == TIER_VANILLA) return -1;
 
@@ -2617,7 +2864,8 @@ namespace WemobaLan
 
             // Do not fire normal attacks at neutral monsters from outside leash range or across pit walls;
             // fall through to BevHeroCondSeekTarget so hero walks inside the camp first!
-            if ((target.ActorType == 2 || target.ActorType == 3) && !IsInsideJungleLeashSafeZone(owner, target))
+            if ((target.ActorType == 2 || target.ActorType == 3) && target.Team.m_TeamType == BattleTeamType.TeamType_White &&
+                !IsInsideJungleLeashSafeZone(owner, target))
             {
                 return 0;
             }

@@ -9165,6 +9165,20 @@ namespace WemobaPatcher
             }
 
             TypeDefinition change = RequireType(mod, "MAMI_Logic.ChangeAttrEffect");
+            MethodDefinition initAttr = RequireMethod(change, "VarInit", 0);
+            il = initAttr.Body.GetILProcessor();
+            int stores = 0;
+            foreach (Instruction ins in new List<Instruction>(initAttr.Body.Instructions))
+            {
+                FieldReference field = ins.Operand as FieldReference;
+                if (ins.OpCode != OpCodes.Stfld || field.Name != "mType") continue;
+                Instruction self = il.Create(OpCodes.Ldarg_0);
+                il.InsertAfter(ins, self);
+                il.InsertAfter(self, il.Create(OpCodes.Call, ImportHook(mod, hooks, "NormalizeTenacityType", 1)));
+                stores++;
+            }
+            if (stores != 1) throw new InvalidOperationException("ChangeAttrEffect.mType stores " + stores);
+            checkedMethods.Add(initAttr);
             MethodDefinition calc = RequireMethod(change, "CalculateVar", 1);
             il = calc.Body.GetILProcessor();
             Instruction first = calc.Body.Instructions[0];
@@ -9735,6 +9749,35 @@ namespace WemobaPatcher
                     Instruction.Create(OpCodes.Ldarg_0),
                     Instruction.Create(OpCodes.Ldarg_1));
                 verifiedPkg3.Add(seekCond);
+
+                MethodDefinition monster = RequireMethod(RequireType(mod, "Moba.ActorAIMonsterVisual"), "UpdateVision", 0);
+                int retained = 0;
+                foreach (Instruction ins in monster.Body.Instructions)
+                {
+                    MethodReference call = ins.Operand as MethodReference;
+                    if (call == null || call.Name != "LastTargetValid") continue;
+                    ins.OpCode = OpCodes.Call;
+                    ins.Operand = ImportHook(mod, hooksType, "KeepMonsterTarget", 2);
+                    retained++;
+                }
+                if (retained != 1) throw new InvalidOperationException("Monster LastTargetValid calls " + retained);
+                verifiedPkg3.Add(monster);
+
+                // Keep vanilla reversed-lane construction and its completion callback.
+                MethodDefinition escape = RequireMethod(RequireType(mod, "Moba.BevActionEscape"), "DoAction", 1);
+                ILProcessor escapeIl = escape.Body.GetILProcessor();
+                int moves = 0;
+                foreach (Instruction ins in new List<Instruction>(escape.Body.Instructions))
+                {
+                    MethodReference call = ins.Operand as MethodReference;
+                    if (call == null || call.Name != "MoveByPath") continue;
+                    escapeIl.InsertBefore(ins, escapeIl.Create(OpCodes.Ldarg_1));
+                    ins.OpCode = OpCodes.Call;
+                    ins.Operand = ImportHook(mod, hooksType, "MoveEscapePath", 4);
+                    moves++;
+                }
+                if (moves != 1) throw new InvalidOperationException("Escape MoveByPath calls " + moves);
+                verifiedPkg3.Add(escape);
 
                 MethodDefinition escExec = RequireMethod(RequireType(mod, "Moba.BevActionEscape"), "_DoExecute", 2);
                 PrependVoidCall(

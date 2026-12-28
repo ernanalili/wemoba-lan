@@ -3488,6 +3488,15 @@ namespace WemobaLan
             owner.EnableAutoAI(true);
         }
 
+        // VarInit sets mType once for both application and removal.
+        public static void NormalizeTenacityType(ChangeAttrEffect effect)
+        {
+            if (effect.mType != AttrType.EN_ATTR_TENACITY) return;
+            int id = effect.ownerBuff.buffId;
+            if (id == 179201 || id == 179202 || (id >= 172020 && id <= 172024) || id == 30000008)
+                effect.mType = AttrType.EN_ATTR_TENACITY_RATE;
+        }
+
         public static int ComputeToughTimeRate(ToughSys sys, Buff buff)
         {
             if (sys.dic.Count == 0) sys.Init();
@@ -3504,7 +3513,7 @@ namespace WemobaLan
                 {
                     RoleLevelCoeDesc level = ActorDataBase.GetRoleLevelCoeDesc(buff.giver.RoleData.Level);
                     if (level != null && level.iTenacity > 0)
-                        rate += DecimalMath.Divid(buff.owner.attrib.GetAttr(AttrType.EN_ATTR_TENACITY), level.iTenacity);
+                        rate += DecimalMath.Divid(buff.owner.attrib.GetAttrBase(AttrType.EN_ATTR_TENACITY), level.iTenacity);
                 }
                 return (int)DecimalMath.Clamp(rate, 0L, 6000L);
             }
@@ -10671,7 +10680,8 @@ namespace WemobaLan
 
         public static bool InterceptOnlinePathMgrSetPath(Moba.Move.PathMgr mgr, List<LogicVector3> pathList)
         {
-            if (!ShouldUseAuthoritativeNav())
+            bool escape = pathList == WemobaSmartAiV2.EscapePath;
+            if (!escape && !ShouldUseAuthoritativeNav())
             {
                 return false;
             }
@@ -10700,7 +10710,9 @@ namespace WemobaLan
                 }
             }
             mgr.mPointList.Reverse();
-            if (mgr.mStartIndex < pathList.Count - 1)
+            // SafeEscapePath starts at the first required exit/detour. Never skip it.
+            if (escape) mgr.mStartIndex = 0;
+            else if (mgr.mStartIndex < pathList.Count - 1)
             {
                 mgr.mStartIndex++;
             }
@@ -11774,6 +11786,11 @@ namespace WemobaLan
 
         // ==================== Stage B [Smart Hard AI v2 Thin Bridges] ====================
 
+        public static bool KeepMonsterTarget(ActorAIVisual visual, BattleActor target)
+        {
+            return WemobaSmartAiV2.KeepMonsterTarget(visual, target);
+        }
+
         public static bool InterceptHeroUpdateVision(Moba.ActorAIHeroVisual visual)
         {
             return WemobaSmartAiV2.InterceptHeroUpdateVision(visual);
@@ -12654,6 +12671,32 @@ namespace WemobaLan
                 }
             }
             return WemobaSmartAiV2.OverrideHeroCondSeekTarget(cond, input);
+        }
+
+        public static void MoveEscapePath(LogicMovement movement, List<LogicVector3> path,
+            Moba.Move.OnFinishPathCallback finished, BevNodeInputParam input)
+        {
+            BattleActor owner = input.owner;
+            if (!owner.BuffCtrl.IsCanMove() || WemobaSmartAiV2.ForcedTarget(owner))
+            {
+                finished();
+                return;
+            }
+            if (engine == null && !ShouldUseAuthoritativeNav())
+            {
+                string map = ResolveLogicMapFileName(owner.OwnerBattle.CreationParams.stageParams.stageName);
+                if (WemobaAuthNavData.Resolve(map) != null) BindGeometry(map);
+            }
+            if (ShouldUseAuthoritativeNav() || engine != null)
+            {
+                path = WemobaSmartAiV2.SafeEscapePath(owner, path);
+                if (path.Count == 0)
+                {
+                    finished();
+                    return;
+                }
+            }
+            movement.MoveByPath(path, finished);
         }
 
         public static void OnBevActionEscapeExecute(Moba.BevActionEscape node, Moba.BevNodeInputParam input)
