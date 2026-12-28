@@ -183,7 +183,7 @@ namespace WemobaLan
             GameObject self = BattleIndicator.mHeroHalo;
             if (self != null)
             {
-                bool show = alive && owner.actorInfo.sceneObj.activeInHierarchy;
+                bool show = WemobaWildRiftTargeting.Enabled && alive && owner.actorInfo.sceneObj.activeInHierarchy;
                 if (self.activeSelf != show) self.SetActive(show);
                 if (show) self.transform.position = owner.actorInfo.sceneObj.transform.position + Vector3.up * .4f;
             }
