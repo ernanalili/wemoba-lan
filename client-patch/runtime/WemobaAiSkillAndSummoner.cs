@@ -1030,7 +1030,7 @@ namespace WemobaLan
                     break;
             }
 
-            if (mapId == 1908 && spell1 == SUMMONER_SMITE)
+            if (WemobaSurrenderAndModeRules.IsAramMap(mapId) && spell1 == SUMMONER_SMITE)
             {
                 spell1 = ((seed & 1) == 0) ? SUMMONER_IGNITE : SUMMONER_BARRIER;
             }

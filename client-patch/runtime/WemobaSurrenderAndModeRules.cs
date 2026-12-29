@@ -57,10 +57,14 @@ namespace WemobaLan
         private static long _aramRedFountainClientX = 0L;
         private static long _aramRedFountainClientZ = 0L;
 
+        public static bool IsAramMap(int id) { return id == ARAM_MAP_ID || id == 1915; }
+
+        public static int StageId(int id) { return id == 1915 ? ARAM_MAP_ID : id; }
+
         public static bool IsAramMode()
         {
             if (BattleUitls.IsPVEMode() || BattleUitls.IsArenaMode()) return false;
-            return BattleUitls.IsRANDOMPVP() || BattleServerLogicCtrl.iMapID == ARAM_MAP_ID;
+            return BattleUitls.IsRANDOMPVP() || IsAramMap(BattleServerLogicCtrl.iMapID);
         }
 
         public static void OnBattleReset()

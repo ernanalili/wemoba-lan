@@ -1271,7 +1271,7 @@ namespace WemobaLan
 
         public static int OverrideHeroCondTp(BevNodeInputParam input)
         {
-            if (BattleUitls.IsRANDOMPVP() || BattleServerLogicCtrl.iMapID == 1908) return 0;
+            if (BattleUitls.IsRANDOMPVP() || WemobaSurrenderAndModeRules.IsAramMap(BattleServerLogicCtrl.iMapID)) return 0;
             if (input == null || input.owner == null) return -1;
             BattleActor owner = input.owner;
             if (owner.OwnerBattle != null && owner.OwnerBattle.IsPveMobaMode()) return 0;
@@ -1622,7 +1622,7 @@ namespace WemobaLan
             LogicVector3 ownSpawn = owner.actorInfo.m_SpawnPos;
             long fDistSq = DistanceSq(myPos, ownSpawn);
             bool walkHome = fDistSq < FirstTpCastSq && input.escapeParam.bTrigger &&
-                GetHpPctD4(owner) <= 4500 && !owner.OwnerBattle.IsPveMobaMode() && BattleServerLogicCtrl.iMapID != 1908;
+                GetHpPctD4(owner) <= 4500 && !owner.OwnerBattle.IsPveMobaMode() && !WemobaSurrenderAndModeRules.IsAramMap(BattleServerLogicCtrl.iMapID);
             if (fDistSq <= RangeSq(walkHome ? 10000 : 115000))
             {
                 BattleTeam oppForFountain = owner.OwnerBattle.GetOppositeTeam(owner.Team);
@@ -2100,7 +2100,7 @@ namespace WemobaLan
             // MP can represent a non-regenerating resource and must never pin a bot.
             if (GetHpPctD4(owner) < 9000)
             {
-                if (homeSq > RangeSq(10000) || BattleServerLogicCtrl.iMapID == 1908)
+                if (homeSq > RangeSq(10000) || WemobaSurrenderAndModeRules.IsAramMap(BattleServerLogicCtrl.iMapID))
                 {
                     slot.FountainHealStartMs = slot.FountainStallStartMs = slot.FountainLane = 0;
                     return false;

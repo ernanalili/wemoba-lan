@@ -28,6 +28,7 @@ namespace WemobaLan
         public const byte ROOM_STATE = 0x1A;
         public const byte ROOM_CHAT_BROADCAST = 0x1B;
         public const byte BP_ACTION_REQ = 0x1C;
+        public const byte ARAM_ACTION_REQ = 0x1D;
 
         public const byte START_MATCH_REQ = 0x20;
         public const byte MATCH_INIT = 0x21;
@@ -49,7 +50,7 @@ namespace WemobaLan
     public static class LanBuildInfo
     {
         // Increment whenever lockstep/sync behavior changes to prevent mixed-APK desync rooms.
-        public const int CLIENT_BUILD_VERSION = 20;
+        public const int CLIENT_BUILD_VERSION = 22;
     }
 
     public static class ExtCmdId
@@ -167,6 +168,19 @@ namespace WemobaLan
         public int TickMs = 66;
         public string MatchId = "";
         public uint CurrentFrame;
+        public struct BenchHero
+        {
+            public int HeroId, SkinId, DroppedBySlot;
+        }
+
+        public struct AramView
+        {
+            public bool Active;
+            public BenchHero[] BlueBench, RedBench;
+            public int[] RerollsLeftBySlot, RerollsGrantedBySlot;
+        }
+
+        public AramView Aram;
         public bool DraftMode;
         public BpStateViewData Bp;
         public List<RoomPlayerView> Players = new List<RoomPlayerView>();
@@ -621,6 +635,19 @@ namespace WemobaLan
             return 11;
         }
 
+        private static RoomSnapshotData.BenchHero[] ParseBench(JsonData arr)
+        {
+            RoomSnapshotData.BenchHero[] heroes = new RoomSnapshotData.BenchHero[arr.Count];
+            for (int i = 0; i < arr.Count; i++)
+            {
+                JsonData item = arr[i];
+                heroes[i].HeroId = (int)item["hero_id"];
+                heroes[i].SkinId = (int)item["skin_id"];
+                heroes[i].DroppedBySlot = (int)item["dropped_by_slot"];
+            }
+            return heroes;
+        }
+
         public static RoomSnapshotData ParseRoomSnapshot(JsonData roomObj)
         {
             if (roomObj == null || !roomObj.IsObject) return null;
@@ -638,6 +665,22 @@ namespace WemobaLan
             snap.TickMs = GetInt(roomObj, "tick_ms", 66);
             snap.MatchId = GetString(roomObj, "match_id", "");
             snap.CurrentFrame = GetUInt(roomObj, "current_frame", 0);
+            if (HasKey(roomObj, "aram"))
+            {
+                JsonData aram = roomObj["aram"];
+                snap.Aram.Active = (bool)aram["active"];
+                snap.Aram.BlueBench = ParseBench(aram["blue_bench"]);
+                snap.Aram.RedBench = ParseBench(aram["red_bench"]);
+                snap.Aram.RerollsLeftBySlot = new int[snap.MaxPlayers];
+                snap.Aram.RerollsGrantedBySlot = new int[snap.MaxPlayers];
+                for (int slot = 0; slot < snap.MaxPlayers; slot++)
+                {
+                    string key = slot.ToString();
+                    if (!HasKey(aram["rerolls_granted_by_slot"], key)) continue;
+                    snap.Aram.RerollsLeftBySlot[slot] = (int)aram["rerolls_left_by_slot"][key];
+                    snap.Aram.RerollsGrantedBySlot[slot] = (int)aram["rerolls_granted_by_slot"][key];
+                }
+            }
             snap.DraftMode = GetBool(roomObj, "draft_mode", false);
             if (HasKey(roomObj, "bp"))
             {

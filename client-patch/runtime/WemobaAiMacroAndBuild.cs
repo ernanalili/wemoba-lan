@@ -1014,7 +1014,7 @@ namespace WemobaLan
                     _teamMacro[idx].BestPushPathId = bestPathId;
                     _teamMacro[idx].ExpireMs = nowMs + 5000;
                     if (!threeLanes && _candidatePathBuf.Count > 1 &&
-                        BattleServerLogicCtrl.iMapID != 1908 && !battle.IsPveMobaMode())
+                        !WemobaSurrenderAndModeRules.IsAramMap(BattleServerLogicCtrl.iMapID) && !battle.IsPveMobaMode())
                     {
                         for (int i = 0; i < allies.Count; i++)
                         {

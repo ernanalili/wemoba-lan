@@ -8592,6 +8592,7 @@ namespace WemobaPatcher
         private static void ApplyV12UnifiedFixesAndDbtSanitization(ModuleDefinition mod, TypeDefinition hooksType)
         {
             var verifiedMethods = new List<MethodDefinition>();
+            PatchAram(mod, hooksType, verifiedMethods);
 
             // 1. P0 Desync Fix: Moba.Skill.LineEffect::OnStart off-screen mEffectObj == null -> continue GrowEffect deterministically online
             {
@@ -8856,34 +8857,31 @@ namespace WemobaPatcher
                     verifiedMethods.Add(md);
                 }
 
-                MethodReference resolveGrowthId = ImportHook(mod, hooksType, "ResolveNatureGrowthMainlandId", 1);
-                foreach (MethodDefinition targetMd in new[] {
-                    RequireMethod(RequireType(mod, "Moba.BattleHero"), "GetPVPRecoverTime", 0),
-                    RequireMethod(RequireType(mod, "Moba.BattleHero"), "GetPVCRecoverTime", 0),
-                    RequireMethod(RequireType(mod, "Moba.BattleTimer"), "OnInit", 0)
-                })
+                foreach (string name in new[] { "GetPVPRecoverTime", "GetPVCRecoverTime", "OnInit" })
                 {
-                    ExpandShortBranches(targetMd.Body);
-                    ILProcessor ilG = targetMd.Body.GetILProcessor();
-                    var insG = targetMd.Body.Instructions;
-                    int growthPatched = 0;
-                    for (int i = 0; i < insG.Count; i++)
+                    bool gold = name == "OnInit";
+                    string type = gold ? "Moba.BattleTimer" : "Moba.BattleHero";
+                    MethodDefinition md = Wave3Target(mod, type, (gold ? "System.Void " : "System.Int64 ") + type + "::" + name + "()", false);
+                    ExpandShortBranches(md.Body);
+                    ILProcessor il = md.Body.GetILProcessor();
+                    int growth = 0, fire = 0;
+                    foreach (Instruction call in new List<Instruction>(md.Body.Instructions))
                     {
-                        MethodReference mr = insG[i].Operand as MethodReference;
-                        if (insG[i].OpCode == OpCodes.Call && mr != null && mr.Name == "get_CurMainlandID" &&
-                            mr.DeclaringType != null && mr.DeclaringType.FullName == "ChapterDataCache")
+                        MethodReference mr = call.Operand as MethodReference;
+                        if (call.OpCode != OpCodes.Call || mr == null) continue;
+                        if (mr.FullName == "System.Int32 ChapterDataCache::get_CurMainlandID()")
                         {
-                            Instruction getCall = insG[i];
-                            ilG.InsertAfter(getCall, ilG.Create(OpCodes.Call, resolveGrowthId));
-                            i++;
-                            growthPatched++;
+                            il.InsertAfter(call, il.Create(OpCodes.Call, ImportHook(mod, hooksType,
+                                gold ? "ResolveNatureGrowthMainlandId" : "ResolveRebornMainlandId", 1)));
+                            growth++;
                         }
+                        // Only the first test selects BaseConfig. Keep the later growth exclusion intact.
+                        if (!gold && mr.FullName == "System.Boolean Moba.BattleUitls::IsUNLIMITED()" && ++fire == 1)
+                            call.Operand = ImportHook(mod, hooksType, "UseFireRespawnFormula", 0);
                     }
-                    if (growthPatched < 1)
-                    {
-                        throw new InvalidOperationException("Expected >=1 get_CurMainlandID in " + targetMd.FullName + ", patched=" + growthPatched);
-                    }
-                    verifiedMethods.Add(targetMd);
+                    if (growth != 1 || (!gold && fire != 2))
+                        throw new InvalidOperationException("Unexpected growth/respawn calls in " + md.FullName);
+                    verifiedMethods.Add(md);
                 }
 
                 MethodDefinition restoreBuilds = RequireMethod(RequireType(mod, "DefineEquipMgr"), "RestoreLocalBuilds", 0);

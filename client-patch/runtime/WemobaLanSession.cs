@@ -544,7 +544,7 @@ namespace WemobaLan
         {
             if (mode == "1v1") return 1;
             if (mode == "3v3") return WemobaLanDetRandom.ResolveCanonicalMapId("3v3", 1);
-            if (SelectedMapId == 1901 || SelectedMapId == 1902 || SelectedMapId == 1908 || SelectedMapId == 1913 || SelectedMapId == 1914)
+            if (SelectedMapId == 1901 || SelectedMapId == 1902 || WemobaSurrenderAndModeRules.IsAramMap(SelectedMapId) || SelectedMapId == 1913 || SelectedMapId == 1914)
             {
                 return SelectedMapId;
             }
@@ -710,7 +710,7 @@ namespace WemobaLan
             {
                 mapId = GetPreferredMapIdForMode(SelectedMode);
                 JsonData hashes = new JsonData();
-                int[] ids = { 1, 1901, 1902, 1908, 1913, 1914 };
+                int[] ids = { 1, 1901, 1902, 1908, 1913, 1914, 1915 };
                 for (int i = 0; i < ids.Length; ++i)
                     hashes[ids[i].ToString()] = WemobaAuthNavData.GetGeometryHashHex(ids[i]);
                 req["nav_geom_hashes"] = hashes;
@@ -722,17 +722,17 @@ namespace WemobaLan
         private static void SendCreateRoomNow()
         {
             int targetMap = GetPreferredMapIdForMode(SelectedMode);
-            if (targetMap != 1908)
-            {
-                EnsureDefaultHeroSelected();
-                SelectedSkinId = NormalizeHeroSkinId(SelectedHeroId, SelectedSkinId);
-            }
             JsonData req = new JsonData();
             req["mode"] = SelectedMode;
             req["nickname"] = Nickname;
             req["player_id"] = PlayerId;
-            req["hero_id"] = (targetMap == 1908) ? 0 : SelectedHeroId;
-            req["skin_id"] = (targetMap == 1908) ? 0 : SelectedSkinId;
+            if (!WemobaSurrenderAndModeRules.IsAramMap(targetMap))
+            {
+                EnsureDefaultHeroSelected();
+                SelectedSkinId = NormalizeHeroSkinId(SelectedHeroId, SelectedSkinId);
+                req["hero_id"] = SelectedHeroId;
+                req["skin_id"] = SelectedSkinId;
+            }
             req["summoner_skill_id"] = SelectedSummonerSkillId;
             req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
             AddGeometry(req, targetMap);
@@ -1081,6 +1081,17 @@ namespace WemobaLan
                 req["target_player_id"] = targetPlayerId;
             }
             Socket.SendJson(MsgType.KICK_PLAYER_REQ, req);
+        }
+
+        public static void RequestAramAction(int benchHero)
+        {
+            if (!Socket.IsConnected || !IsOnlineRoom || !PickingHeroViaNativeUI ||
+                CurrentRoom == null || !CurrentRoom.Aram.Active || CurrentRoom.State != "LOBBY") return;
+            JsonData req = new JsonData();
+            req["action"] = benchHero == 0 ? "reroll" : "pick_bench";
+            if (benchHero > 0) req["hero_id"] = benchHero;
+            HostWaitingAutoStart = false;
+            Socket.SendJson(MsgType.ARAM_ACTION_REQ, req);
         }
 
         public static void RequestSelectHero(int heroId, int skinId, bool ready, int phaseSignal = -1)
@@ -2353,15 +2364,11 @@ namespace WemobaLan
                         }
 
                         RefreshNicknameFromRoleIfAvailable();
-                        if (SelectedMapId == 1908)
-                        {
-                            RequestSelectHero(0, 0, false, 0);
-                        }
+                        if (WemobaSurrenderAndModeRules.IsAramMap(SelectedMapId))
+                            SyncMySlotFromSnapshot(CurrentRoom);
                         else
-                        {
                             EnsureDefaultHeroSelectedForRoom(CurrentRoom);
-                            RequestSelectHero(SelectedHeroId, SelectedSkinId, false, 0);
-                        }
+                        RequestSelectHero(SelectedHeroId, SelectedSkinId, false, 0);
                         StatusMessage = "IN ROOM [" + RoomCode + "] SLOT #" + (MySlot + 1) + " (" + (MyTeam == 1 ? "BLUE" : "RED") + ")";
 
                         WemobaLanNativeRoomUI.OnEnteredRoom(CurrentRoom);
@@ -2635,7 +2642,7 @@ namespace WemobaLan
                                 {
                                     int localPhase = PickingHeroViaNativeUI ? 1 : 0;
                                     int roomMap = WemobaLanDetRandom.ResolveCanonicalMapId(CurrentRoom.Mode, CurrentRoom.MapId);
-                                    int wantHero = (roomMap == 1908 && (!PickingHeroViaNativeUI || SelectedHeroId <= 0)) ? 0 : SelectedHeroId;
+                                    int wantHero = SelectedHeroId;
                                     int wantSkin = (wantHero > 0) ? SelectedSkinId : 0;
                                     if (wantHero > 0 && roomMap != 1914 && IsHeroPickedByTeammate(CurrentRoom, wantHero))
                                     {
@@ -2889,6 +2896,11 @@ namespace WemobaLan
                 {
                     MySlot = p.Slot;
                     MyTeam = p.Team;
+                    if (WemobaSurrenderAndModeRules.IsAramMap(snap.MapId))
+                    {
+                        SelectedHeroId = p.HeroId;
+                        SelectedSkinId = p.SkinId;
+                    }
                     return;
                 }
             }
@@ -3187,10 +3199,10 @@ namespace WemobaLan
                 MobaGameType.mainLandType = (MainlandPlayType)resolvedPlayType;
                 MobaGameType.gameType = (GameType)0;
                 BattleServerLogicCtrl.Default = false;
-                if (canonicalMapId == 1908)
+                if (WemobaSurrenderAndModeRules.IsAramMap(canonicalMapId))
                 {
                     BattleServerLogicCtrl.matchType = (MATCH_TYPE)7;
-                    BattleServerLogicCtrl.iMapID = 1908;
+                    BattleServerLogicCtrl.iMapID = canonicalMapId;
                     ChapterDataCache.CurEnterMainlandID = 1908;
                 }
                 else if (canonicalMapId == 1914)
@@ -3283,7 +3295,9 @@ namespace WemobaLan
                 {
                     ctx.OwnerPlayerID = localResolvedHeroId;
                 }
-                ctx.InitMap(canonicalMapId);
+                // InitMap writes iMapID as well as stageID. Only the physical stage aliases 1908.
+                ctx.InitMap(WemobaSurrenderAndModeRules.StageId(canonicalMapId));
+                BattleServerLogicCtrl.iMapID = canonicalMapId;
                 ctx.bcparams.randSeed = (int)init.RandomSeed;
                 ctx.bcparams.framePerSecond = 15;
                 DecimalMath.iFramesPerSecond = 15;
@@ -3371,7 +3385,7 @@ namespace WemobaLan
 
             if (chosenHeroId <= 0)
             {
-                bool globalDedupe = (canonicalMapId == 1908 || canonicalMapId == 1914);
+                bool globalDedupe = (WemobaSurrenderAndModeRules.IsAramMap(canonicalMapId) || canonicalMapId == 1914);
                 List<HeroChoiceInfo> catalog = WemobaLanDetRandom.GetValidHeroCatalog();
                 int catalogCount = (catalog != null) ? catalog.Count : 0;
                 uint mix = WemobaLanDetRandom.Mix32(seed ^ ((uint)(slotIndex + 1) * 0x9E3779B9u) ^ ((uint)targetTeam * 0x85EBCA6Bu));

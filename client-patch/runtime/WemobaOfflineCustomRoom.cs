@@ -208,6 +208,7 @@ namespace WemobaLan
 
         public static void Tick()
         {
+            if (IsPickingHero) WemobaLanAramBenchUI.KeepLayout(_activeHeroSelectPanel);
             if (_pendingHeroSelectExit && IsActive && !IsPickingHero && !IsInBattle)
             {
                 ExitRoomToOriginLobby();
@@ -227,6 +228,11 @@ namespace WemobaLan
         public static void OnPvpSystemRefresh(PVPSystemCtrl ctrl)
         {
             if (ctrl == null) return;
+            SetBtnPosAndLabel(ctrl.dld_t, -320f, "人机对战");
+            SetBtnPosAndLabel(ctrl.dld_p, -160f, "离线自定义");
+            SetBtnPosAndLabel(ctrl.dld_createTeam, 0f, "创建房间");
+            SetBtnPosAndLabel(ctrl.dld_reqTeam, 320f, "加入房间");
+            WemobaLanNativeRoomUI.EnsureInfiniteBrawlButton(ctrl.dld_createTeam);
             try
             {
                 // 5v5 Big Map (1902): hide dead System Match, align 4 buttons at (-270, -90, +90, +270)
@@ -242,12 +248,6 @@ namespace WemobaLan
                 SetBtnPosAndLabel(ctrl.TeamBtn_moba, -90f, "离线自定义");
                 SetBtnPosAndLabel(ctrl.pvpBtn_createTeam, 90f, "创建房间");
                 SetBtnPosAndLabel(ctrl.pvpBtn_reqTeam, 270f, "加入房间");
-
-                // ARAM 1908, Clone 1914, URF 1913: keep native 4-button positions, clarify labels
-                SetBtnLabelOnly(ctrl.dld_t, "人机对战");
-                SetBtnLabelOnly(ctrl.dld_p, "离线自定义");
-                SetBtnLabelOnly(ctrl.dld_createTeam, "创建房间");
-                SetBtnLabelOnly(ctrl.dld_reqTeam, "加入房间");
 
                 SetBtnLabelOnly(ctrl.clone_t, "人机对战");
                 SetBtnLabelOnly(ctrl.clone_p, "离线自定义");
@@ -381,7 +381,7 @@ namespace WemobaLan
 
         private static int ResolveMatchTypeIntForMap(int mapId)
         {
-            if (mapId == 1908) return 7;
+            if (WemobaSurrenderAndModeRules.IsAramMap(mapId)) return 7;
             if (mapId == 1914) return 8;
             if (mapId == 1913) return 9;
             return 0;
@@ -403,7 +403,7 @@ namespace WemobaLan
             BattleServerLogicCtrl.Default = true;
             BattleServerLogicCtrl.iMapID = realMapId;
             BattleServerLogicCtrl.matchType = (MATCH_TYPE)matchTypeInt;
-            ChapterDataCache.CurEnterMainlandID = _mapId;
+            ChapterDataCache.CurEnterMainlandID = WemobaSurrenderAndModeRules.StageId(_mapId);
 
             // Populate safe teamInfoData so PVPTeamPanelCtrl.InitPanel() initializes mapIcon/curTeam without null guards failing
             CSTeamInfoNotify info = new CSTeamInfoNotify();
@@ -1178,7 +1178,7 @@ namespace WemobaLan
         private static void OnDeckCycleMode(GameObject go)
         {
             if (!IsActive) return;
-            int[] cycle = new int[] { 1902, 1901, 3, 1, 1908, 1913, 1914 };
+            int[] cycle = new int[] { 1902, 1901, 3, 1, 1908, 1915, 1913, 1914 };
             int idx = 0;
             for (int i = 0; i < cycle.Length; i++)
             {
@@ -1285,6 +1285,7 @@ namespace WemobaLan
                 BattleServerLogicCtrl.stTeamASkill = WemobaLanNativeRoomUI.CreateSafeTeamRoleSkill(skillCap);
                 BattleServerLogicCtrl.stTeamBSkill = WemobaLanNativeRoomUI.CreateSafeTeamRoleSkill(enSkillCap);
 
+                if (WemobaSurrenderAndModeRules.IsAramMap(_mapId)) InitAram();
                 IsPickingHero = true;
                 RestoreRightSidebarAndHideDeck();
 
@@ -1316,10 +1317,70 @@ namespace WemobaLan
             _pendingHeroSelectExit = true;
         }
 
+        private static int _aramHero, _diceLeft, _diceGranted;
+        private static readonly List<int> _aramDraw = new List<int>();
+        private static readonly List<RoomSnapshotData.BenchHero> _bench = new List<RoomSnapshotData.BenchHero>();
+
+        private static void InitAram()
+        {
+            _bench.Clear();
+            _aramDraw.Clear();
+            List<HeroChoiceInfo> catalog = WemobaLanDetRandom.GetValidHeroCatalog();
+            for (int i = 0; i < catalog.Count; i++)
+            {
+                int hero = catalog[i].HeroId;
+                bool pinned = false;
+                for (int j = 0; j < _slotState.Length; j++)
+                    if (_slotState[j] == 2 && _slotBotAvatarHero[j] == hero) pinned = true;
+                if (!pinned) _aramDraw.Add(hero);
+            }
+            // Only draw in the offline lobby, before creating the battle.
+            System.Random random = new System.Random();
+            _diceLeft = _diceGranted = random.Next(1, 3);
+            for (int i = 0; i <= _diceGranted; i++)
+            {
+                int j = random.Next(i, _aramDraw.Count);
+                int temp = _aramDraw[i];
+                _aramDraw[i] = _aramDraw[j];
+                _aramDraw[j] = temp;
+            }
+            _aramHero = _aramDraw[0];
+        }
+
+        private static void ShowAram()
+        {
+            WemobaLanAramBenchUI.Show(_activeHeroSelectPanel, true, _aramHero, 0,
+                _diceLeft, _diceGranted, _bench.ToArray());
+        }
+
+        internal static void ChangeAramHero(int hero)
+        {
+            if (!IsActive || !IsPickingHero || !WemobaSurrenderAndModeRules.IsAramMap(_mapId)) return;
+            if (hero == 0)
+            {
+                if (_diceLeft == 0) return;
+                _diceLeft--;
+                hero = _aramDraw[_diceGranted - _diceLeft];
+            }
+            else
+            {
+                int i = 0;
+                while (i < _bench.Count && _bench[i].HeroId != hero) i++;
+                if (i == _bench.Count) return;
+                _bench.RemoveAt(i);
+            }
+            RoomSnapshotData.BenchHero old = new RoomSnapshotData.BenchHero();
+            old.HeroId = _aramHero;
+            _bench.Add(old);
+            _aramHero = hero;
+            ShowAram();
+        }
+
         public static void OnHeroSelectShown(PVPHeroSelectCtrl ctrl)
         {
             if (!IsActive || !IsPickingHero || ctrl == null) return;
             _activeHeroSelectPanel = ctrl;
+            if (WemobaSurrenderAndModeRules.IsAramMap(_mapId)) ShowAram();
             WemobaLanNativeRoomUI.BroadcastDisableBack(false);
             WemobaLanNativeRoomUI.BroadcastRegBackImpPublic(_heroSelectBackCallback);
             try
@@ -1416,7 +1477,7 @@ namespace WemobaLan
                 }
 
                 // Dynamic 3-lane seek paths when either side has < 5 heroes on 3-lane 5v5 maps
-                if (_teamSize == 5 && _mapId != 1908)
+                if (_teamSize == 5 && !WemobaSurrenderAndModeRules.IsAramMap(_mapId))
                 {
                     gc.blueHeroSeekPath = (blueLineup.Length < 5) ? new int[] { 7, 6, 1, 7, 6 } : null;
                     gc.redHeroSeekPath = (redLineup.Length < 5) ? new int[] { 8, 3, 4, 8, 3 } : null;
@@ -1433,7 +1494,8 @@ namespace WemobaLan
                     LoadingArtwork.FlushGemPreferences();
                 }
 
-                gc.InitMap(ResolveRealMapIdForBattle(_mapId));
+                gc.InitMap(WemobaSurrenderAndModeRules.StageId(ResolveRealMapIdForBattle(_mapId)));
+                BattleServerLogicCtrl.iMapID = ResolveRealMapIdForBattle(_mapId);
                 AIBattleSetting.SetBevAI_LVL(GetSelectedBevAiLvl());
                 // P0 FIX: must reset Default=false before battle so BattlePvcMobaResultEvaluator never indexes empty defaultPlayers or mutates GameType.PVP
                 BattleServerLogicCtrl.Default = false;
@@ -1684,6 +1746,7 @@ namespace WemobaLan
             if (mapId == 1) return "1v1单挑峡谷";
             if (mapId == 3) return "3v3乱斗峡谷";
             if (mapId == 1901) return "5v5标准小图";
+            if (mapId == 1915) return "5v5无限乱斗";
             if (mapId == 1908) return "5v5大乱斗";
             if (mapId == 1913) return "5v5无限火力";
             if (mapId == 1914) return "5v5克隆作战";

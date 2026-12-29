@@ -243,10 +243,10 @@ namespace WemobaLan
             int roomMapId = (WemobaLanSession.CurrentRoom != null)
                 ? ResolveRoomDisplayMapId(WemobaLanSession.CurrentRoom)
                 : 1902;
-            int backHeroId = (roomMapId == 1908) ? 0 : WemobaLanSession.SelectedHeroId;
-            int backSkinId = (roomMapId == 1908) ? 0 : WemobaLanSession.SelectedSkinId;
+            int backHeroId = WemobaLanSession.SelectedHeroId;
+            int backSkinId = WemobaLanSession.SelectedSkinId;
             if (backHeroId > 0 &&
-                roomMapId != 1908 &&
+                !WemobaSurrenderAndModeRules.IsAramMap(roomMapId) &&
                 roomMapId != 1914 &&
                 WemobaLanSession.IsHeroPickedByTeammate(WemobaLanSession.CurrentRoom, backHeroId))
             {
@@ -417,7 +417,7 @@ namespace WemobaLan
                 _originEntryFun = (UIEntryFun)6;
                 _originPvpModeInt = 2;
             }
-            else if (mapId == 1908)
+            else if (WemobaSurrenderAndModeRules.IsAramMap(mapId))
             {
                 _originEntryFun = (UIEntryFun)84;
                 _originPvpModeInt = 5;
@@ -438,6 +438,29 @@ namespace WemobaLan
                 _originPvpModeInt = 3;
             }
             _hasCapturedOriginForSession = true;
+        }
+
+        internal static void EnsureInfiniteBrawlButton(GameObject template)
+        {
+            Transform parent = template.transform.parent;
+            if (parent.Find("WemobaInfiniteBrawl") != null) return;
+            GameObject button = NGUITools.AddChild(parent.gameObject, template);
+            button.name = "WemobaInfiniteBrawl";
+            button.transform.localScale = template.transform.localScale;
+            button.transform.localPosition = new Vector3(160f, 0f, 0f);
+            button.SetActive(true);
+            UIButton native = button.GetComponent(typeof(UIButton)) as UIButton;
+            if (native != null) native.onClick.Clear();
+            UILabel label = (UILabel)button.GetComponentInChildren(typeof(UILabel));
+            label.fontSize = 20;
+            label.text = "5v5无限乱斗";
+            UIEventListener.Get(button).onClick = CreateInfiniteBrawl;
+        }
+
+        private static void CreateInfiniteBrawl(GameObject button)
+        {
+            LanHooks.EnsureBootstrap();
+            StartCreateRoomFlow("5v5", 1915);
         }
 
         public static void StartCreateRoomFlow(string mode, int mapId)
@@ -1055,15 +1078,9 @@ namespace WemobaLan
             {
                 HideUnderlyingLobbyPanelsBeforeRoom();
                 WemobaLanSession.RoomHeroSelectSignal = 1;
-                if (resolvedMapId == 1908)
-                {
-                    WemobaLanSession.RequestSelectHero(0, 0, false, 1);
-                }
-                else
-                {
+                if (!WemobaSurrenderAndModeRules.IsAramMap(resolvedMapId))
                     WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
-                    WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
-                }
+                WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
                 EnterNative3DHeroSelect();
                 return;
             }
@@ -1123,24 +1140,18 @@ namespace WemobaLan
             {
                 _pendingReturnToRoomPanel = false;
                 WemobaLanSession.RoomHeroSelectSignal = 1;
-                if (resolvedMapId == 1908)
-                {
-                    WemobaLanSession.RequestSelectHero(0, 0, false, 1);
-                }
-                else
-                {
+                if (!WemobaSurrenderAndModeRules.IsAramMap(resolvedMapId))
                     WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
-                    WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
-                }
+                WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
                 EnterNative3DHeroSelect();
                 return;
             }
 
             if (!hostInHeroSelect && !WemobaLanSession.IsHost() && !WemobaLanSession.IsOnlineGame && snap.State == "LOBBY")
             {
-                int backHeroId = (resolvedMapId == 1908) ? 0 : WemobaLanSession.SelectedHeroId;
-                int backSkinId = (resolvedMapId == 1908) ? 0 : WemobaLanSession.SelectedSkinId;
-                if (resolvedMapId != 1908 &&
+                int backHeroId = WemobaLanSession.SelectedHeroId;
+                int backSkinId = WemobaLanSession.SelectedSkinId;
+                if (!WemobaSurrenderAndModeRules.IsAramMap(resolvedMapId) &&
                     resolvedMapId != 1914 &&
                     (backHeroId <= 0 || WemobaLanSession.IsHeroPickedByTeammate(snap, backHeroId)))
                 {
@@ -1166,7 +1177,7 @@ namespace WemobaLan
                 }
             }
 
-            if (!WemobaLanSession.IsOnlineGame && snap.State == "LOBBY" && resolvedMapId != 1908)
+            if (!WemobaLanSession.IsOnlineGame && snap.State == "LOBBY" && !WemobaSurrenderAndModeRules.IsAramMap(resolvedMapId))
             {
                 RoomPlayerView localPv = FindLocalPlayerInSnapshot(snap);
                 if (localPv != null && localPv.HeroId <= 0)
@@ -1323,7 +1334,7 @@ namespace WemobaLan
 
         private static int ResolveMatchTypeIntForMap(int mapId)
         {
-            if (mapId == 1908) return 7;
+            if (WemobaSurrenderAndModeRules.IsAramMap(mapId)) return 7;
             if (mapId == 1914) return 8;
             if (mapId == 1913) return 9;
             return 0;
@@ -1708,9 +1719,9 @@ namespace WemobaLan
             {
                 modeShort = "克隆模式";
             }
-            else if (mapId == 1908)
+            else if (WemobaSurrenderAndModeRules.IsAramMap(mapId))
             {
-                modeShort = "大乱斗";
+                modeShort = mapId == 1915 ? "5v5无限乱斗" : "大乱斗";
             }
             else
             {
@@ -1892,7 +1903,7 @@ namespace WemobaLan
                 if (panel.mapIcon != null)
                 {
                     panel.mapIcon.spriteName = (teamSize < 5) ? "1v1-3v3"
-                        : ((mapId == 1908) ? "5v5daluandou"
+                        : ((WemobaSurrenderAndModeRules.IsAramMap(mapId)) ? "5v5daluandou"
                         : ((mapId == 1901) ? "5v5" : "5v5daditu"));
                 }
 
@@ -1900,7 +1911,7 @@ namespace WemobaLan
                 {
                     string mapLabel = (teamSize == 1) ? "单挑峡谷"
                         : ((teamSize == 3) ? "乱斗峡谷"
-                        : ((mapId == 1908) ? "试炼深渊(大乱斗)"
+                        : ((WemobaSurrenderAndModeRules.IsAramMap(mapId)) ? (mapId == 1915 ? "试炼深渊(5v5无限乱斗)" : "试炼深渊(大乱斗)")
                         : ((mapId == 1914) ? "超神峡谷(克隆模式)"
                         : ((mapId == 1913) ? (snap.DraftMode ? "超神峡谷(无限火力·BP)" : "超神峡谷(无限火力)")
                         : ((mapId == 1901) ? "超神峡谷(小)" : "超神峡谷(大·HD)")))));
@@ -2299,15 +2310,9 @@ namespace WemobaLan
                 {
                     _guestDismissedHeroSelect = false;
                     WemobaLanSession.RoomHeroSelectSignal = 1;
-                    if (roomMapId == 1908)
-                    {
-                        WemobaLanSession.RequestSelectHero(0, 0, false, 1);
-                    }
-                    else
-                    {
+                    if (!WemobaSurrenderAndModeRules.IsAramMap(roomMapId))
                         WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
-                        WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
-                    }
+                    WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
                     EnterNative3DHeroSelect();
                     return true;
                 }
@@ -2318,18 +2323,9 @@ namespace WemobaLan
 
             WemobaLanSession.RoomHeroSelectSignal = 1;
             WemobaLanSession.HostWaitingAutoStart = false;
-            if (roomMapId == 1908)
-            {
-                RoomPlayerView localMe = FindLocalPlayerInSnapshot(snap);
-                int keepHero = (localMe != null && localMe.HeroId > 0) ? localMe.HeroId : WemobaLanSession.SelectedHeroId;
-                int keepSkin = (keepHero > 0) ? ((localMe != null && localMe.HeroId == keepHero) ? localMe.SkinId : WemobaLanSession.SelectedSkinId) : 0;
-                WemobaLanSession.RequestSelectHero(keepHero > 0 ? keepHero : 0, keepHero > 0 ? keepSkin : 0, false, 1);
-            }
-            else
-            {
+            if (!WemobaSurrenderAndModeRules.IsAramMap(roomMapId))
                 WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
-                WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
-            }
+            WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
             EnterNative3DHeroSelect();
             return true;
         }
@@ -2694,7 +2690,7 @@ namespace WemobaLan
                 }
                 if (ctrl.fastChat != null)
                 {
-                    bool allowStageFastChat = (teamSize >= 3 && roomMapId != 1908);
+                    bool allowStageFastChat = (teamSize >= 3 && !WemobaSurrenderAndModeRules.IsAramMap(roomMapId));
                     if (allowStageFastChat)
                     {
                         ctrl.fastChat.Show();
@@ -2822,11 +2818,11 @@ namespace WemobaLan
                     bool showSlot = false;
                     if (isMe)
                     {
-                        showSlot = (localStageHero > 0 || pv.HeroId > 0 || roomMapId == 1908);
+                        showSlot = (localStageHero > 0 || pv.HeroId > 0 || WemobaSurrenderAndModeRules.IsAramMap(roomMapId));
                     }
                     else if (pv != null)
                     {
-                        showSlot = (pv.HeroId > 0 || (roomMapId == 1908 && (pv.Ready || pv.SummonerSkill2 == 1)));
+                        showSlot = (pv.HeroId > 0 || (WemobaSurrenderAndModeRules.IsAramMap(roomMapId) && (pv.Ready || pv.SummonerSkill2 == 1)));
                     }
 
                     slotHasSkills[idx] = showSlot;
@@ -3046,7 +3042,8 @@ namespace WemobaLan
                     }
 
                     // Restore native prefab localPosition (279, -285, 0) clear of the left hero portrait column.
-                    ctrl.backBtn.transform.localPosition = new Vector3(279f, -285f, 0f);
+                    ctrl.backBtn.transform.localPosition = ctrl.backBtn.transform.parent == ctrl.UI_Select.transform
+                        ? new Vector3(-290f, -285f, 0f) : new Vector3(279f, -285f, 0f);
                 }
 
                 if (ctrl.skinList != null)
@@ -3114,13 +3111,16 @@ namespace WemobaLan
             BroadcastRegBackImp(_heroSelectBackCallback);
             try
             {
-                // Disable offline difficulty toggles and dead online-server buttons (ARAM dice / Clone server lock / Ban overlay)
+                // Disable offline difficulty toggles and legacy server controls.
                 HideOnlineDifficulty(ctrl);
                 EnsureOnlineHeroIconsClickBound(ctrl);
                 if (ctrl.centerBtn != null) ctrl.centerBtn.SetActive(false);
                 if (ctrl.centerTxt != null) ctrl.centerTxt.SetActive(false);
-                if (ctrl.dldPanel != null) ctrl.dldPanel.SetActive(false);
-                if (ctrl.dldBtn != null) ctrl.dldBtn.SetActive(false);
+                if (!WemobaSurrenderAndModeRules.IsAramMap(WemobaLanSession.CurrentRoom.MapId))
+                {
+                    ctrl.dldPanel.SetActive(false);
+                    ctrl.dldBtn.SetActive(false);
+                }
                 if (ctrl.cloneSelectBtn != null) ctrl.cloneSelectBtn.SetActive(false);
                 if (ctrl.cloneCancelBtn != null) ctrl.cloneCancelBtn.SetActive(false);
                 if (ctrl.UI_Ban != null) ctrl.UI_Ban.SetActive(false);
@@ -3154,18 +3154,9 @@ namespace WemobaLan
                     _lastObserved3DHeroId = 0;
                     _lastObserved3DSkinId = -1;
                 }
-                else if (roomMapId == 1908 && (me == null || me.HeroId <= 0))
+                else if (WemobaSurrenderAndModeRules.IsAramMap(roomMapId))
                 {
-                    // Prevent a cached UI_PVPHeroSelect from an earlier 5v5 match from leaking its old heroModel.heroId into 1908 ARAM!
-                    if (ctrl.heroModel != null && ctrl.heroModel.heroId != 0)
-                    {
-                        ctrl.heroModel.RemoveHero();
-                    }
-                    if (ctrl.heroInfoObj != null) ctrl.heroInfoObj.SetActive(false);
-                    if (ctrl.nameTxt != null) ctrl.nameTxt.text = "大乱斗 · 随机出战";
-                    if (ctrl.nameTxt2 != null) ctrl.nameTxt2.text = "直接点右下角锁定随机英雄，或从列表自选";
-                    _lastObserved3DHeroId = 0;
-                    _lastObserved3DSkinId = -1;
+                    RefreshAram(ctrl, snap);
                 }
                 else if (ctrl.heroModel != null && ctrl.heroModel.heroId > 0)
                 {
@@ -3269,7 +3260,7 @@ namespace WemobaLan
                 return;
             }
             int roomMapId = ResolveRoomDisplayMapId(snap);
-            if (roomMapId == 1914)
+            if (roomMapId == 1914 || WemobaSurrenderAndModeRules.IsAramMap(roomMapId))
             {
                 return;
             }
@@ -3474,11 +3465,6 @@ namespace WemobaLan
             {
                 int curStageHero = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? ctrl.heroModel.heroId : WemobaLanSession.SelectedHeroId;
                 int curStageSkin = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? (int)ctrl.heroModel.heroSkin : WemobaLanSession.SelectedSkinId;
-                if (ResolveRoomDisplayMapId(snap) == 1908)
-                {
-                    curStageHero = 0;
-                    curStageSkin = 0;
-                }
                 WemobaLanSession.HostWaitingAutoStart = false;
                 WemobaLanSession.RequestSelectHero(curStageHero, curStageSkin, false, 1);
                 amIReady = false;
@@ -3498,6 +3484,23 @@ namespace WemobaLan
             WemobaLanBpDraft.SetStartButtonText(ctrl.startBtn, text, true);
         }
 
+        private static void RefreshAram(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap)
+        {
+            if (!snap.Aram.Active) return;
+            RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
+            if (me == null || me.HeroId <= 0) return;
+            if (_lastObserved3DHeroId != me.HeroId && !me.Ready)
+            {
+                _localHeroExplicitlyLocked = false;
+                WemobaLanSession.HostWaitingAutoStart = false;
+            }
+            WemobaLanAramBenchUI.Show(ctrl, false, me.HeroId, me.SkinId,
+                snap.Aram.RerollsLeftBySlot[me.Slot], snap.Aram.RerollsGrantedBySlot[me.Slot],
+                me.Team == 1 ? snap.Aram.BlueBench : snap.Aram.RedBench);
+            _lastObserved3DHeroId = me.HeroId;
+            _lastObserved3DSkinId = (int)ctrl.heroModel.heroSkin;
+        }
+
         public static void RefreshHeroSelectStage(PVPHeroSelectCtrl ctrl)
         {
             if (ctrl == null || !WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
@@ -3505,6 +3508,7 @@ namespace WemobaLan
                 return;
             }
             RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+            if (snap.Aram.Active) RefreshAram(ctrl, snap);
             int teamSize = (snap.Mode == "1v1") ? 1 : ((snap.Mode == "3v3") ? 3 : 5);
             bool myTeamIsBlue = (WemobaLanSession.MyTeam == 1);
             bool isHost = WemobaLanSession.IsHost();
@@ -3714,15 +3718,14 @@ namespace WemobaLan
                 return true;
             }
             int roomMapId = (WemobaLanSession.CurrentRoom != null) ? ResolveRoomDisplayMapId(WemobaLanSession.CurrentRoom) : 1902;
-            bool isAramRandom = (roomMapId == 1908 && (ctrl == null || ctrl.heroModel == null || ctrl.heroModel.heroId == 0));
-            if (!isAramRandom && (ctrl == null || ctrl.heroModel == null || ctrl.heroModel.heroId == 0))
+            if (ctrl == null || ctrl.heroModel == null || ctrl.heroModel.heroId == 0)
             {
                 ShowToast("请先选择一名出战英雄");
                 return true;
             }
 
-            int heroId = isAramRandom ? 0 : ctrl.heroModel.heroId;
-            int skinId = isAramRandom ? 0 : (int)ctrl.heroModel.heroSkin;
+            int heroId = ctrl.heroModel.heroId;
+            int skinId = (int)ctrl.heroModel.heroSkin;
             bool alreadyReady = WemobaLanSession.IsLocalPlayerReadyInSnapshot();
 
             // Host clicking again after locking (including when promoted to host mid-hero-select!) immediately starts match
@@ -3769,7 +3772,7 @@ namespace WemobaLan
             }
             else
             {
-                ShowToast(isAramRandom ? "已锁定随机出战，等待全员就绪开局..." : "已锁定英雄与皮肤，等待全员就绪开局...");
+                ShowToast("已锁定英雄与皮肤，等待全员就绪开局...");
             }
 
             RefreshHeroSelectStage(ctrl);
@@ -3980,6 +3983,9 @@ namespace WemobaLan
             {
                 RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
                 HideOnlineDifficulty(ActiveHeroSelectPanel);
+                WemobaLanAramBenchUI.KeepLayout(ActiveHeroSelectPanel);
+                if (snap != null && snap.Aram.Active && ActiveHeroSelectPanel.heroModel.heroId != WemobaLanSession.SelectedHeroId)
+                    RefreshAram(ActiveHeroSelectPanel, snap);
                 bool bpRoom = WemobaLanBpDraft.IsActiveBpRoom(snap);
                 if (bpRoom && snap.Bp.Stage == "BAN") WemobaLanBpDraft.HideBanDetails(ActiveHeroSelectPanel);
                 int curHero = ActiveHeroSelectPanel.heroModel != null ? ActiveHeroSelectPanel.heroModel.heroId : 0;

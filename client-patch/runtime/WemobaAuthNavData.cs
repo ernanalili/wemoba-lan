@@ -27,7 +27,7 @@ namespace WemobaLan
                 name == "moba5" || name == "bigmap" || name == "BigMap") return "bigmap";
             if (name == "1901" || name == "moba2" || name == "classicmap" || name == "ClassicMap")
                 return "classicmap";
-            if (name == "1908" || name == "moba4") return "moba4";
+            if (name == "1908" || name == "1915" || name == "moba4") return "moba4";
             if (name == "1" || name == "map1" || name == "Map1") return "map1";
             return null;
         }

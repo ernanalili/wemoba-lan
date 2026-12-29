@@ -759,7 +759,7 @@ namespace WemobaLan
             }
 
             // 1. 大乱斗 (1908): 全部槽位按严格 Slot 升序与 RandomSeed 全局不重复确定性分配
-            if (canonicalMapId == 1908)
+            if (WemobaSurrenderAndModeRules.IsAramMap(canonicalMapId))
             {
                 List<int> globalUsed = new List<int>();
                 for (int pass = 0; pass < 2; pass++)
@@ -941,7 +941,7 @@ namespace WemobaLan
             string normMode = string.IsNullOrEmpty(mode) ? "5v5" : mode.Trim().ToLowerInvariant();
             if (normMode == "5v5")
             {
-                if (requestedMapId == 1901 || requestedMapId == 1902 || requestedMapId == 1908 || requestedMapId == 1913 || requestedMapId == 1914)
+                if (requestedMapId == 1901 || requestedMapId == 1902 || WemobaSurrenderAndModeRules.IsAramMap(requestedMapId) || requestedMapId == 1913 || requestedMapId == 1914)
                 {
                     return requestedMapId;
                 }

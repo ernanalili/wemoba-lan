@@ -395,7 +395,7 @@ namespace WemobaLan
             {
                 return mid;
             }
-            if (mid == 1908 || mid == 1 || mid == 3 || mid == 1915)
+            if (WemobaSurrenderAndModeRules.IsAramMap(mid) || mid == 1 || mid == 3)
             {
                 return 0;
             }

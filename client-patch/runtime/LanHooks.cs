@@ -1429,6 +1429,12 @@ namespace WemobaLan
 
         // ---------------- Native 3D Hero Select (PVPHeroSelectCtrl) ----------------
 
+        public static bool InterceptDldRollHero(PVPHeroSelectCtrl ctrl)
+        {
+            WemobaLanAramBenchUI.Roll(ctrl);
+            return true;
+        }
+
         public static void OnHeroSelectShow(PVPHeroSelectCtrl ctrl)
         {
             WemobaHiddenSkinsAndAudio.BindSelectionVoice(ctrl);
@@ -1447,6 +1453,7 @@ namespace WemobaLan
 
         public static void OnHeroSelectHide(PVPHeroSelectCtrl ctrl)
         {
+            WemobaLanAramBenchUI.Hide(ctrl);
             WemobaHiddenSkinsAndAudio.UnbindSelectionVoice(ctrl);
             WemobaOfflineCustomRoom.OnHeroSelectHidden(ctrl);
             WemobaLanNativeRoomUI.OnHeroSelectHidden(ctrl);
@@ -6317,14 +6324,14 @@ namespace WemobaLan
                     }
                 }
 
-                private static bool CanTradeInCurrentOnlineBattle()
+                private static bool CanTradeInCurrentOnlineBattle(bool selling = false)
                 {
                     if (BattleUitls.IsRANDOMPVP())
                     {
                         bool canTrade = WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor());
                         if (!canTrade)
                         {
-                            BattleTips.bubbleColorText("大乱斗离开基地后需阵亡才可购买装备", BattleTips.ColorTextBG.Blue);
+                            BattleTips.bubbleColorText(selling ? "大乱斗离开基地后需阵亡才可出售装备" : "大乱斗离开基地后需阵亡才可购买装备", BattleTips.ColorTextBG.Blue);
                         }
                         return canTrade;
                     }
@@ -6555,7 +6562,7 @@ namespace WemobaLan
 
                 public static bool InterceptShopSell(GameShopingPanelCtrl shop)
                 {
-                    if (!WemobaLanSession.IsOnlineGame)
+                    if (!WemobaLanSession.IsOnlineGame || IsLocalPvcBattle())
                     {
                         if (WemobaSurrenderAndModeRules.IsAramMode() &&
                             !WemobaSurrenderAndModeRules.CanHeroTradeInAram(BattleUitls.GetOwnerControlledActor()))
@@ -6570,7 +6577,7 @@ namespace WemobaLan
                         return false;
                     }
                     if (shop == null || shop.selHandler == null) return true;
-                    if (!CanTradeInCurrentOnlineBattle())
+                    if (!CanTradeInCurrentOnlineBattle(true))
                     {
                         return true;
                     }
@@ -10058,6 +10065,7 @@ namespace WemobaLan
             MatchInitData init = isOnline ? WemobaLanSession.CurrentMatchInit : null;
             int mapId = (init != null && init.MapId > 0) ? init.MapId : BattleServerLogicCtrl.iMapID;
 
+            if (WemobaSurrenderAndModeRules.IsAramMap(mapId)) return 10;
             if (BattleUitls.IsUNLIMITED() || mapId == 1913)
             {
                 return 13; // 5v5 无限火力 (twrHP=200%, homHP=200%, dogHP=100%, identical to v9.3)
@@ -10066,7 +10074,7 @@ namespace WemobaLan
             {
                 return 12; // 5v5 克隆大作战 (official PVP FightDistributeDesc, all ratios 100%)
             }
-            if (BattleUitls.IsRANDOMPVP() || mapId == 1908)
+            if (BattleUitls.IsRANDOMPVP())
             {
                 return 10; // 5v5 大乱斗 (official PVP FightDistributeDesc, all ratios 100%)
             }
@@ -10106,7 +10114,7 @@ namespace WemobaLan
             bool isOnline = WemobaLanSession.IsOnlineGame;
             MatchInitData init = isOnline ? WemobaLanSession.CurrentMatchInit : null;
             int mapId = (init != null && init.MapId > 0) ? init.MapId : BattleServerLogicCtrl.iMapID;
-            if (mapId == 1908)
+            if (WemobaSurrenderAndModeRules.IsAramMap(mapId))
             {
                 return false;
             }
@@ -10742,7 +10750,7 @@ namespace WemobaLan
                 {
                     return 1913;
                 }
-                if (mapid == 1908 || mtype == 7)
+                if (WemobaSurrenderAndModeRules.IsAramMap(mapid) || mtype == 7)
                 {
                     return 1908;
                 }
@@ -10756,6 +10764,11 @@ namespace WemobaLan
             if (mid <= 0)
             {
                 mid = BattleServerLogicCtrl.iMapID;
+            }
+            if (WemobaSurrenderAndModeRules.IsAramMap(mid))
+            {
+                if (teamType == BattleTeamType.TeamType_Red) return 8;
+                if (teamType == BattleTeamType.TeamType_Blue) return 7;
             }
             if (mid == 1901 || mid == 1902 || mid == 1913 || mid == 1914)
             {
@@ -10798,7 +10811,7 @@ namespace WemobaLan
                     sys.BlueTeamPathList[2] = 1;
                 }
             }
-            else if (mid == 1908)
+            else if (WemobaSurrenderAndModeRules.IsAramMap(mid))
             {
                 sys.iPathCnt = 1;
                 if (sys.RedTeamPathList != null && sys.RedTeamPathList.Length >= 1)
@@ -11884,10 +11897,20 @@ namespace WemobaLan
             return WemobaHeroFixes.ShouldAllowSelfCantCastSkill(data);
         }
 
+        private static bool IsRecall(int id) { return id == 99902 || id == 9990201; }
+
+        public static bool RejectBrawlRecall(Moba.SkillManager manager, int cap)
+        {
+            if (!WemobaSurrenderAndModeRules.IsAramMode()) return false;
+            Moba.SkillManager.SkillData skill = manager.GetSkillByCapIndex(cap);
+            return skill != null && IsRecall(skill.realSkillID);
+        }
+
         public static bool TryConsumeRunAttackSummonerCmd(Moba.AISystem ai, Moba.BattleInput input)
         {
             if (!WemobaLanSession.IsOnlineGame && WemobaInputBuffer.InFingerEvent && input != null && input.cmdId == 4 && ai != null && ai.m_Owner == BattleUitls.GetOwnerControlledActor()) WemobaInputBuffer.ObserveOutgoingPlaySkill((BattleInputArgs_PlaySkill)input.args, input.mExtFriendActor);
             BattleInputArgs_PlaySkill args = input != null && input.cmdId == 4 ? input.args as BattleInputArgs_PlaySkill : null;
+            if (args != null && IsRecall(args.skillID) && WemobaSurrenderAndModeRules.IsAramMode()) return true;
             if (args != null && args.skillID == FlashId) return ConsumeFlash(ai, args);
             if (WemobaHeroFixes.TryConsumeRunAttackSummonerCmd(ai, input))
             {
@@ -12068,6 +12091,13 @@ namespace WemobaLan
                 ResetAimForLifeChange(hero);
                 WemobaLanDeterministicMoveAgent.OnHeroRespawnOrReborn(hero);
                 WemobaSurrenderAndModeRules.OnHeroRespawnOrReborn(hero.ActorId);
+                if (BattleUitls.IsUNLIMITED())
+                {
+                    ActorBehavior behavior = hero.actorInfo.behavior;
+                    if (!behavior.HasBuff(14090011)) behavior.Addbuff(14090011, hero.actorInfo, 1);
+                    if (behavior.GetNormalAttack().GetRawAttackDistance() > 20000 && !behavior.HasBuff(14090012))
+                        behavior.Addbuff(14090012, hero.actorInfo, 1);
+                }
             }
         }
 
@@ -12098,7 +12128,7 @@ namespace WemobaLan
 
         public static bool OverrideIs5V5BigMap(bool origResult)
         {
-            if (!BattleUitls.Is5v5Mode())
+            if (IsBrawlMap() || !BattleUitls.Is5v5Mode())
             {
                 return false;
             }
@@ -12112,10 +12142,37 @@ namespace WemobaLan
 
         public static int RemapMapAdjustStageId(int mapId)
         {
-            return (mapId == 1914) ? 1902 : mapId;
+            return (mapId == 1914) ? 1902 : WemobaSurrenderAndModeRules.StageId(mapId);
+        }
+
+        public static bool IsBrawlMap()
+        {
+            return WemobaSurrenderAndModeRules.IsAramMap(BattleServerLogicCtrl.iMapID);
+        }
+
+        public static bool IsFireMap()
+        {
+            int id = BattleServerLogicCtrl.iMapID;
+            return id == 1913 || id == 1915;
+        }
+
+        public static bool UseFireEquipmentHealth()
+        {
+            return BattleServerLogicCtrl.iMapID == 1915 ||
+                (BattleServerLogicCtrl.iMapID == 1913 && (int)BattleServerLogicCtrl.matchType == 9);
+        }
+
+        public static bool UseFireRespawnFormula()
+        {
+            return !IsBrawlMap() && BattleUitls.IsUNLIMITED();
         }
 
         public static int ResolveNatureGrowthMainlandId(int mainlandId)
+        {
+            return WemobaSurrenderAndModeRules.IsAramMap(mainlandId) ? 1901 : ResolveRebornMainlandId(mainlandId);
+        }
+
+        public static int ResolveRebornMainlandId(int mainlandId)
         {
             return (mainlandId == 1902 || mainlandId == 1903 || mainlandId == 1914) ? 1901 : mainlandId;
         }
