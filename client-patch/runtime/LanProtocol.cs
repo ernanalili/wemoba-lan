@@ -13,6 +13,12 @@ namespace WemobaLan
         // The first heartbeat doubles as HELLO so older servers still reply with PONG.
         public const byte HELLO_REQ = PING;
         public const byte PONG = 0x02;
+        public const byte AUTH_ACTIVATE_REQ = 0x03;
+        public const byte AUTH_ACTIVATE_RESP = 0x04;
+        public const byte AUTH_LOGIN_REQ = 0x05;
+        public const byte AUTH_LOGIN_RESP = 0x06;
+        public const byte AUTH_VERIFY_REQ = 0x07;
+        public const byte AUTH_VERIFY_RESP = 0x08;
         public const byte ERROR = 0x0F;
 
         public const byte CREATE_ROOM_REQ = 0x10;

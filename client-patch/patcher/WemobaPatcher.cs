@@ -3451,6 +3451,7 @@ namespace WemobaPatcher
         private static void ApplyFeatureIOpenSourceAntiResaleNotice(ModuleDefinition mod, TypeDefinition hooksType)
         {
             TypeDefinition loginType = RequireType(mod, "LoginCtrl");
+            ApplyAccountLogin(mod, loginType, RequireType(hooksType.Module, "WemobaLan.WemobaAccountAuth"));
             MethodReference applyLoginNotice = ImportHook(mod, hooksType, "ApplyLoginVersionNotice", 1);
             InsertBeforeEveryRet(RequireMethod(loginType, "Awake", 0), applyLoginNotice, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
             InsertBeforeEveryRet(RequireMethod(loginType, "OnShow", 1), applyLoginNotice, il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });

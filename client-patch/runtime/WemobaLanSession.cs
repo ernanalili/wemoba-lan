@@ -34,7 +34,7 @@ namespace WemobaLan
         public static string ServerHost = DEFAULT_SERVER_HOST;
         public static int ServerPort = DEFAULT_SERVER_PORT;
         public static string CreateRoomSecret = "";
-        public static string PlayerId = "";
+        public static string PlayerId { get { return WemobaAccountAuth.CurrentAccount; } }
         public static string Nickname = "PLAYER";
 
         public static string SelectedMode = "5v5";
@@ -215,16 +215,6 @@ namespace WemobaLan
                 if (savedPort > 0 && savedPort <= 65535) ServerPort = savedPort;
 
                 CreateRoomSecret = PlayerPrefs.GetString("wemoba_lan_create_secret", "") ?? "";
-
-                string savedPid = PlayerPrefs.GetString("wemoba_lan_pid", "");
-                if (string.IsNullOrEmpty(savedPid) || savedPid.Length < 4)
-                {
-                    uint rnd = (uint)Environment.TickCount ^ (uint)DateTime.UtcNow.Ticks;
-                    savedPid = "p_" + rnd.ToString("x8");
-                    PlayerPrefs.SetString("wemoba_lan_pid", savedPid);
-                    PlayerPrefs.Save();
-                }
-                PlayerId = savedPid;
 
                 string savedNick = PlayerPrefs.GetString("wemoba_lan_nick", "");
                 if (!string.IsNullOrEmpty(savedNick))
@@ -647,8 +637,57 @@ namespace WemobaLan
             Socket.ConnectAsync(ServerHost, ServerPort);
         }
 
+        private static bool RequireAccount()
+        {
+            if (WemobaAccountAuth.IsLoggedIn) return true;
+            StatusMessage = "请先登录账号";
+            WemobaLanNativeRoomUI.ShowToast(StatusMessage, 3f);
+            return false;
+        }
+
+        private static bool AttachAccount(JsonData request)
+        {
+            if (!WemobaAccountAuth.IsLoggedIn)
+            {
+                RejectAccount("登录已过期");
+                return false;
+            }
+            request["player_id"] = WemobaAccountAuth.CurrentAccount;
+            request["auth_token"] = WemobaAccountAuth.CurrentToken;
+            return true;
+        }
+
+        private static void RejectAccount(string reason)
+        {
+            bool inRoom = IsOnlineRoom;
+            bool inBattle = IsOnlineGame;
+            WemobaAccountAuth.Logout();
+            if (inBattle) RequestAbortOnlineBattleToLobby(reason);
+            else
+            {
+                ResetOnlineState(reason);
+                if (inRoom) WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
+            }
+            WemobaLanNativeRoomUI.ShowToast(reason + "，请返回登录页重新登录账号", 5f);
+        }
+
+        internal static void DisconnectAccount()
+        {
+            ClearPendingEndMatch();
+            _pendingActionAfterConnect = "";
+            _pendingJoinCode = "";
+            _awaitingRoomJoinResp = false;
+            _autoReconnectAbandoned = true;
+            _nextAutoReconnectTime = 0f;
+            Socket.Disconnect();
+            _drainScratch.Clear();
+            PendingAutoRejoinRoomCode = "";
+            _pendingAutoRejoinReadyAt = 0f;
+        }
+
         public static void RequestCreateRoom(string mode, int mapId)
         {
+            if (!RequireAccount()) return;
             _offlineMode = false;
             _pendingIdleDisconnectAt = 0f;
             _reconnectBlockedByVersionMismatch = false;
@@ -725,7 +764,7 @@ namespace WemobaLan
             JsonData req = new JsonData();
             req["mode"] = SelectedMode;
             req["nickname"] = Nickname;
-            req["player_id"] = PlayerId;
+            if (!AttachAccount(req)) return;
             if (!WemobaSurrenderAndModeRules.IsAramMap(targetMap))
             {
                 EnsureDefaultHeroSelected();
@@ -751,6 +790,7 @@ namespace WemobaLan
 
         public static void RequestJoinRoom(string code)
         {
+            if (!RequireAccount()) return;
             _pendingIdleDisconnectAt = 0f;
             _reconnectBlockedByVersionMismatch = false;
             _ignoringRoomCode = "";
@@ -822,7 +862,7 @@ namespace WemobaLan
             JsonData req = new JsonData();
             req["room_code"] = code;
             req["nickname"] = Nickname;
-            req["player_id"] = PlayerId;
+            if (!AttachAccount(req)) return;
             req["hero_id"] = SelectedHeroId;
             req["skin_id"] = SelectedSkinId;
             req["summoner_skill_id"] = SelectedSummonerSkillId;
@@ -1807,7 +1847,7 @@ namespace WemobaLan
                     {
                         JsonData rec = new JsonData();
                         rec["room_code"] = targetRecRoom;
-                        rec["player_id"] = PlayerId;
+                        if (!AttachAccount(rec)) return;
                         rec["last_synced_frame"] = (int)LastExecutedFrame;
                         rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
                         rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
@@ -1973,8 +2013,8 @@ namespace WemobaLan
 
             _drainScratch.Clear();
             int batchLimit = (Socket.InboxCount > 512) ? 1024 : 128;
-            int n = Socket.DrainPackets(_drainScratch, batchLimit);
-            for (int i = 0; i < n; i++)
+            Socket.DrainPackets(_drainScratch, batchLimit);
+            for (int i = 0; i < _drainScratch.Count; i++)
             {
                 DispatchPacket(_drainScratch[i]);
             }
@@ -2104,6 +2144,11 @@ namespace WemobaLan
                         string msg = LanProtocol.GetString(jd, "message", "");
                         StatusMessage = "[" + code + "]";
 
+                        if (code == "AUTH_REQUIRED" || code == "AUTH_INVALID_TOKEN" || code == "ACCOUNT_DISABLED")
+                        {
+                            RejectAccount(string.IsNullOrEmpty(msg) ? code : msg);
+                            return;
+                        }
                         if (code == "VERSION_MISMATCH" || code == "DATA_HASH_MISMATCH")
                         {
                             SetBattleReconnectSpinner(false, null);
@@ -2221,7 +2266,7 @@ namespace WemobaLan
                                 _triedJoinFallbackReconnect = true;
                                 JsonData rec = new JsonData();
                                 rec["room_code"] = _lastJoinAttemptRoomCode;
-                                rec["player_id"] = PlayerId;
+                                if (!AttachAccount(rec)) return;
                                 rec["last_synced_frame"] = 0;
                                 rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
                                 rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
@@ -2345,7 +2390,11 @@ namespace WemobaLan
                         ClearOfflineGodxStateForOnline();
                         JsonData jd = LanProtocol.ParseJson(pkt.Payload);
                         RoomCode = LanProtocol.GetString(jd, "room_code", RoomCode);
-                        PlayerId = LanProtocol.GetString(jd, "player_id", PlayerId);
+                        if (LanProtocol.GetString(jd, "player_id", "") != WemobaAccountAuth.CurrentAccount)
+                        {
+                            RejectAccount("房间身份与登录账号不符");
+                            return;
+                        }
                         RecordLastValidRoomCode(RoomCode);
                         MySlot = LanProtocol.GetInt(jd, "slot", MySlot);
                         MyTeam = LanProtocol.GetInt(jd, "team", MyTeam);
