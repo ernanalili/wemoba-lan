@@ -1,12 +1,12 @@
-# 包 1 极速构建与双向数据覆写工具链速查（`feat/toolchain-cas-data-pipeline`）
+# 极速构建与双向数据覆写工具链速查
 
-> 所在 Worktree：`/Users/xianjuchuxiawushuiqi/全民超神/wemoba-lan-toolchain`  
-> 跨 Worktree 共享只读缓存：`/Users/xianjuchuxiawushuiqi/全民超神/.wemoba-build-cas`（原子 `mv` 发布，多会话并发安全）
+> 主仓库路径：`/Users/xianjuchuxiawushuiqi/全民超神/wemoba-lan`（分支 `feat/v20-route-b`）  
+> 共享只读构建缓存：`/Users/xianjuchuxiawushuiqi/全民超神/.wemoba-build-cas`（原子 `mv` 发布，多会话并发安全）
 
 ## 1. 极速构建与打包命令
 
 ```bash
-cd /Users/xianjuchuxiawushuiqi/全民超神/wemoba-lan-toolchain
+cd /Users/xianjuchuxiawushuiqi/全民超神/wemoba-lan
 
 # 日常改 runtime/*.cs：全套 Gate 1b/1c/2 + 源码门禁，~0.4s 输出 out/staging/
 bash client-patch/build.sh --dll-only
@@ -15,7 +15,7 @@ bash client-patch/build.sh --dll-only
 bash client-patch/build.sh
 
 # 打 DEV_HOTFIX=1 热更底包（含 Runtime Resource Override 总闸门 ABI）
-DEV_HOTFIX=1 HOTFIX_VERSION=v10.1-overlay bash client-patch/build.sh
+DEV_HOTFIX=1 HOTFIX_VERSION=v22 bash client-patch/build.sh
 
 # 强制禁用缓存 / 回退旧两步签名
 bash client-patch/build.sh --no-cache
