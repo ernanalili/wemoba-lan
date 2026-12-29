@@ -13,7 +13,7 @@ namespace WemobaLan
 
         internal static bool Low(int pic) { return pic == 0 || pic == 2; }
 
-        private static readonly bool kirin = DetectKirin();
+        internal static readonly bool IsKirin = DetectKirin();
 
         private static bool DetectKirin()
         {
@@ -27,8 +27,8 @@ namespace WemobaLan
                 model.IndexOf("ALN-AL", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        internal static bool KirinHigh(int pic) { return kirin && (pic == 1 || pic == 3); }
-        internal static bool DirectHigh(int pic) { return !kirin && (pic == 1 || pic == 3); }
+        internal static bool KirinHigh(int pic) { return IsKirin && (pic == 1 || pic == 3); }
+        internal static bool DirectHigh(int pic) { return !IsKirin && (pic == 1 || pic == 3); }
         internal static bool Scaled(int pic) { return Low(pic) || KirinHigh(pic); }
 
         internal static float ScaleForTier(int pic)

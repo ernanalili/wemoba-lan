@@ -107,7 +107,7 @@ async function inspect(req: http.IncomingMessage, res: http.ServerResponse, room
 }
 
 export function createAdminPanel(config: ServerConfig, rooms: RoomManager, balance = new BalanceStore(config.accountDataDir),
-  serveBalance?: (req: http.IncomingMessage, res: http.ServerResponse, reply: (status: number, body: unknown) => void) => Promise<void>,
+  serveHotfix?: (req: http.IncomingMessage, res: http.ServerResponse, path: string, reply: (status: number, body: unknown) => void) => Promise<void>,
 ): http.Server {
   const expected = passwordHash(config);
   const failures = new Map<string, number[]>();
@@ -143,8 +143,9 @@ export function createAdminPanel(config: ServerConfig, rooms: RoomManager, balan
 
   async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     const path = req.url?.split('?')[0] ?? '';
-    if (req.method === 'GET' && path === '/hotfix/balance' && serveBalance) {
-      return serveBalance(req, res, (status, body) => reply(res, status, body));
+    if (req.method === 'GET' && serveHotfix &&
+        (path === '/hotfix/meta' || path === '/hotfix/runtime.dll' || path === '/hotfix/balance')) {
+      return serveHotfix(req, res, path, (status, body) => reply(res, status, body));
     }
     const post = req.method === 'POST';
     if (req.method === 'GET' && (path === '/' || path === '/admin')) {

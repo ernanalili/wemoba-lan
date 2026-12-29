@@ -496,26 +496,18 @@ namespace WemobaLan
             }
         }
 
-        private static void RelaxKirinAnisotropy()
-        {
-            System.Reflection.PropertyInfo prop = typeof(QualitySettings).GetProperty("anisotropicFiltering",
-                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public);
-            if (prop == null || !prop.CanRead || !prop.CanWrite || !prop.PropertyType.IsEnum) return;
-            try
-            {
-                if (Convert.ToInt32(prop.GetValue(null, null)) == 2)
-                    prop.SetValue(null, Enum.ToObject(prop.PropertyType, 1), null);
-            }
-            catch (System.Reflection.TargetInvocationException e) { Debug.LogWarning("[WemobaGraphics] anisotropy " + e.Message); }
-            catch (MissingMethodException e) { Debug.LogWarning("[WemobaGraphics] anisotropy " + e.Message); }
-        }
+        // This player strips GetQualityLevel. mainData boots at 1 and our LOD
+        // hooks replace all three stock global quality writers.
+        private static bool kirinQualityApplied;
 
         private static void ApplyRenderSettings(int pic, bool loading)
         {
-            if (WemobaBattleResolution.KirinHigh(pic)) RelaxKirinAnisotropy();
+            if (!kirinQualityApplied && WemobaBattleResolution.IsKirin)
+            {
+                QualitySettings.SetQualityLevel(0, true);
+                kirinQualityApplied = true;
+            }
             bool reduced = WemobaBattleResolution.Low(pic);
-            // Keep mainData's boot MSAA/surface and the terrain/water shader
-            // variants stable. Scale only the battle target, units and effects.
             LOD_STATE state = reduced ? LOD_STATE.DISABLE : LOD_STATE.ENABLE;
             Shader.globalMaximumLOD = 310;
             ActorDisplayCtrl.IsLowRoleModel = reduced;

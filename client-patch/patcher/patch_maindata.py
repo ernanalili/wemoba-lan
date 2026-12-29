@@ -5,7 +5,7 @@ Strict fixed-size binary patcher for Unity 4.6.7p3 QualitySettings inside assets
 Verified byte layout in pure V54 assets/bin/Data/mainData (7,458,780 bytes):
   609,728: int32 m_CurrentQuality = 0  --> 1 (boot directly into Fantastic tier)
   609,732: int32 m_QualitySettings.size = 2
-  609,736..609,807: [0] "Fastest" entry (vSyncCount at 609,792 = 0)
+  609,736..609,807: [0] "Fastest" Kirin tier (4 bones, full resolution, AF/MSAA/vSync off, LOD bias 2)
   609,808: int32 nameLen = 9
   609,812..609,823: "Fantastic\\0\\0\\0" (12-byte 4-aligned string)
   609,824 (+0 ): int32 pixelLightCount = 1
@@ -59,8 +59,12 @@ def main() -> int:
     # Strict pre-assertions of expected original bytes before touching anything
     assert read_i32(data, 609728) == 0, f"609728 m_CurrentQuality expected 0, got {read_i32(data, 609728)}"
     assert read_i32(data, 609732) == 2, f"609732 array count expected 2, got {read_i32(data, 609732)}"
-    assert data[609740:609748] == b"Fastest\x00", f"609740 expected Fastest\\0, got {data[609740:609748]!r}"
-    assert read_i32(data, 609792) == 0, f"609792 Fastest vSyncCount expected 0, got {read_i32(data, 609792)}"
+    # Fastest has a 12-byte aligned name header followed by 60 bytes of settings.
+    fastest = struct.Struct("<I8s5if6if2i")
+    assert fastest.size == 72
+    assert data[609736:609808] == fastest.pack(
+        7, b"Fastest", 0, 0, 0, 0, 1, 15.0, 2, 1, 0, 0, 0, 0, 0.3, 0, 4
+    ), "Unexpected V54 Fastest entry"
     assert read_i32(data, 609808) == 9, f"609808 Fantastic len expected 9, got {read_i32(data, 609808)}"
     assert data[609812:609824] == b"Fantastic\x00\x00\x00", (
         f"609812 expected Fantastic\\0\\0\\0, got {data[609812:609824]!r}"
@@ -79,7 +83,10 @@ def main() -> int:
 
     # Apply exact in-place patches (160-byte object size 100% unchanged)
     write_i32(data, 609728, 1)      # m_CurrentQuality = 1 (Fantastic on frame 0)
-    write_i32(data, 609792, 0)      # Fastest.vSyncCount = 0
+    # Fastest AF, MSAA and vSync are already zero in V54.
+    write_i32(data, 609772, 4)      # blendWeights
+    write_i32(data, 609776, 0)      # textureQuality
+    write_f32(data, 609796, 2.0)    # lodBias
     write_i32(data, 609832, 2)      # shadowResolution = 2 (High)
     write_f32(data, 609844, 35.0)   # shadowDistance = 35.0f
     write_i32(data, 609856, 2)      # anisotropicFiltering = 2 (ForceEnable 16xAF)
@@ -87,6 +94,12 @@ def main() -> int:
     write_i32(data, 609868, 0)      # Fantastic.vSyncCount = 0
 
     assert len(data) == orig_len
+    assert data[609736:609808] == fastest.pack(
+        7, b"Fastest", 0, 0, 0, 0, 1, 15.0, 4, 0, 0, 0, 0, 0, 2.0, 0, 4
+    ), "Fastest verification failed"
+    assert data[609808:609888] == struct.pack(
+        "<I12s5if6if3i", 9, b"Fantastic", 1, 1, 2, 0, 1, 35.0, 4, 0, 2, 2, 256, 0, 2.0, 0, 4, 0
+    ), "Fantastic verification failed"
     assert read_i32(data, 609848) == 4  # blendWeights preserved
     assert read_i32(data, 609852) == 0  # textureQuality Full Res preserved
     assert read_i32(data, 609860) == 2  # 2x MSAA verified
@@ -96,6 +109,7 @@ def main() -> int:
         f.write(data)
 
     print(
+        "[patch_maindata] Fastest: blendWeights=4, textureQuality=0, AF=0, MSAA=0, vSyncCount=0, lodBias=2.0\n"
         "[patch_maindata] Patched V54 QualitySettings[Fantastic]: "
         "m_CurrentQuality=1, shadowResolution=2(High), shadowDistance=35.0, "
         "anisotropicFiltering=2(ForceEnable 16xAF), antiAliasing=2(2x MSAA), vSyncCount=0"

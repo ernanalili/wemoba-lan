@@ -83,6 +83,7 @@ namespace WemobaLan
         {
             public int ActorId;
             public int LastVisionEvalMs;
+            public int LastPokeScanMs;
             public int LastTargetSwitchMs;
             public int LastTargetActorId;
             public int LastTargetScore;
@@ -1974,10 +1975,17 @@ namespace WemobaLan
             // BUG-AI-01 FIX: also allow non-hero waveclear/jungle/dragon target into grindBloodParam so OverrideHeroCondSkill is reachable
             if (owner.m_AISystem != null && !owner.m_AISystem.GetBevLGrindBloodParam().bTrigger && owner.AIActorAIVisual != null)
             {
-                BattleActor curTarget = owner.AIActorAIVisual.GetTarget();
-                BattleActor pokeTarget = (curTarget != null && curTarget.ActorType == 0 && owner.AIActorAIVisual.IsTargetValid(curTarget))
-                    ? curTarget
-                    : owner.AIActorAIVisual.GetVisualNearestHero();
+                BattleActor curTarget = curVisTarget;
+                BattleActor pokeTarget = curTarget;
+                if (curTarget == null || curTarget.ActorType != 0 || !owner.AIActorAIVisual.IsTargetValid(curTarget))
+                {
+                    // Offset the enemy roster scan and idle macro work from last hits.
+                    // Bound deferral if a batched driver skips the assigned parity.
+                    int elapsed = nowMs - _slots[slotIdx].LastPokeScanMs;
+                    if (((owner.OwnerBattle.FrameCount + slotIdx) & 1) == 0 && elapsed < 200) return true;
+                    _slots[slotIdx].LastPokeScanMs = nowMs;
+                    pokeTarget = owner.AIActorAIVisual.GetVisualNearestHero();
+                }
                 if (pokeTarget == null && curTarget != null &&
                     (curTarget.ActorType == 1 || curTarget.ActorType == 2 || curTarget.ActorType == 3) &&
                     owner.AIActorAIVisual.IsTargetValid(curTarget))

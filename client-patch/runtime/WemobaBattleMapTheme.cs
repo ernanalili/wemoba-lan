@@ -251,7 +251,7 @@ namespace WemobaLan
             try
             {
                 // ReadPixels on GLES requires a matching 32-bit staging texture.
-                read = new Texture2D(w, h, TextureFormat.RGBA32, true);
+                read = new Texture2D(w, h, TextureFormat.ARGB32, !preserveAlpha);
                 RenderTexture prev = RenderTexture.active;
                 RenderTexture rt = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32);
                 if (rt == null) throw new InvalidOperationException("No lightmap RT");
@@ -279,7 +279,7 @@ namespace WemobaLan
                     read.wrapMode = TextureWrapMode.Clamp;
                     read.filterMode = FilterMode.Bilinear;
                     read.SetPixels32(pixels);
-                    read.Apply(true, true);
+                    read.Apply(false, true);
                     Texture2D rgba = read;
                     read = null;
                     return rgba;
@@ -369,7 +369,7 @@ namespace WemobaLan
                 if (s != null && s.isSupported) { shader = s; break; }
             }
             if (shader == null) throw new InvalidOperationException("No supported snow shader");
-            dot = new Texture2D(64, 64, TextureFormat.RGBA32, false);
+            dot = new Texture2D(64, 64, TextureFormat.ARGB32, false);
             dot.filterMode = FilterMode.Bilinear;
             dot.wrapMode = TextureWrapMode.Clamp;
             Color32[] texels = new Color32[64*64];
@@ -402,7 +402,7 @@ namespace WemobaLan
                 // RenderManager.Start enables global split alpha. This variant reads
                 // _AlphaTex.r, so the white main texture cannot double as its mask.
                 for (int i = 0; i < texels.Length; ++i) texels[i].r = texels[i].a;
-                snowAlpha = new Texture2D(64, 64, TextureFormat.RGBA32, false);
+                snowAlpha = new Texture2D(64, 64, TextureFormat.ARGB32, false);
                 snowAlpha.filterMode = FilterMode.Bilinear;
                 snowAlpha.wrapMode = TextureWrapMode.Clamp;
                 snowAlpha.SetPixels32(texels);
