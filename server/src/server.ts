@@ -5,6 +5,7 @@ import { constants, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
 import process from 'node:process';
+import { createAdminPanel } from './admin_panel.ts';
 import { adminActions } from './account_store.ts';
 import { parseListenAddr, type ListenEndpoint, type ServerConfig } from './config.ts';
 import { formatOpcode, logger } from './logger.ts';
@@ -43,6 +44,7 @@ export interface BoundEndpoints {
   tcp: ListenEndpoint;
   http: ListenEndpoint;
   authHttp?: ListenEndpoint;
+  adminHttp?: ListenEndpoint;
 }
 
 export interface HttpQueryResult {
@@ -55,6 +57,7 @@ export class WeMobaLanServer {
   readonly roomManager: RoomManager;
 
   private readonly tcpServer: net.Server;
+  private adminHttpServer?: http.Server;
   private readonly authHttpServer = http.createServer((req, res) => this.handleAccountHttp(req, res, true));
   private readonly httpServer: http.Server;
   private readonly startedAtMs = Date.now();
@@ -110,14 +113,21 @@ export class WeMobaLanServer {
   }
 
   async start(): Promise<BoundEndpoints> {
+    const adminEndpoint = this.config.adminHttpAddr
+      ? parseListenAddr(this.config.adminHttpAddr, '127.0.0.1', 19103, 'ADMIN_HTTP_ADDR') : undefined;
+    if (adminEndpoint) this.adminHttpServer = createAdminPanel(this.config, this.roomManager);
     const tcp = await this.listenTcp(this.config.tcpAddr);
     let httpEp: ListenEndpoint;
     let authHttp: ListenEndpoint | undefined;
+    let adminHttp: ListenEndpoint | undefined;
     try {
       httpEp = await this.listenHttp(this.config.httpAddr, this.httpServer);
       if (this.config.authHttpAddr) {
         const ep = parseListenAddr(this.config.authHttpAddr, '0.0.0.0', 19102, 'AUTH_HTTP_ADDR');
         authHttp = await this.listenHttp(ep, this.authHttpServer);
+      }
+      if (adminEndpoint && this.adminHttpServer) {
+        adminHttp = await this.listenHttp(adminEndpoint, this.adminHttpServer);
       }
     } catch (err) {
       await this.stop();
@@ -127,7 +137,7 @@ export class WeMobaLanServer {
     this.boundHttp = httpEp;
 
     this.startHeartbeatSweep();
-    return { tcp, http: httpEp, authHttp };
+    return { tcp, http: httpEp, authHttp, adminHttp };
   }
 
   startHeartbeatSweep(): void {
@@ -154,6 +164,10 @@ export class WeMobaLanServer {
     this.roomManager.shutdownAll();
 
     await Promise.all([
+      new Promise<void>((resolve) => {
+        if (this.adminHttpServer?.listening) this.adminHttpServer.close(() => resolve());
+        else resolve();
+      }),
       new Promise<void>((resolve) => {
         if (this.authHttpServer.listening) this.authHttpServer.close(() => resolve());
         else resolve();

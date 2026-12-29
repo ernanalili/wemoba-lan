@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { embedAccountWatermark } from './dll_watermark.ts';
+import { embedAccountWatermark, extractAccountWatermark } from './dll_watermark.ts';
 import { logger } from './logger.ts';
 import type { ServerConfig } from './config.ts';
 import type { AuthFailure, AuthResponse, AuthSuccess } from './protocol.ts';
@@ -202,6 +202,20 @@ export class AccountStore {
 
   setMaxDevices(account: string, maxDevices: number) {
     return this.admin('set-max-devices', { account, max_devices: maxDevices });
+  }
+
+  inspectWatermark(dllBytes: Buffer) {
+    return extractAccountWatermark(dllBytes, this.secret);
+  }
+
+  signAdminCookie(body: string): string {
+    const key = createHmac('sha256', this.secret).update('admin-panel-session-v1').digest();
+    return createHmac('sha256', key).update(body).digest('base64url');
+  }
+
+  verifyAdminCookie(body: string, signature: string): boolean {
+    return /^[A-Za-z0-9_-]{43}$/.test(signature) &&
+      timingSafeEqual(Buffer.from(signature), Buffer.from(this.signAdminCookie(body)));
   }
 
   watermark(bytes: Buffer, account: string): Buffer {

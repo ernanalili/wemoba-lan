@@ -36,6 +36,9 @@ export interface ServerConfig {
   authTokenTtlSec: number;
   requireAccountAuth: boolean;
   authHttpAddr: string;
+  adminHttpAddr?: string;
+  adminPanelPassword?: string;
+  adminPanelPasswordFile?: string;
   maxDevicesPerAccount: number;
   requireDeviceId: boolean;
   allowedApkSigSha256: string[];
@@ -201,6 +204,9 @@ export function loadConfigFromEnv(
     requireDeviceId: env.REQUIRE_DEVICE_ID?.trim() !== '0',
     allowedApkSigSha256,
     hotfixRuntimeDir: env.HOTFIX_RUNTIME_DIR?.trim() || '/hotfix',
+    adminHttpAddr: env.ADMIN_HTTP_ADDR?.trim() || '',
+    adminPanelPassword: env.ADMIN_PANEL_PASSWORD || '',
+    adminPanelPasswordFile: env.ADMIN_PANEL_PASSWORD_FILE?.trim() || '',
     authHttpAddr: env.AUTH_HTTP_ADDR?.trim() || '',
     authFailLimit: parseIntInRange(env.AUTH_FAIL_LIMIT, 10, 1, 1000),
     maxFramesPerMatch: parseIntInRange(
