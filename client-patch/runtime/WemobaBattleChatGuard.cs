@@ -234,8 +234,7 @@ namespace WemobaLan
             else
             {
                 float elapsed = Time.realtimeSinceStartup - _keyboardOpenRealtime;
-                if ((Application.platform == RuntimePlatform.Android || Application.platform == RuntimePlatform.IPhonePlayer) &&
-                    elapsed > KEYBOARD_SHOW_GRACE_SEC)
+                if (elapsed > KEYBOARD_SHOW_GRACE_SEC)
                 {
                     FinishKeyboardSession(false);
                 }
@@ -248,7 +247,7 @@ namespace WemobaLan
             if (!submit) Messenger.Broadcast("UI_BATTLECHAT_DESELECTINPUT");
         }
 
-        private static void ResetInputStateCleanly(bool submit = false)
+        internal static void ResetInputStateCleanly(bool submit = false)
         {
             // UIInput.mKeyboard is shared by all inputs. A new panel or room
             // dialog may already own it when Unity destroys the previous panel.

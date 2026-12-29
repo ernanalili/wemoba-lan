@@ -13,12 +13,29 @@ namespace WemobaLan
 
         internal static bool Low(int pic) { return pic == 0 || pic == 2; }
 
-        internal static bool DirectHigh(int pic) { return pic == 1 || pic == 3; }
+        private static readonly bool kirin = DetectKirin();
+
+        private static bool DetectKirin()
+        {
+            string gpu = SystemInfo.graphicsDeviceName ?? string.Empty;
+            string model = SystemInfo.deviceModel ?? string.Empty;
+            return gpu.IndexOf("maleoon", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                gpu.IndexOf("kirin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                model.IndexOf("kirin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                model.IndexOf("mate 60", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                model.IndexOf("BRA-AL00", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                model.IndexOf("ALN-AL", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        internal static bool KirinHigh(int pic) { return kirin && (pic == 1 || pic == 3); }
+        internal static bool DirectHigh(int pic) { return !kirin && (pic == 1 || pic == 3); }
+        internal static bool Scaled(int pic) { return Low(pic) || KirinHigh(pic); }
 
         internal static float ScaleForTier(int pic)
         {
             int shortEdge = Screen.width < Screen.height ? Screen.width : Screen.height;
             if (shortEdge <= 0) return 1f;
+            if (KirinHigh(pic)) return Mathf.Min(1f, (pic == 1 ? 760f : 900f) / shortEdge);
             if (pic == 2)
             {
                 // 省电 (Low): visibly softer low-res (~45% scale, capped at 480p short edge)
@@ -77,6 +94,7 @@ namespace WemobaLan
             RenderTexture next = null;
             try
             {
+                // Unity 4.6 defaults to one sample. The shipped API strips set_antiAliasing.
                 next = new RenderTexture(width, height, depth, RenderTextureFormat.Default);
                 next.useMipMap = false;
                 next.filterMode = FilterMode.Bilinear;
@@ -150,7 +168,7 @@ namespace WemobaLan
             Camera main = chain._cameraSelf;
             if (main == null) return;
             int pic = WemobaGraphicsQuality.GetPictureToggle();
-            bool low = Low(pic);
+            bool low = Scaled(pic);
             bool directHigh = DirectHigh(pic);
             PostProcessChainInternal final = FindFinal(chain);
             Camera output = final == null ? null : final.camera;
@@ -213,7 +231,7 @@ namespace WemobaLan
                 main.targetTexture != chain._originRenderTexture ||
                 (chain._originRenderTexture != null && (output == null || !final.enabled || final.ppc != chain ||
                  !output.isActiveAndEnabled || output.targetTexture != null || output.depth <= main.depth ||
-                 (!Low(pic) && chain.postProcessingMaterial == null))))
+                 (!Scaled(pic) && chain.postProcessingMaterial == null))))
                 Configure(chain);
         }
 
@@ -321,7 +339,7 @@ namespace WemobaLan
         internal static void TickPlain(Camera main)
         {
             int pic = WemobaGraphicsQuality.GetPictureToggle();
-            if (!Low(pic) || main == null || main == forced || !main.isActiveAndEnabled ||
+            if (!Scaled(pic) || main == null || main == forced || !main.isActiveAndEnabled ||
                 Screen.width <= 0 || Screen.height <= 0)
             {
                 if (plainPic >= 0) ClearPlain();

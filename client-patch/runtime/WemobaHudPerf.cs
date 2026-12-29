@@ -87,13 +87,19 @@ namespace WemobaLan
                 Style(pic == 2);
                 _tier = pic;
             }
-            if (_attempts >= 10 || Time.frameCount < _probe || _map != null) return;
+            if (_map != null)
+            {
+                WemobaBattleMapTheme.SyncMiniMap(_map.mapUITexture);
+                return;
+            }
+            if (_attempts >= 10 || Time.frameCount < _probe) return;
             _probe = Time.frameCount + 60;
             ++_attempts;
             MobaMiniMap map = UnityEngine.Object.FindObjectOfType(typeof(MobaMiniMap)) as MobaMiniMap;
             if (map == null || map.root == null || map.mapUITexture == null || map.mapUITexture.panel == null) return;
             UIPanel source = map.mapUITexture.panel;
             _map = map;
+            WemobaBattleMapTheme.SyncMiniMap(map.mapUITexture);
             if (source.depth == 121) mapPanel = source;
             // MobaMiniMap.FetchAndCreateRes uses root. The stock StartAt panel also
             // has higher signal widgets. Only an isolated automatic variant is safe.

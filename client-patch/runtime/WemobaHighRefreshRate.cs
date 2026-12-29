@@ -287,7 +287,7 @@ namespace WemobaLan
             if (DeferWindowChangesForInput()) return;
             // ResolveTargetFps also handles the independent replay override.
             // A zero vote releases both our previous window and Surface requests.
-            if (targetFps != 90 && targetFps != 120)
+            if (targetFps != 60 && targetFps != 90 && targetFps != 120)
             {
                 if (_lastRequestedFps < 0 || (_lastRequestedFps == 0 && _submittedFps == 0)) return;
                 targetFps = 0;
@@ -728,12 +728,15 @@ namespace WemobaLan
                             if (ClearPendingJniException() || !valid) return;
 
                             // Games use DEFAULT compatibility (0) for variable frame rates.
-                            // The optional API 31 strategy is ONLY_IF_SEAMLESS (0).
+                            // API 31 permits non-seamless changes for LTPO panels.
                             bool strategy = sdkInt >= 31;
                             IntPtr setRate = AndroidJNI.GetMethodID(surfaceClass, "setFrameRate", strategy ? "(FII)V" : "(FI)V");
                             if (ClearPendingJniException() || setRate == IntPtr.Zero) return;
                             jvalue[] args = new jvalue[strategy ? 3 : 2];
+                            // Keep the content vote at 90 even when bestGeRate is 120.
                             args[0].f = (float)wantFps;
+                            args[1].i = 0;
+                            if (strategy) args[2].i = 1; // CHANGE_FRAME_RATE_ALWAYS
                             AndroidJNI.CallVoidMethod(surface, setRate, args);
                             surfaceSubmitted = !ClearPendingJniException();
                         }

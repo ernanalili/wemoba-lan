@@ -1,6 +1,6 @@
 # WeMOBA 32 位端与联机服务端工程契约 (`wemoba-lan/AGENTS.md`)
 
-> 适用于本仓库所有 Antigravity / Codex / Gemini 会话。当前主开发分支：`feat/v20-route-b`（最新底包基线 `v21`，最新热更 `v21-hf3`）。
+> 适用于本仓库所有 Antigravity / Codex / Gemini 会话。当前主开发分支：`feat/v20-route-b`（当前底包开发基线 `v23`，Wave 2 统一升级热更版本）。
 
 ---
 

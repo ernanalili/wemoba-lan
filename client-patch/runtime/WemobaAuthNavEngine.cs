@@ -15,7 +15,7 @@ namespace WemobaLan
         internal const int BuildingInset = 3500;
         readonly bool[] buildingWall;
         readonly List<int> buildingEdges = new List<int>();
-        readonly Dictionary<int, bool> buildings = new Dictionary<int, bool>();
+        readonly Dictionary<int, int[]> buildings = new Dictionary<int, int[]>();
         int stamp;
         WemobaAuthObb[] obstacles;
         int obstacleCount;
@@ -313,7 +313,7 @@ namespace WemobaLan
         internal void RegisterBuilding(int id, int x, int z)
         {
             if (buildings.ContainsKey(id)) return;
-            buildings.Add(id, true);
+            buildings.Add(id, null);
             int first = -1;
             long num = 0, den = 1;
             for (int i = 0; i < d.Edges.Length; ++i)
@@ -335,8 +335,26 @@ namespace WemobaLan
                 edge = wallFrom[e.B]-1;
             } while (edge != first);
             if (winding != 1) buildingEdges.RemoveRange(start, buildingEdges.Count-start);
-            else for (int i = start; i < buildingEdges.Count; ++i)
-                buildingWall[buildingEdges[i]] = true;
+            else
+            {
+                int[] edges = new int[buildingEdges.Count-start];
+                for (int i = 0; i < edges.Length; ++i) edges[i] = buildingEdges[start+i];
+                buildings[id] = edges;
+                for (int i = 0; i < edges.Length; ++i) buildingWall[edges[i]] = true;
+            }
+        }
+
+        internal void UnregisterBuilding(int id)
+        {
+            int[] edges;
+            if (!buildings.TryGetValue(id, out edges)) return;
+            buildings.Remove(id);
+            if (edges == null) return;
+            for (int i = 0; i < edges.Length; ++i)
+            {
+                buildingWall[edges[i]] = false;
+                buildingEdges.Remove(edges[i]);
+            }
         }
 
         // Unlike a walking ray, a blink can leave and re-enter the surface

@@ -8600,6 +8600,7 @@ namespace WemobaPatcher
         {
             var verifiedMethods = new List<MethodDefinition>();
             PatchAram(mod, hooksType, verifiedMethods);
+            PatchWave4V23(mod, hooksType, verifiedMethods);
 
             // 1. P0 Desync Fix: Moba.Skill.LineEffect::OnStart off-screen mEffectObj == null -> continue GrowEffect deterministically online
             {

@@ -168,7 +168,7 @@ namespace WemobaLan
                 loadedIconHeroIds[i] = 0;
 
                 UIWidget hit = (UIWidget)go.AddComponent(typeof(UIWidget));
-                hit.rawPivot = UIWidget.Pivot.Center; hit.width = 74; hit.height = 82; hit.depth = baseDepth + 2;
+                hit.rawPivot = UIWidget.Pivot.Center; hit.width = 68; hit.height = 74; hit.depth = baseDepth + 2;
 
                 if (headTemplate != null && headTemplate.border != null)
                 {
@@ -176,7 +176,7 @@ namespace WemobaLan
                     ClearAnchors(bGo); bGo.transform.localPosition = new Vector3(0f, 8f, 0f);
                     UISprite ring = (UISprite)bGo.GetComponent(typeof(UISprite));
                     ring.rawPivot = UIWidget.Pivot.Center; ring.color = new Color(0.96f, 0.90f, 0.76f, 1f);
-                    ring.width = 70; ring.height = 70; ring.depth = baseDepth + 2;
+                    ring.width = 62; ring.height = 62; ring.depth = baseDepth + 2;
                     bGo.SetActive(true);
                 }
                 if (headTemplate != null && headTemplate.icon != null)
@@ -185,14 +185,14 @@ namespace WemobaLan
                     ClearAnchors(iGo); iGo.transform.localPosition = new Vector3(0f, 8f, 0f);
                     UITexture tex = (UITexture)iGo.GetComponent(typeof(UITexture));
                     tex.rawPivot = UIWidget.Pivot.Center; tex.mainTexture = null;
-                    tex.width = 52; tex.height = 52; tex.depth = baseDepth + 3;
+                    tex.width = 46; tex.height = 46; tex.depth = baseDepth + 3;
                     iGo.SetActive(true);
                     slotIcons[i] = tex;
                 }
                 else slotIcons[i] = null;
 
                 labels[i] = CreateLabel(go, fontSrc, 76, 20, 13, baseDepth + 5);
-                labels[i].transform.localPosition = new Vector3(0f, -33f, 0f);
+                labels[i].transform.localPosition = new Vector3(0f, -29f, 0f);
                 NGUITools.AddWidgetCollider(go);
                 UIEventListener.Get(go).onClick = Pick;
                 go.SetActive(false);
@@ -217,12 +217,12 @@ namespace WemobaLan
             int shown = benchCount > MaxSlots ? MaxSlots : benchCount;
             int rows = shown > PerRow ? 2 : 1;
             int cols = rows == 1 ? shown : PerRow;
-            int slotStepX = 80, rowStepY = 86, titleStrip = 68;
+            int slotStepX = 72, rowStepY = 76, titleStrip = 58;
             int trayW = titleStrip + cols * slotStepX + 22;
             if (trayW < 210) trayW = 210;
-            int trayH = rows == 1 ? 94 : 180;
+            int trayH = rows == 1 ? 84 : 160;
 
-            root.transform.localPosition = new Vector3(0f, rows == 1 ? 196f : 156f, 0f);
+            root.transform.localPosition = new Vector3(0f, rows == 1 ? 190f : 152f, 0f);
             if (trayBg != null) { trayBg.width = trayW; trayBg.height = trayH; }
             if (topLine != null) { topLine.width = trayW; topLine.transform.localPosition = new Vector3(0f, trayH * 0.5f, 0f); }
             if (bottomLine != null) { bottomLine.width = trayW; bottomLine.transform.localPosition = new Vector3(0f, -trayH * 0.5f, 0f); }
@@ -326,7 +326,7 @@ namespace WemobaLan
             data.dwUsingSkin = (uint)skin;
             MBHeroData hd = MBHeroData.CreateHeroDataBySeverData(data);
             ctrl.heroModel.gameObject.SetActive(true);
-            ctrl.heroModel.transform.localPosition = Vector3.zero;
+            ctrl.heroModel.transform.localPosition = new Vector3(0f, -14f, 0f);
             if (shownHero != hero || ctrl.heroModel.heroId != hero) ctrl.HeroSelected(hd);
             else
             {

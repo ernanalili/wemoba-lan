@@ -63,6 +63,10 @@ namespace WemobaLan
         }
 
         private static int filter, quality = -1;
+        private static int miniFilter;
+        private static UITexture miniWidget;
+        private static Texture miniOriginal;
+        private static Texture2D miniCopy;
         private static string scene;
         private static GameObject appliedRoot;
         private static float ground;
@@ -74,11 +78,13 @@ namespace WemobaLan
 
         internal static void Freeze(string normal, string visual)
         {
+            miniFilter = visual == "map1_y" ? 1 : 0;
             if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "moba4") return;
             scene = visual;
             ground = normal == "moba2" ? .109f : normal == "moba4" ? .019f : 8.052f;
             // Standard SD and the festival share moba2. Classic never inherits the big-map filter.
             filter = normal == "moba2" ? (visual == "moba2" && Read(0) == 1 ? 2 : 0) : Read(2);
+            miniFilter = visual == "moba2_y" ? 1 : filter;
         }
 
         private static void Warn(string channel, Exception e)
@@ -210,7 +216,35 @@ namespace WemobaLan
             return new Color32(Channel(r), Channel(g), Channel(b), 255);
         }
 
-        private static Texture2D Grade(Texture2D src, int limit, bool snow)
+        private static void ReleaseMiniMap()
+        {
+            if (miniWidget != null && miniCopy != null && miniWidget.mainTexture == miniCopy)
+                miniWidget.mainTexture = miniOriginal;
+            if (miniCopy != null) Object.Destroy(miniCopy);
+            miniWidget = null;
+            miniCopy = null;
+            miniOriginal = null;
+        }
+
+        internal static void SyncMiniMap(UITexture widget)
+        {
+            if (miniFilter == 0 || widget == null) return;
+            Texture src = widget.mainTexture;
+            if (src == null || src == miniCopy) return;
+            if (src != miniOriginal || widget != miniWidget)
+            {
+                ReleaseMiniMap();
+                miniOriginal = src;
+                miniWidget = widget;
+                // Remember failed sources too, so GPU readback is never retried per frame.
+                try { miniCopy = Grade(src, Math.Max(src.width, src.height), miniFilter == 2, true); }
+                catch (UnityException e) { Warn("minimap", e); }
+                catch (InvalidOperationException e) { Warn("minimap", e); }
+            }
+            if (miniCopy != null) widget.mainTexture = miniCopy;
+        }
+
+        private static Texture2D Grade(Texture src, int limit, bool snow, bool preserveAlpha = false)
         {
             int w = Math.Min(limit, src.width), h = Math.Min(limit, src.height);
             Texture2D read = null, packed = null;
@@ -234,7 +268,22 @@ namespace WemobaLan
                 }
                 Color32[] pixels = read.GetPixels32();
                 if (pixels.Length != w*h) throw new InvalidOperationException("Lightmap read failed");
-                for (int i = 0; i < pixels.Length; ++i) pixels[i] = GradePixel(pixels[i], snow);
+                for (int i = 0; i < pixels.Length; ++i)
+                {
+                    Color32 color = GradePixel(pixels[i], snow);
+                    if (preserveAlpha) color.a = pixels[i].a;
+                    pixels[i] = color;
+                }
+                if (preserveAlpha)
+                {
+                    read.wrapMode = TextureWrapMode.Clamp;
+                    read.filterMode = FilterMode.Bilinear;
+                    read.SetPixels32(pixels);
+                    read.Apply(true, true);
+                    Texture2D rgba = read;
+                    read = null;
+                    return rgba;
+                }
 
                 // Some Unity 4 backends silently ignore SetPixels32 on RGB565.
                 // Check a sentinel before choosing that upload path.
@@ -477,6 +526,8 @@ namespace WemobaLan
 
         public static void CleanupBattleTheme()
         {
+            ReleaseMiniMap();
+            miniFilter = 0;
             filter = 0;
             quality = -1;
             if (fog)

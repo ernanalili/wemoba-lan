@@ -267,10 +267,10 @@ namespace WemobaLan
                     return "hd-distort-lod";
                 return null;
             }
-            if (!_main.enabled || !_hd.enabled || (!WemobaBattleResolution.Low(pic) && !Supported(_hd.postProcessingShader))) return "hd-support";
+            if (!_main.enabled || !_hd.enabled || (!WemobaBattleResolution.Scaled(pic) && !Supported(_hd.postProcessingShader))) return "hd-support";
             if (!FinalReady() || _hdFinal == null || !_hdFinal.enabled ||
                 !object.ReferenceEquals(_hdFinal.ppc, _hd)) return "hd-final";
-            if ((!WemobaBattleResolution.Low(pic) && _hd.postProcessingMaterial == null) ||
+            if ((!WemobaBattleResolution.Scaled(pic) && _hd.postProcessingMaterial == null) ||
                 _hd.toneMapping != (pic == 4) ||
                 (_hd.fastBloom && _hd.bloomBlurIterations != (pic == 4 ? 3 : 1))) return "hd-tier";
             // HD can still composite Bloom and ToneMapping without distortion.

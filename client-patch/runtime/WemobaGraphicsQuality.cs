@@ -412,9 +412,9 @@ namespace WemobaLan
         {
             if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "map1")
                 return null;
-            if (normal != "map1" && GetPictureToggle() == 4) return null;
             string theme = WemobaBattleMapTheme.BuiltIn(normal);
             if (theme != null) return theme;
+            if (normal != "map1" && GetPictureToggle() == 4) return null;
             return Application.CanStreamedLevelBeLoaded(normal) ? normal : null;
         }
 
@@ -496,8 +496,23 @@ namespace WemobaLan
             }
         }
 
+        private static void RelaxKirinAnisotropy()
+        {
+            System.Reflection.PropertyInfo prop = typeof(QualitySettings).GetProperty("anisotropicFiltering",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public);
+            if (prop == null || !prop.CanRead || !prop.CanWrite || !prop.PropertyType.IsEnum) return;
+            try
+            {
+                if (Convert.ToInt32(prop.GetValue(null, null)) == 2)
+                    prop.SetValue(null, Enum.ToObject(prop.PropertyType, 1), null);
+            }
+            catch (System.Reflection.TargetInvocationException e) { Debug.LogWarning("[WemobaGraphics] anisotropy " + e.Message); }
+            catch (MissingMethodException e) { Debug.LogWarning("[WemobaGraphics] anisotropy " + e.Message); }
+        }
+
         private static void ApplyRenderSettings(int pic, bool loading)
         {
+            if (WemobaBattleResolution.KirinHigh(pic)) RelaxKirinAnisotropy();
             bool reduced = WemobaBattleResolution.Low(pic);
             // Keep mainData's boot MSAA/surface and the terrain/water shader
             // variants stable. Scale only the battle target, units and effects.

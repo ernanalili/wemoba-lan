@@ -180,6 +180,7 @@ namespace WemobaLan
 
         private void OnApplicationPause(bool paused)
         {
+            if (paused) WemobaBattleChatGuard.ResetInputStateCleanly();
             WemobaLanSession.Socket.SetBackgroundPaused(paused);
             if (!paused)
             {
