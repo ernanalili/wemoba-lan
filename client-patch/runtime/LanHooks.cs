@@ -11652,9 +11652,13 @@ namespace WemobaLan
             if (node.owner.skill != null && node.owner.skillData.iSkillId == FlashId)
                 outTrans.position = FlashLanding(targetTrans.position, targetTrans.faceToD4);
             else if (ShouldUseAuthoritativeNav() && node.target == "Attacker" && node.posName == "TargetPos")
+            {
                 // Caster-relative displacements are sampled within 4 m by stock code.
-                // Preserve the signed direction before rotToHit changes it; HeroTimeMove applies isJudgeObstruct.
-                outTrans.position = targetTrans.position + outTrans.faceToD4.ProductD4(node.deltaDist);
+                // Stock GetPositionRoleToward already scaled outTrans.faceToD4 in-place via ProductD4(deltaDist);
+                // recompute from unit targetTrans.faceToD4 on a local copy to avoid squaring deltaDist.
+                LogicVector3 dir = node.frontOfHit ? targetTrans.faceToD4 : targetTrans.faceToD4 * -1;
+                outTrans.position = targetTrans.position + dir.ProductD4(node.deltaDist);
+            }
             WemobaHeroFixes.OnPostGetPositionRoleToward(node, targetTrans, outTrans);
         }
 
@@ -12174,11 +12178,13 @@ namespace WemobaLan
 
         public static int ResolveRebornMainlandId(int mainlandId)
         {
+            if (mainlandId == 1915) return 1908;
             return (mainlandId == 1902 || mainlandId == 1903 || mainlandId == 1914) ? 1901 : mainlandId;
         }
 
         public static int ResolveCloneMainlandIdForTables(int mainlandId)
         {
+            if (mainlandId == 1915) return 1908;
             return (mainlandId == 1914) ? 1902 : mainlandId;
         }
 
