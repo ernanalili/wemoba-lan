@@ -5,6 +5,7 @@ const root = import.meta.url.endsWith('.ts') ? '../' : '../../';
 type Row = Record<string, any>;
 export const catalog: {
   heroes: Row[], skills: Record<number, Row>, tips: Record<number, Row>,
+  icons: string[], vroles: Row[],
   arms: Row[], shops: Row[], buffs: Record<number, Row>, groups: Record<number, Row[]>, occupied: number[]
 } = JSON.parse(readFileSync(new URL(root + 'assets/balance_base_catalog.json', import.meta.url), 'utf8'));
 export type Patch = Partial<Record<'arms'|'skills'|'shops'|'buffs', Row[]>>;
@@ -82,12 +83,26 @@ export function validateBalancePatch(input: unknown) {
   for (const a of edits) {
     const id = a.dwID, src = originals.get(id), tag = '装备 ' + id;
     fields(a,['dwID','szDescription','ComposePartList','astBuffList','iQuality',...armStats,
-      ...src ? [] : ['szName','bArmType','icon_template_arm_id']],tag);
+      'szName','szIcon','dwSkillVirtualRoleID','stSkillInfo',...src ? [] : ['bArmType','icon_template_arm_id']],tag);
+    if ((!src || 'szName' in a) && (!string(a.szName,32) || !a.szName.trim())) error(0,tag + ' 名称无效');
+    if ('szIcon' in a && !catalog.icons.includes(a.szIcon)) error(1,tag + ' 图标不存在');
+    if ('dwSkillVirtualRoleID' in a || 'stSkillInfo' in a) {
+      const role = a.dwSkillVirtualRoleID, info = a.stSkillInfo;
+      if (role !== 0 && !catalog.vroles.some(v => v.dwSkillVirtualRoleID === role))
+        error(1,tag + ' 虚拟技能模板无效');
+      if (!object(info)) error(0,tag + ' 虚拟技能与 stSkillInfo 须同时提供');
+      else {
+        fields(info,['iID','iPriority'],tag + ' stSkillInfo');
+        if (!integer(info.iID,0,65535) || !integer(info.iPriority,0,65535) ||
+            (role === 0 && (info.iID !== 0 || info.iPriority !== 0)))
+          error(0,tag + ' 技能组或优先级无效，清除技能时两者须为 0');
+      }
+    }
     if (!src) {
       if (!(integer(id,9000,9999) || integer(id,50000,59999)) || catalog.occupied.includes(id)) error(0,tag + ' ID 不可用');
-      if (!integer(a.bArmType,1,5) || !string(a.szName,32) || !a.szName?.trim() || !integer(a.dwPrice) ||
-          !integer(a.iQuality,0,3)) error(0,tag + ' 分类、名称、价格或品质无效');
-      if (!originals.has(a.icon_template_arm_id)) error(1,tag + ' 图标模板无效');
+      if (!integer(a.bArmType,1,5) || !integer(a.dwPrice) ||
+          !integer(a.iQuality,0,3)) error(0,tag + ' 分类、价格或品质无效');
+      if (('icon_template_arm_id' in a || !('szIcon' in a)) && !originals.has(a.icon_template_arm_id)) error(1,tag + ' 图标模板无效');
     }
     if ('iQuality' in a && !integer(a.iQuality,0,3)) error(0,tag + ' 品质无效');
     if ('szDescription' in a && !string(a.szDescription,512)) error(0,tag + ' 描述过长');

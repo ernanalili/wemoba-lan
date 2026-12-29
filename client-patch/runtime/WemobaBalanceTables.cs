@@ -125,35 +125,60 @@ namespace WemobaLan
             Dictionary<DataKey1, PVPArmDesc> table =
                 ((GameData<DataKey1, PVPArmDesc>)dm.gameTables[typeof(PVPArmDesc).GetHashCode()]).dataTable;
             PVPArmDesc arm;
-            if (LanProtocol.HasKey(a, "icon_template_arm_id"))
+            bool create = !table.ContainsKey(key);
+            bool icon = LanProtocol.HasKey(a, "szIcon");
+            bool name = LanProtocol.HasKey(a, "szName");
+            if (create || icon || name)
             {
                 Dictionary<DataKey1, WareDescCompress> wares =
                     ((GameData<DataKey1, WareDescCompress>)dm.gameTables[typeof(WareDescCompress).GetHashCode()]).dataTable;
-                if (table.ContainsKey(key) || wares.ContainsKey(key)) throw new InvalidOperationException("Occupied arm " + id);
-                WareDescCompress template = wares[DataKey1.Key((int)a["icon_template_arm_id"])];
-                WareDescCompress ware = new WareDescCompress();
-                ware.dwID = (uint)id;
-                ware.szIcon = template.szIcon;
-                ware.bType = template.bType;
-                ware.bHeroType = template.bHeroType;
-                ware.bColor = template.bColor;
-                ware.szName = ((DescCompressHelper)Helper.GetValue(null)).GetStringId((string)a["szName"]);
+                WareDescCompress ware;
+                if (create)
+                {
+                    if (!((id >= 9000 && id <= 9999) || (id >= 50000 && id <= 59999)) || wares.ContainsKey(key))
+                        throw new InvalidOperationException("Invalid custom arm " + id);
+                    // All 78 original PvP wares share this border, independent of iQuality.
+                    ware = new WareDescCompress();
+                    ware.dwID = (uint)id;
+                    ware.bType = 4;
+                    ware.bHeroType = 0;
+                    ware.bColor = 2;
+                    if (!icon) ware.szIcon = wares[DataKey1.Key((int)a["icon_template_arm_id"])].szIcon;
+                }
+                else ware = (WareDescCompress)Copy.Invoke(wares[key], null);
+                DescCompressHelper helper = (DescCompressHelper)Helper.GetValue(null);
+                if (icon) ware.szIcon = helper.GetStringId((string)a["szIcon"]);
+                if (create || name) ware.szName = helper.GetStringId((string)a["szName"]);
                 Stage(wares, key, ware);
+            }
+            if (create)
+            {
                 arm = new PVPArmDesc();
                 arm.dwID = (uint)id;
                 arm.bArmType = (byte)(int)a["bArmType"];
-                GameDataMgr.StringToDBBytes(arm.szName, (string)a["szName"]);
+                arm.stSkillInfo = new PVPArmSkill();
             }
             else
             {
                 arm = (PVPArmDesc)Copy.Invoke(table[key], null);
-                arm.szName = (byte[])arm.szName.Clone();
                 arm.szDescription = (byte[])arm.szDescription.Clone();
                 arm.ComposePartList = (ushort[])arm.ComposePartList.Clone();
                 arm.astBuffList = (PVPArmBuff[])CopyRecords(arm.astBuffList);
                 for (int i = 0; i < arm.astBuffList.Length; i++)
                     arm.astBuffList[i].szDesc = (byte[])arm.astBuffList[i].szDesc.Clone();
                 arm.stSkillInfo = (PVPArmSkill)Copy.Invoke(arm.stSkillInfo, null);
+            }
+            if (name)
+            {
+                arm.szName = new byte[32];
+                GameDataMgr.StringToDBBytes(arm.szName, (string)a["szName"]);
+            }
+            if (LanProtocol.HasKey(a, "dwSkillVirtualRoleID"))
+            {
+                arm.dwSkillVirtualRoleID = (uint)(int)a["dwSkillVirtualRoleID"];
+                JsonData info = a["stSkillInfo"];
+                arm.stSkillInfo.iID = (int)info["iID"];
+                arm.stSkillInfo.iPriority = (int)info["iPriority"];
             }
             for (int i = 0; i < Stats.Length; i++)
             {

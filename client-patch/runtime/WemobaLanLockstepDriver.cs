@@ -2522,7 +2522,7 @@ namespace WemobaLan
                         if (bInfo != null)
                         {
                             int modMoney = 0;
-                            if (bInfo.BuyAttrArm(attrArmId, aInfo, money, ref modMoney))
+                            if (WemobaShopAndGems.BuyAttrArm(bInfo, attrArmId, aInfo, money, ref modMoney))
                             {
                                 aInfo.ConsumeMoney += modMoney;
                                 if (isLocalSlot)

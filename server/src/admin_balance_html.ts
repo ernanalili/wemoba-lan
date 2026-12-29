@@ -24,7 +24,7 @@ export const balanceHtml = String.raw`
 <section id="balance" class="panel" hidden>
 <div class="between"><h2>数值与装备热更</h2><small id="balance-status"></small></div>
 <div class="tabs" id="balance-tabs"></div><div id="balance-page"></div>
-<datalist id="buff-ids"></datalist></section>`;
+<datalist id="arm-icons"></datalist><datalist id="buff-ids"></datalist></section>`;
 
 export const balanceScript = String.raw`
 function balancePanel() {
@@ -113,7 +113,7 @@ function balancePanel() {
     out.skills = out.skills.filter(changed);
     out.buffs = out.buffs.filter(changed);
     out.arms = out.arms.filter(changed);
-    for (const a of out.arms) if (a.icon_template_arm_id) {
+    for (const a of out.arms) if (customId(a)) {
       if (!('iQuality' in a)) a.iQuality=0;
       if (!('dwPrice' in a)) a.dwPrice=0;
     }
@@ -183,7 +183,8 @@ function balancePanel() {
       });
     });
   }
-  const allArms = () => [...cat.arms,...patch.arms.filter(a => a.icon_template_arm_id)];
+  const customId = a => !cat.arms.some(v => v.dwID===a.dwID);
+  const allArms = () => [...cat.arms,...patch.arms.filter(customId)];
   const merged = id => ({...cat.arms.find(a => a.dwID === id),...patch.arms.find(a => a.dwID === id)});
   const armOptions = items => items.map(a => [a.dwID,a.dwID + ' · ' + a.szName]);
   function armEditor(parent,src,a,custom) {
@@ -214,14 +215,43 @@ function balancePanel() {
       cost();
     }
     parent.append(g);
+    const name = input(a.szName ?? src.szName,'装备名（最多 31 字节）');
+    name.oninput = () => {
+      if (name.value===src.szName) delete a.szName;
+      else a.szName=name.value;
+    };
+    const choices = [['装备名',name]];
+    const icon = input(a.szIcon ?? src.szIcon ?? cat.arms.find(x => x.dwID===a.icon_template_arm_id).szIcon,'输入筛选原生图标');
+    icon.setAttribute('list','arm-icons');
+    icon.oninput = () => {
+      if (icon.value===src.szIcon) delete a.szIcon;
+      else a.szIcon=icon.value;
+      icon.classList.toggle('bad',!cat.icons.includes(icon.value));
+    };
     if (custom) {
-      const name = input(a.szName,'装备名（最多 31 字节）');
-      name.oninput = () => a.szName = name.value;
-      const choices = [['装备名',name],['分类',select(Object.entries(types).slice(1),a.bArmType,v => {
+      choices.push(['分类',select(Object.entries(types).slice(1),a.bArmType,v => {
         a.bArmType=v; patch.shops=patch.shops.filter(s => s.wArmID !== a.dwID); renderTab();
-      })],['复用图标',select(armOptions(cat.arms),a.icon_template_arm_id,v => a.icon_template_arm_id=v)]];
-      for (const [key,node] of choices) { const label=el('label',key);label.append(node);g.append(label); }
+      })],['复用原装备图标',select([[0,'直接指定图标'],...armOptions(cat.arms)],a.icon_template_arm_id || 0,v => {
+        if (!v) { delete a.icon_template_arm_id; a.szIcon=icon.value; }
+        else {
+          a.icon_template_arm_id=v; delete a.szIcon;
+          icon.value=cat.arms.find(x => x.dwID===v).szIcon;
+          icon.classList.remove('bad');
+        }
+      })]);
     }
+    const roles = cat.vroles.map(v => [v.dwSkillVirtualRoleID,v.sourceName + ' · ' +
+      v.szDescription.replace(/\[[^\]]*\]/g,'') + ' · ' + v.dwSkillVirtualRoleID]);
+    choices.push(['原生图标 · 优先于模板',icon],['装备触发技能',select([[0,'无技能'],...roles],
+      a.dwSkillVirtualRoleID ?? src.dwSkillVirtualRoleID ?? 0,v => {
+        if (v===(src.dwSkillVirtualRoleID || 0)) {
+          delete a.dwSkillVirtualRoleID; delete a.stSkillInfo;
+        } else {
+          a.dwSkillVirtualRoleID=v;
+          a.stSkillInfo=v ? {...cat.vroles.find(x => x.dwSkillVirtualRoleID===v).stSkillInfo} : {iID:0,iPriority:0};
+        }
+      })]);
+    for (const [key,node] of choices) { const label=el('label',key);label.append(node);g.append(label); }
     edit(g,'价格',a,'dwPrice',src.dwPrice,cost);
     edit(g,'品质 0–3',a,'iQuality',src.iQuality);
     parent.append(price,parts);
@@ -277,11 +307,12 @@ function balancePanel() {
     }
     drawParts(); drawBuffs();
     buffEditor(parent);
-    if (custom) shop(parent,a);
-    else parent.append(button('重置整件装备',() => {
+    if (!custom) parent.append(button('重置整件装备',() => {
+      patch.shops=patch.shops.filter(s => s.wArmID!==a.dwID);
       for (const k of Object.keys(a)) if (k !== 'dwID') delete a[k];
       parent.replaceChildren(el('h3',src.szName));armEditor(parent,src,a,false);
     }));
+    shop(parent,a);
   }
   function buffEditor(parent) {
     const panel=fold(parent,'Buff 数值与克隆 · 所有引用该 ID 的装备和技能生效');
@@ -336,13 +367,14 @@ function balancePanel() {
     }
   }
   function customArm() {
-    const bar=row(), items=patch.arms.filter(a => a.icon_template_arm_id);
+    const bar=row(), items=patch.arms.filter(customId);
     page.append(bar);
     bar.append(button('＋ 新建装备',() => {
       let id=9000;
-      while (cat.occupied.includes(id) || allArms().some(a => a.dwID===id)) id++;
-      if (id>9999) throw new Error('9000 段已满');
-      patch.arms.push({dwID:id,szName:'新装备 ' + id,bArmType:1,dwPrice:500,iQuality:1,icon_template_arm_id:cat.arms[0].dwID});
+      const used=new Set([...cat.occupied,...allArms().map(a => a.dwID)]);
+      while (used.has(id)) id=id===9999 ? 50000 : id+1;
+      if (id>59999) throw new Error('自定义装备 ID 已满');
+      patch.arms.push({dwID:id,szName:'新装备 ' + id,bArmType:1,dwPrice:500,iQuality:1,szIcon:cat.arms[0].szIcon});
       current=id;renderTab();
     },'primary'));
     if (!items.length) return;
@@ -424,6 +456,7 @@ function balancePanel() {
       if (!info || !data || token!==generation) return;
       cat=info.catalog;
       setState(data);
+      for (const icon of cat.icons) $('arm-icons').append(new Option(icon,icon));
       for (const [id,b] of Object.entries(cat.buffs)) $('buff-ids').append(new Option(b.szDesc,id));
       renderTab();
     }
@@ -435,7 +468,7 @@ function balancePanel() {
     open,
     clear() {
       generation++; state=cat=patch=null; root.hidden=true; log=accounts='';
-      page.replaceChildren(); $('buff-ids').replaceChildren(); $('balance-status').textContent='';
+      page.replaceChildren(); $('arm-icons').replaceChildren(); $('buff-ids').replaceChildren(); $('balance-status').textContent='';
     }
   };
 }

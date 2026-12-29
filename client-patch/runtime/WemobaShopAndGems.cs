@@ -26,6 +26,12 @@ namespace WemobaLan
             private readonly int hp;
             internal readonly int limit;
 
+            internal PurchaseHealth(ActorInfo actor)
+            {
+                hp = actor.attrib.GetAttr(AttrType.EN_ATTR_HP);
+                limit = actor.attrib.GetAttr(AttrType.EN_ATTR_MAX_HP);
+            }
+
             internal PurchaseHealth(ActorInfo actor, uint id)
             {
                 PVPArmDesc item = ArmDataBase.GetPVPArmDesc(id);
@@ -57,6 +63,30 @@ namespace WemobaLan
             PurchaseHealth health = new PurchaseHealth(actor, id);
             if (!battle.BuyArm(id, actor, money, ref cost)) return false;
             health.Finish(actor);
+            return true;
+        }
+
+        // BuyAttrArm replaces the previous level with two SetAttrBase calls.
+        internal static bool BuyAttrArm(BattleInfo battle, uint id, ActorInfo actor, uint money, ref int cost)
+        {
+            PurchaseHealth health = new PurchaseHealth(actor);
+            if (!battle.BuyAttrArm(id, actor, money, ref cost)) return false;
+            if (actor.attrib.GetAttr(AttrType.EN_ATTR_MAX_HP) != health.limit) health.Finish(actor);
+            return true;
+        }
+
+        internal static bool BuyLocalAttrArm(GameShopingPanelCtrl shop)
+        {
+            if (insideLocalBuy || (MobaGameType.gameType != GameType.SINGLE &&
+                MobaGameType.gameType != GameType.PVE)) return false;
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            if (owner == null) return false;
+            ActorInfo actor = owner.actorInfo;
+            PurchaseHealth health = new PurchaseHealth(actor);
+            insideLocalBuy = true;
+            try { shop._BuyAttr(); }
+            finally { insideLocalBuy = false; }
+            if (actor.attrib.GetAttr(AttrType.EN_ATTR_MAX_HP) != health.limit) health.Finish(actor);
             return true;
         }
 

@@ -6704,7 +6704,7 @@ namespace WemobaLan
                             ShowShopCenterBlockedTip("1612", "离开泉水后阵亡才可购买属性");
                             return true;
                         }
-                        return false;
+                        return WemobaShopAndGems.BuyLocalAttrArm(shop);
                     }
                     if (WemobaLanSession.IsExecutingFrameCmd)
                     {

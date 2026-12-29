@@ -27,6 +27,7 @@ function differs(row: Record<string, any>, base: Record<string, any>): boolean {
     if (key === 'index') return false;
     if (key === 'phases' || key === 'effects') return value.some((part: Record<string, any>) =>
       differs(part,base[key][part.index]));
+    if (key === 'stSkillInfo') return differs(value,base[key]);
     return canonical(value) !== canonical(base[key]);
   });
 }
@@ -39,7 +40,10 @@ function checked(input: unknown): Patch {
     const list = (input as Patch)[key]?.filter(r => {
       switch (key) {
         case 'skills': return differs(r,{ ...catalog.skills[r.iId], ...catalog.tips[r.iId] });
-        case 'arms': return differs(r,catalog.arms.find(a => a.dwID === r.dwID) ?? {});
+        case 'arms': {
+          const original = catalog.arms.find(a => a.dwID === r.dwID);
+          return !original || differs(r,original);
+        }
         case 'shops': return differs(r,catalog.shops.find(s => s.iMapID === r.iMapID && s.wArmID === r.wArmID) ?? {});
         case 'buffs': return differs(r,{ iId:r.iId, ...catalog.buffs[r.iId] });
       }
