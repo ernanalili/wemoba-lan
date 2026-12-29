@@ -80,6 +80,90 @@ namespace WemobaPatcher
                 if (hits != 1) throw new InvalidOperationException("ApplyArmAttrib HP " + branch + " hits=" + hits);
             }
             verified.Add(arm);
+
+            PatchRespawnInput(mod, hooks.Module, verified);
+        }
+
+        private static void PatchRespawnInput(ModuleDefinition mod, ModuleDefinition runtimeMod, List<MethodDefinition> verified)
+        {
+            // 1. DieFrameCtrl::FixedUpdate(): RoundToInt -> CeilToInt so 00:00 never shows ~0.5s early while controls are still locked.
+            MethodDefinition dieFixed = Wave3Target(mod, "DieFrameCtrl", "System.Void DieFrameCtrl::FixedUpdate()", false);
+            int roundHits = 0;
+            foreach (Instruction ins in dieFixed.Body.Instructions)
+            {
+                MethodReference mr = ins.Operand as MethodReference;
+                if (ins.OpCode != OpCodes.Call || mr == null ||
+                    mr.FullName != "System.Int32 UnityEngine.Mathf::RoundToInt(System.Single)") continue;
+                TypeDefinition mathfDef = mr.DeclaringType.Resolve();
+                MethodDefinition ceilDef = null;
+                if (mathfDef != null)
+                {
+                    foreach (MethodDefinition m in mathfDef.Methods)
+                    {
+                        if (m.Name == "CeilToInt" && m.IsStatic && m.Parameters.Count == 1 &&
+                            m.Parameters[0].ParameterType.FullName == "System.Single" &&
+                            m.ReturnType.FullName == "System.Int32")
+                        {
+                            ceilDef = m;
+                            break;
+                        }
+                    }
+                }
+                if (ceilDef == null) throw new InvalidOperationException("Missing UnityEngine.Mathf::CeilToInt(float)");
+                ins.Operand = mod.ImportReference(ceilDef);
+                roundHits++;
+            }
+            if (roundHits != 1) throw new InvalidOperationException("Expected 1 RoundToInt in DieFrameCtrl::FixedUpdate, got " + roundHits);
+            verified.Add(dieFixed);
+
+            // 2. EasyJoystick: recapture a held/pre-placed thumb cleanly once DieFrame re-enables gestures after respawn.
+            TypeDefinition fixType = RequireType(runtimeMod, "WemobaLan.WemobaRespawnInputFix");
+            MethodReference onHide = ImportHook(mod, fixType, "OnHideEasyJoy", 1);
+            MethodReference onDown = ImportHook(mod, fixType, "OnFingerDown", 2);
+            MethodReference onUp = ImportHook(mod, fixType, "OnFingerUp", 1);
+            MethodReference shouldRecap = ImportHook(mod, fixType, "ShouldRecapture", 2);
+
+            MethodDefinition hideMd = Wave3Target(mod, "EasyJoystick", "System.Void EasyJoystick::HideEasyJoy()", false);
+            ExpandShortBranches(hideMd.Body);
+            ILProcessor ilHide = hideMd.Body.GetILProcessor();
+            Instruction hideFirst = hideMd.Body.Instructions[0];
+            ilHide.InsertBefore(hideFirst, ilHide.Create(OpCodes.Ldarg_0));
+            ilHide.InsertBefore(hideFirst, ilHide.Create(OpCodes.Call, onHide));
+            verified.Add(hideMd);
+
+            MethodDefinition downMd = Wave3Target(mod, "EasyJoystick", "System.Void EasyJoystick::OnFingerDown(FingerEvent)", false);
+            ExpandShortBranches(downMd.Body);
+            ILProcessor ilDown = downMd.Body.GetILProcessor();
+            Instruction downFirst = downMd.Body.Instructions[0];
+            ilDown.InsertBefore(downFirst, ilDown.Create(OpCodes.Ldarg_0));
+            ilDown.InsertBefore(downFirst, ilDown.Create(OpCodes.Ldarg_1));
+            ilDown.InsertBefore(downFirst, ilDown.Create(OpCodes.Call, onDown));
+            verified.Add(downMd);
+
+            MethodDefinition upMd = Wave3Target(mod, "EasyJoystick", "System.Void EasyJoystick::OnFingerUp(FingerEvent)", false);
+            ExpandShortBranches(upMd.Body);
+            ILProcessor ilUp = upMd.Body.GetILProcessor();
+            Instruction upFirst = upMd.Body.Instructions[0];
+            ilUp.InsertBefore(upFirst, ilUp.Create(OpCodes.Ldarg_1));
+            ilUp.InsertBefore(upFirst, ilUp.Create(OpCodes.Call, onUp));
+            verified.Add(upMd);
+
+            foreach (string moveName in new[] { "OnFingerMove", "OnFingerStation" })
+            {
+                MethodDefinition mvMd = Wave3Target(mod, "EasyJoystick", "System.Void EasyJoystick::" + moveName + "(FingerEvent)", false);
+                ExpandShortBranches(mvMd.Body);
+                ILProcessor ilMv = mvMd.Body.GetILProcessor();
+                Instruction mvFirst = mvMd.Body.Instructions[0];
+                ilMv.InsertBefore(mvFirst, ilMv.Create(OpCodes.Ldarg_0));
+                ilMv.InsertBefore(mvFirst, ilMv.Create(OpCodes.Ldarg_1));
+                ilMv.InsertBefore(mvFirst, ilMv.Create(OpCodes.Call, shouldRecap));
+                ilMv.InsertBefore(mvFirst, ilMv.Create(OpCodes.Brfalse, mvFirst));
+                ilMv.InsertBefore(mvFirst, ilMv.Create(OpCodes.Ldarg_0));
+                ilMv.InsertBefore(mvFirst, ilMv.Create(OpCodes.Ldarg_1));
+                ilMv.InsertBefore(mvFirst, ilMv.Create(OpCodes.Call, downMd));
+                ilMv.InsertBefore(mvFirst, ilMv.Create(OpCodes.Ret));
+                verified.Add(mvMd);
+            }
         }
     }
 }

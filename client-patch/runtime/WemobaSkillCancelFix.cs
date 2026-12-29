@@ -94,6 +94,7 @@ namespace WemobaLan
 
         public static void ResetMatchState()
         {
+            WemobaRespawnInputFix.Reset();
             RestoreHover();
             DetachFingerListeners();
             DestroyCancelButtonUi();
