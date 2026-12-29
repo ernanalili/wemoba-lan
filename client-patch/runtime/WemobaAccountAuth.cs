@@ -18,7 +18,8 @@ namespace WemobaLan
         private static bool started, prepared, activating;
         private static string message = "";
         private static LoginCtrl owner;
-        private static GameObject panel, identity;
+        private static GameObject panel, identity, primaryBtn, secondaryBtn;
+        private static UISprite panelBg, divider, solidSource;
         private static UILabel title, hint, primary, secondary, accountLabel;
         private static readonly UIInput[] fields = new UIInput[4];
 
@@ -284,60 +285,112 @@ namespace WemobaLan
             panel.SetActive(!ready);
             identity.SetActive(ready);
             accountLabel.text = "账号  " + account;
+            panel.transform.localPosition = new Vector3(0, activating ? -18 : -24, 0);
+            if (panelBg != null) panelBg.SetDimensions(584, activating ? 520 : 420);
+            title.transform.localPosition = new Vector3(0, activating ? 214 : 158, 0);
+            if (divider != null) divider.transform.localPosition = new Vector3(0, activating ? 184 : 126, 0);
             title.text = activating ? "账号激活(注册)" : "账号登录";
             primary.text = activating ? "确定激活" : "登录游戏";
-            secondary.text = activating ? "取消" : "账号激活(注册)";
+            secondary.text = activating ? "返回登录" : "账号激活(注册)";
+            int btnY = activating ? -188 : -142;
+            primaryBtn.transform.localPosition = new Vector3(120, btnY, 0);
+            secondaryBtn.transform.localPosition = new Vector3(-120, btnY, 0);
+            hint.transform.localPosition = new Vector3(0, activating ? -104 : -66, 0);
             fields[0].defaultText = activating ? "后台预置账号" : "账号";
-            fields[1].defaultText = activating ? "设置密码" : "密码";
+            fields[1].defaultText = activating ? "设置密码（6–64位）" : "密码";
+            int firstY = activating ? 134 : 66;
+            int stepY = activating ? 60 : 72;
             for (int i = 0; i < fields.Length; i++)
             {
                 fields[i].gameObject.SetActive(i < 2 || activating);
                 ((BoxCollider)fields[i].GetComponent(typeof(BoxCollider))).enabled = editing;
-                fields[i].transform.localPosition = new Vector3(0, (activating ? 106 : 69) - i * 62, 0);
+                fields[i].transform.localPosition = new Vector3(0, firstY - i * stepY, 0);
             }
-            hint.text = text.Length != 0 ? text : activating ? "激活码由群主提供，未提供请留空" : "首次登录请先激活后台预置账号";
+            bool hasMsg = text.Length != 0;
+            hint.color = hasMsg ? new Color(1f, 0.84f, 0.44f, 1f) : new Color(0.72f, 0.78f, 0.88f, 1f);
+            hint.text = hasMsg ? text : activating ? "激活码由群主提供，未提供请留空" : "首次登录请先点左下角激活后台预置账号";
         }
 
-        private static UILabel Label(GameObject parent, int x, int y, int width, int size)
+        private static void ClearAnchors(GameObject go)
+        {
+            go.transform.localScale = Vector3.one;
+            go.transform.localRotation = Quaternion.identity;
+            Component[] rects = go.GetComponents(typeof(UIRect));
+            for (int i = 0; i < rects.Length; i++) ((UIRect)rects[i]).SetAnchor((Transform)null);
+            Component[] anchors = go.GetComponents(typeof(UIAnchor));
+            for (int i = 0; i < anchors.Length; i++) ((UIAnchor)anchors[i]).enabled = false;
+        }
+
+        private static UISprite SolidBox(GameObject parent, int x, int y, int width, int height, int depth, Color color)
+        {
+            if (solidSource == null) return null;
+            GameObject go = NGUITools.AddChild(parent, solidSource.gameObject);
+            ClearAnchors(go);
+            UISprite sp = (UISprite)go.GetComponent(typeof(UISprite));
+            sp.rawPivot = UIWidget.Pivot.Center;
+            sp.type = UISprite.Type.Sliced;
+            sp.color = color;
+            sp.SetDimensions(width, height);
+            sp.depth = depth;
+            go.transform.localPosition = new Vector3(x, y, 0);
+            go.SetActive(true);
+            return sp;
+        }
+
+        private static UILabel Label(GameObject parent, int x, int y, int width, int height, int size, int maxLines)
         {
             GameObject go = NGUITools.AddChild(parent, owner._inputLabel.gameObject);
+            ClearAnchors(go);
             UILabel label = (UILabel)go.GetComponent(typeof(UILabel));
             label.rawPivot = UIWidget.Pivot.Center;
             label.alignment = NGUIText.Alignment.Center;
             label.supportEncoding = false;
             label.overflowMethod = UILabel.Overflow.ShrinkContent;
-            label.maxLineCount = 1;
+            label.maxLineCount = maxLines;
             label.fontSize = size;
-            label.SetDimensions(width, 42);
-            label.depth = 35;
+            label.SetDimensions(width, height);
+            label.depth = 36;
             go.transform.localPosition = new Vector3(x, y, 0);
+            go.SetActive(true);
             return label;
         }
 
-        private static UILabel Button(GameObject parent, int x, int y, UIEventListener.VoidDelegate click)
+        private static UILabel Button(GameObject parent, int x, int y, UIEventListener.VoidDelegate click, out GameObject buttonGo)
         {
             GameObject go = NGUITools.AddChild(parent, owner.m_devLoginEL.gameObject);
+            ClearAnchors(go);
             go.transform.localPosition = new Vector3(x, y, 0);
             ((UIButton)go.GetComponent(typeof(UIButton))).onClick.Clear();
             UIEventListener.Get(go).onClick = click;
             UIWidget hit = (UIWidget)go.GetComponent(typeof(UIWidget));
+            hit.SetAnchor((Transform)null);
+            hit.rawPivot = UIWidget.Pivot.Center;
             hit.SetDimensions(224, 66);
-            hit.depth = 32;
+            hit.depth = 33;
             NGUITools.AddWidgetCollider(go);
             UISprite bg = (UISprite)go.transform.Find("Sprite").GetComponent(typeof(UISprite));
+            ClearAnchors(bg.gameObject);
+            bg.rawPivot = UIWidget.Pivot.Center;
+            bg.transform.localPosition = Vector3.zero;
             bg.SetDimensions(224, 66);
-            bg.depth = 33;
+            bg.depth = 34;
             UILabel label = (UILabel)go.transform.Find("Label").GetComponent(typeof(UILabel));
+            ClearAnchors(label.gameObject);
+            label.rawPivot = UIWidget.Pivot.Center;
+            label.alignment = NGUIText.Alignment.Center;
+            label.transform.localPosition = Vector3.zero;
             label.SetDimensions(206, 42);
-            label.depth = 34;
+            label.depth = 35;
             label.fontSize = 24;
             go.SetActive(true);
+            buttonGo = go;
             return label;
         }
 
         private static UIInput Input(int index)
         {
             GameObject go = NGUITools.AddChild(panel, owner._input.gameObject);
+            ClearAnchors(go);
             UIInput input = (UIInput)go.GetComponent(typeof(UIInput));
             input.savedAs = "";
             input.onSubmit.Clear();
@@ -345,29 +398,39 @@ namespace WemobaLan
             input.selectOnTab = null;
             input.validation = UIInput.Validation.None;
             input.keyboardType = UIInput.KeyboardType.Default;
+            input.activeTextColor = Color.white;
             // Allow one excess character so validation can reject overlong credentials.
             input.characterLimit = index == 0 ? 33 : index == 3 ? 257 : 129;
             input.characterLimitType = UIInput.CharacterLimitType.None;
             input.inputType = index == 1 || index == 2 ? UIInput.InputType.Password : UIInput.InputType.Standard;
             UISprite border = (UISprite)go.GetComponent(typeof(UISprite));
             border.rawPivot = UIWidget.Pivot.Center;
-            border.SetDimensions(456, 54);
-            border.depth = 31;
+            if (solidSource != null)
+            {
+                border.atlas = solidSource.atlas;
+                border.spriteName = solidSource.spriteName;
+                border.type = UISprite.Type.Sliced;
+                border.color = new Color(0.08f, 0.10f, 0.15f, 0.96f);
+            }
+            border.SetDimensions(456, 50);
+            border.depth = 32;
+            SolidBox(go, 0, 0, 460, 54, 31, new Color(0.42f, 0.52f, 0.68f, 0.85f));
             NGUITools.AddWidgetCollider(go);
             UILabel label = input.label;
             Component[] captions = go.GetComponentsInChildren(typeof(UILabel), true);
             for (int i = 0; i < captions.Length; i++)
                 if (captions[i] != label) captions[i].gameObject.SetActive(false);
+            ClearAnchors(label.gameObject);
             label.rawPivot = UIWidget.Pivot.Left;
-            label.transform.localPosition = new Vector3(-211, 0, 0);
+            label.transform.localPosition = new Vector3(-212, 0, 0);
             label.alignment = NGUIText.Alignment.Left;
             label.maxLineCount = 1;
             label.overflowMethod = UILabel.Overflow.ClampContent;
-            label.SetDimensions(422, 42);
+            label.SetDimensions(424, 40);
             label.fontSize = 23;
-            label.depth = 32;
-            label.color = new Color(0.76f, 0.82f, 0.91f);
-            input.defaultText = index == 2 ? "确认密码" : index == 3 ? "激活码（选填）" : "";
+            label.depth = 34;
+            label.color = new Color(0.62f, 0.70f, 0.82f, 1f);
+            input.defaultText = index == 2 ? "确认密码" : index == 3 ? "激活码（选填，未提供请留空）" : "";
             input.value = index == 0 ? PlayerPrefs.GetString(AccountKey, "") : "";
             return input;
         }
@@ -376,27 +439,43 @@ namespace WemobaLan
         {
             panel = NGUITools.AddChild(owner.gameObject);
             panel.name = "WemobaAccount";
+            panelBg = null;
+            solidSource = null;
+            UISprite bgSource = null;
             Component[] sprites = owner.m_selectServerUIGO.GetComponentsInChildren(typeof(UISprite), true);
             for (int i = 0; i < sprites.Length; i++)
             {
                 UISprite source = (UISprite)sprites[i];
-                if (source.spriteName != "common_bg_xitong" && source.spriteName != "tanchujiemian_bg") continue;
-                GameObject go = NGUITools.AddChild(panel, source.gameObject);
-                UISprite background = (UISprite)go.GetComponent(typeof(UISprite));
-                background.SetDimensions(584, 480);
-                background.depth = 30;
-                go.SetActive(true);
-                break;
+                if (bgSource == null && (source.spriteName == "common_bg_xitong" || source.spriteName == "tanchujiemian_bg"))
+                    bgSource = source;
+                if (solidSource == null && (source.spriteName == "baikuai" || source.spriteName == "RoleCorps_baikuai"))
+                    solidSource = source;
             }
-            title = Label(panel, 0, 176, 470, 31);
-            hint = Label(panel, 0, -130, 492, 20);
+            if (bgSource != null)
+            {
+                GameObject go = NGUITools.AddChild(panel, bgSource.gameObject);
+                ClearAnchors(go);
+                panelBg = (UISprite)go.GetComponent(typeof(UISprite));
+                panelBg.rawPivot = UIWidget.Pivot.Center;
+                panelBg.SetDimensions(584, 420);
+                panelBg.depth = 30;
+                go.transform.localPosition = Vector3.zero;
+                go.SetActive(true);
+            }
+            title = Label(panel, 0, 158, 480, 44, 30, 1);
+            title.color = new Color(1f, 0.93f, 0.76f, 1f);
+            divider = SolidBox(panel, 0, 126, 460, 2, 31, new Color(0.86f, 0.72f, 0.42f, 0.35f));
+            hint = Label(panel, 0, -66, 512, 46, 20, 2);
             for (int i = 0; i < fields.Length; i++) fields[i] = Input(i);
-            primary = Button(panel, 120, -182, Submit);
-            secondary = Button(panel, -120, -182, SwitchPage);
+            primary = Button(panel, 120, -142, Submit, out primaryBtn);
+            secondary = Button(panel, -120, -142, SwitchPage, out secondaryBtn);
             identity = NGUITools.AddChild(owner.gameObject);
             identity.name = "WemobaIdentity";
-            accountLabel = Label(identity, -114, 214, 415, 25);
-            Button(identity, 220, 214, SwitchAccount).text = "注销/切换账号";
+            SolidBox(identity, 0, 214, 610, 76, 30, new Color(0.06f, 0.08f, 0.12f, 0.78f));
+            accountLabel = Label(identity, -114, 214, 396, 42, 25, 1);
+            accountLabel.color = new Color(1f, 0.95f, 0.84f, 1f);
+            GameObject switchBtn;
+            Button(identity, 190, 214, SwitchAccount, out switchBtn).text = "注销/切换账号";
         }
     }
 }
