@@ -1,6 +1,8 @@
 import { createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { embedAccountWatermark } from './dll_watermark.ts';
+import { logger } from './logger.ts';
 import type { ServerConfig } from './config.ts';
 import type { AuthFailure, AuthResponse, AuthSuccess } from './protocol.ts';
 
@@ -11,12 +13,18 @@ interface Account {
   token_version: number;
   nickname: string;
   note: string;
+  bound_devices: string[];
+  max_devices?: number;
+  last_device_id?: string;
+  last_apk_sig?: string;
+  last_ip?: string;
+  last_login_at_ms?: number;
   password_digest?: Digest;
   claim_digest?: Digest;
 }
 type Input = Record<string, unknown>;
 export type AuthAction = 'activate' | 'login' | 'verify';
-export const adminActions = ['add', 'batch', 'disable', 'enable', 'reset', 'list'];
+export const adminActions = ['add', 'batch', 'disable', 'enable', 'reset', 'list', 'unbind-devices', 'set-max-devices'];
 
 export function normalizeAccount(value: unknown): string {
   const id = typeof value === 'string' ? value.trim() : '';
@@ -45,14 +53,25 @@ function matches(value: string, stored: Digest): boolean {
   return timingSafeEqual(Buffer.from(actual.hash, 'hex'), Buffer.from(stored.hash, 'hex'));
 }
 
+function validLimit(n: unknown): n is number {
+  return typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 20;
+}
+
+function deviceId(value: unknown): string {
+  return typeof value === 'string' && /^[A-Za-z0-9_.-]{16,64}$/.test(value) ? value.toLowerCase() : '';
+}
+
 function summary(a: Account) {
   return {
     account: a.account_id, status: a.status, nickname: a.nickname, note: a.note,
+    bound_devices: [...a.bound_devices], max_devices: a.max_devices,
+    last_device_id: a.last_device_id, last_apk_sig: a.last_apk_sig,
+    last_ip: a.last_ip, last_login_at_ms: a.last_login_at_ms,
     token_version: a.token_version, requires_claim_code: !!a.claim_digest,
   };
 }
 
-function loadSecret(config: ServerConfig): Buffer {
+export function loadSecret(config: ServerConfig, create = false): Buffer {
   if (config.authTokenSecret) return Buffer.from(config.authTokenSecret);
   if (config.authTokenSecretFile) {
     const key = fs.readFileSync(config.authTokenSecretFile, 'utf8').trim();
@@ -60,7 +79,7 @@ function loadSecret(config: ServerConfig): Buffer {
     return Buffer.from(key);
   }
   const file = path.join(config.accountDataDir, '.auth_secret');
-  if (!fs.existsSync(file)) {
+  if (create && !fs.existsSync(file)) {
     fs.writeFileSync(file, randomBytes(32), { flag: 'wx', mode: 0o600 });
   }
   const key = fs.readFileSync(file);
@@ -71,18 +90,24 @@ function loadSecret(config: ServerConfig): Buffer {
 export class AccountStore {
   private readonly file: string;
   private readonly secret: Buffer;
+  private readonly config: ServerConfig;
   private readonly ttl: number;
   private readonly accounts = new Map<string, Account>();
 
   constructor(config: ServerConfig) {
     fs.mkdirSync(config.accountDataDir, { recursive: true, mode: 0o700 });
     this.file = path.join(config.accountDataDir, 'accounts.json');
-    this.secret = loadSecret(config);
+    this.config = config;
+    this.secret = loadSecret(config, true);
     this.ttl = config.authTokenTtlSec;
     if (fs.existsSync(this.file)) {
       const rows: Account[] = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       for (const a of rows) {
-        if (!a.account_id || normalizeAccount(a.account_id) !== a.account_id ||
+        if (a.bound_devices === undefined) a.bound_devices = [];
+        if (!Array.isArray(a.bound_devices) || a.bound_devices.some(d => !d || deviceId(d) !== d) ||
+            new Set(a.bound_devices).size !== a.bound_devices.length ||
+            (a.max_devices !== undefined && !validLimit(a.max_devices)) ||
+            !a.account_id || normalizeAccount(a.account_id) !== a.account_id ||
             this.accounts.has(a.account_id) || !Number.isSafeInteger(a.token_version) ||
             !['unclaimed', 'active', 'disabled'].includes(a.status) ||
             (a.status === 'active' && !a.password_digest)) {
@@ -109,7 +134,7 @@ export class AccountStore {
     const note = input.note ?? '';
     if (typeof note !== 'string' || note.length > 512) return badInput;
     const preset = (account_id: string): Account => ({
-      account_id, status: 'unclaimed', nickname: account_id, token_version: 1, note,
+      account_id, bound_devices: [], status: 'unclaimed', nickname: account_id, token_version: 1, note,
     });
     if (action === 'batch') {
       const { count, prefix = '', length = 20 } = input;
@@ -144,6 +169,14 @@ export class AccountStore {
       if (!existing) return failure('ACCOUNT_NOT_FOUND', '账号不存在');
       row = { ...existing };
       switch (action) {
+        case 'unbind-devices':
+          row.bound_devices = [];
+          row.token_version++;
+          break;
+        case 'set-max-devices':
+          if (!validLimit(input.max_devices)) return badInput;
+          row.max_devices = input.max_devices;
+          break;
         case 'disable':
           row.status = 'disabled';
           row.token_version++;
@@ -163,8 +196,54 @@ export class AccountStore {
     return { ok: true as const, ...summary(row) };
   }
 
-  authenticate(action: AuthAction, input: Input): AuthResponse {
-    if (action === 'verify') return this.refreshToken(input.token);
+  unbindDevices(account: string) {
+    return this.admin('unbind-devices', { account });
+  }
+
+  setMaxDevices(account: string, maxDevices: number) {
+    return this.admin('set-max-devices', { account, max_devices: maxDevices });
+  }
+
+  watermark(bytes: Buffer, account: string): Buffer {
+    return embedAccountWatermark(bytes, account, this.secret);
+  }
+
+  validateClient(input: Input, ip: string) {
+    const sig = typeof input.apk_sig_sha256 === 'string' && /^[0-9a-fA-F]{64}$/.test(input.apk_sig_sha256)
+      ? input.apk_sig_sha256.toLowerCase() : '';
+    const allowed = this.config.allowedApkSigSha256;
+    if (allowed.length && !allowed.includes(sig)) {
+      return failure('CLIENT_TAMPERED', '安装包签名校验失败，请使用官方正版安装包');
+    }
+    if (!allowed.length) logger.info('SERVER', 'apk_signature_observed', { ip, apk_sig_sha256: sig || null });
+    const device = deviceId(input.device_id);
+    if (!device && (this.config.requireDeviceId || input.device_id !== undefined)) {
+      return failure('DEVICE_ID_REQUIRED', '请提供有效的设备标识');
+    }
+    return { ok: true as const, device, sig };
+  }
+
+  private admit(row: Account, input: Input, ip: string, login: boolean): AuthFailure | null {
+    const client = this.validateClient(input, ip);
+    if (!client.ok) return client;
+    const { device, sig } = client;
+    const bind = device && !row.bound_devices.includes(device);
+    const limit = row.max_devices ?? this.config.maxDevicesPerAccount;
+    if (bind && row.bound_devices.length >= limit) {
+      return failure('DEVICE_LIMIT_EXCEEDED', `该账号已达最大绑定设备数(${limit}台)，请联系群主解绑设备`);
+    }
+    if (login || bind) {
+      this.commit([{
+        ...row, bound_devices: bind ? [...row.bound_devices, device] : row.bound_devices,
+        last_device_id: device || undefined, last_apk_sig: sig || undefined,
+        last_ip: ip || undefined, last_login_at_ms: Date.now(),
+      }]);
+    }
+    return null;
+  }
+
+  authenticate(action: AuthAction, input: Input, ip = ''): AuthResponse {
+    if (action === 'verify') return this.refreshToken(input.token, input, ip);
     const id = normalizeAccount(input.account);
     const row = this.accounts.get(id);
     const password = input.password;
@@ -177,7 +256,7 @@ export class AccountStore {
         salt: '00'.repeat(16), hash: '00'.repeat(64),
       });
       if (!valid || row?.status !== 'active') return invalidLogin;
-      return this.issue(row);
+      return this.admit(row, input, ip, true) ?? this.issue(row);
     }
     if (!row || row.status !== 'unclaimed') return failure('NOT_CLAIMABLE', '账号不存在或不可重复激活');
     if (row.claim_digest && (typeof input.claim_code !== 'string' ||
@@ -188,12 +267,11 @@ export class AccountStore {
     const nickname = input.nickname?.trim() || id;
     if (nickname.length > 64) return badInput;
     const active: Account = { ...row, status: 'active', nickname, password_digest: digest(password) };
-    this.commit([active]);
-    return this.issue(active);
+    return this.admit(active, input, ip, true) ?? this.issue(active);
   }
 
-  changePassword(token: string, password: string): AuthResponse {
-    const verified = this.verifyToken(token);
+  changePassword(token: string, password: string, input: Input = {}): AuthResponse {
+    const verified = this.verifyToken(token, input);
     if (!verified.ok) return verified;
     if (!validPassword(password)) return badInput;
     const row = this.accounts.get(verified.account)!;
@@ -216,7 +294,7 @@ export class AccountStore {
       token: body + '.' + this.sign(body), expires_at_ms: exp * 1000 };
   }
 
-  verifyToken(token: unknown): AuthResponse {
+  verifyToken(token: unknown, input: Input | 'bearer' = {}, ip = '', login = false): AuthResponse {
     if (typeof token !== 'string' || !/^[\w-]{1,512}\.[\w-]{43}$/.test(token)) return invalidToken;
     const [body, sig] = token.split('.');
     if (!timingSafeEqual(Buffer.from(sig), Buffer.from(this.sign(body)))) return invalidToken;
@@ -227,11 +305,16 @@ export class AccountStore {
         iat > now || exp <= now || exp <= iat) return invalidToken;
     if (row.status === 'disabled') return failure('ACCOUNT_DISABLED', '账号已禁用');
     if (row.status !== 'active' || ver !== row.token_version) return invalidToken;
+    // Only the HTTP download endpoints accept a bearer without a client report.
+    if (input !== 'bearer') {
+      const rejected = this.admit(row, input, ip, login);
+      if (rejected) return rejected;
+    }
     return { ok: true, account: acc, nickname: row.nickname, token, expires_at_ms: exp * 1000 };
   }
 
-  refreshToken(token: unknown): AuthResponse {
-    const result = this.verifyToken(token);
+  refreshToken(token: unknown, input: Input = {}, ip = ''): AuthResponse {
+    const result = this.verifyToken(token, input, ip, true);
     const renewalWindowMs = this.ttl * 1000 / 5;
     if (!result.ok || result.expires_at_ms - Date.now() > renewalWindowMs) return result;
     return this.issue(this.accounts.get(result.account)!);

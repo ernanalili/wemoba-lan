@@ -36,6 +36,10 @@ export interface ServerConfig {
   authTokenTtlSec: number;
   requireAccountAuth: boolean;
   authHttpAddr: string;
+  maxDevicesPerAccount: number;
+  requireDeviceId: boolean;
+  allowedApkSigSha256: string[];
+  hotfixRuntimeDir: string;
   maxFramesPerMatch: number;
   maxCmdsPerPlayerPerTick: number;
   maxReplayChunkBytes: number;
@@ -135,6 +139,11 @@ function parseReplayDir(raw: string | undefined, fallback: string): string {
 export function loadConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): ServerConfig {
+  const signatures = env.ALLOWED_APK_SIG_SHA256?.trim();
+  const allowedApkSigSha256 = signatures ? signatures.split(',').map(s => s.trim().toLowerCase()) : [];
+  if (allowedApkSigSha256.some(s => !/^[a-f0-9]{64}$/.test(s))) {
+    throw new Error('Invalid ALLOWED_APK_SIG_SHA256');
+  }
   return {
     tcpAddr: parseListenAddr(env.TCP_ADDR, '0.0.0.0', 19100, 'TCP_ADDR'),
     httpAddr: parseListenAddr(env.HTTP_ADDR, '127.0.0.1', 19101, 'HTTP_ADDR'),
@@ -188,6 +197,10 @@ export function loadConfigFromEnv(
     authTokenSecretFile: env.AUTH_TOKEN_SECRET_FILE?.trim() || '',
     authTokenTtlSec: parseIntInRange(env.AUTH_TOKEN_TTL_SEC, 604800, 1, 315360000),
     requireAccountAuth: env.REQUIRE_ACCOUNT_AUTH?.trim() !== '0',
+    maxDevicesPerAccount: parseIntInRange(env.MAX_DEVICES_PER_ACCOUNT, 2, 1, 20),
+    requireDeviceId: env.REQUIRE_DEVICE_ID?.trim() !== '0',
+    allowedApkSigSha256,
+    hotfixRuntimeDir: env.HOTFIX_RUNTIME_DIR?.trim() || '/hotfix',
     authHttpAddr: env.AUTH_HTTP_ADDR?.trim() || '',
     authFailLimit: parseIntInRange(env.AUTH_FAIL_LIMIT, 10, 1, 1000),
     maxFramesPerMatch: parseIntInRange(

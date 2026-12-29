@@ -452,6 +452,19 @@ export class ClientSession {
     });
   }
 
+  kickDuplicate(): void {
+    this.sendError('ACCOUNT_KICKED', '您的账号已在其他设备登录，当前连接已下线');
+    if (this.closed) return;
+    this.closed = true;
+    this.closeReason = 'account_kicked_duplicate';
+    // Flush ERROR before destroying the socket, even if the peer never sends FIN.
+    const timeout = setTimeout(() => this.socket.destroy(), 1000).unref();
+    this.socket.end(() => {
+      clearTimeout(timeout);
+      this.socket.destroy();
+    });
+  }
+
   close(reason?: string): void {
     if (reason && this.closeReason === null) {
       this.closeReason = reason;
@@ -644,7 +657,8 @@ export class RoomManager {
   readonly replayStore: ReplayStore;
   readonly replayRunner: ReplayRunner;
   private readonly rooms = new Map<string, Room>();
-  private readonly accounts: AccountStore;
+  readonly accounts: AccountStore;
+  private readonly activeAccounts = new Map<string, ClientSession>();
   private readonly accountFailures = new Map<string, number[]>();
   private readonly sessions = new Set<ClientSession>();
   // Strictly tracks INVALID_CREATE_SECRET attempts so room-code typos or reconnects to expired rooms
@@ -864,6 +878,7 @@ export class RoomManager {
       session.close('server_shutdown');
     }
     this.sessions.clear();
+    this.activeAccounts.clear();
     this.accountFailures.clear();
     this.authFailuresByIp.clear();
     this.joinLookupFailuresByIp.clear();
@@ -871,7 +886,7 @@ export class RoomManager {
 
   manageAccount(action: string, input: Record<string, unknown>) {
     const result = this.accounts.admin(action, input);
-    if (result.ok && 'account' in result && (action === 'disable' || action === 'reset')) {
+    if (result.ok && 'account' in result && (action === 'disable' || action === 'reset' || action === 'unbind-devices')) {
       for (const session of this.sessions) {
         if (session.authenticatedAccount === result.account || session.playerId === result.account) {
           session.close('account_revoked');
@@ -880,6 +895,14 @@ export class RoomManager {
       }
     }
     return result;
+  }
+
+  private bindAccount(session: ClientSession, account: string, token: string): void {
+    const previous = this.activeAccounts.get(account);
+    session.authenticatedAccount = account;
+    session.authenticatedToken = token;
+    this.activeAccounts.set(account, session);
+    if (previous && previous.sessionId !== session.sessionId && !previous.closed) previous.kickDuplicate();
   }
 
   authenticate(ip: string, action: AuthAction, input: Record<string, unknown>,
@@ -894,13 +917,12 @@ export class RoomManager {
     const bound = session?.authenticatedAccount ?? session?.playerId;
     const mismatch = { ok: false, code: 'AUTH_INVALID_TOKEN', message: '账号与连接身份不符' } as const;
     if (bound && action !== 'verify' && account !== bound) return mismatch;
-    const result = roomEntry ? this.accounts.verifyToken(input.token) : this.accounts.authenticate(action, input);
+    const result = roomEntry ? this.accounts.verifyToken(input.token, input, ip) : this.accounts.authenticate(action, input, ip);
     if (!result.ok) {
       for (const key of keys) this.recordFailureInBucket(this.accountFailures, key);
     } else if (session && !roomEntry) {
       if (bound && bound !== result.account) return mismatch;
-      session.authenticatedAccount = result.account;
-      session.authenticatedToken = result.token;
+      this.bindAccount(session, result.account, result.token);
     }
     return result;
   }
@@ -908,20 +930,23 @@ export class RoomManager {
   private authorizeRoom(session: ClientSession, req: CreateRoomReq | JoinRoomReq | ReconnectReq): void {
     const token = req.auth_token === undefined ? session.authenticatedToken : req.auth_token;
     if (token === null && req.auth_token === undefined) {
-      if (!this.config.requireAccountAuth) return;
+      if (!this.config.requireAccountAuth) {
+        const client = this.accounts.validateClient({ ...req }, session.clientIp);
+        if (!client.ok) throw new ProtocolError(client.code, client.message);
+        return;
+      }
       throw new ProtocolError('AUTH_REQUIRED', '请先登录');
     }
-    const result = req.auth_token === undefined
-      ? this.accounts.verifyToken(token)
-      : this.authenticate(session.clientIp, 'verify', { token }, session, true);
+    const result = this.authenticate(session.clientIp, 'verify', {
+      token, device_id: req.device_id, apk_sig_sha256: req.apk_sig_sha256,
+    }, session, true);
     if (!result.ok) throw new ProtocolError(result.code, result.message);
     const bound = session.authenticatedAccount ?? session.playerId;
     if ((bound && bound !== result.account) ||
         (req.player_id !== undefined && req.player_id !== result.account)) {
       throw new ProtocolError('AUTH_INVALID_TOKEN', '玩家身份与账号不符');
     }
-    session.authenticatedAccount = result.account;
-    session.authenticatedToken = result.token;
+    this.bindAccount(session, result.account, result.token);
     req.player_id = result.account;
   }
 
@@ -1042,6 +1067,8 @@ export class RoomManager {
     errCode?: string,
   ): void {
     this.sessions.delete(session);
+    const account = session.authenticatedAccount;
+    if (account && this.activeAccounts.get(account) === session) this.activeAccounts.delete(account);
     const roomCode = session.roomCode;
     const playerId = session.playerId;
     const room = roomCode ? this.rooms.get(roomCode) : undefined;

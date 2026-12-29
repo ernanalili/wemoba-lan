@@ -275,9 +275,13 @@ export interface GeometryHandshake {
   nav_geom_hashes?: Record<string, string>;
 }
 
-export interface AuthLoginReq { account: string; password: string }
+export interface ClientIdentity {
+  device_id?: string;
+  apk_sig_sha256?: string;
+}
+export interface AuthLoginReq extends ClientIdentity { account: string; password: string }
 export interface AuthActivateReq extends AuthLoginReq { claim_code?: string; nickname?: string }
-export interface AuthVerifyReq { token: string }
+export interface AuthVerifyReq extends ClientIdentity { token: string }
 export interface AuthSuccess {
   ok: true;
   account: string;
@@ -288,7 +292,7 @@ export interface AuthSuccess {
 export interface AuthFailure { ok: false; code: string; message: string }
 export type AuthResponse = AuthSuccess | AuthFailure;
 
-export interface CreateRoomReq extends HelloReq, GeometryHandshake {
+export interface CreateRoomReq extends HelloReq, GeometryHandshake, ClientIdentity {
   auth_token?: string;
   mode?: MatchMode;
   create_secret?: string;
@@ -316,7 +320,7 @@ export interface CreateRoomResp {
   room: RoomSnapshot;
 }
 
-export interface JoinRoomReq extends HelloReq, GeometryHandshake {
+export interface JoinRoomReq extends HelloReq, GeometryHandshake, ClientIdentity {
   auth_token?: string;
   room_code: string;
   nickname?: string;
@@ -448,7 +452,7 @@ export interface BattleStartPayload {
   forced_by_timeout: boolean;
 }
 
-export interface ReconnectReq extends GeometryHandshake {
+export interface ReconnectReq extends GeometryHandshake, ClientIdentity {
   auth_token?: string;
   room_code: string;
   player_id: string;

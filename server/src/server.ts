@@ -1,6 +1,8 @@
 import { Buffer } from 'node:buffer';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { constants, readFile } from 'node:fs/promises';
+import path from 'node:path';
 import net from 'node:net';
 import process from 'node:process';
 import { adminActions } from './account_store.ts';
@@ -82,7 +84,7 @@ export class WeMobaLanServer {
     });
 
     this.httpServer = http.createServer((req, res) => {
-      if (req.url?.startsWith('/admin/')) this.handleAccountHttp(req, res, false);
+      if (req.url?.startsWith('/admin/') || req.url?.startsWith('/hotfix/')) this.handleAccountHttp(req, res, false);
       else this.handleHttpRequest(req, res);
     });
     this.httpServer.on('error', (err: Error) => {
@@ -530,6 +532,35 @@ export class WeMobaLanServer {
     };
   }
 
+  private async serveHotfix(
+    req: http.IncomingMessage, res: http.ServerResponse, ip: string, runtime: boolean,
+    reply: (status: number, body: unknown) => void,
+  ): Promise<void> {
+    const accounts = this.roomManager.accounts;
+    const token = /^Bearer +([^ ]+)$/i.exec(req.headers.authorization ?? '')?.[1];
+    const auth = accounts.verifyToken(token, 'bearer');
+    if (!auth.ok) return reply(401, auth);
+
+    const dir = this.config.hotfixRuntimeDir;
+    const metaPath = this.config.hotfixMetaPath || path.join(dir, 'hotfix-meta.json');
+    const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+    if (!runtime) return reply(200, meta);
+    const name = meta?.dll_filename;
+    if (typeof name !== 'string' || !/^[A-Za-z0-9_.-]+\.dll$/i.test(name)) {
+      return reply(500, { error: 'Invalid hotfix DLL filename' });
+    }
+    const bytes = await readFile(path.join(dir, name), { flag: constants.O_RDONLY | constants.O_NOFOLLOW });
+    // An admin may revoke the token while the file is being read.
+    const current = accounts.verifyToken(token, 'bearer');
+    if (!current.ok) return reply(401, current);
+    const marked = accounts.watermark(bytes, current.account);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream', 'Content-Length': marked.length, 'Cache-Control': 'no-store',
+    });
+    res.end(marked);
+    logger.info('SERVER', 'hotfix_download', { account: current.account, ip, bytes: marked.length });
+  }
+
   private handleAccountHttp(req: http.IncomingMessage, res: http.ServerResponse, publicAuth: boolean): void {
     const ip = normalizeClientIp(req.socket.remoteAddress);
     const pathname = req.url?.split('?')[0] ?? '';
@@ -544,6 +575,13 @@ export class WeMobaLanServer {
       if (req.method === 'GET' && pathname === '/admin/accounts') {
         return reply(200, this.roomManager.manageAccount('list', {}));
       }
+    }
+    if (req.method === 'GET' && (pathname === '/hotfix/meta' || pathname === '/hotfix/runtime.dll')) {
+      void this.serveHotfix(req, res, ip, pathname === '/hotfix/runtime.dll', reply).catch((err: NodeJS.ErrnoException) => {
+        logger.error('SERVER', 'hotfix_read_error', { code: err.code, reason: err.message });
+        if (!res.headersSent) reply(err.code === 'ENOENT' ? 404 : 500, { error: 'Hotfix unavailable' });
+      });
+      return;
     }
     const prefix = publicAuth ? '/auth/' : '/admin/accounts/';
     const action = pathname.slice(prefix.length);
