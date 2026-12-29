@@ -1,0 +1,271 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using LitJson;
+using Moba.Skill;
+using MobaResDBMeta;
+
+namespace WemobaLan
+{
+    internal static class WemobaBalanceTables
+    {
+        private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        private static readonly MethodInfo Copy = typeof(object).GetMethod("MemberwiseClone", Instance);
+        private static readonly FieldInfo ArmCache = typeof(GameDataMgr).GetField("m_PVPArmDescTable", Instance);
+        private static readonly MethodInfo Populate = typeof(GameDataMgr).GetMethod("PopulateArmTable", Instance);
+        private static readonly FieldInfo Helper = typeof(WareDescCompress).GetField("helper", BindingFlags.Static | BindingFlags.NonPublic);
+        private static readonly FieldInfo[] Stats = typeof(PVPArmDesc).GetFields(BindingFlags.Instance | BindingFlags.Public);
+        private static readonly ArrayList snapshots = new ArrayList();
+        private static readonly ArrayList staged = new ArrayList();
+        private static GameDataMgr owner;
+
+        // Keep the original row detached. Only deep working copies enter the live dictionaries.
+        private static void Stage(IDictionary table, DataKey1 key, object row)
+        {
+            staged.Add(new object[] { table, key, row });
+        }
+
+        private static void Put(object[] change)
+        {
+            IDictionary table = (IDictionary)change[0];
+            if (change[2] == null) table.Remove(change[1]);
+            else table[change[1]] = change[2];
+        }
+
+        private static Array CopyRecords(Array source)
+        {
+            Array result = (Array)source.Clone();
+            for (int i = 0; i < source.Length; i++)
+                if (source.GetValue(i) != null) result.SetValue(Copy.Invoke(source.GetValue(i), null), i);
+            return result;
+        }
+
+        private static int Count(JsonData row, string name)
+        {
+            return LanProtocol.HasKey(row, name) ? row[name].Count : 0;
+        }
+
+        private static void Skill(GameDataMgr dm, JsonData s)
+        {
+            DataKey1 key = DataKey1.Key((int)s["iId"]);
+            Dictionary<DataKey1, MobaSkillData> table =
+                ((GameData<DataKey1, MobaSkillData>)dm.gameTables[typeof(MobaSkillData).GetHashCode()]).dataTable;
+            MobaSkillData data = (MobaSkillData)Copy.Invoke(table[key], null);
+            if (LanProtocol.HasKey(s, "iCoolDown"))
+            {
+                data.iCoolDown = (int)s["iCoolDown"];
+                data.fCoolDown = (int)s["iCoolDown"] / 10000f;
+            }
+            if (LanProtocol.HasKey(s, "iCoolDownExt")) data.mUnlimitedPvpCD = (int)s["iCoolDownExt"];
+            if (LanProtocol.HasKey(s, "iConsume"))
+            {
+                data.iConsume = (int)s["iConsume"];
+                data.fConsume = data.iConsume / 10f;
+            }
+            if (LanProtocol.HasKey(s, "iDist"))
+            {
+                data.iDist = (int)s["iDist"];
+                data.fDist = data.iDist / 10000f;
+            }
+            data.skillPhase = new List<MobaSkillData.SkillPhase>(data.skillPhase);
+            for (int i = 0; i < data.skillPhase.Count; i++)
+            {
+                MobaSkillData.SkillPhase p = data.skillPhase[i];
+                p.rangeParam = (int[])p.rangeParam.Clone();
+                p.skillEffects = new List<MobaSkillData.SkillEffect>(p.skillEffects);
+                for (int j = 0; j < p.skillEffects.Count; j++)
+                {
+                    MobaSkillData.SkillEffect e = p.skillEffects[j];
+                    e.param = (int[])e.param.Clone();
+                    p.skillEffects[j] = e;
+                }
+                data.skillPhase[i] = p;
+            }
+            for (int i = 0; i < Count(s, "phases"); i++)
+            {
+                JsonData change = s["phases"][i];
+                int index = (int)change["index"];
+                MobaSkillData.SkillPhase phase = data.skillPhase[index];
+                if (LanProtocol.HasKey(change, "iRange"))
+                {
+                    phase.iRange = (int)change["iRange"];
+                    phase.fRange = phase.iRange / 10000f;
+                }
+                if (LanProtocol.HasKey(change, "iAttackPercent_D4")) phase.AttackPercent_D4 = (int)change["iAttackPercent_D4"];
+                for (int j = 0; j < Count(change, "effects"); j++)
+                {
+                    JsonData v = change["effects"][j];
+                    int pos = (int)v["index"];
+                    MobaSkillData.SkillEffect e = phase.skillEffects[pos];
+                    if (LanProtocol.HasKey(v, "iPhyCoe")) e.iPhyCoe = (int)v["iPhyCoe"];
+                    if (LanProtocol.HasKey(v, "iMagicCoe")) e.iMagicCoe = (int)v["iMagicCoe"];
+                    if (LanProtocol.HasKey(v, "iSkillCoe")) e.skillEffectCoe = (int)v["iSkillCoe"];
+                    for (int k = 0; k < Count(v, "param"); k++) e.param[k] = (int)v["param"][k];
+                    phase.skillEffects[pos] = e;
+                }
+                data.skillPhase[index] = phase;
+            }
+            Stage(table, key, data);
+            if (LanProtocol.HasKey(s, "szSkillTips"))
+            {
+                Dictionary<DataKey1, SkillTipsDesc> tips =
+                    ((GameData<DataKey1, SkillTipsDesc>)dm.gameTables[typeof(SkillTipsDesc).GetHashCode()]).dataTable;
+                SkillTipsDesc tip = (SkillTipsDesc)Copy.Invoke(tips[key], null);
+                tip.szSkillTips = new byte[1024];
+                GameDataMgr.StringToDBBytes(tip.szSkillTips, (string)s["szSkillTips"]);
+                Stage(tips, key, tip);
+            }
+        }
+
+        private static void Arm(GameDataMgr dm, JsonData a)
+        {
+            int id = (int)a["dwID"];
+            DataKey1 key = DataKey1.Key(id);
+            Dictionary<DataKey1, PVPArmDesc> table =
+                ((GameData<DataKey1, PVPArmDesc>)dm.gameTables[typeof(PVPArmDesc).GetHashCode()]).dataTable;
+            PVPArmDesc arm;
+            if (LanProtocol.HasKey(a, "icon_template_arm_id"))
+            {
+                Dictionary<DataKey1, WareDescCompress> wares =
+                    ((GameData<DataKey1, WareDescCompress>)dm.gameTables[typeof(WareDescCompress).GetHashCode()]).dataTable;
+                if (table.ContainsKey(key) || wares.ContainsKey(key)) throw new InvalidOperationException("Occupied arm " + id);
+                WareDescCompress template = wares[DataKey1.Key((int)a["icon_template_arm_id"])];
+                WareDescCompress ware = new WareDescCompress();
+                ware.dwID = (uint)id;
+                ware.szIcon = template.szIcon;
+                ware.bType = template.bType;
+                ware.bHeroType = template.bHeroType;
+                ware.bColor = template.bColor;
+                ware.szName = ((DescCompressHelper)Helper.GetValue(null)).GetStringId((string)a["szName"]);
+                Stage(wares, key, ware);
+                arm = new PVPArmDesc();
+                arm.dwID = (uint)id;
+                arm.bArmType = (byte)(int)a["bArmType"];
+                GameDataMgr.StringToDBBytes(arm.szName, (string)a["szName"]);
+            }
+            else
+            {
+                arm = (PVPArmDesc)Copy.Invoke(table[key], null);
+                arm.szName = (byte[])arm.szName.Clone();
+                arm.szDescription = (byte[])arm.szDescription.Clone();
+                arm.ComposePartList = (ushort[])arm.ComposePartList.Clone();
+                arm.astBuffList = (PVPArmBuff[])CopyRecords(arm.astBuffList);
+                for (int i = 0; i < arm.astBuffList.Length; i++)
+                    arm.astBuffList[i].szDesc = (byte[])arm.astBuffList[i].szDesc.Clone();
+                arm.stSkillInfo = (PVPArmSkill)Copy.Invoke(arm.stSkillInfo, null);
+            }
+            for (int i = 0; i < Stats.Length; i++)
+            {
+                FieldInfo f = Stats[i];
+                if (f.FieldType == typeof(uint) && f.Name != "dwID" && f.Name != "dwSkillVirtualRoleID" && LanProtocol.HasKey(a, f.Name))
+                    f.SetValue(arm, (uint)(int)a[f.Name]);
+            }
+            if (LanProtocol.HasKey(a, "iQuality")) arm.iQuality = (int)a["iQuality"];
+            if (LanProtocol.HasKey(a, "szDescription"))
+            {
+                arm.szDescription = new byte[512];
+                GameDataMgr.StringToDBBytes(arm.szDescription, (string)a["szDescription"]);
+            }
+            if (LanProtocol.HasKey(a, "ComposePartList"))
+            {
+                arm.ComposePartList = new ushort[3];
+                arm.bComposePartNum = (byte)a["ComposePartList"].Count;
+                for (int i = 0; i < arm.bComposePartNum; i++) arm.ComposePartList[i] = (ushort)(int)a["ComposePartList"][i];
+            }
+            if (LanProtocol.HasKey(a, "astBuffList"))
+            {
+                arm.bBuffNum = (byte)a["astBuffList"].Count;
+                arm.astBuffList = new PVPArmBuff[3];
+                for (int i = 0; i < 3; i++)
+                {
+                    PVPArmBuff buff = new PVPArmBuff();
+                    arm.astBuffList[i] = buff;
+                    if (i >= arm.bBuffNum) continue;
+                    JsonData b = a["astBuffList"][i];
+                    buff.iID = (int)b["iID"];
+                    buff.iBuffID = (int)b["iBuffID"];
+                    buff.iPriority = (int)b["iPriority"];
+                    GameDataMgr.StringToDBBytes(buff.szDesc, (string)b["szDesc"]);
+                }
+            }
+            Stage(table, key, arm);
+        }
+
+        private static void Shop(GameDataMgr dm, JsonData s)
+        {
+            Dictionary<DataKey2, PVPShopDesc> table =
+                ((GameData<DataKey2, PVPShopDesc>)dm.gameTables[typeof(PVPShopDesc).GetHashCode()]).dataTable;
+            PVPShopDesc shop = new PVPShopDesc();
+            shop.iMapID = (int)s["iMapID"];
+            shop.wCustomArmID = shop.wArmID = (ushort)(int)s["wArmID"];
+            shop.bCustomListID_X = shop.bListID_X = (byte)(int)s["bListID_X"];
+            shop.bCustomListID_Y = shop.bListID_Y = (byte)(int)s["bListID_Y"];
+            DataKey2 key = new DataKey2();
+            key.key1 = shop.iMapID;
+            key.key2 = shop.wArmID;
+            Stage(table, key, shop);
+        }
+
+        private static void Buff(GameDataMgr dm, JsonData b)
+        {
+            Dictionary<DataKey1, BuffDescCompress> table =
+                ((GameData<DataKey1, BuffDescCompress>)dm.gameTables[typeof(BuffDescCompress).GetHashCode()]).dataTable;
+            int id = (int)b["iId"];
+            int src = LanProtocol.HasKey(b, "clone_from") ? (int)b["clone_from"] : id;
+            BuffDescCompress buff = (BuffDescCompress)Copy.Invoke(table[DataKey1.Key(src)], null);
+            buff.iId = id;
+            buff.astEffects = (BuffEffectDescCompress[])CopyRecords(buff.astEffects);
+            buff.astRemove = (BuffRemoveInfoCompress[])CopyRecords(buff.astRemove);
+            if (LanProtocol.HasKey(b,"iBuffTime")) buff.iBuffTime = (int)b["iBuffTime"];
+            if (LanProtocol.HasKey(b,"iTriggerIntParams1")) buff.iTriggerIntParams1 = (int)b["iTriggerIntParams1"];
+            if (LanProtocol.HasKey(b,"iTriggerIntParams2")) buff.iTriggerIntParams2 = (int)b["iTriggerIntParams2"];
+            if (LanProtocol.HasKey(b,"iTriggerIntParams3")) buff.iTriggerIntParams3 = (int)b["iTriggerIntParams3"];
+            Stage(table, DataKey1.Key(id), buff);
+        }
+
+        internal static void Apply(GameDataMgr dm, JsonData patch)
+        {
+            if (owner != dm) snapshots.Clear();
+            owner = dm;
+            ArrayList active = new ArrayList();
+            for (int i = 0; i < snapshots.Count; i++)
+            {
+                object[] item = (object[])snapshots[i];
+                active.Add(new object[] { item[0], item[1], ((IDictionary)item[0])[item[1]] });
+                Put(item);
+            }
+            ArrayList previous = new ArrayList();
+            bool prepared = false;
+            try
+            {
+                for (int i = 0; i < Count(patch,"skills"); i++) Skill(dm,patch["skills"][i]);
+                for (int i = 0; i < Count(patch,"buffs"); i++) Buff(dm,patch["buffs"][i]);
+                for (int i = 0; i < Count(patch,"arms"); i++) Arm(dm,patch["arms"][i]);
+                for (int i = 0; i < Count(patch,"shops"); i++) Shop(dm,patch["shops"][i]);
+                for (int i = 0; i < staged.Count; i++)
+                {
+                    object[] item = (object[])staged[i];
+                    previous.Add(new object[] { item[0], item[1], ((IDictionary)item[0])[item[1]] });
+                    Put(item);
+                }
+                ArmCache.SetValue(dm, null);
+                Populate.Invoke(dm, null);
+                snapshots.Clear();
+                snapshots.AddRange(previous);
+                prepared = true;
+            }
+            finally
+            {
+                staged.Clear();
+                if (!prepared)
+                {
+                    for (int i = 0; i < previous.Count; i++) Put((object[])previous[i]);
+                    for (int i = 0; i < active.Count; i++) Put((object[])active[i]);
+                    ArmCache.SetValue(dm, null);
+                    Populate.Invoke(dm, null);
+                }
+            }
+        }
+    }
+}

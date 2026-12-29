@@ -12992,6 +12992,13 @@ namespace WemobaLan
         public static void OnAfterLoadTdrFinish(GameDataMgr dm)
         {
             WemobaDataOverlay.InjectBackportedTdrRows(dm);
+            WemobaDataOverlay.EnsureInitialized();
+            WemobaBalanceOverlay.TdrReady(dm);
+        }
+
+        public static void OnBalanceSkillsReady(GameDataMgr dm)
+        {
+            WemobaBalanceOverlay.SkillsReady(dm);
         }
 
         public static void OnPostBindAdventurePlayer(Moba.Battle battle)

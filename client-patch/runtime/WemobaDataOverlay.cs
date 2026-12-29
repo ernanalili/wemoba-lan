@@ -213,6 +213,17 @@ namespace WemobaLan
             _bevTreeCount = BevTreeFiles.Count;
             _spawnerCount = SpawnerFiles.Count;
 
+            baseHashLines = hashLines;
+            SetBalanceHash(0, "");
+        }
+
+        private static List<string> baseHashLines = new List<string>();
+
+        internal static void SetBalanceHash(int rev, string sha)
+        {
+            List<string> hashLines = new List<string>(baseHashLines);
+            if (rev > 0 && sha.Length > 0) hashLines.Add("balance_patch|" + rev + "|" + sha);
+            _activeDataHash = "";
             if (hashLines.Count > 0)
             {
                 SortStringsOrdinal(hashLines);

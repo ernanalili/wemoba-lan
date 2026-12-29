@@ -1,3 +1,4 @@
+import { balanceHtml, balanceScript, balanceStyle } from './admin_balance_html.ts';
 export const adminPanelHtml = String.raw`<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -72,6 +73,7 @@ header,.between{justify-content:space-between}header{margin:0 0 22px}
  .entry:last-child{padding-bottom:12px}#login{padding:24px}
 }
 @media(max-width:375px){.actions{grid-template-columns:1fr 1fr}.fields:not(.triple){grid-template-columns:1fr}}
+${balanceStyle}
 </style></head><body>
 <div id="gate">
 <form class="panel" id="login" method="post">
@@ -90,7 +92,8 @@ header,.between{justify-content:space-between}header{margin:0 0 22px}
  <div><small>默认设备上限</small><b id="limit"></b></div>
  <div><small>APK 签名白名单</small><b id="signature"></b></div>
 </section>
-<nav aria-label="管理功能"><a href="#issue">快捷发号</a><a href="#accounts">账号管理</a><a href="#watermark">水印反查</a></nav>
+<nav aria-label="管理功能"><a href="#issue">快捷发号</a><a href="#accounts">账号管理</a><a href="#watermark">水印反查</a><a id="open-balance" href="#balance">数值与装备热更</a></nav>
+${balanceHtml}
 <section class="pair" id="issue" style="margin-top:0">
  <div class="panel"><h2>单个发号</h2><form id="single">
   <div class="fields">
@@ -145,6 +148,7 @@ function submit(id, fn) {
   };
 }
 function lock() {
+  balanceUI.clear();
   revision++;
   $('dashboard').hidden = true;
   $('gate').hidden = false;
@@ -269,6 +273,7 @@ async function refresh() {
   render();
   $('gate').hidden = true;
   $('dashboard').hidden = false;
+  if (location.hash === '#balance') await balanceUI.open();
   if (location.hash && current === 1) document.getElementById(location.hash.slice(1))?.scrollIntoView();
 }
 submit('login', async () => {
@@ -317,5 +322,6 @@ submit('inspect',async () => {
   } else $('trace').textContent = result.message;
   $('trace').hidden = false;
 });
+${balanceScript}
 run($('login').querySelector('button'),refresh);
 </script></body></html>`;

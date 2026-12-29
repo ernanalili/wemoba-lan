@@ -9963,6 +9963,28 @@ namespace WemobaPatcher
                     Instruction.Create(OpCodes.Ldarg_0));
                 verifiedPkg3.Add(afterTdrMd);
 
+                MethodDefinition skillLoad = RequireMethod(afterTdrMd.DeclaringType, "AfterSkillTableLoad", 3);
+                if (skillLoad.FullName != "System.Void GameDataMgr::AfterSkillTableLoad(System.Byte[],System.Byte[],System.Byte[])" || skillLoad.IsStatic)
+                    throw new InvalidOperationException("Unexpected skill loader signature");
+                Instruction completed = null;
+                foreach (Instruction op in skillLoad.Body.Instructions)
+                {
+                    MethodReference target = op.Operand as MethodReference;
+                    if (op.OpCode != OpCodes.Call || target == null || target.Name != "AfterLoadEliteSkill" ||
+                        target.DeclaringType.FullName != "GameDataMgr") continue;
+                    if (completed != null || target.ReturnType.FullName != "System.Void" || target.Parameters.Count != 2 ||
+                        target.Parameters[0].ParameterType.FullName != "System.Byte[]" ||
+                        target.Parameters[1].ParameterType.FullName != "MobaRecordTable`1<MobaResDBMeta.SkillDesc>")
+                        throw new InvalidOperationException("Ambiguous skill completion");
+                    completed = op;
+                }
+                if (completed == null) throw new InvalidOperationException("Missing skill completion");
+                ILProcessor skillIl = skillLoad.Body.GetILProcessor();
+                Instruction manager = skillIl.Create(OpCodes.Ldarg_0);
+                skillIl.InsertAfter(completed, manager);
+                skillIl.InsertAfter(manager, skillIl.Create(OpCodes.Call, ImportHook(mod, hooksType, "OnBalanceSkillsReady", 1)));
+                verifiedPkg3.Add(skillLoad);
+
                 MethodDefinition bindAdvMd = RequireMethod(laTd, "BindAdventurePlayer", 1);
                 InsertBeforeEveryRet(
                     bindAdvMd,

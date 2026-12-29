@@ -1,3 +1,4 @@
+import { BalanceStore, canonical } from './balance_store.ts';
 import { Buffer } from 'node:buffer';
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -67,7 +68,10 @@ export class WeMobaLanServer {
   private boundHttp: ListenEndpoint | null = null;
   private stopping = false;
 
+  private readonly balance: BalanceStore;
+
   constructor(config: ServerConfig) {
+    this.balance = new BalanceStore(config.accountDataDir);
     this.config = config;
     this.roomManager = new RoomManager(config);
 
@@ -115,7 +119,7 @@ export class WeMobaLanServer {
   async start(): Promise<BoundEndpoints> {
     const adminEndpoint = this.config.adminHttpAddr
       ? parseListenAddr(this.config.adminHttpAddr, '127.0.0.1', 19103, 'ADMIN_HTTP_ADDR') : undefined;
-    if (adminEndpoint) this.adminHttpServer = createAdminPanel(this.config, this.roomManager);
+    if (adminEndpoint) this.adminHttpServer = createAdminPanel(this.config, this.roomManager, this.balance);
     const tcp = await this.listenTcp(this.config.tcpAddr);
     let httpEp: ListenEndpoint;
     let authHttp: ListenEndpoint | undefined;
@@ -555,10 +559,25 @@ export class WeMobaLanServer {
     const auth = accounts.verifyToken(token, 'bearer');
     if (!auth.ok) return reply(401, auth);
 
+    const balance = this.balance.resolveForAccount(auth.account);
+    const url = new URL(req.url!, 'http://localhost');
+    if (url.pathname === '/hotfix/balance') {
+      res.setHeader('Cache-Control','no-store');
+      if (url.searchParams.get('rev') === String(balance.rev)) {
+        res.writeHead(304);
+        res.end();
+        return;
+      }
+      // Keep patch last so Mono can verify the canonical UTF-8 bytes directly.
+      const { patch, ...info } = balance;
+      res.writeHead(200, { 'Content-Type':'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok:true, ...info }).slice(0,-1) + ',"patch":' + canonical(patch) + '}');
+      return;
+    }
     const dir = this.config.hotfixRuntimeDir;
     const metaPath = this.config.hotfixMetaPath || path.join(dir, 'hotfix-meta.json');
     const meta = JSON.parse(await readFile(metaPath, 'utf8'));
-    if (!runtime) return reply(200, meta);
+    if (!runtime) return reply(200, { ...meta, balance_rev:balance.rev, balance_sha256:balance.sha256 });
     const name = meta?.dll_filename;
     if (typeof name !== 'string' || !/^[A-Za-z0-9_.-]+\.dll$/i.test(name)) {
       return reply(500, { error: 'Invalid hotfix DLL filename' });
@@ -590,7 +609,7 @@ export class WeMobaLanServer {
         return reply(200, this.roomManager.manageAccount('list', {}));
       }
     }
-    if (req.method === 'GET' && (pathname === '/hotfix/meta' || pathname === '/hotfix/runtime.dll')) {
+    if (req.method === 'GET' && (pathname === '/hotfix/balance' || pathname === '/hotfix/meta' || pathname === '/hotfix/runtime.dll')) {
       void this.serveHotfix(req, res, ip, pathname === '/hotfix/runtime.dll', reply).catch((err: NodeJS.ErrnoException) => {
         logger.error('SERVER', 'hotfix_read_error', { code: err.code, reason: err.message });
         if (!res.headersSent) reply(err.code === 'ENOENT' ? 404 : 500, { error: 'Hotfix unavailable' });

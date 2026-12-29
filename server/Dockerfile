@@ -23,6 +23,7 @@ ENV NODE_ENV=production \
 
 COPY package.json ./
 COPY --from=builder /build/dist ./dist
+COPY assets/balance_base_catalog.json ./assets/
 
 USER node
 

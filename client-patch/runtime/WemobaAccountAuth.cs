@@ -139,6 +139,7 @@ namespace WemobaLan
                 PlayerPrefs.SetString(ServerKey, server);
                 PlayerPrefs.Save();
                 WemobaLanSession.Nickname = nickname;
+                WemobaBalanceOverlay.Login();
                 activating = false;
                 fields[0].value = account;
                 ClearSecrets();

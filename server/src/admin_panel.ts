@@ -1,3 +1,4 @@
+import { BalanceError, BalanceStore, validateBalancePatch } from './balance_store.ts';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
@@ -80,7 +81,7 @@ async function readBody(req: http.IncomingMessage, res: http.ServerResponse, lim
 }
 
 async function readInput(req: http.IncomingMessage, res: http.ServerResponse) {
-  const bytes = await readBody(req, res, 16384);
+  const bytes = await readBody(req, res, req.url?.startsWith('/admin/api/balance/') ? 256 * 1024 : 16384);
   if (!bytes) return;
   try {
     const input: unknown = JSON.parse(bytes.toString('utf8'));
@@ -105,7 +106,7 @@ async function inspect(req: http.IncomingMessage, res: http.ServerResponse, room
     issued_at: new Date(mark.issuedAtMs).toISOString(), mode: mark.mode });
 }
 
-export function createAdminPanel(config: ServerConfig, rooms: RoomManager): http.Server {
+export function createAdminPanel(config: ServerConfig, rooms: RoomManager, balance = new BalanceStore(config.accountDataDir)): http.Server {
   const expected = passwordHash(config);
   const failures = new Map<string, number[]>();
   let nextSweep = 0;
@@ -154,6 +155,38 @@ export function createAdminPanel(config: ServerConfig, rooms: RoomManager): http
     if (path.startsWith('/admin/api/')) {
       if (!authenticated(req, rooms)) return reject(res, 401, 'UNAUTHORIZED', '请重新登录');
       if (req.headers['x-admin-ui'] !== '1') return reject(res, 403, 'FORBIDDEN', '缺少后台请求标识');
+      if (path.startsWith('/admin/api/balance/')) {
+        const action = path.slice('/admin/api/balance/'.length);
+        try {
+          if (req.method === 'GET' && action === 'state') return reply(res,200,{ ok:true, ...balance.getState() });
+          if (req.method === 'GET' && action === 'catalog') {
+            const query = new URL(req.url!,'http://localhost').searchParams;
+            const catalog = query.has('hero') ? balance.getHeroDetail(Number(query.get('hero'))) :
+              query.has('arm') ? balance.getArmDetail(Number(query.get('arm'))) : balance.getCatalogSummary();
+            return reply(res,200,{ ok:true, catalog });
+          }
+          if (!post) return reject(res,405,'METHOD','请求方法无效');
+          const input = await readInput(req,res);
+          if (!input) return;
+          switch (action) {
+            case 'draft':
+              if (input.validate_only === true) return reply(res,200,{ ok:true, ...validateBalancePatch(input.patch) });
+              balance.saveDraft(input.patch);
+              break;
+            case 'canary':
+              if (input.clear === true) balance.clearCanary();
+              else balance.publishCanary(input.accounts,input.changelog,input.patch);
+              break;
+            case 'publish': balance.publish(input.changelog,input.patch); break;
+            case 'rollback': balance.rollback(input.targetRev); break;
+            default: return reject(res,404,'UNKNOWN','未知操作');
+          }
+          return reply(res,200,{ ok:true, ...balance.getState() });
+        } catch (e) {
+          if (!(e instanceof BalanceError)) throw e;
+          return reject(res,400,'INVALID_BALANCE',e.message);
+        }
+      }
       if (req.method === 'GET' && path === '/admin/api/overview') {
         const list = rooms.manageAccount('list', {});
         if (!list.ok || !('accounts' in list)) throw new Error('Account list unavailable');
