@@ -44,6 +44,7 @@ export const MsgType = {
   ROOM_STATE: 0x1a,
   ROOM_CHAT_BROADCAST: 0x1b,
   BP_ACTION_REQ: 0x1c,
+  ARAM_ACTION_REQ: 0x1d,
 
   // Match Lifecycle & Reconnect (0x20 - 0x2F, JSON payload)
   START_MATCH_REQ: 0x20,
@@ -225,6 +226,29 @@ export interface PlayerPublicView {
   disconnect_deadline_ms?: number | null;
 }
 
+export function isAramMap(mapId: number): boolean {
+  return mapId === 1908 || mapId === 1915;
+}
+
+export interface AramActionReq {
+  action: 'reroll' | 'pick_bench';
+  hero_id?: number;
+}
+
+export interface AramBenchHero {
+  hero_id: number;
+  skin_id: number;
+  dropped_by_slot: number;
+}
+
+export interface AramStateView {
+  active: boolean;
+  blue_bench: AramBenchHero[];
+  red_bench: AramBenchHero[];
+  rerolls_left_by_slot: Record<string, number>;
+  rerolls_granted_by_slot: Record<string, number>;
+}
+
 export interface RoomSnapshot {
   room_code: string;
   mode: MatchMode;
@@ -239,6 +263,7 @@ export interface RoomSnapshot {
   current_frame: number;
   draft_mode?: boolean;
   bp?: BpStateView | null;
+  aram?: AramStateView | null;
   players: PlayerPublicView[];
 }
 

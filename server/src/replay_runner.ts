@@ -17,6 +17,7 @@ import {
   encodeReplayRespPayload,
   type FrameDesyncDiagHeroEntry,
   type FrameDesyncDiagReportPayload,
+  isAramMap,
   type JoinRoomReq,
   type JoinRoomResp,
   type LeaveRoomResp,
@@ -740,7 +741,7 @@ export class ReplayRunner {
         if (
           parsedMap === 1901 ||
           parsedMap === 1902 ||
-          parsedMap === 1908 ||
+          isAramMap(parsedMap) ||
           parsedMap === 1913 ||
           parsedMap === 1914
         ) {
@@ -758,7 +759,7 @@ export class ReplayRunner {
         if (
           parsedNum === 1901 ||
           parsedNum === 1902 ||
-          parsedNum === 1908 ||
+          isAramMap(parsedNum) ||
           parsedNum === 1913 ||
           parsedNum === 1914
         ) {
@@ -902,7 +903,7 @@ export class ReplayRunner {
     for (let slot = 0; slot < 10; slot++) {
       const team: TeamId = slot < 5 ? 1 : 2;
       const desiredHeroId =
-        mapId === 1908
+        isAramMap(mapId)
           ? 0
           : mapId === 1914
             ? team === 1

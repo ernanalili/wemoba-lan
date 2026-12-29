@@ -25,6 +25,10 @@ import {
 } from './logger.ts';
 import { OpsMetrics, rttStats } from './ops_metrics.ts';
 import {
+  type AramActionReq,
+  type AramBenchHero,
+  type AramStateView,
+  isAramMap,
   type BattleLoadedReq,
   type BattleStartPayload,
   type BpActionReq,
@@ -259,7 +263,7 @@ const BLACKLISTED_SKIN_IDS = new Set<number>([
 const VALID_MAP_IDS_BY_MODE: Record<MatchMode, ReadonlySet<number>> = {
   '1v1': new Set<number>([1]),
   '3v3': new Set<number>([1]),
-  '5v5': new Set<number>([1901, 1902, 1908, 1913, 1914]),
+  '5v5': new Set<number>([1901, 1902, 1908, 1913, 1914, 1915]),
 };
 
 function defaultSkinIdForHero(heroId: number): number {
@@ -537,6 +541,21 @@ interface BpRuntimeState {
   rng: () => number;
 }
 
+interface AramPlayerState {
+  granted: number;
+  left: number;
+  history: Set<number>;
+}
+
+interface AramRuntimeState {
+  benches: Record<TeamId, AramBenchHero[]>;
+  byPlayer: Map<string, AramPlayerState>;
+}
+
+function createAramState(): AramRuntimeState {
+  return { benches: { 1: [], 2: [] }, byPlayer: new Map() };
+}
+
 export interface Room {
   readonly roomCode: string;
   readonly mode: MatchMode;
@@ -558,6 +577,7 @@ export interface Room {
   slots: Map<number, RoomPlayer>;
   draftMode: boolean;
   bpState: BpRuntimeState | null;
+  aram: AramRuntimeState | null;
   bpFillAi: boolean;
 
   // Active match fields
@@ -943,6 +963,9 @@ export class RoomManager {
           return;
         case MsgType.ROOM_CHAT_REQ:
           this.handleRoomChat(session, payload);
+          return;
+        case MsgType.ARAM_ACTION_REQ:
+          this.handleAramAction(session, payload);
           return;
         case MsgType.BP_ACTION_REQ:
           this.handleBpAction(session, payload);
@@ -1398,12 +1421,15 @@ export class RoomManager {
       typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
     let hash = primary;
     if (room && hashes !== undefined) {
+      // Older geometry manifests only list the shared ARAM arena under 1908.
+      const hashForMap = (id: number): string =>
+        id === 1915 && hashes[1915] === undefined ? hashes[1908] : hashes[id];
       if (!hashes || typeof hashes !== 'object' || Array.isArray(hashes) ||
-          typeof req.map_id !== 'number' || hashes[req.map_id] !== primary) {
+          typeof req.map_id !== 'number' || hashForMap(req.map_id) !== primary) {
         session.sendError('NAV_GEOM_MISMATCH', '地图几何摘要列表无效，请更新客户端', opcode);
         return false;
       }
-      hash = hashes[room.mapId];
+      hash = hashForMap(room.mapId);
     }
     if ((version === 2 ? !valid(primary) || !valid(hash) : hash !== '') ||
         (room && hash !== room.navGeomHash)) {
@@ -1544,6 +1570,8 @@ export class RoomManager {
     }
 
     const spec = MODE_SPECS[mode];
+    const mapId = sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId);
+    const aram = isAramMap(mapId) ? createAramState() : null;
     const roomCode = this.generateUniqueRoomCode();
     const nickname = sanitizeNickname(
       req.nickname,
@@ -1557,7 +1585,7 @@ export class RoomManager {
       nickname,
       isAi: false,
       aiDifficulty: 0,
-      heroId: sanitizeValidHeroId(req.hero_id, 0),
+      heroId: aram ? 0 : sanitizeValidHeroId(req.hero_id, 0),
       skinId: sanitizeSkinId(req.skin_id, 0),
       summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 101),
       summonerSkill2: sanitizeNonNegInt(req.summoner_skill_2, 0),
@@ -1593,13 +1621,12 @@ export class RoomManager {
       navGeomHash: req.nav_geom_hash ?? '',
       hotfixVersion: session.hotfixVersion,
       dataHash: clientDataHash,
-      mapId: sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId),
+      mapId,
+      aram,
       mainlandPlayType: spec.defaultMainlandPlayType,
       joinSeqCounter: 1,
       slots: new Map<number, RoomPlayer>([[0, hostPlayer]]),
-      draftMode:
-        sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId) === 1913 &&
-        req.draft_mode === true,
+      draftMode: mapId === 1913 && req.draft_mode === true,
       bpState: null,
       bpFillAi: true,
       matchId: null,
@@ -1637,6 +1664,7 @@ export class RoomManager {
       abandonTimer: null,
     };
 
+    this.ensureAramPlayer(room, hostPlayer);
     this.rooms.set(roomCode, room);
     session.roomCode = roomCode;
     session.playerId = playerId;
@@ -1917,10 +1945,7 @@ export class RoomManager {
     room.lastActivityAtMs = nowMs;
     let initHeroId = sanitizeValidHeroId(req.hero_id, 0);
     let initSkinId = sanitizeSkinId(req.skin_id, 0);
-    if (room.mapId === 1908) {
-      initHeroId = 0;
-      initSkinId = 0;
-    } else if (this.isHeroTakenOnTeam(room, team, initHeroId, playerId)) {
+    if (room.aram || this.isHeroTakenOnTeam(room, team, initHeroId, playerId)) {
       initHeroId = 0;
       initSkinId = 0;
     }
@@ -1954,6 +1979,7 @@ export class RoomManager {
     };
 
     room.slots.set(freeSlot, player);
+    this.ensureAramPlayer(room, player);
     session.roomCode = room.roomCode;
     session.playerId = playerId;
 
@@ -2096,6 +2122,7 @@ export class RoomManager {
       player.ready = false;
     }
     room.slots.set(targetSlot, player);
+    this.ensureAramPlayer(room, player);
     room.lastActivityAtMs = Date.now();
 
     logger.info('ROOM', 'team_switched', {
@@ -2269,6 +2296,109 @@ export class RoomManager {
     this.broadcastRoomState(room);
   }
 
+  private drawAramHero(room: Room, aram: AramRuntimeState, state: AramPlayerState): VerifiedBotHeroEntry {
+    const used = new Set<number>();
+    for (const p of room.slots.values()) used.add(p.heroId);
+    for (const bench of Object.values(aram.benches)) {
+      for (const hero of bench) used.add(hero.hero_id);
+    }
+    const available = REAL_BOT_HERO_ROSTER.filter(h => !used.has(h.heroId));
+    const unseen = available.filter(h => !state.history.has(h.heroId));
+    const pool = unseen.length > 0 ? unseen : available;
+    // At most 10 occupied slots and 24 benched heroes out of 73.
+    const hero = pool[crypto.randomInt(pool.length)]!;
+    state.history.add(hero.heroId);
+    return hero;
+  }
+
+  private ensureAramPlayer(room: Room, player: RoomPlayer): void {
+    const aram = room.aram;
+    if (!aram || player.isAi) return;
+    let state = aram.byPlayer.get(player.playerId);
+    if (!state) {
+      const granted = crypto.randomInt(1, 3);
+      state = { granted, left: granted, history: new Set() };
+      aram.byPlayer.set(player.playerId, state);
+    }
+    if (player.heroId <= 0) {
+      const hero = this.drawAramHero(room, aram, state);
+      player.heroId = hero.heroId;
+      player.skinId = hero.defaultSkinId;
+    }
+  }
+
+  private buildAramStateView(room: Room, aram: AramRuntimeState): AramStateView {
+    const view: AramStateView = {
+      active: room.state === 'LOBBY',
+      blue_bench: aram.benches[1],
+      red_bench: aram.benches[2],
+      rerolls_left_by_slot: {},
+      rerolls_granted_by_slot: {},
+    };
+    for (const p of room.slots.values()) {
+      if (p.isAi) continue;
+      const state = aram.byPlayer.get(p.playerId)!;
+      view.rerolls_left_by_slot[p.slot] = state.left;
+      view.rerolls_granted_by_slot[p.slot] = state.granted;
+    }
+    return view;
+  }
+
+  private handleAramAction(session: ClientSession, payload: Buffer): void {
+    const opcode = MsgType.ARAM_ACTION_REQ;
+    const ctx = this.requireBoundPlayer(session, opcode, payload.length);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.state !== 'LOBBY') {
+      this.rejectWithLog(session, opcode, payload.length, 'INVALID_ROOM_STATE', '仅在房间大厅可更换英雄');
+      return;
+    }
+    const aram = room.aram;
+    if (!aram) {
+      this.rejectWithLog(session, opcode, payload.length, 'UNSUPPORTED_MODE', '仅大乱斗和无限乱斗支持摇骰子和备选池');
+      return;
+    }
+
+    const req = parseJsonPayload<AramActionReq>(payload);
+    const bench = aram.benches[player.team];
+    const previous = REAL_BOT_HERO_BY_ID.get(player.heroId)!;
+    let next: VerifiedBotHeroEntry;
+    if (req.action === 'reroll') {
+      const state = aram.byPlayer.get(player.playerId)!;
+      if (state.left <= 0) {
+        this.rejectWithLog(session, opcode, payload.length, 'NO_REROLLS_LEFT', '本局骰子已用完');
+        return;
+      }
+      next = this.drawAramHero(room, aram, state);
+      state.left--;
+    } else if (req.action === 'pick_bench') {
+      const index = bench.findIndex(h => h.hero_id === req.hero_id);
+      if (index < 0) {
+        this.rejectWithLog(session, opcode, payload.length, 'HERO_NOT_ON_BENCH', '本队备选池中没有该英雄');
+        return;
+      }
+      next = REAL_BOT_HERO_BY_ID.get(bench[index]!.hero_id)!;
+      bench.splice(index, 1);
+    } else {
+      this.rejectWithLog(session, opcode, payload.length, 'INVALID_ACTION', '未知乱斗操作');
+      return;
+    }
+
+    if (!bench.some(h => h.hero_id === previous.heroId)) {
+      bench.push({
+        hero_id: previous.heroId,
+        skin_id: previous.defaultSkinId,
+        dropped_by_slot: player.slot,
+      });
+      if (bench.length > 12) bench.shift();
+    }
+    player.heroId = next.heroId;
+    player.skinId = next.defaultSkinId;
+    player.ready = false;
+    room.lastActivityAtMs = Date.now();
+    this.broadcastRoomState(room);
+  }
+
   private handleSelectHero(session: ClientSession, payload: Buffer): void {
     const ctx = this.requireBoundPlayer(
       session,
@@ -2327,7 +2457,7 @@ export class RoomManager {
 
     const req = parseJsonPayload<SelectHeroReq>(payload);
     let candidateHeroId = player.heroId;
-    if (req.hero_id !== undefined) {
+    if (!room.aram && req.hero_id !== undefined) {
       candidateHeroId = sanitizeNonNegInt(req.hero_id, player.heroId);
       if (candidateHeroId > 0 && !REAL_BOT_HERO_BY_ID.has(candidateHeroId)) {
         this.rejectWithLog(
@@ -2366,7 +2496,11 @@ export class RoomManager {
       player.heroId = candidateHeroId;
     }
     if (req.skin_id !== undefined) {
-      player.skinId = sanitizeSkinId(req.skin_id, player.skinId);
+      const skin = sanitizeSkinId(req.skin_id, player.skinId);
+      const hero = REAL_BOT_HERO_BY_ID.get(player.heroId);
+      if (!room.aram || skin === 0 || skin === hero?.defaultSkinId || hero?.nonDefaultSkins.includes(skin)) {
+        player.skinId = skin;
+      }
     }
     // P2-1: Normalize skinId=0 to the hero's real default skin when a valid hero is picked
     if (player.heroId > 0 && player.skinId <= 0) {
@@ -2672,7 +2806,7 @@ export class RoomManager {
     const req = parseJsonPayload<StartMatchReq>(payload);
     if (req.map_id !== undefined) {
       const mapId = sanitizeMapIdForMode(room.mode, req.map_id, room.mapId);
-      if (room.logicEngineVer === 2 && mapId !== room.mapId) {
+      if (mapId !== room.mapId && (room.logicEngineVer === 2 || room.aram || isAramMap(mapId))) {
         session.sendError('NAV_GEOM_MISMATCH', '地图已变更，请按新地图重新建房', MsgType.START_MATCH_REQ);
         return;
       }
@@ -2708,6 +2842,11 @@ export class RoomManager {
     // Stage A-5 [BUG-P1-01]: Also deduplicate same-team human heroes in non-clone / non-ARAM modes
     // (prioritizing ready players & earlier joinedOrder) before bot fill.
     const globalUsedHeroes = new Set<number>();
+    if (room.aram) {
+      for (const bench of Object.values(room.aram.benches)) {
+        for (const hero of bench) globalUsedHeroes.add(hero.hero_id);
+      }
+    }
     const teamUsedHeroes: Record<TeamId, Set<number>> = {
       1: new Set<number>(),
       2: new Set<number>(),
@@ -2803,7 +2942,7 @@ export class RoomManager {
 
     // Preserve human selections (hero_id, skin_id, stone_ids) verbatim.
     // For 1914 Clone Mode, skip pre-filling unselected humans before majority vote counting.
-    // For 1908 ARAM and normal modes, authoritatively assign heroId & random skin to heroId === 0 slots.
+    // ARAM humans already hold their authoritative lobby picks.
     for (let slot = 0; slot < room.maxPlayers; slot++) {
       const existing = room.slots.get(slot);
       if (existing && !existing.isAi) {
@@ -4036,7 +4175,7 @@ export class RoomManager {
         p.ready = p.playerId === room.hostPlayerId;
         p.loaded = false;
         p.summonerSkill2 = 0;
-        if (room.mapId === 1908 || room.draftMode) {
+        if (room.aram || room.draftMode) {
           p.heroId = 0;
           p.skinId = 0;
         }
@@ -4080,6 +4219,10 @@ export class RoomManager {
     });
 
     room.state = 'LOBBY';
+    if (room.aram) {
+      room.aram = createAramState();
+      for (const player of room.slots.values()) this.ensureAramPlayer(room, player);
+    }
     room.lastActivityAtMs = nowMs;
     room.lastEndedMatchId = endedMatchId;
     room.lastMatchEndedAtMs = nowMs;
@@ -4681,6 +4824,7 @@ export class RoomManager {
       current_frame: room.currentFrame,
       draft_mode: room.draftMode,
       bp: this.buildBpStateView(room),
+      aram: room.aram ? this.buildAramStateView(room, room.aram) : undefined,
       players: this.buildOrderedPlayerViews(room),
     };
   }
