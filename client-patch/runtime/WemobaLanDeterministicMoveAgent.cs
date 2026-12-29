@@ -312,6 +312,17 @@ namespace WemobaLan
             return id >= 1880101 && id <= 1880104;
         }
 
+        internal static void CommitComboFlash(BattleActor actor, LogicVector3 landing)
+        {
+            // FlashLanding already swept the second segment. Never clip a single chord
+            // from the start of this tick's dash across the corner to the flash endpoint.
+            WemobaLanDeterministicMoveAgent agent = sAgentByActorId[actor.ActorId];
+            agent._preTickLogicPos = landing;
+            agent._hasPreTickLogicPos = true;
+            agent._hasPathAnchorPos = false;
+            agent._hasVisualState = agent._visualGlideActive = false;
+        }
+
         internal static void LandCharge(HeroTrackMove node)
         {
             if (!IsCharge(node)) return;

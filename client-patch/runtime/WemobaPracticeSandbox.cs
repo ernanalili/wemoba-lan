@@ -104,6 +104,7 @@ namespace WemobaLan
             _disableTowers = false;
             _drawerOpen = false;
             _initialControlledActor = null;
+            _temporaryActorId = 0;
             _initialPlayerId = 0;
             _initialTeamType = BattleTeamType.TeamType_Blue;
             _dummySerial = 0;
@@ -1157,6 +1158,35 @@ namespace WemobaLan
             RefreshDrawerLabels();
         }
 
+        private static int _temporaryActorId;
+
+        private static void ResetControl(BattleActor actor)
+        {
+            BattleActorPicker.SetTarget(actor, null);
+            actor.LastSelAim = null;
+            actor.AIActorAIVisual.UnLockTarget();
+            actor.m_AISystem.SetBevMoveForwardCapture(false);
+            actor.m_AISystem.m_AICmdSystem.Reset();
+            actor.m_AISystem.EnableCmd(true);
+            actor.SetCmdMoving(false);
+            WemobaCastContinuation.Clear(actor.ActorId);
+            WemobaFlashIntent.Clear(actor.ActorId);
+        }
+
+        private static void RefreshPerspective(BattleTeam team, BattleActor prev, BattleActor target)
+        {
+            if (team == null) return;
+            for (int i = 0; i < team.Members.Count; ++i)
+            {
+                BattleActor actor = team.Members[i];
+                if (actor == null || actor.IsInvalid || actor.Team == null || actor.actorInfo == null ||
+                    actor.actorInfo.IsDead() || actor.actorInfo.headInfo == null) continue;
+                BloodColor expected = actor.Team.m_TeamType == target.Team.m_TeamType ? BloodColor.Ally : BloodColor.Enemy;
+                if (actor == prev || actor == target || actor.actorInfo.headInfo.bloodColor != expected)
+                    actor.actorInfo.headInfo.AttachToActor(actor.actorInfo, expected);
+            }
+        }
+
         private static void SwitchControlToActor(Battle battle, BattleActor target, bool isSettlementRestore)
         {
             if (battle == null || battle.mPlayerManager == null || target == null || target.actorInfo == null) return;
@@ -1170,95 +1200,51 @@ namespace WemobaLan
 
             BattleActor prev = ctrlPlayer.GetControlledActor();
 
-            try
-            {
-                battle.SendCmd_MoveEnd();
-            }
-            catch
-            {
-            }
+            if (target.Team == null || target.m_AISystem == null) return;
+            if (HudInput.inst != null && HudInput.inst.easyJoystick != null)
+                HudInput.inst.easyJoystick.StopMove();
+            battle.SendCmd_MoveEnd();
+            BattleActorPicker.IsJoystickInUse = false;
+            BattleActorPicker.joystickIsValid = false;
+            BattleActorPicker.ClickSelectedActor = null;
+            LanHooks.ClearHoldNormalAttackState();
+            WemobaInputBuffer.Clear("sandbox_switch");
+            BattleIndicator.HideAllIndicator();
 
+            List<BattleActor> actors = ctrlPlayer.GetActorList();
             if (prev != null && prev != target)
             {
-                prev.curAim = null;
-                if (prev.actorInfo != null)
-                {
-                    if (_godMode) prev.actorInfo.god = false;
-                    if (prev.actorInfo.headInfo != null)
-                    {
-                        prev.actorInfo.headInfo.ChangePVCBloodDisp(false);
-                    }
-                }
-                if (!isSettlementRestore)
-                {
-                    prev.EnableAutoAI(true);
-                    prev.EnableAI(true);
-                }
+                ResetControl(prev);
+                if (_godMode) prev.actorInfo.god = false;
+                if (prev.ActorId == _temporaryActorId) actors.Remove(prev);
+                _temporaryActorId = 0;
+                prev.EnableAI(true);
+                prev.EnableAutoAI(true);
             }
-
-            target.curAim = null;
-            target.EnableAutoAI(false);
-            target.EnableAI(false);
-            if (!isSettlementRestore && target.actorInfo != null)
-            {
-                target.actorInfo.god = _godMode;
-            }
-
-            // Keep the single offline BattlePlayer & its PlayerID intact (never call SetControlPlayerId with an AI ActorId!)
-            List<BattleActor> actorList = ctrlPlayer.GetActorList();
-            int targetListIdx = -1;
-            if (actorList != null)
-            {
-                for (int i = 0; i < actorList.Count; i++)
-                {
-                    if (actorList[i] == target)
-                    {
-                        targetListIdx = i;
-                        break;
-                    }
-                }
-            }
+            // AddBattleActor binds the player halo before the perspective switches.
+            int targetListIdx = actors.IndexOf(target);
             if (targetListIdx < 0)
             {
-                int uniqueKey = 1000000 + target.ActorId;
-                ctrlPlayer.AddBattleActor(uniqueKey, target);
-                actorList = ctrlPlayer.GetActorList();
-                if (actorList != null)
-                {
-                    for (int i = 0; i < actorList.Count; i++)
-                    {
-                        if (actorList[i] == target)
-                        {
-                            targetListIdx = i;
-                            break;
-                        }
-                    }
-                }
+                _temporaryActorId = target.ActorId;
+                targetListIdx = actors.Count;
+                actors.Add(target);
             }
-            if (targetListIdx < 0) return;
+            ResetControl(target);
+            target.actorInfo.god = !isSettlementRestore && _godMode;
 
-            try
-            {
-                BattleIndicator.HideAllIndicator();
-            }
-            catch
-            {
-            }
-            ctrlPlayer.ChangeBattleActorByIndex(targetListIdx);
-
-            if (target.Team != null)
-            {
-                battle.mPlayerManager.SetControlTeamType(target.Team.m_TeamType);
-                if (CoreEntry.gameContext != null)
-                {
-                    CoreEntry.gameContext.battleTeamType = target.Team.m_TeamType;
-                }
-            }
+            battle.mPlayerManager.SetControlTeamType(target.Team.m_TeamType);
             if (CoreEntry.gameContext != null)
             {
+                CoreEntry.gameContext.battleTeamType = target.Team.m_TeamType;
                 CoreEntry.gameContext.OwnerPlayerObjID = target.ActorId;
                 CoreEntry.gameContext.MobaPlayerID = target.actorInfo.iRole;
             }
+            ctrlPlayer.ChangeBattleActorByIndex(targetListIdx);
+            target.EnableAI(true);
+            target.EnableAutoAI(false);
+            RefreshPerspective(battle.mBlueTeam, prev, target);
+            RefreshPerspective(battle.mRedTeam, prev, target);
+            BattleIndicator.InitHalo(target.actorInfo, BattleIndicator.HaloType.HT_PLAYER);
             if (target.actorInfo.headInfo != null)
             {
                 target.actorInfo.headInfo.ChangePVCBloodDisp(true);

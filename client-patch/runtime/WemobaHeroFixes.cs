@@ -627,14 +627,15 @@ namespace WemobaLan
             }
             if (skill != null && !skill.IsNormalSkill())
             {
-                if (!args.bManual && args.skillID == LanHooks.FlashId && LanHooks.IsHumanControlledOperationActor(ai.m_Owner))
+                if (args.skillID == LanHooks.FlashId && LanHooks.IsHumanControlledOperationActor(ai.m_Owner))
                 {
                     CmdCastSkillParam cast = ai.GetBevCmdCastSkillParam();
                     if (cast != null && cast.mobaSkill == skill)
                     {
-                        cast.targetPos = args.dst;
+                        LogicVector3 frozen = args.dir;
+                        cast.targetPos = ai.m_Owner.actorInfo.Transform.position + frozen.ProductD4(LanHooks.FlashRange - 500);
                         if (ai.m_AICmdSystem.HasCurFrameCmd(Bev_Command.BEVCMD_SEEKCASTSKILLPOS))
-                            ai.m_BevTreeInputData.seekCastSkillPosParam.targetPos = args.dst;
+                            ai.m_BevTreeInputData.seekCastSkillPosParam.targetPos = cast.targetPos;
                     }
                 }
                 if (!args.bManual && args.skillID >= 1480200 && args.skillID <= 1480204)

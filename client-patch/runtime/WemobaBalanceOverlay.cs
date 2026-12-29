@@ -59,10 +59,10 @@ namespace WemobaLan
             Type boot = Type.GetType("WemobaHotfix.WemobaHotfixBoot, WemobaHotfixBoot", false);
             if (boot != null)
             {
-                string url = ((string)boot.GetField("BakedHotfixBaseUrl").GetValue(null)).TrimEnd('/');
+                string url = ((string)boot.GetField("BakedHotfixBaseUrl").GetValue(null) ?? string.Empty).TrimEnd('/');
                 if (url.EndsWith("/hotfix", StringComparison.OrdinalIgnoreCase)) return url + "/balance";
             }
-            return "https://" + WemobaLanSession.ServerHost + "/hotfix/balance";
+            return "http://" + WemobaLanSession.ServerHost + ":19103/hotfix/balance";
         }
 
         public static void TdrReady(GameDataMgr dm)

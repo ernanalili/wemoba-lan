@@ -1051,9 +1051,6 @@ namespace WemobaLan
                         bi.frame = (int)_currFrame;
 
                         comm_sync_struct encoded = new comm_sync_struct();
-                        BattleInputArgs_PlaySkill flash = bi.args as BattleInputArgs_PlaySkill;
-                        if (flash != null && flash.skillID == LanHooks.FlashId)
-                            LanHooks.CaptureFlashDirection(myActor, flash);
                         bi.EnCode(ref encoded);
                         BattleInputArgs_MoveForward mfOut = bi.args as BattleInputArgs_MoveForward;
                         if (mfOut != null)

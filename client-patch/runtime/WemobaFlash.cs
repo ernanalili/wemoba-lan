@@ -9,25 +9,7 @@ namespace WemobaLan
     public static partial class LanHooks
     {
         internal const int FlashId = 9000004;
-        private const int FlashRange = 70000;
-
-        // Input side only. Match EasyJoyStickHandle's conversion before the driver drops pending movement.
-        internal static void CaptureFlashDirection(BattleActor actor, BattleInputArgs_PlaySkill args)
-        {
-            LogicVector3 origin = actor.actorInfo.Transform.position;
-            LogicVector3 dir = args.bManual ? args.dst - origin : actor.actorInfo.Transform.faceToD4;
-            if (!args.bManual && BattleActorPicker.IsJoystickInUse && HudInput.inst != null &&
-                HudInput.inst.easyJoystick != null)
-            {
-                Vector2 axis = HudInput.inst.easyJoystick.JoystickAxis;
-                if (axis.sqrMagnitude > 0f)
-                    dir = LogicVector3.FromFloat(BattleCamera.Instance.ChangeScreenDirToWorld(axis.normalized));
-            }
-            dir.y = 0;
-            if (dir.x == 0 && dir.z == 0) dir = actor.actorInfo.Transform.faceToD4;
-            dir.NormalizeD4();
-            args.dir = dir;
-        }
+        internal const int FlashRange = 70000;
 
         private static readonly int[] FlashCos = { 10000, 9962, 9848, 9659 };
         private static readonly int[] FlashSin = { 0, 872, 1736, 2588 };
@@ -86,31 +68,26 @@ namespace WemobaLan
 
         internal static bool FlashComboWindow(LogicState state)
         {
-            if (state == null || (state.stateId != ActorStateId.Attacking && state.stateId != ActorStateId.RunAttack))
-                return false;
-            MAMI_Logic.SkillLS.OpMethod op = state.GetSkillLSMethod();
-            if (op == null || !op.IsSkillFlowValid()) return false;
-            SkillInfoCarrier source = op.GetSkillInfoCarrier();
-            if (source == null || source.mobaSkill == null) return false;
-            int group = source.mobaSkill.skillData.iSkillId / 100;
+            SkillFlow flow = WemobaCastContinuation.Source(state);
+            if (flow == null) return false;
+            int tier = WemobaFlashPolicy.Tier(flow.skillData.iSkillId);
             if (state.stateId == ActorStateId.RunAttack)
-            {
-                switch (group)
-                {
-                    case 13803: case 14102: case 15203: // 棍影千叠、旋风斩、血刀风暴
-                    case 18601: case 18603: case 19101: case 19102: case 20202:
-                        return true;
-                }
-            }
-            if (state.stateId != ActorStateId.Attacking || !op.IsInQianYao()) return false;
-            switch (group)
-            {
-                case 14001: case 14003: case 14303: // 退步崩拳、天罡地裂、水之守护
-                case 14602: case 14702: case 15902: // 战争践踏、雷霆一击、海皇碎击
-                case 16403: case 16503: case 16902: // 镭射炮、石化照射、无畏圣盾
-                    return true;
-            }
-            return false;
+                return tier == WemobaFlashPolicy.B && !flow.actor.battleActor.mSkillState.bInSkillMove;
+            if (tier == WemobaFlashPolicy.C) return true;
+            // The second ice skin in the PVP directory actually references the PVE graph.
+            if (flow.skillData.iSkillId / 100 == 12202 && flow.name == "skillflow/skilla/bingnv_skilla03_fire_pifu02")
+                return false;
+            if (!state.GetSkillLSMethod().IsInQianYao()) return false;
+            return tier == WemobaFlashPolicy.A1 || tier == WemobaFlashPolicy.A2 ||
+                (tier == WemobaFlashPolicy.A3 && WemobaCastContinuation.BeforeArrow(flow));
+        }
+
+        private static void ShiftAim(SkillFlow flow, string key, LogicVector3 delta)
+        {
+            SkillVar aim = flow.globalDomain.GetVar(key);
+            // Never write through an actor-backed transform (including the caster itself).
+            if (aim != null && aim.type == SkillVarType.Transform)
+                aim.GetTransform().position += delta;
         }
 
         private static bool ConsumeFlash(AISystem ai, BattleInputArgs_PlaySkill args)
@@ -119,19 +96,34 @@ namespace WemobaLan
             if (!WemobaLanLockstepDriver.IsAliveForTargeting(actor) ||
                 (ShouldUseAuthoritativeNav() && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)) return true;
             if (!IsHumanControlledOperationActor(actor)) return false;
-            if (!ShouldUseAuthoritativeNav()) CaptureFlashDirection(actor, args);
             LogicState state = actor.behavior.logicMovement.state;
-            bool combo = FlashComboWindow(state);
-            if (!combo && state != null && state.stateId == ActorStateId.RunAttack) return true;
+            SkillFlow flow = WemobaCastContinuation.Source(state);
+            if (args.dir.x == 0 && args.dir.z == 0) return true;
+            if (flow != null && WemobaFlashPolicy.Tier(flow.skillData.iSkillId) == WemobaFlashPolicy.C &&
+                !WemobaCastContinuation.HasLanded(flow))
+            {
+                WemobaCastContinuation.Enqueue(actor, flow, args);
+                return true;
+            }
+            if (actor.mSkillState.bInSkillMove) return true;
+            if (FlashComboWindow(state)) return ExecuteCombo(ai, args);
+            if (state != null && state.stateId == ActorStateId.RunAttack) return true;
+            if (flow != null && !flow.skill.IsNormalSkill() && state.GetSkillLSMethod().IsInQianYao())
+                return true;
+
             LogicVector3 src = actor.actorInfo.Transform.position;
             LogicVector3 dir = args.dir;
-            if (dir.x == 0 && dir.z == 0)
-                dir = args.bManual ? args.dst - src : actor.actorInfo.Transform.faceToD4;
-            dir.NormalizeD4();
-            args.dir = dir;
             args.dst = src + dir.ProductD4(FlashRange - 500);
-            if (!combo) return FlashLanding(src, args.dir) == src;
+            if (FlashLanding(src, args.dir) == src) return true;
+            WemobaFlashIntent.Commit(actor, args.dir);
+            return false;
+        }
 
+        internal static bool ExecuteCombo(AISystem ai, BattleInputArgs_PlaySkill args)
+        {
+            BattleActor actor = ai.m_Owner;
+            LogicVector3 src = actor.actorInfo.Transform.position;
+            SkillFlow source = WemobaCastContinuation.Source(actor.behavior.logicMovement.state);
             MobaSkill flash = actor.behavior.FindSkillById(FlashId);
             string failure = string.Empty;
             if (flash == null || flash.skillData.iSkillId != FlashId || flash.iRestCoolDownFrames > 0 ||
@@ -181,7 +173,20 @@ namespace WemobaLan
             for (int i = 0; i < flow.template.mSkillNodes.Count; ++i)
                 flow.ExecuteTemplateNode(flow.template.mSkillNodes[i], domain);
             flash.AddFlow(new SkillFlowHandle { flow = flow, iFlowGuid = guid });
+            if (source != null)
+            {
+                int tier = WemobaFlashPolicy.Tier(source.skillData.iSkillId);
+                if (tier == WemobaFlashPolicy.A2 || tier == WemobaFlashPolicy.A3)
+                {
+                    ShiftAim(source, "Target", landing - src);
+                    if (source.skillData.iSkillId / 100 == 16503) ShiftAim(source, "SearchPos", landing - src);
+                }
+            }
             actor.SetActorPosition(landing);
+            if (ShouldUseAuthoritativeNav())
+                WemobaLanDeterministicMoveAgent.CommitComboFlash(actor, landing);
+            WemobaInputBuffer.Accept(actor.ActorId, FlashId);
+            WemobaCastContinuation.Accepted(actor.ActorId, FlashId);
             flash.DoSkillCD();
             flash.mConsume.DoConsume();
             actor.behavior.OnMobaSkillCasted(flash, info);

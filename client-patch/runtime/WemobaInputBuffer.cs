@@ -81,6 +81,7 @@ namespace WemobaLan
             internal float DragThreshold, WheelRadius;
             internal Vector2 WheelCenter;
             internal LogicVector3 Pos, Dir;
+            internal WemobaFlashIntent.Frozen Frozen;
             internal float EnqueueTime;
             internal int EnqueueFrame, RestCd, Charges;
         }
@@ -98,6 +99,8 @@ namespace WemobaLan
         internal static void ResetForBattle()
         {
             Clear("battle");
+            WemobaFlashIntent.Reset();
+            WemobaCastContinuation.Reset();
             InFingerEvent = false;
             _offlineStart = -1;
             _lastDispatchedSkillId = 0;
@@ -162,8 +165,18 @@ namespace WemobaLan
 
         private static bool Blocked(BattleActor actor, MobaSkill skill)
         {
-            if (skill.skillData.iSkillId == LanHooks.FlashId && LanHooks.FlashComboWindow(actor.behavior.logicMovement.state))
-                return skill.iRestCoolDownFrames > 0;
+            if (skill.skillData.iSkillId == LanHooks.FlashId)
+            {
+                LogicState current = actor.behavior.logicMovement.state;
+                SkillFlow source = WemobaCastContinuation.Source(current);
+                if (source != null && WemobaFlashPolicy.Tier(source.skillData.iSkillId) == WemobaFlashPolicy.C)
+                    return skill.iRestCoolDownFrames > 0;
+                if (actor.mSkillState.bInSkillMove) return true;
+                if (LanHooks.FlashComboWindow(current)) return skill.iRestCoolDownFrames > 0;
+                if (current.stateId == ActorStateId.RunAttack) return true;
+                if (source != null && !source.skill.IsNormalSkill() && current.GetSkillLSMethod().IsInQianYao())
+                    return true;
+            }
             if (skill.iRestCoolDownFrames > 0 || (skill.skillData.StatusChange == 0 &&
                 actor.mCommCD.IsInCDByCapIndex(skill.skillData.iCapIndex))) return true;
             // CmdPre handles direct casts before the windup and RunAttack checks.
@@ -191,6 +204,10 @@ namespace WemobaLan
             _slot.IsManual = manual;
             _slot.Pos = pos;
             _slot.Dir = dir;
+            if (id == LanHooks.FlashId)
+                _slot.Frozen = source == BufferSource.LogicBlockedSkill
+                    ? new WemobaFlashIntent.Frozen { Manual = manual, Direction = dir }
+                    : WemobaFlashIntent.Capture(actor, manual, dir);
             _slot.WasControlled = controlled;
             _slot.RestCd = skill.iRestCoolDownFrames;
             _slot.Charges = Charges(actor, skill);
@@ -241,6 +258,8 @@ namespace WemobaLan
         internal static void OnPostFingerDown(FingerEvent e)
         {
             InFingerEvent = false;
+            if (e != null && e.Finger != null && WemobaSkillCancelFix.OwnsFlashFinger(e.Finger.Index))
+                WemobaFlashIntent.Press(e.Finger.Index);
             BattleActor actor = ActiveOwner();
             if (actor == null || e == null || e.Finger == null) return;
             int index = e.Finger.Index;
@@ -273,6 +292,7 @@ namespace WemobaLan
         internal static void OnPreFingerUp(FingerEvent e)
         {
             InFingerEvent = true;
+            if (e != null && e.Finger != null) WemobaFlashIntent.Lift(e.Finger.Index);
             _offlineStart = !WemobaLanSession.IsOnlineGame && ActiveOwner() != null
                 ? BattleDriver.Instance.CurrentInputCollection.GetCount() : -1;
         }
@@ -280,13 +300,14 @@ namespace WemobaLan
         internal static void OnPostFingerUp(FingerEvent e)
         {
             InFingerEvent = false;
+            WemobaFlashIntent.EndLift();
             BattleActor actor = ActiveOwner();
             if (e == null || e.Finger == null || actor == null) return;
             int index = e.Finger.Index;
             bool rejected = (_slot.Source == BufferSource.PendingRelease || _slot.Source == BufferSource.UiRejectedSkill) &&
                 _slot.FingerIndex == index;
             if (WemobaSkillCancelFix.WasLastFingerCancelled(index) ||
-                (rejected && WemobaSkillCancelFix.IsRejectedReleaseInCancelZone(e.Position)))
+                (rejected && WemobaSkillCancelFix.IsRejectedReleaseInCancelZone(index, e.Position)))
             {
                 Clear("cancel");
                 return;
@@ -308,8 +329,7 @@ namespace WemobaLan
                 if (_slot.Source != BufferSource.PendingRelease) return;
                 MobaSkill skill = EligibleSkill(actor, _slot.SkillId);
                 if (skill == null || actor.ActorId != _slot.ActorId) { Clear("skill_changed"); return; }
-                Vector2 delta = e.Position - e.Finger.StartPosition;
-                if (new Vector2(delta.x / VirtualScreen.xRatio, delta.y / VirtualScreen.yRatio).magnitude > _slot.DragThreshold)
+                if (WemobaFlashIntent.Drag(e, _slot.DragThreshold))
                 {
                     // Mirror the two native recognizers at the input boundary. Freeze
                     // world coordinates on lift, before the camera or caster moves.
@@ -323,6 +343,7 @@ namespace WemobaLan
                         long offset = (long)DecimalMath.FloatD3ToIntD4(axis.magnitude) * range /
                             DecimalMath.FloatD3ToIntD4(_slot.WheelRadius);
                         Vector3 dir = BattleCamera.Instance.ChangeScreenDirToWorld(axis).normalized;
+                        if (_slot.SkillId == LanHooks.FlashId) _slot.Dir = LogicVector3.FromFloat(dir);
                         point = origin + dir * DecimalMath.IntD4ToFloatD3((int)System.Math.Min(offset, range));
                         _slot.Pos = SkillHandler.GetMaxPoint(LogicVector3.FromFloat(point), _slot.SkillId);
                     }
@@ -334,13 +355,16 @@ namespace WemobaLan
                         point = ray.GetPoint(distance);
                         _slot.Pos = LogicVector3.FromFloat(point);
                     }
-                    if (skill.skillData.targetType == MobaSkillData.TargetType.Dir)
+                    if (skill.skillData.targetType == MobaSkillData.TargetType.Dir &&
+                        (_slot.SkillId != LanHooks.FlashId || _slot.WheelRadius <= 0f))
                     {
                         Vector3 dir = point - origin;
                         dir.y = 0f;
                         _slot.Dir = LogicVector3.FromFloat(dir.normalized);
                     }
                     _slot.IsManual = true;
+                    if (_slot.SkillId == LanHooks.FlashId)
+                        _slot.Frozen = WemobaFlashIntent.Capture(actor, true, _slot.Dir);
                 }
                 Arm(BufferSource.UiRejectedSkill, actor.OwnerBattle.FrameCount);
             }
@@ -368,6 +392,11 @@ namespace WemobaLan
             MobaSkill skill = EligibleSkill(actor, actor.behavior.GetNormalSkillID());
             if (skill != null && skill.IsNormalSkill())
                 Capture(actor, skill, BufferSource.NormalAttackTap, -1, false, LogicVector3.Zero(), LogicVector3.Zero());
+        }
+
+        internal static void Accept(int actorId, int skillId)
+        {
+            if (actorId == _slot.ActorId && skillId == _slot.SkillId) Clear("accepted_cast");
         }
 
         internal static void NotifyAcceptedCast(AISystem ai, CmdCastSkillParam cast)
@@ -415,7 +444,15 @@ namespace WemobaLan
                     _slot.SkillId == LanHooks.FlashId && LanHooks.FlashComboWindow(actor.behavior.logicMovement.state))) return;
 
             BattleDriver driver = BattleDriver.Instance;
-            BattleInput input = V.M.CreateSkillInput(_slot.SkillId, _slot.IsManual, _slot.Pos, _slot.Dir, -1);
+            BattleInput input;
+            bool flash = _slot.SkillId == LanHooks.FlashId;
+            WemobaFlashIntent.Replaying = flash;
+            try
+            {
+                input = V.M.CreateSkillInput(_slot.SkillId, flash ? _slot.Frozen.Manual : _slot.IsManual,
+                    _slot.Pos, flash ? _slot.Frozen.Direction : _slot.Dir, -1);
+            }
+            finally { WemobaFlashIntent.Replaying = false; }
             // ControllerFramTick synchronously re-enters the LAN outgoing observer.
             _lastDispatchedSkillId = _slot.SkillId;
             _lastDispatchedFrame = frame;

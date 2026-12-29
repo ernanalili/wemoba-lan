@@ -119,7 +119,8 @@ export class WeMobaLanServer {
   async start(): Promise<BoundEndpoints> {
     const adminEndpoint = this.config.adminHttpAddr
       ? parseListenAddr(this.config.adminHttpAddr, '127.0.0.1', 19103, 'ADMIN_HTTP_ADDR') : undefined;
-    if (adminEndpoint) this.adminHttpServer = createAdminPanel(this.config, this.roomManager, this.balance);
+    if (adminEndpoint) this.adminHttpServer = createAdminPanel(this.config, this.roomManager, this.balance,
+      (req, res, reply) => this.serveHotfix(req, res, normalizeClientIp(req.socket.remoteAddress), false, reply));
     const tcp = await this.listenTcp(this.config.tcpAddr);
     let httpEp: ListenEndpoint;
     let authHttp: ListenEndpoint | undefined;

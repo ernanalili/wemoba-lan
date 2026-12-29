@@ -1219,6 +1219,95 @@ namespace WemobaPatcher
             }
         }
 
+        private static MethodDefinition WaveMethod(ModuleDefinition mod, string type, string signature)
+        {
+            MethodDefinition found = null;
+            foreach (MethodDefinition method in RequireType(mod, type).Methods)
+            {
+                if (method.FullName != signature || method.IsStatic) continue;
+                if (found != null) throw new InvalidOperationException("Duplicate " + signature);
+                found = method;
+            }
+            if (found == null || !found.HasBody) throw new InvalidOperationException("Missing " + signature);
+            return found;
+        }
+
+        private static void PatchWaveThree(ModuleDefinition mod, TypeDefinition hooks)
+        {
+            MethodDefinition create = WaveMethod(mod, "Mediator",
+                "Moba.BattleInput Mediator::CreateSkillInput(System.Int32,System.Boolean,MAMI_Logic.LogicVector3,MAMI_Logic.LogicVector3,System.Int32)");
+            MethodDefinition update = WaveMethod(mod, "Moba.Skill.SkillFlowMgr",
+                "System.Void Moba.Skill.SkillFlowMgr::LogicUpdate(System.Int64)");
+            MethodDefinition windup = WaveMethod(mod, "Moba.Skill.SNAttack", "System.Void Moba.Skill.SNAttack::LogicEnterQiaoYao()");
+            MethodDefinition end = WaveMethod(mod, "Moba.Skill.HeroTimeMove", "System.Void Moba.Skill.HeroTimeMove::OnEnd()");
+            foreach (MethodDefinition method in new MethodDefinition[] { create, update, end })
+            {
+                int exits = 0;
+                foreach (Instruction instruction in method.Body.Instructions)
+                    if (instruction.OpCode == OpCodes.Ret) ++exits;
+                if (exits != 1) throw new InvalidOperationException("Unexpected exits: " + method.FullName);
+            }
+            InsertBeforeEveryRet(create, ImportHook(mod, hooks, "FreezeFlashInput", 1),
+                il => new Instruction[] { il.Create(OpCodes.Dup) });
+            InsertBeforeEveryRet(update, ImportHook(mod, hooks, "OnAfterSkillLogicUpdate", 0), null);
+            ExpandShortBranches(windup.Body);
+            Instruction go = EconomyCall(windup, "Go");
+            if (((MethodReference)go.Operand).FullName != "System.Void Moba.Skill.NodeOutPoint::Go(Moba.Skill.SkillNode,Moba.Skill.SkillVarDomain)")
+                throw new InvalidOperationException(windup.FullName);
+            ILProcessor windupIl = windup.Body.GetILProcessor();
+            Instruction load = windupIl.Create(OpCodes.Ldarg_0);
+            windupIl.InsertAfter(go, load);
+            windupIl.InsertAfter(load, windupIl.Create(OpCodes.Call, ImportHook(mod, hooks, "OnAfterWindup", 1)));
+            InsertBeforeEveryRet(end, ImportHook(mod, hooks, "OnAfterHeroMove", 1),
+                il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+            foreach (string action in new string[] { "Stop", "ForceFinished" })
+                PrependVoidCall(WaveMethod(mod, "Moba.Skill.SkillFlow", "System.Void Moba.Skill.SkillFlow::" + action + "()"),
+                    ImportHook(mod, hooks, "OnInterruptedFlow", 1), Instruction.Create(OpCodes.Ldarg_0));
+            foreach (string type in new string[] { "Moba.Skill.AllocArrow", "Moba.Skill.AllocSerialArrow" })
+                PrependVoidCall(WaveMethod(mod, type, "System.Void " + type + "::OnStart(Moba.Skill.SkillFlow)"),
+                    ImportHook(mod, hooks, "OnArrowAllocation", 1), Instruction.Create(OpCodes.Ldarg_1));
+
+            PrependVoidCall(WaveMethod(mod, "AidSkillRecocgnize", "System.Void AidSkillRecocgnize::OnFingerUp(FingerEvent)"),
+                ImportHook(mod, hooks, "OnAidLift", 2), Instruction.Create(OpCodes.Ldarg_0), Instruction.Create(OpCodes.Ldarg_1));
+            MethodReference drag = ImportHook(mod, hooks, "IsSkillDrag", 2);
+            foreach (string action in new string[] { "OnFingerMove", "OnFingerUp" })
+            {
+                MethodDefinition gesture = WaveMethod(mod, "SkillRecognize", "System.Void SkillRecognize::" + action + "(FingerEvent)");
+                ExpandShortBranches(gesture.Body);
+                ILProcessor il = gesture.Body.GetILProcessor();
+                Instruction store = null;
+                foreach (Instruction ins in gesture.Body.Instructions)
+                {
+                    if (ins.OpCode != OpCodes.Stfld || ((FieldReference)ins.Operand).FullName != "System.Boolean SkillRecognize::isManual") continue;
+                    if (store != null) throw new InvalidOperationException(gesture.FullName);
+                    store = ins;
+                }
+                if (store == null) throw new InvalidOperationException(gesture.FullName);
+                if (action == "OnFingerMove")
+                {
+                    Instruction value = store.Previous;
+                    if (value.OpCode != OpCodes.Ldc_I4_1) throw new InvalidOperationException(gesture.FullName);
+                    value.OpCode = OpCodes.Ldarg_0;
+                    il.InsertBefore(store, il.Create(OpCodes.Ldarg_1));
+                    il.InsertBefore(store, il.Create(OpCodes.Call, drag));
+                }
+                else
+                {
+                    // Run only on the owning finger. Replace the value at the release reads.
+                    int reads = 0;
+                    foreach (Instruction ins in new List<Instruction>(gesture.Body.Instructions))
+                    {
+                        if (ins.OpCode != OpCodes.Ldfld || ((FieldReference)ins.Operand).FullName != "System.Boolean SkillRecognize::isManual") continue;
+                        ins.OpCode = OpCodes.Ldarg_1;
+                        ins.Operand = null;
+                        il.InsertAfter(ins, il.Create(OpCodes.Call, drag));
+                        ++reads;
+                    }
+                    if (reads != 2) throw new InvalidOperationException(gesture.FullName);
+                }
+            }
+        }
+
         private static void SetReturnArg0(MethodDefinition md)
         {
             md.Body.Variables.Clear();
@@ -8241,6 +8330,7 @@ namespace WemobaPatcher
                 il.InsertBefore(origFirst, il.Create(OpCodes.Ret));
             }
 
+            PatchWaveThree(mod, hooksType);
             // Drag gestures otherwise reject windup Flash before CmdPre can see the command.
             Instruction preClick = EconomyCall(RequireMethod(RequireType(mod, "SkillFingerGestureBaseUI"), "SkillCanCast", 3), "PreClick");
             preClick.OpCode = OpCodes.Call;

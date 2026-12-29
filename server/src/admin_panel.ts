@@ -106,7 +106,9 @@ async function inspect(req: http.IncomingMessage, res: http.ServerResponse, room
     issued_at: new Date(mark.issuedAtMs).toISOString(), mode: mark.mode });
 }
 
-export function createAdminPanel(config: ServerConfig, rooms: RoomManager, balance = new BalanceStore(config.accountDataDir)): http.Server {
+export function createAdminPanel(config: ServerConfig, rooms: RoomManager, balance = new BalanceStore(config.accountDataDir),
+  serveBalance?: (req: http.IncomingMessage, res: http.ServerResponse, reply: (status: number, body: unknown) => void) => Promise<void>,
+): http.Server {
   const expected = passwordHash(config);
   const failures = new Map<string, number[]>();
   let nextSweep = 0;
@@ -141,6 +143,9 @@ export function createAdminPanel(config: ServerConfig, rooms: RoomManager, balan
 
   async function route(req: http.IncomingMessage, res: http.ServerResponse) {
     const path = req.url?.split('?')[0] ?? '';
+    if (req.method === 'GET' && path === '/hotfix/balance' && serveBalance) {
+      return serveBalance(req, res, (status, body) => reply(res, status, body));
+    }
     const post = req.method === 'POST';
     if (req.method === 'GET' && (path === '/' || path === '/admin')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });

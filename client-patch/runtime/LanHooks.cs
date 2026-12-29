@@ -3665,7 +3665,10 @@ namespace WemobaLan
         public static void OnAcceptedCast(AISystem ai, CmdCastSkillParam cast)
         {
             if (cast != null && cast.mobaSkill != null)
+            {
                 WemobaLanLockstepDriver.NoteAcceptedInput(ai.m_Owner, false);
+                WemobaCastContinuation.Accepted(ai.m_Owner.ActorId, cast.mobaSkill.skillData.iSkillId);
+            }
             WemobaInputBuffer.NotifyAcceptedCast(ai, cast);
         }
 
@@ -11736,6 +11739,7 @@ namespace WemobaLan
 
         public static void OnPostSNAttackLogicEnterDamage(Moba.Skill.SNAttack node)
         {
+            WemobaCastContinuation.AttackStage(node.owner, true);
             WemobaHeroFixes.OnPostSNAttackLogicEnterDamage(node);
         }
 
@@ -11746,13 +11750,20 @@ namespace WemobaLan
 
         public static void OnPreHeroTimeMoveStart(Moba.Skill.HeroTimeMove node)
         {
+            WemobaFlashIntent.StartMove(node.owner);
             WemobaHeroFixes.OnPreHeroTimeMoveStart(node);
         }
 
         public static void OnPostGetPositionRoleToward(Moba.Skill.GetPositionRoleToward node, LogicTransform targetTrans, LogicTransform outTrans)
         {
             if (node.owner.skill != null && node.owner.skillData.iSkillId == FlashId)
-                outTrans.position = FlashLanding(targetTrans.position, targetTrans.faceToD4);
+            {
+                BattleActor actor = node.owner.actor.battleActor;
+                LogicVector3 dir = IsHumanControlledOperationActor(actor)
+                    ? WemobaFlashIntent.Direction(actor) : targetTrans.faceToD4;
+                outTrans.faceToD4 = dir;
+                outTrans.position = FlashLanding(targetTrans.position, dir);
+            }
             else if (ShouldUseAuthoritativeNav() && node.target == "Attacker" && node.posName == "TargetPos")
             {
                 // Caster-relative displacements are sampled within 4 m by stock code.
@@ -12018,6 +12029,8 @@ namespace WemobaLan
             BattleInputArgs_PlaySkill args = input != null && input.cmdId == 4 ? input.args as BattleInputArgs_PlaySkill : null;
             if (args != null && IsRecall(args.skillID) && WemobaSurrenderAndModeRules.IsAramMode()) return true;
             if (args != null && args.skillID == FlashId) return ConsumeFlash(ai, args);
+            if (args != null && ai != null && ai.m_Owner != null && !ai.m_Owner.IsInvalid &&
+                WemobaCastContinuation.Direct(ai, args)) return true;
             if (WemobaHeroFixes.TryConsumeRunAttackSummonerCmd(ai, input))
             {
                 return true;

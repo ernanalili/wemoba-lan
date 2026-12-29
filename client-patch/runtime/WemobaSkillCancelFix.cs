@@ -648,16 +648,9 @@ namespace WemobaLan
         }
 
         // A rejected press never owns a native gesture, so its cancel circle may not exist yet.
-        internal static bool IsRejectedReleaseInCancelZone(Vector2 position)
+        internal static bool IsRejectedReleaseInCancelZone(int finger, Vector2 position)
         {
-            if (_cancelBtnVisible) return IsInCancelButtonHitZone(position);
-            Transform parent = ResolveHudParent(null, null);
-            Camera cam = ResolveUiCamera();
-            if (parent == null || cam == null) return false;
-            float scale;
-            Vector2 center = CancelButtonCenter(cam, parent, Screen.width, Screen.height, _lastUiMode, out scale);
-            float radius = CancelBtnSizeNgui * 0.5f * scale + CancelHitTolerancePx;
-            return (position - center).sqrMagnitude <= radius * radius;
+            return finger == _activeCancelFinger && IsInCancelButtonHitZone(position);
         }
 
         private static void ShowCancelButton(int fingerIdx)
@@ -714,7 +707,7 @@ namespace WemobaLan
                 Vector3 edge = uiCam.WorldToScreenPoint(_cancelBtnRoot.transform.TransformPoint(
                     Vector3.right * (CancelBtnSizeNgui * 0.5f)));
                 float visualRadiusPx = Mathf.Abs(edge.x - centerScreen.x);
-                float hitRadiusPx = visualRadiusPx + CancelHitTolerancePx;
+                float hitRadiusPx = visualRadiusPx + CancelHitTolerancePx * visualRadiusPx / (CancelBtnSizeNgui * 0.5f);
                 float dx = screenPos.x - centerScreen.x;
                 float dy = screenPos.y - centerScreen.y;
                 return (dx * dx + dy * dy) <= (hitRadiusPx * hitRadiusPx);
@@ -887,6 +880,14 @@ namespace WemobaLan
         }
 
         // ==================== 辅助查询与视觉同步 ====================
+
+        internal static bool OwnsFlashFinger(int finger)
+        {
+            AidSkillRecocgnize aid = FindActiveAidForFinger(finger);
+            if (aid != null) return aid.SkillID == LanHooks.FlashId;
+            SkillRecognize drag = FindActiveDragForFinger(finger);
+            return drag != null && drag.SkillID == LanHooks.FlashId;
+        }
 
         private static AidSkillRecocgnize FindActiveAidForFinger(int fingerIdx)
         {
