@@ -22,6 +22,12 @@ export const MsgType = {
   PING: 0x01,
   HELLO_REQ: 0x01, // First PING carries optional client metadata for legacy compatibility.
   PONG: 0x02,
+  AUTH_ACTIVATE_REQ: 0x03,
+  AUTH_ACTIVATE_RESP: 0x04,
+  AUTH_LOGIN_REQ: 0x05,
+  AUTH_LOGIN_RESP: 0x06,
+  AUTH_VERIFY_REQ: 0x07,
+  AUTH_VERIFY_RESP: 0x08,
   ERROR: 0x0f,
 
   // Room & Lobby Control (0x10 - 0x2F, JSON payload)
@@ -244,7 +250,21 @@ export interface GeometryHandshake {
   nav_geom_hashes?: Record<string, string>;
 }
 
+export interface AuthLoginReq { account: string; password: string }
+export interface AuthActivateReq extends AuthLoginReq { claim_code?: string; nickname?: string }
+export interface AuthVerifyReq { token: string }
+export interface AuthSuccess {
+  ok: true;
+  account: string;
+  token: string;
+  expires_at_ms: number;
+  nickname: string;
+}
+export interface AuthFailure { ok: false; code: string; message: string }
+export type AuthResponse = AuthSuccess | AuthFailure;
+
 export interface CreateRoomReq extends HelloReq, GeometryHandshake {
+  auth_token?: string;
   mode?: MatchMode;
   create_secret?: string;
   nickname?: string;
@@ -272,6 +292,7 @@ export interface CreateRoomResp {
 }
 
 export interface JoinRoomReq extends HelloReq, GeometryHandshake {
+  auth_token?: string;
   room_code: string;
   nickname?: string;
   player_id?: string;
@@ -403,6 +424,7 @@ export interface BattleStartPayload {
 }
 
 export interface ReconnectReq extends GeometryHandshake {
+  auth_token?: string;
   room_code: string;
   player_id: string;
   last_synced_frame?: number;
@@ -500,10 +522,8 @@ export function parseJsonPayload<T>(payload: Buffer): T {
     if (err instanceof ProtocolError) {
       throw err;
     }
-    throw new ProtocolError(
-      'BAD_JSON',
-      `Malformed JSON payload: ${(err as Error).message}`,
-    );
+    // Parser diagnostics can contain fragments of credentials.
+    throw new ProtocolError('BAD_JSON', 'Malformed JSON payload');
   }
 }
 

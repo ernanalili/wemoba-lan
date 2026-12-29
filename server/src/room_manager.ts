@@ -1,3 +1,5 @@
+import { AccountStore, normalizeAccount, type AuthAction } from './account_store.ts';
+import type { AuthResponse } from './protocol.ts';
 import { Buffer } from 'node:buffer';
 import crypto from 'node:crypto';
 import type net from 'node:net';
@@ -351,6 +353,8 @@ export class ClientSession {
   hotfixVersion = '';
   roomCode: string | null = null;
   playerId: string | null = null;
+  authenticatedAccount: string | null = null;
+  authenticatedToken: string | null = null;
   chatTimestampsMs: number[] = [];
   closeReason: string | null = null;
   closed = false;
@@ -620,6 +624,8 @@ export class RoomManager {
   readonly replayStore: ReplayStore;
   readonly replayRunner: ReplayRunner;
   private readonly rooms = new Map<string, Room>();
+  private readonly accounts: AccountStore;
+  private readonly accountFailures = new Map<string, number[]>();
   private readonly sessions = new Set<ClientSession>();
   // Strictly tracks INVALID_CREATE_SECRET attempts so room-code typos or reconnects to expired rooms
   // never lock out CREATE_ROOM_REQ across a shared home/campus WiFi NAT IP.
@@ -631,6 +637,7 @@ export class RoomManager {
   readonly requiredHotfixVersion: () => string;
 
   constructor(config: ServerConfig) {
+    this.accounts = new AccountStore(config);
     this.requiredHotfixVersion = createHotfixVersionReader(config);
     this.config = config;
     this.replayStore = new ReplayStore(config);
@@ -745,6 +752,9 @@ export class RoomManager {
   }
 
   sweepExpiredAuthFailures(nowMs: number = Date.now()): number {
+    for (const key of this.accountFailures.keys()) {
+      this.pruneFailureBucket(this.accountFailures, key, nowMs);
+    }
     let removedIps = 0;
     for (const ip of Array.from(this.authFailuresByIp.keys())) {
       const remaining = this.pruneFailureBucket(
@@ -834,8 +844,65 @@ export class RoomManager {
       session.close('server_shutdown');
     }
     this.sessions.clear();
+    this.accountFailures.clear();
     this.authFailuresByIp.clear();
     this.joinLookupFailuresByIp.clear();
+  }
+
+  manageAccount(action: string, input: Record<string, unknown>) {
+    const result = this.accounts.admin(action, input);
+    if (result.ok && 'account' in result && (action === 'disable' || action === 'reset')) {
+      for (const session of this.sessions) {
+        if (session.authenticatedAccount === result.account || session.playerId === result.account) {
+          session.close('account_revoked');
+          // The transport close event runs handleDisconnect and records metrics once.
+        }
+      }
+    }
+    return result;
+  }
+
+  authenticate(ip: string, action: AuthAction, input: Record<string, unknown>,
+               session?: ClientSession, roomEntry = false): AuthResponse {
+    const keys = ['ip:' + ip];
+    const account = action === 'verify' ? '' : normalizeAccount(input.account);
+    if (account) keys.push('acc:' + account);
+    const now = Date.now();
+    if (keys.some(key => this.pruneFailureBucket(this.accountFailures, key, now).length >= this.config.authFailLimit)) {
+      return { ok: false, code: 'RATE_LIMITED', message: '尝试次数过多，请稍后再试' };
+    }
+    const bound = session?.authenticatedAccount ?? session?.playerId;
+    const mismatch = { ok: false, code: 'AUTH_INVALID_TOKEN', message: '账号与连接身份不符' } as const;
+    if (bound && action !== 'verify' && account !== bound) return mismatch;
+    const result = roomEntry ? this.accounts.verifyToken(input.token) : this.accounts.authenticate(action, input);
+    if (!result.ok) {
+      for (const key of keys) this.recordFailureInBucket(this.accountFailures, key);
+    } else if (session && !roomEntry) {
+      if (bound && bound !== result.account) return mismatch;
+      session.authenticatedAccount = result.account;
+      session.authenticatedToken = result.token;
+    }
+    return result;
+  }
+
+  private authorizeRoom(session: ClientSession, req: CreateRoomReq | JoinRoomReq | ReconnectReq): void {
+    const token = req.auth_token === undefined ? session.authenticatedToken : req.auth_token;
+    if (token === null && req.auth_token === undefined) {
+      if (!this.config.requireAccountAuth) return;
+      throw new ProtocolError('AUTH_REQUIRED', '请先登录');
+    }
+    const result = req.auth_token === undefined
+      ? this.accounts.verifyToken(token)
+      : this.authenticate(session.clientIp, 'verify', { token }, session, true);
+    if (!result.ok) throw new ProtocolError(result.code, result.message);
+    const bound = session.authenticatedAccount ?? session.playerId;
+    if ((bound && bound !== result.account) ||
+        (req.player_id !== undefined && req.player_id !== result.account)) {
+      throw new ProtocolError('AUTH_INVALID_TOKEN', '玩家身份与账号不符');
+    }
+    session.authenticatedAccount = result.account;
+    session.authenticatedToken = result.token;
+    req.player_id = result.account;
   }
 
   handlePacket(session: ClientSession, msgType: number, payload: Buffer): void {
@@ -846,6 +913,16 @@ export class RoomManager {
         case MsgType.PING:
           this.handlePing(session, payload);
           return;
+        case MsgType.AUTH_ACTIVATE_REQ:
+        case MsgType.AUTH_LOGIN_REQ:
+        case MsgType.AUTH_VERIFY_REQ: {
+          const input = parseJsonPayload<Record<string, unknown>>(payload);
+          const action = msgType === MsgType.AUTH_ACTIVATE_REQ ? 'activate'
+            : msgType === MsgType.AUTH_LOGIN_REQ ? 'login' : 'verify';
+          const result = this.authenticate(session.clientIp, action, input, session);
+          session.sendJson(msgType + 1, result);
+          return;
+        }
         case MsgType.CREATE_ROOM_REQ:
           this.handleCreateRoom(session, payload);
           return;
@@ -931,7 +1008,7 @@ export class RoomManager {
           roomCode: session.roomCode,
           playerId: session.playerId,
         });
-        session.sendError('INTERNAL_ERROR', errMsg, msgType);
+        session.sendError('INTERNAL_ERROR', 'Internal server error', msgType);
       }
     }
   }
@@ -1351,6 +1428,7 @@ export class RoomManager {
     }
 
     const req = parseJsonPayload<CreateRoomReq>(payload);
+    this.authorizeRoom(session, req);
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
     session.clientBuild = clientBuild;
     if (!this.checkHotfix(session, MsgType.CREATE_ROOM_REQ, payload.length, req.hotfix_version)) return;
@@ -1431,7 +1509,7 @@ export class RoomManager {
       this.detachSessionExplicitly(session, 'switch_to_create_room');
     }
 
-    const playerId = this.resolvePlayerId(req.player_id);
+    const playerId = session.authenticatedAccount ?? this.resolvePlayerId(req.player_id);
     this.reclaimStaleSameIpLobbyGhosts(playerId, session.clientIp, session);
 
     const clientDataHash = parseValidDataHash(req.data_hash);
@@ -1606,6 +1684,7 @@ export class RoomManager {
 
     // Never check create_secret here: friends join zero-friction with 6-digit room_code only
     const req = parseJsonPayload<JoinRoomReq>(payload);
+    this.authorizeRoom(session, req);
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
     session.clientBuild = clientBuild;
     if (!this.checkHotfix(session, MsgType.JOIN_ROOM_REQ, payload.length, req.hotfix_version)) return;
@@ -1820,7 +1899,7 @@ export class RoomManager {
       return;
     }
 
-    const playerId = this.resolveUniquePlayerIdForRoom(room, req.player_id);
+    const playerId = session.authenticatedAccount ?? this.resolveUniquePlayerIdForRoom(room, req.player_id);
     this.reclaimStaleSameIpLobbyGhosts(
       playerId,
       session.clientIp,
@@ -3066,6 +3145,7 @@ export class RoomManager {
 
   private handleReconnect(session: ClientSession, payload: Buffer): void {
     const req = parseJsonPayload<ReconnectReq>(payload);
+    this.authorizeRoom(session, req);
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
     session.clientBuild = clientBuild;
     if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
@@ -3094,7 +3174,7 @@ export class RoomManager {
       );
       return;
     }
-    if (!/^\d{6}$/.test(roomCode) || !/^[A-Za-z0-9_-]{3,64}$/.test(playerId)) {
+    if (!/^\d{6}$/.test(roomCode) || (!session.authenticatedAccount && !/^[A-Za-z0-9_-]{3,64}$/.test(playerId))) {
       this.rejectWithLog(
         session,
         MsgType.RECONNECT_REQ,

@@ -10,6 +10,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
+    "account": "node dist/src/account_cli.js",
     "start": "node dist/src/index.js",
     "dev": "node --experimental-strip-types src/index.ts",
     "test:e2e": "node --experimental-strip-types test/e2e_verify.ts",

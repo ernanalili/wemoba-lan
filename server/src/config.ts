@@ -30,6 +30,12 @@ export interface ServerConfig {
   maxRooms: number;
   authFailWindowMs: number;
   authFailLimit: number;
+  accountDataDir: string;
+  authTokenSecret: string;
+  authTokenSecretFile: string;
+  authTokenTtlSec: number;
+  requireAccountAuth: boolean;
+  authHttpAddr: string;
   maxFramesPerMatch: number;
   maxCmdsPerPlayerPerTick: number;
   maxReplayChunkBytes: number;
@@ -131,7 +137,7 @@ export function loadConfigFromEnv(
 ): ServerConfig {
   return {
     tcpAddr: parseListenAddr(env.TCP_ADDR, '0.0.0.0', 19100, 'TCP_ADDR'),
-    httpAddr: parseListenAddr(env.HTTP_ADDR, '0.0.0.0', 19101, 'HTTP_ADDR'),
+    httpAddr: parseListenAddr(env.HTTP_ADDR, '127.0.0.1', 19101, 'HTTP_ADDR'),
     opsDiagnosticsEnabled: !/^(0|false)$/i.test(env.OPS_DIAGNOSTICS_ENABLED?.trim() ?? ''),
     tickMs: parseIntInRange(env.TICK_MS, 66, 10, 1000),
     loadTimeoutMs: parseIntInRange(env.LOAD_TIMEOUT_MS, 105000, 500, 300000),
@@ -177,6 +183,12 @@ export function loadConfigFromEnv(
       1000,
       3600000,
     ),
+    accountDataDir: env.ACCOUNT_DATA_DIR?.trim() || './data',
+    authTokenSecret: env.AUTH_TOKEN_SECRET || '',
+    authTokenSecretFile: env.AUTH_TOKEN_SECRET_FILE?.trim() || '',
+    authTokenTtlSec: parseIntInRange(env.AUTH_TOKEN_TTL_SEC, 604800, 1, 315360000),
+    requireAccountAuth: env.REQUIRE_ACCOUNT_AUTH?.trim() !== '0',
+    authHttpAddr: env.AUTH_HTTP_ADDR?.trim() || '',
     authFailLimit: parseIntInRange(env.AUTH_FAIL_LIMIT, 10, 1, 1000),
     maxFramesPerMatch: parseIntInRange(
       env.MAX_FRAMES_PER_MATCH,

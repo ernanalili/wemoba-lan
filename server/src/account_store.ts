@@ -1,0 +1,239 @@
+import { createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ServerConfig } from './config.ts';
+import type { AuthFailure, AuthResponse, AuthSuccess } from './protocol.ts';
+
+type Digest = { salt: string; hash: string };
+interface Account {
+  account_id: string;
+  status: 'unclaimed' | 'active' | 'disabled';
+  token_version: number;
+  nickname: string;
+  note: string;
+  password_digest?: Digest;
+  claim_digest?: Digest;
+}
+type Input = Record<string, unknown>;
+export type AuthAction = 'activate' | 'login' | 'verify';
+export const adminActions = ['add', 'batch', 'disable', 'enable', 'reset', 'list'];
+
+export function normalizeAccount(value: unknown): string {
+  const id = typeof value === 'string' ? value.trim() : '';
+  return /^[A-Za-z0-9_.-]{4,32}$/.test(id) ? id.toLowerCase() : '';
+}
+
+function failure(code: string, message: string): AuthFailure {
+  return { ok: false, code, message };
+}
+const invalidToken = failure('AUTH_INVALID_TOKEN', '票据无效或已过期');
+const invalidLogin = failure('INVALID_CREDENTIALS', '账号或密码错误');
+const badInput = failure('INVALID_ARGUMENT', '参数无效');
+
+function validPassword(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const length = [...value].length;
+  return length >= 6 && length <= 64;
+}
+
+function digest(value: string, salt = randomBytes(16).toString('hex')): Digest {
+  return { salt, hash: scryptSync(value, Buffer.from(salt, 'hex'), 64).toString('hex') };
+}
+
+function matches(value: string, stored: Digest): boolean {
+  const actual = digest(value, stored.salt);
+  return timingSafeEqual(Buffer.from(actual.hash, 'hex'), Buffer.from(stored.hash, 'hex'));
+}
+
+function summary(a: Account) {
+  return {
+    account: a.account_id, status: a.status, nickname: a.nickname, note: a.note,
+    token_version: a.token_version, requires_claim_code: !!a.claim_digest,
+  };
+}
+
+function loadSecret(config: ServerConfig): Buffer {
+  if (config.authTokenSecret) return Buffer.from(config.authTokenSecret);
+  if (config.authTokenSecretFile) {
+    const key = fs.readFileSync(config.authTokenSecretFile, 'utf8').trim();
+    if (!key) throw new Error('Empty AUTH_TOKEN_SECRET_FILE');
+    return Buffer.from(key);
+  }
+  const file = path.join(config.accountDataDir, '.auth_secret');
+  if (!fs.existsSync(file)) {
+    fs.writeFileSync(file, randomBytes(32), { flag: 'wx', mode: 0o600 });
+  }
+  const key = fs.readFileSync(file);
+  if (key.length !== 32) throw new Error('Invalid .auth_secret length');
+  return key;
+}
+
+export class AccountStore {
+  private readonly file: string;
+  private readonly secret: Buffer;
+  private readonly ttl: number;
+  private readonly accounts = new Map<string, Account>();
+
+  constructor(config: ServerConfig) {
+    fs.mkdirSync(config.accountDataDir, { recursive: true, mode: 0o700 });
+    this.file = path.join(config.accountDataDir, 'accounts.json');
+    this.secret = loadSecret(config);
+    this.ttl = config.authTokenTtlSec;
+    if (fs.existsSync(this.file)) {
+      const rows: Account[] = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      for (const a of rows) {
+        if (!a.account_id || normalizeAccount(a.account_id) !== a.account_id ||
+            this.accounts.has(a.account_id) || !Number.isSafeInteger(a.token_version) ||
+            !['unclaimed', 'active', 'disabled'].includes(a.status) ||
+            (a.status === 'active' && !a.password_digest)) {
+          throw new Error('Invalid accounts.json record');
+        }
+        this.accounts.set(a.account_id, a);
+      }
+    }
+  }
+
+  // Single writer. Never publish a transition before its atomic rename succeeds.
+  private commit(changes: Account[]): void {
+    const next = new Map(this.accounts);
+    for (const row of changes) next.set(row.account_id, row);
+    const temp = this.file + '.' + randomBytes(8).toString('hex') + '.tmp';
+    fs.writeFileSync(temp, JSON.stringify([...next.values()]), { flag: 'wx', mode: 0o600, flush: true });
+    fs.renameSync(temp, this.file);
+    for (const row of changes) this.accounts.set(row.account_id, row);
+  }
+
+  admin(action: string, input: Input) {
+    if (action === 'list') return { ok: true as const, accounts: [...this.accounts.values()].map(summary) };
+    const id = normalizeAccount(input.account);
+    const note = input.note ?? '';
+    if (typeof note !== 'string' || note.length > 512) return badInput;
+    const preset = (account_id: string): Account => ({
+      account_id, status: 'unclaimed', nickname: account_id, token_version: 1, note,
+    });
+    if (action === 'batch') {
+      const { count, prefix = '', length = 20 } = input;
+      if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 10000 ||
+          typeof prefix !== 'string' || !/^[A-Za-z0-9_.-]*$/.test(prefix) ||
+          typeof length !== 'number' || !Number.isInteger(length) ||
+          length < 4 || prefix.length + length > 32) return badInput;
+      const alphabet = 'abcdefghijkmnpqrstuvwxyz23456789';
+      const ids = new Set<string>();
+      for (let i = 0; ids.size < count && i < count * 10; i++) {
+        let candidate = prefix.toLowerCase();
+        for (let j = 0; j < length; j++) candidate += alphabet[randomInt(alphabet.length)];
+        if (!this.accounts.has(candidate)) ids.add(candidate);
+      }
+      if (ids.size !== count) return failure('PREFIX_EXHAUSTED', '请增加随机长度');
+      const rows = [...ids].map(preset);
+      this.commit(rows);
+      return { ok: true as const, accounts: rows.map(summary) };
+    }
+    if (!id) return failure('INVALID_ACCOUNT', '账号须为 4–32 位字母、数字、点、下划线或短横线');
+    const existing = this.accounts.get(id);
+    let row: Account;
+    if (action === 'add') {
+      if (existing) return failure('ACCOUNT_EXISTS', '账号已存在');
+      row = preset(id);
+      if (input.claim_code !== undefined) {
+        const code = input.claim_code;
+        if (typeof code !== 'string' || !code.trim() || code.length > 256) return badInput;
+        row.claim_digest = digest(code);
+      }
+    } else {
+      if (!existing) return failure('ACCOUNT_NOT_FOUND', '账号不存在');
+      row = { ...existing };
+      switch (action) {
+        case 'disable':
+          row.status = 'disabled';
+          row.token_version++;
+          break;
+        case 'enable':
+          row.status = row.password_digest ? 'active' : 'unclaimed';
+          break;
+        case 'reset':
+          delete row.password_digest;
+          row.status = 'unclaimed';
+          row.token_version++;
+          break;
+        default: return badInput;
+      }
+    }
+    this.commit([row]);
+    return { ok: true as const, ...summary(row) };
+  }
+
+  authenticate(action: AuthAction, input: Input): AuthResponse {
+    if (action === 'verify') return this.refreshToken(input.token);
+    const id = normalizeAccount(input.account);
+    const row = this.accounts.get(id);
+    const password = input.password;
+    if (!validPassword(password)) {
+      return action === 'login' ? invalidLogin : failure('INVALID_PASSWORD', '密码须为 6–64 位');
+    }
+    if (action === 'login') {
+      // Equal scrypt work even for missing, disabled and unclaimed accounts.
+      const valid = matches(password, row?.password_digest ?? {
+        salt: '00'.repeat(16), hash: '00'.repeat(64),
+      });
+      if (!valid || row?.status !== 'active') return invalidLogin;
+      return this.issue(row);
+    }
+    if (!row || row.status !== 'unclaimed') return failure('NOT_CLAIMABLE', '账号不存在或不可重复激活');
+    if (row.claim_digest && (typeof input.claim_code !== 'string' ||
+        !matches(input.claim_code, row.claim_digest))) {
+      return failure('INVALID_CLAIM_CODE', '认领码无效');
+    }
+    if (input.nickname !== undefined && typeof input.nickname !== 'string') return badInput;
+    const nickname = input.nickname?.trim() || id;
+    if (nickname.length > 64) return badInput;
+    const active: Account = { ...row, status: 'active', nickname, password_digest: digest(password) };
+    this.commit([active]);
+    return this.issue(active);
+  }
+
+  changePassword(token: string, password: string): AuthResponse {
+    const verified = this.verifyToken(token);
+    if (!verified.ok) return verified;
+    if (!validPassword(password)) return badInput;
+    const row = this.accounts.get(verified.account)!;
+    const updated = { ...row, token_version: row.token_version + 1, password_digest: digest(password) };
+    this.commit([updated]);
+    return this.issue(updated);
+  }
+
+  private sign(body: string): string {
+    return createHmac('sha256', this.secret).update(body).digest('base64url');
+  }
+
+  private issue(row: Account): AuthSuccess {
+    const iat = Math.floor(Date.now() / 1000);
+    const exp = iat + this.ttl;
+    const body = Buffer.from(JSON.stringify({
+      acc: row.account_id, ver: row.token_version, iat, exp,
+    })).toString('base64url');
+    return { ok: true, account: row.account_id, nickname: row.nickname,
+      token: body + '.' + this.sign(body), expires_at_ms: exp * 1000 };
+  }
+
+  verifyToken(token: unknown): AuthResponse {
+    if (typeof token !== 'string' || !/^[\w-]{1,512}\.[\w-]{43}$/.test(token)) return invalidToken;
+    const [body, sig] = token.split('.');
+    if (!timingSafeEqual(Buffer.from(sig), Buffer.from(this.sign(body)))) return invalidToken;
+    const { acc, ver, iat, exp } = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    const row = this.accounts.get(acc);
+    const now = Date.now() / 1000;
+    if (!row || !Number.isSafeInteger(iat) || !Number.isSafeInteger(exp) ||
+        iat > now || exp <= now || exp <= iat) return invalidToken;
+    if (row.status === 'disabled') return failure('ACCOUNT_DISABLED', '账号已禁用');
+    if (row.status !== 'active' || ver !== row.token_version) return invalidToken;
+    return { ok: true, account: acc, nickname: row.nickname, token, expires_at_ms: exp * 1000 };
+  }
+
+  refreshToken(token: unknown): AuthResponse {
+    const result = this.verifyToken(token);
+    const renewalWindowMs = this.ttl * 1000 / 5;
+    if (!result.ok || result.expires_at_ms - Date.now() > renewalWindowMs) return result;
+    return this.issue(this.accounts.get(result.account)!);
+  }
+}

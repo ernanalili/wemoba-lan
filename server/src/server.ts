@@ -1,9 +1,10 @@
-import type { Buffer } from 'node:buffer';
+import { Buffer } from 'node:buffer';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
 import process from 'node:process';
-import type { ListenEndpoint, ServerConfig } from './config.ts';
+import { adminActions } from './account_store.ts';
+import { parseListenAddr, type ListenEndpoint, type ServerConfig } from './config.ts';
 import { formatOpcode, logger } from './logger.ts';
 import {
   encodeJsonPacket,
@@ -11,6 +12,7 @@ import {
   MAX_C2S_PACKET_LENGTH,
   MsgType,
   ProtocolError,
+  parseJsonPayload,
 } from './protocol.ts';
 import {
   ClientSession,
@@ -38,6 +40,7 @@ function isValidJsonObjectPayload(payload: Buffer): boolean {
 export interface BoundEndpoints {
   tcp: ListenEndpoint;
   http: ListenEndpoint;
+  authHttp?: ListenEndpoint;
 }
 
 export interface HttpQueryResult {
@@ -50,6 +53,7 @@ export class WeMobaLanServer {
   readonly roomManager: RoomManager;
 
   private readonly tcpServer: net.Server;
+  private readonly authHttpServer = http.createServer((req, res) => this.handleAccountHttp(req, res, true));
   private readonly httpServer: http.Server;
   private readonly startedAtMs = Date.now();
   private readonly ipConnCounts = new Map<string, number>();
@@ -78,7 +82,8 @@ export class WeMobaLanServer {
     });
 
     this.httpServer = http.createServer((req, res) => {
-      this.handleHttpRequest(req, res);
+      if (req.url?.startsWith('/admin/')) this.handleAccountHttp(req, res, false);
+      else this.handleHttpRequest(req, res);
     });
     this.httpServer.on('error', (err: Error) => {
       if (this.boundHttp !== null && !this.stopping) {
@@ -105,17 +110,22 @@ export class WeMobaLanServer {
   async start(): Promise<BoundEndpoints> {
     const tcp = await this.listenTcp(this.config.tcpAddr);
     let httpEp: ListenEndpoint;
+    let authHttp: ListenEndpoint | undefined;
     try {
-      httpEp = await this.listenHttp(this.config.httpAddr);
+      httpEp = await this.listenHttp(this.config.httpAddr, this.httpServer);
+      if (this.config.authHttpAddr) {
+        const ep = parseListenAddr(this.config.authHttpAddr, '0.0.0.0', 19102, 'AUTH_HTTP_ADDR');
+        authHttp = await this.listenHttp(ep, this.authHttpServer);
+      }
     } catch (err) {
-      await new Promise<void>((resolve) => this.tcpServer.close(() => resolve()));
+      await this.stop();
       throw err;
     }
     this.boundTcp = tcp;
     this.boundHttp = httpEp;
 
     this.startHeartbeatSweep();
-    return { tcp, http: httpEp };
+    return { tcp, http: httpEp, authHttp };
   }
 
   startHeartbeatSweep(): void {
@@ -142,6 +152,10 @@ export class WeMobaLanServer {
     this.roomManager.shutdownAll();
 
     await Promise.all([
+      new Promise<void>((resolve) => {
+        if (this.authHttpServer.listening) this.authHttpServer.close(() => resolve());
+        else resolve();
+      }),
       new Promise<void>((resolve) => {
         if (this.tcpServer.listening) {
           this.tcpServer.close(() => resolve());
@@ -396,6 +410,9 @@ export class WeMobaLanServer {
             !cleanedUp &&
             !session.closed &&
             (pkt.msgType === MsgType.PING ||
+              pkt.msgType === MsgType.AUTH_ACTIVATE_REQ ||
+              pkt.msgType === MsgType.AUTH_LOGIN_REQ ||
+              pkt.msgType === MsgType.AUTH_VERIFY_REQ ||
               pkt.msgType === MsgType.CREATE_ROOM_REQ ||
               pkt.msgType === MsgType.JOIN_ROOM_REQ) &&
             isValidJsonObjectPayload(pkt.payload)
@@ -513,6 +530,52 @@ export class WeMobaLanServer {
     };
   }
 
+  private handleAccountHttp(req: http.IncomingMessage, res: http.ServerResponse, publicAuth: boolean): void {
+    const ip = normalizeClientIp(req.socket.remoteAddress);
+    const pathname = req.url?.split('?')[0] ?? '';
+    const reply = (status: number, body: unknown): void => {
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    if (!publicAuth) {
+      if ((ip !== '127.0.0.1' && ip !== '::1') || req.headers.origin || req.headers['sec-fetch-site']) {
+        return reply(403, { error: 'Local administration only' });
+      }
+      if (req.method === 'GET' && pathname === '/admin/accounts') {
+        return reply(200, this.roomManager.manageAccount('list', {}));
+      }
+    }
+    const prefix = publicAuth ? '/auth/' : '/admin/accounts/';
+    const action = pathname.slice(prefix.length);
+    const playerAction = action === 'activate' || action === 'login' || action === 'verify';
+    if (!pathname.startsWith(prefix) || req.method !== 'POST' ||
+        (publicAuth ? !playerAction : !adminActions.includes(action) || action === 'list')) {
+      return reply(404, { error: 'Not Found' });
+    }
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on('error', (err: Error) => logger.warn('SERVER', 'account_http_read_error', { reason: err.message }));
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= MAX_C2S_PACKET_LENGTH) chunks.push(chunk);
+      else if (!res.headersSent) reply(413, { error: 'Payload too large' });
+    });
+    req.on('end', () => {
+      if (res.headersSent) return;
+      try {
+        const input = parseJsonPayload<Record<string, unknown>>(Buffer.concat(chunks));
+        const result = publicAuth && playerAction
+          ? this.roomManager.authenticate(ip, action, input)
+          : this.roomManager.manageAccount(action, input);
+        reply(result.ok ? 200 : result.code === 'RATE_LIMITED' ? 429 : 400, result);
+      } catch (err) {
+        if (err instanceof ProtocolError) return reply(400, { ok: false, code: err.code, message: err.message });
+        logger.error('SERVER', 'account_http_error', { reason: (err as Error).message });
+        reply(500, { ok: false, code: 'INTERNAL_ERROR' });
+      }
+    });
+  }
+
   private handleHttpRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -573,16 +636,16 @@ export class WeMobaLanServer {
     });
   }
 
-  private listenHttp(ep: ListenEndpoint): Promise<ListenEndpoint> {
+  private listenHttp(ep: ListenEndpoint, server: http.Server): Promise<ListenEndpoint> {
     return new Promise((resolve, reject) => {
       const onError = (err: Error): void => {
-        this.httpServer.off('error', onError);
+        server.off('error', onError);
         reject(err);
       };
-      this.httpServer.once('error', onError);
-      this.httpServer.listen(ep.port, ep.host, () => {
-        this.httpServer.off('error', onError);
-        const addr = this.httpServer.address();
+      server.once('error', onError);
+      server.listen(ep.port, ep.host, () => {
+        server.off('error', onError);
+        const addr = server.address();
         if (addr && typeof addr === 'object') {
           resolve({ host: addr.address, port: addr.port });
         } else {
