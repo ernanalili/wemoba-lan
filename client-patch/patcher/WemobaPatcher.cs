@@ -24,6 +24,11 @@ namespace WemobaPatcher
         {
             try
             {
+                if (args.Length == 4 && args[0] == "--obfuscate-runtime")
+                {
+                    ObfuscateRuntime(args[1], args[2], args[3]);
+                    return 0;
+                }
                 if (args.Length >= 3 && args[0] == "--prepare")
                 {
                     string managedDir = args[1];
@@ -106,6 +111,7 @@ namespace WemobaPatcher
 
                 Console.Error.WriteLine("Usage:");
                 Console.Error.WriteLine("  WemobaPatcher.exe --prepare <managedDir> <outPublicDll>");
+                Console.Error.WriteLine("  WemobaPatcher.exe --obfuscate-runtime <runtimeDllPath> <managedDir> <publicAcDllPath>");
                 Console.Error.WriteLine("  WemobaPatcher.exe --apply <managedDir> <runtimeDll> <hdScenesPath> <outPatchedDll> [--abi-out <abiTxt> <abiSyms>] [--dev-hotfix <bootIn> <bootOut> <ver> <url> <abiTxt> <abiSyms>]");
                 Console.Error.WriteLine("  WemobaPatcher.exe --dump-mresource <dllPath> <resName> <outPath>");
                 Console.Error.WriteLine("  WemobaPatcher.exe --verify-notserialized <origDllPath> <patchedDllPath>");

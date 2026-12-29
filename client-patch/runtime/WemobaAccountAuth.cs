@@ -8,11 +8,11 @@ namespace WemobaLan
 {
     public static class WemobaAccountAuth
     {
-        private const string AccountKey = "Wemoba_Auth_Account_v1";
-        private const string TokenKey = "Wemoba_Auth_Token_v1";
-        private const string ExpKey = "Wemoba_Auth_ExpMs_v1";
-        private const string NickKey = "Wemoba_Auth_Nickname_v1";
-        private const string ServerKey = "Wemoba_Auth_Server_v1";
+        private static readonly string AccountKey = "Wemoba_Auth_Account_v1";
+        private static readonly string TokenKey = "Wemoba_Auth_Token_v1";
+        private static readonly string ExpKey = "Wemoba_Auth_ExpMs_v1";
+        private static readonly string NickKey = "Wemoba_Auth_Nickname_v1";
+        private static readonly string ServerKey = "Wemoba_Auth_Server_v1";
         private static string account = "", token = "", nickname = "", server = "";
         private static long expires;
         private static bool started, prepared, activating;
@@ -79,6 +79,7 @@ namespace WemobaLan
 
         private static void Begin(byte type, byte response, JsonData data)
         {
+            WemobaClientSecurity.Attach(data);
             outgoing = LanProtocol.EncodeJsonWireFrame(type, data);
             expected = response;
             deadline = Time.realtimeSinceStartup + 15f;

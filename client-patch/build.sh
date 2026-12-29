@@ -56,6 +56,11 @@ BASE_APK="${BASE_APK:-${WORKSPACE_ROOT}/game-adventure-v55-merged-a16.apk}"
 V54_APK="${V54_APK:-${WORKSPACE_ROOT}/game-adventure-v54-android15.apk}"
 
 DEV_HOTFIX="${DEV_HOTFIX:-0}"
+OBFUSCATE_RUNTIME="${OBFUSCATE_RUNTIME:-1}"
+case "${OBFUSCATE_RUNTIME}" in
+  0|1) ;;
+  *) echo "OBFUSCATE_RUNTIME must be 0 or 1" >&2; exit 1 ;;
+esac
 HOTFIX_VERSION="${HOTFIX_VERSION:-v20}"
 HOTFIX_BASE_URL="${HOTFIX_BASE_URL:-}"
 IOS_LOSSLESS_ASSETS="${IOS_LOSSLESS_ASSETS:-1}"
@@ -296,6 +301,7 @@ fi
 echo "=================================================================="
 echo "[3/7] Compiling standalone WemobaLanRuntime.dll (-nostdlib -sdk:2 -warnaserror)"
 echo "=================================================================="
+"${PYTHON_BIN}" -c 'import sys; sys.stdout.buffer.write(b"WMWM_SLOT_V1____" + bytes(112))' > "${WORK_DIR}/wm_slot.bin"
 "${MCS_BIN}" \
   -nostdlib -sdk:2 -target:library -optimize+ -warnaserror \
   -r:"${MANAGED_DIR}/mscorlib.dll" \
@@ -304,6 +310,7 @@ echo "=================================================================="
   -r:"${MANAGED_DIR}/Assembly-CSharp-firstpass.dll" \
   -r:"${PUBLIC_DLL}" \
   -out:"${WORK_DIR}/staging/WemobaLanRuntime.dll" \
+  -resource:"${WORK_DIR}/wm_slot.bin",wm.slot \
   -resource:"${SCRIPT_DIR}/data/route-b/bigmap.wmap",bigmap.wmap \
   -resource:"${SCRIPT_DIR}/data/route-b/classicmap.wmap",classicmap.wmap \
   -resource:"${SCRIPT_DIR}/data/route-b/map1.wmap",map1.wmap \
@@ -311,6 +318,15 @@ echo "=================================================================="
   -resource:"${SCRIPT_DIR}/data/route-b/touch.bin",touch.bin \
   "${SCRIPT_DIR}"/runtime/*.cs
 
+if [[ "${OBFUSCATE_RUNTIME}" == "1" ]]; then
+  MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${PATCHER_EXE}" --obfuscate-runtime \
+    "${WORK_DIR}/staging/WemobaLanRuntime.dll" "${MANAGED_DIR}" "${PUBLIC_DLL}"
+fi
+"${PYTHON_BIN}" - "${WORK_DIR}/staging/WemobaLanRuntime.dll" <<'PY_SLOT'
+import sys
+if open(sys.argv[1], "rb").read().count(b"WMWM_SLOT_V1____" + bytes(112)) != 1:
+    raise SystemExit("Expected exactly one 128-byte watermark slot")
+PY_SLOT
 ls -lh "${WORK_DIR}/staging/WemobaLanRuntime.dll"
 
 if [[ "${DEV_HOTFIX}" == "1" ]]; then
@@ -323,6 +339,7 @@ if [[ "${DEV_HOTFIX}" == "1" ]]; then
     -r:"${MANAGED_DIR}/UnityEngine.dll" \
     -r:"${PUBLIC_DLL}" \
     -out:"${WORK_DIR}/staging/raw/WemobaHotfixBoot.dll" \
+    "${SCRIPT_DIR}/runtime/WemobaSha256.cs" \
     "${SCRIPT_DIR}/hotfix/WemobaHotfixBoot.cs"
   ls -lh "${WORK_DIR}/staging/raw/WemobaHotfixBoot.dll"
 fi

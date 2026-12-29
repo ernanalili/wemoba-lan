@@ -22,6 +22,11 @@ REMOTE_PORT="${REMOTE_PORT:-22}"
 REMOTE_DIR="${REMOTE_DIR:-/home/ubuntu/wemoba-apk-builder}"
 SSH_KEY="${SSH_KEY:-}"
 DRY_RUN="${DRY_RUN:-0}"
+OBFUSCATE_RUNTIME="${OBFUSCATE_RUNTIME:-1}"
+case "${OBFUSCATE_RUNTIME}" in
+  0|1) ;;
+  *) echo "OBFUSCATE_RUNTIME must be 0 or 1" >&2; exit 1 ;;
+esac
 LOCAL_STAGE_OUT="${LOCAL_STAGE_OUT:-}"
 
 HOTFIX_VERSION="${HOTFIX_VERSION:-}"
@@ -185,6 +190,7 @@ else
 fi
 
 BUILT_RT_DLL="${LOCAL_TMP}/WemobaLanRuntime.dll"
+"${PYTHON_BIN}" -c 'import sys; sys.stdout.buffer.write(b"WMWM_SLOT_V1____" + bytes(112))' > "${LOCAL_TMP}/wm_slot.bin"
 "${MCS_BIN}" \
   -nostdlib -sdk:2 -target:library -optimize+ -warnaserror \
   -r:"${CACHED_MANAGED}/mscorlib.dll" \
@@ -193,6 +199,7 @@ BUILT_RT_DLL="${LOCAL_TMP}/WemobaLanRuntime.dll"
   -r:"${CACHED_MANAGED}/Assembly-CSharp-firstpass.dll" \
   -r:"${CACHED_PUBLIC_DLL}" \
   -out:"${BUILT_RT_DLL}" \
+  -resource:"${LOCAL_TMP}/wm_slot.bin",wm.slot \
   -resource:"${CLIENT_PATCH_DIR}/data/route-b/bigmap.wmap",bigmap.wmap \
   -resource:"${CLIENT_PATCH_DIR}/data/route-b/classicmap.wmap",classicmap.wmap \
   -resource:"${CLIENT_PATCH_DIR}/data/route-b/map1.wmap",map1.wmap \
@@ -200,6 +207,15 @@ BUILT_RT_DLL="${LOCAL_TMP}/WemobaLanRuntime.dll"
   -resource:"${CLIENT_PATCH_DIR}/data/route-b/touch.bin",touch.bin \
   "${CLIENT_PATCH_DIR}"/runtime/*.cs
 
+if [[ "${OBFUSCATE_RUNTIME}" == "1" ]]; then
+  MONO_PATH="${CECIL_DIR}" "${MONO_BIN}" "${CACHED_PATCHER_EXE}" --obfuscate-runtime \
+    "${BUILT_RT_DLL}" "${CACHED_MANAGED}" "${CACHED_PUBLIC_DLL}"
+fi
+"${PYTHON_BIN}" - "${BUILT_RT_DLL}" <<'PY_SLOT'
+import sys
+if open(sys.argv[1], "rb").read().count(b"WMWM_SLOT_V1____" + bytes(112)) != 1:
+    raise SystemExit("Expected exactly one 128-byte watermark slot")
+PY_SLOT
 RT_BYTES="$(wc -c < "${BUILT_RT_DLL}" | tr -d ' ')"
 RT_SHA256="$(sha256_file "${BUILT_RT_DLL}")"
 echo "  Compiled WemobaLanRuntime.dll : ${RT_BYTES} bytes (SHA-256: ${RT_SHA256})"

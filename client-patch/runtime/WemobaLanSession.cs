@@ -654,6 +654,7 @@ namespace WemobaLan
             }
             request["player_id"] = WemobaAccountAuth.CurrentAccount;
             request["auth_token"] = WemobaAccountAuth.CurrentToken;
+            WemobaClientSecurity.Attach(request);
             return true;
         }
 
@@ -668,6 +669,9 @@ namespace WemobaLan
                 ResetOnlineState(reason);
                 if (inRoom) WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
             }
+            // Logout disconnects the socket, but ResetOnlineState resets the retry flag.
+            _autoReconnectAbandoned = true;
+            SetBattleReconnectSpinner(false, null);
             WemobaLanNativeRoomUI.ShowToast(reason + "，请返回登录页重新登录账号", 5f);
         }
 
@@ -2144,7 +2148,9 @@ namespace WemobaLan
                         string msg = LanProtocol.GetString(jd, "message", "");
                         StatusMessage = "[" + code + "]";
 
-                        if (code == "AUTH_REQUIRED" || code == "AUTH_INVALID_TOKEN" || code == "ACCOUNT_DISABLED")
+                        if (code == "AUTH_REQUIRED" || code == "AUTH_INVALID_TOKEN" || code == "ACCOUNT_DISABLED"
+                            || code == "ACCOUNT_KICKED" || code == "DEVICE_LIMIT_EXCEEDED"
+                            || code == "CLIENT_TAMPERED" || code == "DEVICE_ID_REQUIRED")
                         {
                             RejectAccount(string.IsNullOrEmpty(msg) ? code : msg);
                             return;
