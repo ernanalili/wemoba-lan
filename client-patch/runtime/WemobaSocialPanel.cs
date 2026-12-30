@@ -130,6 +130,14 @@ namespace WemobaLan
                     try { MaxWaitField.SetValue(null, ttl > 0 ? ttl : 30); } catch { }
                 }
 
+                // Clear stale invite queue if PVPInviteTips is not currently visible on screen.
+                if (UIManager.Instance != null)
+                {
+                    GameObject existingTip = UIManager.Instance.GetInterface("PVPInviteTips");
+                    if (existingTip == null || !existingTip.activeInHierarchy)
+                        PVPInviteTipsCtrl.InviteTipShow.Instance.Clear();
+                }
+
                 CSTeamInviteNotify cs = new CSTeamInviteNotify();
                 cs.ullInviterID = WemobaSocialNative.Uid(account);
                 cs.szInviterName = GodxLocalProfile.NameBytes(nick);
@@ -151,6 +159,17 @@ namespace WemobaLan
                     {
                         WemobaSocial.Decline(token);
                     });
+
+                // Ensure invite popup renders above PVPTeamPanelCtrl when invited while in another room.
+                if (UIManager.Instance != null)
+                {
+                    GameObject tipGo = UIManager.Instance.GetInterface("PVPInviteTips");
+                    if (tipGo != null)
+                    {
+                        UIPanel tipPanel = tipGo.GetComponent(typeof(UIPanel)) as UIPanel;
+                        if (tipPanel != null && tipPanel.depth < 60) tipPanel.depth = 60;
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -165,16 +184,47 @@ namespace WemobaLan
             return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(ms).ToLocalTime().ToString("MM-dd HH:mm");
         }
 
+        private static string ShortMode(JsonData row)
+        {
+            string mode = LanProtocol.GetString(row, "mode", "");
+            int dot = mode.IndexOf('·');
+            if (dot > 0) mode = mode.Substring(0, dot).Trim();
+            return mode;
+        }
+
         internal static string Status(JsonData row)
         {
             if (row == null) return "";
             int state = LanProtocol.GetInt(row, "state", 0);
             if (state == 0) return "离线 · " + Date(row, "last");
             if (state == 1) return "在线 · 大厅";
-            if (state == 3) return "对局中 · " + LanProtocol.GetString(row, "mode", "");
-            return "房间 " + LanProtocol.GetString(row, "room", "") + " · " +
-                   LanProtocol.GetString(row, "mode", "") + " " +
-                   LanProtocol.GetInt(row, "count", 0) + "/" + LanProtocol.GetInt(row, "capacity", 0);
+            string mode = ShortMode(row);
+            if (state == 3) return string.IsNullOrEmpty(mode) ? "对局中" : ("对局中 · " + mode);
+            string room = LanProtocol.GetString(row, "room", "");
+            if (WemobaLanSession.IsOnlineRoom && room.Length > 0 && room == WemobaLanSession.RoomCode)
+                return "已在本房间";
+            if (!LanProtocol.GetBool(row, "available", false))
+                return "选人中 · 房间 " + room;
+            int count = LanProtocol.GetInt(row, "count", 0);
+            int cap = LanProtocol.GetInt(row, "capacity", 0);
+            string suffix = string.IsNullOrEmpty(mode) ? (count + "/" + cap) : (mode + " " + count + "/" + cap);
+            return "房间 " + room + " · " + suffix;
+        }
+
+        internal static string RoomFriendStatus(JsonData row)
+        {
+            if (row == null) return "";
+            int state = LanProtocol.GetInt(row, "state", 0);
+            if (state == 0) return "[999999]离线 · " + Date(row, "last") + "[-]";
+            if (state == 1) return "[97ff33]在线 · 大厅[-]";
+            string mode = ShortMode(row);
+            if (state == 3) return string.IsNullOrEmpty(mode) ? "[ff9f43]对局中[-]" : ("[ff9f43]对局中 · " + mode + "[-]");
+            string room = LanProtocol.GetString(row, "room", "");
+            if (WemobaLanSession.IsOnlineRoom && room.Length > 0 && room == WemobaLanSession.RoomCode)
+                return "[97ff33]已在本房间[-]";
+            if (!LanProtocol.GetBool(row, "available", false))
+                return "[ff9f43]选人中 · " + room + "[-]";
+            return "[38d6ff]房间 " + room + "[-]";
         }
     }
 }

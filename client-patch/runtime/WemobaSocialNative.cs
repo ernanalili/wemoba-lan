@@ -17,6 +17,7 @@ namespace WemobaLan
         private static readonly int[] kinds = { 1, 11, 12, 13, 14, 15 };
         private static readonly Dictionary<ulong, JsonData> byUid = new Dictionary<ulong, JsonData>();
         private static readonly Dictionary<string, JsonData> byAccount = new Dictionary<string, JsonData>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, float> inviteSentUntil = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
         private static readonly FieldInfo DetailRoleField = typeof(FriendDetailNewCtrl).GetField(
             "m_roleID", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
         private static FChatPanel chat;
@@ -67,6 +68,7 @@ namespace WemobaLan
             GodxLeaderboards.bots.Clear();
             byUid.Clear();
             byAccount.Clear();
+            inviteSentUntil.Clear();
             SNGFriendDataCache.GetSortedSNGFriendInfoList().Clear();
             GodxLeaderboards.accounts.Clear();
             GodxLeaderboards.boards.Clear();
@@ -103,6 +105,7 @@ namespace WemobaLan
                 string account = LanProtocol.GetString(row, "account", "");
                 if (item != null && item.sendBtn == go)
                 {
+                    inviteSentUntil[account] = Time.realtimeSinceStartup + 30f;
                     WemobaSocial.Invite(account);
                     try { item.ResetBtn(true); } catch { }
                 }
@@ -149,6 +152,7 @@ namespace WemobaLan
                 PVPTeamPanelCtrl panel = WemobaLanNativeRoomUI.ActiveTeamPanel;
                 if (WemobaLanSession.IsOnlineRoom && panel != null && panel.gameObject != null && panel.gameObject.activeInHierarchy)
                 {
+                    float now = Time.realtimeSinceStartup;
                     Component[] items = panel.gameObject.GetComponentsInChildren(typeof(PVPTeamFriendItemCtrl), false);
                     if (items != null)
                     {
@@ -158,16 +162,34 @@ namespace WemobaLan
                             if (item == null || item.itemData == null || item.itemData.info == null) continue;
                             JsonData row;
                             if (!byUid.TryGetValue(item.itemData.info.ullRoleID, out row) || row == null) continue;
+                            string account = LanProtocol.GetString(row, "account", "");
+                            bool canInvite = WemobaSocial.CanInvite(row);
+                            bool recentlySent = canInvite && IsInvitePending(account, now);
+                            if (!canInvite && account.Length > 0) inviteSentUntil.Remove(account);
+
                             if (item.sendBtn != null)
                             {
                                 UIEventListener.Get(item.sendBtn).onClick = ClickNative;
-                                item.sendBtn.SetActive(WemobaSocial.CanInvite(row));
+                                bool showBtn = canInvite && !recentlySent;
+                                if (item.sendBtn.activeSelf != showBtn) item.sendBtn.SetActive(showBtn);
+                                if (showBtn) EnsureNotGray(item.sendBtn);
                             }
                             if (item.playHead != null && item.playHead.gameObject != null)
                                 UIEventListener.Get(item.playHead.gameObject).onClick = ClickNative;
-                            if (item.hadSendObj != null) item.hadSendObj.SetActive(false);
+                            if (item.hadSendObj != null && item.hadSendObj.activeSelf != recentlySent)
+                                item.hadSendObj.SetActive(recentlySent);
                             if (item.timeTxt != null) item.timeTxt.text = "";
-                            if (item.onLineTxt != null) item.onLineTxt.text = WemobaSocialPanel.Status(row);
+
+                            bool rightOccupied = canInvite || recentlySent;
+                            int labelW = rightOccupied ? 84 : 168;
+                            if (item.onLineTxt != null)
+                            {
+                                FitLabelWidth(item.onLineTxt, labelW, 18);
+                                item.onLineTxt.text = WemobaSocialPanel.RoomFriendStatus(row);
+                            }
+                            if (item.rankTxt != null) FitLabelWidth(item.rankTxt, labelW, 18);
+                            if (item.playHead != null && item.playHead.nameTxt != null)
+                                FitLabelWidth(item.playHead.nameTxt, 168, 18);
                         }
                     }
                 }
@@ -182,6 +204,45 @@ namespace WemobaLan
                     UIEventListener.Get(chat.btnSendCost).onClick = chat.chatSender.OnBtnSendClick;
             }
             catch { }
+        }
+
+        private static bool IsInvitePending(string account, float now)
+        {
+            if (string.IsNullOrEmpty(account)) return false;
+            float until;
+            if (!inviteSentUntil.TryGetValue(account, out until)) return false;
+            if (now >= until)
+            {
+                inviteSentUntil.Remove(account);
+                return false;
+            }
+            return true;
+        }
+
+        private static void EnsureNotGray(GameObject go)
+        {
+            if (go == null) return;
+            Component[] widgets = go.GetComponentsInChildren(typeof(UIWidget), true);
+            if (widgets == null) return;
+            for (int i = 0; i < widgets.Length; i++)
+            {
+                UIWidget w = widgets[i] as UIWidget;
+                if (w != null && w.Gray)
+                {
+                    PauseEffect.MakeGray(go, false);
+                    return;
+                }
+            }
+        }
+
+        private static void FitLabelWidth(UILabel lbl, int width, int height)
+        {
+            if (lbl == null) return;
+            if (lbl.overflowMethod != UILabel.Overflow.ShrinkContent)
+                lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
+            if (lbl.maxLineCount != 1) lbl.maxLineCount = 1;
+            if (lbl.width != width) lbl.width = width;
+            if (lbl.height != height) lbl.height = height;
         }
 
         private static int Compare(CSSimRole a, CSSimRole b)
@@ -262,6 +323,7 @@ namespace WemobaLan
             installed.Clear();
             byUid.Clear();
             byAccount.Clear();
+            inviteSentUntil.Clear();
             GodxLeaderboards.accounts.Clear();
 
             for (int i = 0; i < directory.Count; i++)
@@ -287,7 +349,10 @@ namespace WemobaLan
                     CSRoleState state = new CSRoleState();
                     state.ullRoleID = uid;
                     int online = LanProtocol.GetInt(row, "state", 0);
-                    state.bOnlineState = (byte)(online == 0 ? 3 : online == 1 ? 1 : 2);
+                    bool avail = LanProtocol.GetBool(row, "available", false);
+                    // Friends waiting in another room (state==2 && available) are invitable -> treat as online (1)
+                    // so native PVPTeamPanelCtrl sorts them at top and never greys out the 邀请 button.
+                    state.bOnlineState = (byte)(online == 0 ? 3 : (online == 1 || (online == 2 && avail)) ? 1 : 2);
                     PlayerDataManager.Instance.SetPlayerOnlineState(uid, state);
                     friends.Add(role);
                     installed.Add(uid);
