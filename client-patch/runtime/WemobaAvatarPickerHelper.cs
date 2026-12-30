@@ -289,12 +289,14 @@ namespace WemobaLan
                     {
                         lastPopulatedHeadPanelId = id;
                         Messenger.Broadcast("UI_RoleHeadListUpdate");
-                        commonCount = CountActiveChildren(panel.RoleCommonHeadContainer);
-                        heroCount = CountActiveChildren(panel.RoleHeroHeadContainer);
-                        populated = commonCount > 0 || heroCount > 0;
                     }
                 }
-                if (populated)
+                if (lastFixedHeadPanelId != id || CountActiveChildren(panel.RoleHeroHeadContainer) < 70)
+                    WemobaAvatarCatalogHelper.EnsureAllPlayableHeroAvatars(panel);
+
+                commonCount = CountActiveChildren(panel.RoleCommonHeadContainer);
+                heroCount = CountActiveChildren(panel.RoleHeroHeadContainer);
+                if (commonCount > 0 || heroCount > 0)
                 {
                     bool countChanged = lastFixedHeadPanelId != id || lastFixedCommonCount != commonCount || lastFixedHeroCount != heroCount;
                     if (countChanged)

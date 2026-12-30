@@ -608,6 +608,7 @@ namespace WemobaLan
                     HideInterfaceIfActiveOnly("PVPSelectPanel");
                     HideInterfaceIfActiveOnly("PVPMapIntroduce");
                     HideInterfaceIfActiveOnly("BattleChat");
+                    HideInterfaceIfActiveOnly("UI_PVPTeamPanel");
                     HideInterfaceIfActiveOnly("UI_PVPHeroSelect");
                 }
             }
@@ -1208,7 +1209,15 @@ namespace WemobaLan
                 }
             }
 
-            if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeInHierarchy)
+            if (WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                HideInterfaceIfActiveOnly("UI_PVPTeamPanel");
+                if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeSelf)
+                {
+                    ActiveTeamPanel.gameObject.SetActive(false);
+                }
+            }
+            else if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeInHierarchy)
             {
                 RefreshTeamPanel(ActiveTeamPanel);
             }
@@ -2939,8 +2948,17 @@ namespace WemobaLan
 
                 if (UIEntryMgr.Instance != null)
                 {
-                    // Hide UI_PVPTeamPanel & Money first so 3D Hero Select renders cleanly without overlap
+                    // Explicitly hide PVPTEAM_ENTRY (0x1d) and UI_PVPTeamPanel even if CurrentEntryLogic changed
+                    // (e.g. after viewing FriendDetailNewCtrl inside the room), preventing room/hero-select overlap.
+                    UIEntryMgr.Instance.Hide((UIEntryFun)0x1d);
                     UIEntryMgr.Instance.Hide();
+                    HideInterfaceIfActiveOnly("UI_PVPTeamPanel");
+                    HideInterfaceIfActiveOnly("FriendDetailNew");
+                    HideInterfaceIfActiveOnly("FriendDetail");
+                    if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeSelf)
+                    {
+                        ActiveTeamPanel.gameObject.SetActive(false);
+                    }
                     UIEntryMgr.Instance.Entry((UIEntryFun)0x29, null);
                     EnsureNonNullCurrentEntryLogic((UIEntryFun)0x29);
                     BroadcastRegBackImp(_heroSelectBackCallback);
@@ -3108,6 +3126,11 @@ namespace WemobaLan
                 return;
             }
             ActiveHeroSelectPanel = ctrl;
+            HideInterfaceIfActiveOnly("UI_PVPTeamPanel");
+            if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeSelf)
+            {
+                ActiveTeamPanel.gameObject.SetActive(false);
+            }
             BroadcastRegBackImp(_heroSelectBackCallback);
             try
             {
@@ -3951,6 +3974,28 @@ namespace WemobaLan
                 _pendingReturnToRoomPanel = false;
                 ReturnFromHeroSelectToRoomPanel();
                 return;
+            }
+
+            // Mutual-exclusion watchdog: UI_PVPTeamPanel and UI_PVPHeroSelect must never overlap.
+            if (WemobaLanSession.PickingHeroViaNativeUI)
+            {
+                if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeSelf)
+                {
+                    ActiveTeamPanel.gameObject.SetActive(false);
+                }
+                if (UIManager.Instance != null)
+                {
+                    GameObject teamGo = UIManager.Instance.GetInterface("UI_PVPTeamPanel");
+                    if (teamGo != null && teamGo.activeSelf) teamGo.SetActive(false);
+                }
+            }
+            else if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeInHierarchy)
+            {
+                if (UIManager.Instance != null)
+                {
+                    GameObject heroGo = UIManager.Instance.GetInterface("UI_PVPHeroSelect");
+                    if (heroGo != null && heroGo.activeSelf) heroGo.SetActive(false);
+                }
             }
 
             if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeInHierarchy)
