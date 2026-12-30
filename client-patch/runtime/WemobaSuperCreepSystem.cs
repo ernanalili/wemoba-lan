@@ -5,6 +5,7 @@ using MAMI;
 using MAMI_Logic;
 using Moba;
 using Moba.MeshMap;
+using Moba.ResPool;
 using MobaResDBMeta;
 
 namespace WemobaLan
@@ -93,7 +94,77 @@ namespace WemobaLan
         private static readonly Type[] _twoIntParamTypes = new Type[] { typeof(int), typeof(int) };
         private static readonly object[] _tipInvokeArgs = new object[2];
 
+        private struct Wave
+        {
+            internal PVCSpawnMgr Manager;
+            internal int Path, Camp, Res, X, Y, Z, Direction, Step, Radius, Remaining, LastFrame;
+            internal int Hp, Attack, Armor, MagicDef;
+        }
+
+        private struct VisualEntry
+        {
+            internal BattleActor Actor;
+            internal int Id;
+        }
+
+        private static readonly List<Wave> Pending = new List<Wave>(6);
+        private static readonly List<VisualEntry> Visuals = new List<VisualEntry>(12);
+        private static readonly LogicVector3[] Reserved = new LogicVector3[2];
+        private static WemobaAuthNavEngine _spawnNav;
+        private static readonly int[] SpawnColumns = new int[] { 1, -1, 0, -2, 2, -3, 3 };
+        private static readonly Callback<ResPoolNodeMgr, ResCollector> CollectCannons = CollectClassicCannons;
+        private static readonly Callback<ResPoolNodeMgr> PoolCannons = PoolClassicCannons;
+
+        // Match Messenger's typed event contract without invoking generic AddListener/RemoveListener.
+        private static void BindOnce(string key, Delegate handler, bool add)
+        {
+            Delegate chain;
+            Messenger.eventTable.TryGetValue(key, out chain);
+            if (chain != null) chain = Delegate.Remove(chain, handler);
+            if (add)
+            {
+                Messenger.OnListenerAdding(key, handler);
+                chain = Delegate.Combine(chain, handler);
+            }
+            if (chain == null) Messenger.eventTable.Remove(key);
+            else Messenger.eventTable[key] = chain;
+        }
+
+        internal static void PrepareClassicPool(GroupSpawnDesc desc, string mapName)
+        {
+            bool classic = desc != null && WemobaGraphicsQuality.NormalizeMapName(mapName) == "moba2";
+            BindOnce("OnCollectRole", CollectCannons, classic);
+            BindOnce("OnPreLoadRole", PoolCannons, false);
+        }
+
+        private static void CollectClassicCannons(ResPoolNodeMgr mgr, ResCollector collector)
+        {
+            BindOnce("OnCollectRole", CollectCannons, false);
+            mgr.CollectDogface(SUPER_RES_BLUE_STD, collector);
+            mgr.CollectDogface(SUPER_RES_RED_STD, collector);
+            BindOnce("OnPreLoadRole", PoolCannons, true);
+        }
+
+        private static void PoolClassicCannons(ResPoolNodeMgr mgr)
+        {
+            BindOnce("OnPreLoadRole", PoolCannons, false);
+            mgr.PreLoadActor(SUPER_RES_BLUE_STD);
+            mgr.PreLoadActor(SUPER_RES_RED_STD);
+        }
+
+        internal static void CancelClassicPool()
+        {
+            BindOnce("OnCollectRole", CollectCannons, false);
+            BindOnce("OnPreLoadRole", PoolCannons, false);
+        }
+
         internal static void Reset()
+        {
+            CancelClassicPool();
+            ResetWaves();
+        }
+
+        internal static void ResetWaves()
         {
             _boundBattle = null;
             ResetStateInternal();
@@ -102,6 +173,9 @@ namespace WemobaLan
         private static void ResetStateInternal()
         {
             _activeMapId = 0;
+            _spawnNav = null;
+            Pending.Clear();
+            Visuals.Clear();
             _targetsScanned = false;
             _mapHasBarracksBuilding = false;
             _blueReinforcedCount = 0;
@@ -261,7 +335,6 @@ namespace WemobaLan
             {
                 return;
             }
-            _lastSuperWaveAccuMs[seekPathId] = accuMs;
 
             if (!_targetsScanned)
             {
@@ -283,46 +356,192 @@ namespace WemobaLan
             bool allThreeUnlocked = (unlockedCount >= 3);
             int spawnCount = allThreeUnlocked ? 2 : 1;
 
-            int targetMaxHp;
-            int targetAtk;
-            int targetArmor;
-            int targetMagicDef;
-            ComputeDeterministicSuperStats(accuMs, allThreeUnlocked, out targetMaxHp, out targetAtk, out targetArmor, out targetMagicDef);
+            int radius = Math.Max(8000, ActorDataBase.GetBodyRadius(superResId));
+            Wave wave = new Wave {
+                Manager = mgr, Path = seekPathId, Camp = campId, Res = superResId, Remaining = spawnCount,
+                X = firstCfg.X, Y = firstCfg.Y, Z = firstCfg.Z, Direction = firstCfg.iDirection, Radius = radius,
+                Step = radius + Math.Max(radius, ActorDataBase.GetBodyRadius(firstResId)) + 1000
+            };
+            ComputeDeterministicSuperStats(accuMs, allThreeUnlocked, out wave.Hp, out wave.Attack,
+                out wave.Armor, out wave.MagicDef);
+            // Deduplicate only after the entire wave is either placed or owned by the retry queue.
+            if (!SpawnWave(battle, ref wave)) Pending.Add(wave);
+            _lastSuperWaveAccuMs[seekPathId] = accuMs;
+        }
 
-            BattleTeam team = (campId == 1) ? battle.BlueTeam : battle.RedTeam;
-            if (team == null || team.Members == null)
+        internal static void RetryWaves(Battle battle)
+        {
+            if (battle == null || battle != _boundBattle) return;
+            for (int i = 0; i < Pending.Count; ++i)
             {
-                return;
+                Wave wave = Pending[i];
+                if (wave.LastFrame == battle.FrameCount) continue;
+                if (SpawnWave(battle, ref wave)) Pending.RemoveAt(i--);
+                else Pending[i] = wave;
             }
+        }
 
-            for (int s = 0; s < spawnCount; s++)
+        private static bool SpawnWave(Battle battle, ref Wave wave)
+        {
+            wave.LastFrame = battle.FrameCount;
+            BattleTeam team = wave.Camp == 1 ? battle.BlueTeam : battle.RedTeam;
+            if (team == null || team.Members == null || battle.m_AIMapPathSystem == null ||
+                battle.m_AIMapPathSystem.m_MobaPathList == null) return false;
+            List<LogicVector3> path = battle.m_AIMapPathSystem.GetMobaSeekPath(wave.Path);
+            if (path == null || path.Count == 0) return false;
+            MapSpec spec = battle.mMeshMap.GetMapSpec();
+            int x = wave.X + spec.LeftDownPointX, z = wave.Y + spec.LeftDownPointZ;
+            if (_spawnNav == null)
+                _spawnNav = new WemobaAuthNavEngine(WemobaAuthNavData.Load(_activeMapId.ToString()));
+
+            // First seven rows use the initial tangent. Expand along actual segments, bounded
+            // to the spawn end of the lane so congestion cannot teleport a cannon to the front.
+            int count = 0, travelled = 0, step = wave.Step;
+            int ox = x, oz = z;
+            for (int i = 0; i < path.Count && count < wave.Remaining && travelled < 14 * step; ++i)
             {
-                MapMonsterCfg anchorCfg = firstCfg;
-                if (s == 1 &&
-                    groupSpawnOne.iMonsterNum >= 2 &&
-                    groupSpawnOne.astMonsterList.Length >= 2 &&
-                    groupSpawnOne.astMonsterList[1] != null)
+                int dx = path[i].x - ox, dz = path[i].z - oz;
+                int length = WemobaSmartAiV2.IntSqrt64((long)dx * dx + (long)dz * dz);
+                if (length < step && travelled == 0) continue;
+                if (length == 0) continue;
+                int ux = (int)((long)dx * step / length), uz = (int)((long)dz * step / length);
+                int start = travelled == 0 ? 0 : step;
+                int end = Math.Min(14 * step - travelled, travelled == 0 ? Math.Max(length, 6 * step) : length);
+                for (int d = start; d <= end && count < wave.Remaining; d += step)
                 {
-                    anchorCfg = groupSpawnOne.astMonsterList[1];
+                    int cx = ox + (int)((long)dx * d / length), cz = oz + (int)((long)dz * d / length);
+                    for (int j = 0; j < SpawnColumns.Length && count < wave.Remaining; ++j)
+                    {
+                        int side = SpawnColumns[j];
+                        int px = cx - side * uz, pz = cz + side * ux;
+                        long a = (long)px - x, b = (long)pz - z;
+                        long gap = step - 100;
+                        if (a*a + b*b < gap*gap) continue;
+                        if (count != 0)
+                        {
+                            a = (long)px - Reserved[0].x;
+                            b = (long)pz - Reserved[0].z;
+                            if (a*a + b*b < gap*gap) continue;
+                        }
+                        if (FreeCannonSlot(battle, px, pz, wave.Radius))
+                            Reserved[count++] = new LogicVector3(px, 0, pz);
+                    }
                 }
-
-                _reusableSpawnCfg.iResId = superResId;
-                _reusableSpawnCfg.X = anchorCfg.X;
-                _reusableSpawnCfg.Y = anchorCfg.Y;
-                _reusableSpawnCfg.Z = anchorCfg.Z;
-                _reusableSpawnCfg.iDirection = anchorCfg.iDirection;
-                _reusableSpawnCfg.iCampId = campId;
+                travelled += length;
+                ox = path[i].x;
+                oz = path[i].z;
+            }
+            if (count != wave.Remaining) return false;
+            for (int i = 0; i < count; ++i)
+            {
+                _reusableSpawnCfg.iResId = wave.Res;
+                _reusableSpawnCfg.X = Reserved[i].x - spec.LeftDownPointX;
+                _reusableSpawnCfg.Y = Reserved[i].z - spec.LeftDownPointZ;
+                _reusableSpawnCfg.Z = wave.Z;
+                _reusableSpawnCfg.iDirection = wave.Direction;
+                _reusableSpawnCfg.iCampId = wave.Camp;
                 _reusableSpawnCfg.iKillSeq = 0;
+                int before = team.Members.Count;
+                wave.Manager.CreateBattleActor(_reusableSpawnCfg, -1, wave.Path);
+                if (team.Members.Count <= before) return false;
+                BattleActor spawned = team.Members[before];
+                ApplyDeterministicSuperStats(spawned, wave.Res, wave.Hp, wave.Attack, wave.Armor, wave.MagicDef);
+                --wave.Remaining;
+            }
+            return true;
+        }
 
-                int beforeCount = team.Members.Count;
-                mgr.CreateBattleActor(_reusableSpawnCfg, -1, seekPathId);
+        private static bool FreeCannonSlot(Battle battle, int x, int z, int radius)
+        {
+            int poly, dx, dz;
+            if (!_spawnNav.ContainsPointD4(x, z, out poly) ||
+                _spawnNav.NearWallD4(x, z, x, z, radius, out dx, out dz)) return false;
+            return ClearOfActors(battle.BlueTeam, x, z, radius) && ClearOfActors(battle.RedTeam, x, z, radius);
+        }
 
-                if (team.Members.Count > beforeCount)
+        private static bool ClearOfActors(BattleTeam team, int x, int z, int radius)
+        {
+            for (int i = 0; i < team.Members.Count; ++i)
+            {
+                BattleActor other = team.Members[i];
+                if (other == null || other.actorInfo == null || other.actorInfo.Transform == null || other.actorInfo.IsDead()) continue;
+                LogicVector3 p = other.actorInfo.Transform.position;
+                long u = (long)p.x - x, v = (long)p.z - z;
+                long clearance = radius + (long)other.radius + 100;
+                if (u * u + v * v < clearance * clearance) return false;
+            }
+            return true;
+        }
+
+        private static readonly FieldInfo ColorTracks = typeof(MtlEffEntry).GetField("changeColorTrack",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo BodyMaterials = typeof(MtlEffEntry).GetField("coreBodyMtl",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        private static readonly FieldInfo BodyRenderers = typeof(MtlEffEntry).GetField("coreBodyRender",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        internal static void FlushCannonVisuals()
+        {
+            if (Visuals.Count == 0) return;
+            for (int i = 0; i < Visuals.Count; ++i)
+            {
+                VisualEntry item = Visuals[i];
+                BattleActor actor = item.Actor;
+                if (actor.ActorId != item.Id || actor.OwnerBattle != _boundBattle ||
+                    !WemobaAiVisionAndDodge.IsActorAliveValid(actor)) continue;
+                ResetCannonVisual(actor.actorInfo);
+                RefreshHeadBloodVisualOnly(actor.actorInfo);
+            }
+            Visuals.Clear();
+        }
+
+        private static void ResetCannonVisual(ActorInfo info)
+        {
+            WemobaLanDetRandom.BeginVisualOnlyScope();
+            try
+            {
+                MtlEffEntry effect = info.mtlEff;
+                if (effect == null) return;
+                // Awake caches per-renderer instances. Never touch shared prefab materials.
+                System.Collections.IList tracks = (System.Collections.IList)ColorTracks.GetValue(effect);
+                List<UnityEngine.Material> materials = (List<UnityEngine.Material>)BodyMaterials.GetValue(effect);
+                List<UnityEngine.Renderer> renderers = (List<UnityEngine.Renderer>)BodyRenderers.GetValue(effect);
+                if (tracks == null || materials == null || renderers == null) return;
+                // OnReset dereferences every cached shader, even after the first dirty one.
+                for (int i = 0; i < materials.Count; ++i)
+                    if (materials[i] == null || materials[i].shader == null) return;
+                bool dirty = tracks.Count != 0 || effect.hideFlag || effect.EffectPlayerAlpha != 1f;
+                for (int i = 0; !dirty && i < renderers.Count; ++i)
+                    dirty = renderers[i] != null && !renderers[i].enabled;
+                for (int i = 0; !dirty && i < materials.Count; ++i)
                 {
-                    BattleActor spawned = team.Members[team.Members.Count - 1];
-                    ApplyDeterministicSuperStats(spawned, superResId, targetMaxHp, targetAtk, targetArmor, targetMagicDef);
+                    UnityEngine.Material m = materials[i];
+                    dirty = (m.HasProperty("_Color") && m.GetColor("_Color") != UnityEngine.Color.white) ||
+                        m.shader.name.IndexOf("-Transparent", StringComparison.Ordinal) >= 0;
+                    string[] keys = m.shaderKeywords;
+                    for (int j = 0; !dirty && keys != null && j < keys.Length; ++j)
+                        dirty = keys[j].StartsWith("_RIM_", StringComparison.Ordinal);
+                }
+                if (!dirty) return;
+                tracks.Clear();
+                effect.hideFlag = false;
+                effect.OnReset();
+                // SetClear also walks uncached child materials without null checks.
+                effect.EffectPlayerAlpha = 1f;
+                for (int i = 0; i < materials.Count; ++i)
+                {
+                    UnityEngine.Material m = materials[i];
+                    if (m == null || m.shader == null) continue;
+                    m.DisableKeyword("_RIM_OFF");
+                    m.DisableKeyword("_RIM_BLUE");
+                    m.DisableKeyword("_RIM_GOLD");
+                    m.DisableKeyword("_RIM_HARD");
+                    m.DisableKeyword("_RIM_IMAGE");
+                    if (m.HasProperty("_Color")) effect.ChangeColorShaderEnd(m);
                 }
             }
+            finally { WemobaLanDetRandom.EndVisualOnlyScope(); }
         }
 
         private static bool EnsureBoundAndSupported5v5(Battle battle)
@@ -1056,7 +1275,7 @@ namespace WemobaLan
                 attrib.SetAttrBase(AttrType.EN_ATTR_MAGIC_DEF, targetMagicDef);
             }
 
-            RefreshHeadBloodVisualOnly(actor.actorInfo);
+            Visuals.Add(new VisualEntry { Actor = actor, Id = actor.ActorId });
         }
 
         private static int ResolveActorCampId(BattleActor actor)

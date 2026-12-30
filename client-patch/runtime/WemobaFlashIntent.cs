@@ -163,6 +163,11 @@ namespace WemobaLan
         {
             if (rec != null && e != null && e.Finger != null && rec.GestureIndex == e.Finger.Index)
             {
+                if (rec.SkillID == WemobaHeroFixes.SmiteId)
+                {
+                    rec.visible = WemobaFlashIntent.Drag(e, rec.swipeTolerance);
+                    if (rec.visible) WemobaSkillCancelFix.BeginSmiteDrag(rec);
+                }
                 WemobaSkillCancelFix.EnforceTapSkillOutCoe(rec);
                 if (rec.SkillID == FlashId)
                 {
@@ -174,7 +179,10 @@ namespace WemobaLan
 
         public static bool IsSkillDrag(SkillRecognize rec, FingerEvent e)
         {
-            return WemobaFlashIntent.Drag(e, rec.swipeTolerance);
+            bool drag = WemobaFlashIntent.Drag(e, rec.swipeTolerance);
+            // The native tap handler skips OnFingerMove, so this runs only at lift for Smite.
+            if (drag && rec.SkillID == WemobaHeroFixes.SmiteId) WemobaSkillCancelFix.BeginSmiteDrag(rec);
+            return drag;
         }
     }
 }

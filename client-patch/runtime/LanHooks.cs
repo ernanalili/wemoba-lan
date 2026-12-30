@@ -573,6 +573,7 @@ namespace WemobaLan
 
         public static void EnsureOfflineModeClean()
         {
+            WemobaSuperCreepSystem.Reset();
             ClearHoldNormalAttackState();
             ClearOnlineLocalTargetSwitchCaches(true);
             WemobaOfflineCustomRoom.ResetAllState(true);
@@ -6424,6 +6425,7 @@ namespace WemobaLan
                     _menuChangeStarted = true;
                     _postBattleExitArmedAt = now;
                     Time.timeScale = 1f;
+                    WemobaSuperCreepSystem.CancelClassicPool();
                     WemobaGraphicsQuality.ClearBattleSceneSelection();
                     // LAN/PVC never receives BattleSVREndResponse. Set MATCHEND and
                     // stop native PVP reconnect before PreLoadSceneFinish checks IsInBattle().
@@ -10707,6 +10709,7 @@ namespace WemobaLan
         public static void PostProcessPvpGroupSpawnDesc(MobaResDBMeta.GroupSpawnDesc desc, string mapName)
         {
             WemobaSurrenderAndModeRules.NormalizeAramGroupSpawnPaths(desc, mapName);
+            WemobaSuperCreepSystem.PrepareClassicPool(desc, mapName);
         }
 
         // --- Item 4: Fixed Deterministic BattleActorPicker.outViewRange Online ---
@@ -12330,8 +12333,8 @@ namespace WemobaLan
             BattleInputArgs_PlaySkill args = input != null && input.cmdId == 4 ? input.args as BattleInputArgs_PlaySkill : null;
             if (args != null && IsRecall(args.skillID) && WemobaSurrenderAndModeRules.IsAramMode()) return true;
             if (args != null && args.skillID == FlashId) return ConsumeFlash(ai, args);
-            if (args != null && ai != null && ai.m_Owner != null && !ai.m_Owner.IsInvalid &&
-                WemobaCastContinuation.Direct(ai, args)) return true;
+            if (args != null && args.skillID != WemobaHeroFixes.SmiteId && ai != null && ai.m_Owner != null &&
+                !ai.m_Owner.IsInvalid && WemobaCastContinuation.Direct(ai, args)) return true;
             if (WemobaHeroFixes.TryConsumeRunAttackSummonerCmd(ai, input))
             {
                 return true;
@@ -12654,6 +12657,7 @@ namespace WemobaLan
         {
             if (!WemobaLanSession.IsOnlineGame)
             {
+                WemobaSuperCreepSystem.RetryWaves(BattleUitls.CurrentBattle);
                 WemobaSurrenderAndModeRules.TickOfflineFrame();
             }
         }
@@ -12817,6 +12821,7 @@ namespace WemobaLan
 
         public static void OnLocalDriverDeInit()
         {
+            WemobaSuperCreepSystem.Reset();
             WemobaInputBuffer.ResetForBattle();
             WemobaHdTouchProxy.Clear();
             WemobaSmartAiV2.ResetMatchState();
@@ -12847,12 +12852,15 @@ namespace WemobaLan
 
         public static void OnGamePlayUpdate()
         {
+            WemobaHeroFixes.FlushSmiteReports();
+            WemobaSuperCreepSystem.FlushCannonVisuals();
             WemobaPracticeSandbox.TickUi();
             WemobaPveSandbox.OnGamePlayUpdate();
         }
 
         public static void OnMainEntryShowPkg3(MainEntryCtrl ctrl)
         {
+            WemobaSuperCreepSystem.CancelClassicPool();
             WemobaBattleMapTheme.CleanupBattleTheme();
             WemobaSingleplayerCampaign.SanitizeBotNamePool();
             WemobaSingleplayerCampaign.CleanMainEntryDeadButtons(ctrl);

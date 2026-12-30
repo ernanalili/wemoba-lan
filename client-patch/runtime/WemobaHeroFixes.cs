@@ -52,6 +52,7 @@ namespace WemobaLan
             }
             _rotToHitWriteIdx = 0;
             Array.Clear(crystalHits, 0, crystalHits.Length);
+            SmiteReports.Clear();
         }
 
         // ==================== Batch H2: Whitelisted Skill-Node Fixes ====================
@@ -536,7 +537,7 @@ namespace WemobaLan
 
         public static bool IsActorInProtectedSkillCast(BattleActor actor)
         {
-            if (actor == null || actor.IsInvalid)
+            if (actor == null || actor.m_isInvalid)
             {
                 return false;
             }
@@ -1812,6 +1813,159 @@ namespace WemobaLan
             return CapIndexCheck.IsSummonerSkill(data.iCapIndex);
         }
 
+        internal const int SmiteId = 9000009;
+
+        // BattleInfo.SetDamageSpaceTime samples the local real-time clock. Report on render only.
+        private static readonly List<BattleActor> SmiteReports = new List<BattleActor>(4);
+
+        internal static void FlushSmiteReports()
+        {
+            if (SmiteReports.Count == 0) return;
+            for (int i = 0; i < SmiteReports.Count; ++i)
+            {
+                BattleActor actor = SmiteReports[i];
+                if (actor.OwnerBattle != null && actor.OwnerBattle == BattleUitls.CurrentBattle && BattleUitls.isPlayer(actor))
+                    MAMI.CoreEntry.gameContext.battleInfo.SetDamageSpaceTime();
+            }
+            SmiteReports.Clear();
+        }
+
+        internal static bool SmiteWindow(MobaSkill skill)
+        {
+            if (skill.skillData.iSkillId != SmiteId) return false;
+            LogicState state = skill.owner.behavior.logicMovement.state;
+            return state != null && SmiteWindow(state.stateId);
+        }
+
+        private static bool SmiteWindow(ActorStateId state)
+        {
+            return state == ActorStateId.Standing || state == ActorStateId.Running ||
+                state == ActorStateId.Attacking || state == ActorStateId.RunAttack || state == ActorStateId.Spell;
+        }
+
+        // Mirror PreClick / IsCanCastSkill except for IsNotCastingSkill. Recheck on the input frame.
+        internal static bool CanSmite(MobaSkill skill)
+        {
+            BattleActor owner = skill.owner.battleActor;
+            BattleActorBuffCtrlEffect ctrl = owner.BuffCtrl;
+            string failure = string.Empty;
+            return WemobaAiVisionAndDodge.IsActorAliveValid(owner) &&
+                owner.mAutoCtrl != null && owner.mAutoCtrl.IsAICanUICmd() &&
+                !IsSkillCasterDisabledBeforeTrigger(skill) && !skill.IsPassive() && !skill.IsPlaying() &&
+                skill.iRestCoolDownFrames <= 0 && skill.mConsume.IsEnough() &&
+                owner.OwnerBattle.GetBattleSkillPtSystem().IsSkillUnlock(owner.actorInfo, skill.skillData.iCapIndex / 10) &&
+                !ctrl.IsInStory() && !ctrl.IsInDebuff() && ctrl.mSelfCtrl.CanNormalAttack() &&
+                ctrl.mSelfCtrl.CanCastSkill() && !owner.actorInfo.attrib.GetState(ActorStateType.EPSI_CAN_NOT_SPELL_ATTACK) &&
+                !owner.mTomatoMgr.HasTomato(Moba.Tomato.TomatoDef.Silence) &&
+                owner.mTomatoMgr.CanCastSkillEx(skill.skillData) && owner.mTomatoMgr.CanCastSkill(ref failure);
+        }
+
+        private static long SmiteDistanceSq(LogicVector3 a, LogicVector3 b)
+        {
+            long x = (long)a.x - b.x, z = (long)a.z - b.z;
+            return x * x + z * z;
+        }
+
+        private static bool SmiteTarget(MobaSkill skill, BattleActor target)
+        {
+            BattleActor owner = skill.owner.battleActor;
+            // IsDogface includes bosses (type 3), unlike the generic picker which groups them with heroes.
+            if (target == null || !target.IsDogface() ||
+                !WemobaAiVisionAndDodge.CanTarget(owner, target)) return false;
+            long range = skill.GetAttackDistance(target);
+            return SmiteDistanceSq(skill.owner.Transform.position, target.actorInfo.Transform.position) <= range * range;
+        }
+
+        private static void CastSmite(MobaSkill skill, BattleInputArgs_PlaySkill args)
+        {
+            BattleActor owner = skill.owner.battleActor;
+            Battle battle = owner.OwnerBattle;
+            BattleActor best = null;
+            if (!args.bManual && SmiteTarget(skill, owner.curAim)) best = owner.curAim;
+            if (best == null)
+            {
+                LogicVector3 point = args.bManual ? args.dst : skill.owner.Transform.position;
+                long nearest = long.MaxValue;
+                BattleTeam enemy = battle.GetOppositeTeam(owner.Team);
+                for (int side = 0; side < 2; ++side)
+                {
+                    BattleTeam team = side == 0 ? enemy : battle.WhiteTeam;
+                    if (team == null) continue;
+                    List<BattleActor> actors = team.Members;
+                    for (int i = 0; i < actors.Count; ++i)
+                    {
+                        BattleActor target = actors[i];
+                        if (!SmiteTarget(skill, target)) continue;
+                        long distance = SmiteDistanceSq(point, target.actorInfo.Transform.position);
+                        if (best == null || distance < nearest || (distance == nearest && target.ActorId < best.ActorId))
+                        {
+                            best = target;
+                            nearest = distance;
+                        }
+                    }
+                }
+            }
+            if (best != null) PlaySmite(skill, best);
+        }
+
+        // Use a separate flow like combo Flash. Keep the original connected node templates
+        // (including Hurt #8 -> hit effect #5) and never enter SkillStart or AttackLS.
+        internal static bool PlaySmite(MobaSkill skill, BattleActor target)
+        {
+            if (!SmiteWindow(skill) || !CanSmite(skill) || !SmiteTarget(skill, target)) return false;
+            BattleActor owner = skill.owner.battleActor;
+            SkillFlowMgr mgr = BattleDriver.Instance.skillFlowMgr;
+            string path = skill.owner.GetReplaceSkillPath(SmiteId, skill.skillData.display);
+            string key = path + "#smite";
+            SkillFlow flow = mgr.GetCacheFlow(key);
+            if (flow == null)
+            {
+                StartNode start = (StartNode)SkillFlowMgr.ParseTemplateByLowerName(path).GetStartNode();
+                NormalAttack attack = (NormalAttack)start.output.outConnections[0].nextNodeTemplate;
+                SkillFlowTemplate effects = new SkillFlowTemplate();
+                for (int i = 0; i < attack.mQiaoYaoOut.outConnections.Count; ++i)
+                    effects.mSkillNodes.Add(attack.mQiaoYaoOut.outConnections[i].nextNodeTemplate);
+                if (start.output.outConnections.Count != 1 || attack.iId != 6 || attack.mDamageOut.outConnections.Count != 0 ||
+                    effects.mSkillNodes.Count != 3 || effects.mSkillNodes[0].iId != 4 || effects.mSkillNodes[1].iId != 7 ||
+                    effects.mSkillNodes[2].iId != 8 || ((HurtNode)effects.mSkillNodes[2]).OutOnStart.outConnections.Count != 1 ||
+                    ((HurtNode)effects.mSkillNodes[2]).OutOnStart.outConnections[0].nextNodeTemplate.iId != 5)
+                    throw new InvalidOperationException("Unexpected Smite graph: " + path);
+                flow = new SkillFlow(effects) { name = key };
+            }
+            SkillTriggerParam param = new SkillTriggerParam {
+                skillData = skill.skillData, iInstId = skill.GernerateInstId(),
+                specifiedTarget = target.actorInfo, specifiedPos = target.actorInfo.Transform.position,
+                findTarget = SkillFindTarget.FindBattleActor, bIsSetAttackState = false
+            };
+            owner.behavior.TriggerSkillCasting(skill, param);
+            if (IsSkillCasterDisabledBeforeTrigger(skill) || !SmiteTarget(skill, target)) return false;
+            SkillInfoCarrier info = SkillInfoCarrier.New().Construct();
+            info.attacker = skill.owner;
+            info.mobaSkill = skill;
+            info.iInstId = param.iInstId;
+            info.playSpeed = 10000;
+            SkillVarDomain domain = SkillVarDomain.New().Construct();
+            domain.SetVar("Attacker", SkillVar.New().Construct(owner));
+            domain.SetVar("Target", SkillVar.New().Construct(target));
+            int guid = mgr.PlayFlow(flow, info, domain);
+            flow.state = SkillFlowState.Running;
+            skill.AddFlow(new SkillFlowHandle { flow = flow, iFlowGuid = guid });
+            // NormalFinishedQianYao also clears the actor's shared CD. Pay only Smite's own costs.
+            skill.DoSkillCD();
+            skill.mConsume.DoConsume();
+            owner.behavior.TriggerFinishQianYao(skill);
+            for (int i = 0; i < flow.template.mSkillNodes.Count; ++i)
+                flow.ExecuteTemplateNode(flow.template.mSkillNodes[i], domain);
+            owner.behavior.OnMobaSkillCasted(skill, info);
+            owner.behavior.TriggerSkillCastFinished(skill, param);
+            BattleEventTriggerMgr events = owner.OwnerBattle.GetBattleEventTriggerMgr();
+            if (events != null) events.TrigBattleActorEvent(PveSpawnEventType.PVE_SPAWN_CASTSKILL, owner, SmiteId);
+            owner.m_AISystem.SetEnterBattle(true);
+            SmiteReports.Add(owner);
+            WemobaInputBuffer.Accept(owner.ActorId, SmiteId);
+            return true;
+        }
+
         // Bugfix #6B: Allow targeted summoner skills (Ignite/Exhaust/Smite) during RunAttack without interrupting spin
         public static bool TryConsumeRunAttackSummonerCmd(AISystem ai, BattleInput input)
         {
@@ -1820,21 +1974,22 @@ namespace WemobaLan
                 return false;
             }
             BattleActor owner = ai.m_Owner;
-            if (owner == null || owner.IsInvalid || owner.actorInfo == null || owner.actorInfo.attrib == null ||
-                owner.actorInfo.attrib.bIsDead || owner.actorInfo.behavior == null ||
-                owner.actorInfo.behavior.logicMovement == null || owner.actorInfo.behavior.logicMovement.state == null)
-            {
-                return false;
-            }
-            if (owner.actorInfo.behavior.logicMovement.state.stateId != ActorStateId.RunAttack)
-            {
-                return false;
-            }
             BattleInputArgs_PlaySkill playArgs = input.args as BattleInputArgs_PlaySkill;
-            if (playArgs == null)
+            if (playArgs == null) return false;
+            if (playArgs.skillID == SmiteId)
             {
-                return false;
+                if ((LanHooks.ShouldUseAuthoritativeNav() && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame) ||
+                    !ai.IsEnableCmd() || !WemobaAiVisionAndDodge.IsActorAliveValid(owner) ||
+                    owner.behavior == null || owner.behavior.logicMovement == null) return true;
+                MobaSkill smite = owner.behavior.FindMobaSkillById(SmiteId);
+                if (smite != null && smite.skillData != null && SmiteWindow(smite)) CastSmite(smite, playArgs);
+                return true;
             }
+            if (owner == null || owner.actorInfo == null || owner.actorInfo.attrib == null || owner.IsInvalid ||
+                owner.actorInfo.attrib.bIsDead || owner.behavior == null ||
+                owner.behavior.logicMovement == null || owner.behavior.logicMovement.state == null) return false;
+            ActorStateId state = owner.behavior.logicMovement.state.stateId;
+            if (state != ActorStateId.RunAttack) return false;
             MobaSkill mobaSkill = owner.actorInfo.behavior.FindMobaSkillById(playArgs.skillID);
             if (mobaSkill == null || mobaSkill.skillData == null ||
                 !CapIndexCheck.IsSummonerSkill(mobaSkill.skillData.iCapIndex) ||

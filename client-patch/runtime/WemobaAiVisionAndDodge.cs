@@ -61,6 +61,7 @@ namespace WemobaLan
         {
             internal readonly List<BattleActor> Heroes = new List<BattleActor>(6);
             internal readonly List<BattleActor> Minions = new List<BattleActor>(32);
+            internal readonly List<BattleActor> Monsters = new List<BattleActor>(2);
             internal readonly List<BattleActor> Towers = new List<BattleActor>(16);
             internal readonly List<BattleActor> Fields = new List<BattleActor>(16);
 
@@ -68,6 +69,7 @@ namespace WemobaLan
             {
                 Heroes.Clear();
                 Minions.Clear();
+                Monsters.Clear();
                 Towers.Clear();
                 Fields.Clear();
                 if (team == null || team.Members == null) return;
@@ -80,6 +82,7 @@ namespace WemobaLan
                     {
                         case 0: Heroes.Add(a); break;
                         case 1: Minions.Add(a); break;
+                        case 2: Monsters.Add(a); break;
                         case 5: case 6: Towers.Add(a); break;
                         case 9: Fields.Add(a); break;
                     }
@@ -152,6 +155,7 @@ namespace WemobaLan
             {
                 case 0: return side.Heroes;
                 case 1: return side.Minions;
+                case 2: return side.Monsters;
                 case 5: return side.Towers;
                 case 9: return side.Fields;
                 default: return team.Members;
@@ -217,9 +221,44 @@ namespace WemobaLan
             return null;
         }
 
-        private static bool IsActorAliveValid(BattleActor actor)
+        // BattleActor.IsInvalid also tests the local sceneObj. Only use its logical lifetime flag.
+        internal static bool IsActorAliveValid(BattleActor actor)
         {
-            return actor != null && !actor.IsInvalid && actor.actorInfo != null && !actor.actorInfo.IsDead();
+            if (actor == null || actor.m_isInvalid || actor.ActorId <= 0 || actor.Team == null ||
+                actor.OwnerBattle == null || actor.OwnerBattle.ActorManager == null ||
+                actor.OwnerBattle.ActorManager.Actors == null || actor.OwnerBattle.ActorManager.GetActorById(actor.ActorId) != actor) return false;
+            ActorInfo info = actor.actorInfo;
+            return info != null && info.battleActor == actor && !info.IsCleanUP && info.Transform != null &&
+                info.attrib != null && (actor.ActorType == 9 ? !info.attrib.bIsDead : info.attrib.IsAlive()) &&
+                (info.behavior == null ||
+                info.behavior.logicMovement == null || info.behavior.logicMovement.state == null ||
+                info.behavior.logicMovement.state.stateId != ActorStateId.Dead);
+        }
+
+        // HideController's logic flags, without the client-only grass fade or watcher.IsInvalid.
+        private static bool Revealed(BattleTeam team, BattleActor enemy)
+        {
+            HideController hide = enemy.m_HideController;
+            if (hide == null || enemy.IsInXSpace()) return false;
+            if (hide.skillShowFlag || enemy.actorInfo.attrib.GetState(ActorStateType.EPSI_FORCE_SHOW)) return true;
+            return (hide.delayGrass <= 0 || team.GetGrassMark(hide.delayGrass) || hide.grassCastSkillTime > 0) &&
+                (hide.antistealth || !enemy.actorInfo.attrib.GetState(ActorStateType.EPSI_HIDDEN));
+        }
+
+        internal static bool CanTarget(BattleActor watcher, BattleActor target)
+        {
+            if (!IsActorAliveValid(watcher) || !IsActorAliveValid(target) ||
+                target.OwnerBattle != watcher.OwnerBattle || target.Team.m_TeamType == watcher.Team.m_TeamType ||
+                target.IsInWuDi() || (target.BuffCtrl != null && target.BuffCtrl.IsInStory()) ||
+                watcher.m_HideController == null || (watcher.m_HideController.flashHide && target.IsBiology()) ||
+                !Revealed(watcher.Team, target)) return false;
+            int type = target.ActorType;
+            if (type == 10 || (WemobaSmartAiV2.IsLaneBaron(target) &&
+                !IsPointVisibleToTeam(watcher.Team, GetActorPos(target)))) return false;
+            CreatureDescCompress desc = target.actorInfo.m_CreatureDes;
+            if (desc == null) return true;
+            if (target.IsDogface() || type == 4 || type == 7 || type == 14) return desc.iNoSelectFlag != 2;
+            return !(type == 17 && desc.iResID == 2001) && !(type == 13 && desc.iCallGroupID == 7300);
         }
 
         private static LogicVector3 GetActorPos(BattleActor actor)
@@ -302,13 +341,13 @@ namespace WemobaLan
             return false;
         }
 
-        private static bool IsEnemyFairlyVisibleToTeam(BattleTeam team, BattleActor enemy)
+        internal static bool IsEnemyFairlyVisibleToTeam(BattleTeam team, BattleActor enemy)
         {
             if (team == null || !IsActorAliveValid(enemy))
             {
                 return false;
             }
-            if (enemy.m_HideController != null && enemy.m_HideController.GetHideState(team) == HiddinState.Hiddin)
+            if (!Revealed(team, enemy))
             {
                 return false;
             }

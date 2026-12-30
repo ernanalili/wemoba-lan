@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v25-hf3";
+        public const string CLIENT_HOTFIX_VERSION = "v25-hf4";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -1663,6 +1663,7 @@ namespace WemobaLan
         public static void RequestAbortOnlineBattleToLobby(string statusReason)
         {
             if (!IsOnlineGame) return;
+            WemobaSuperCreepSystem.CancelClassicPool();
             SetBattleReconnectSpinner(false, null);
             _pendingReplayAfterSceneReady = false;
             Socket.Disconnect();

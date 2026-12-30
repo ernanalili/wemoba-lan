@@ -471,6 +471,7 @@ namespace WemobaLan
             // 4) Target state checks (Invulnerable / Unstoppable)
             if (target != null && target.actorInfo != null && target.actorInfo.attrib != null)
             {
+                if (target.Team != owner.Team && target.IsInWuDi()) return true;
                 // Target is Invulnerable / Stasis (EPSI_WUDI): hold ultimates & high-burst skills
                 if (target.actorInfo.attrib.GetState(ActorStateType.EPSI_WUDI))
                 {
@@ -812,12 +813,8 @@ namespace WemobaLan
                 {
                     return 0;
                 }
-                if (owner.AIActorAIVisual == null || !owner.AIActorAIVisual.IsTargetValid())
-                {
-                    return 0;
-                }
-                BattleActor target = owner.AIActorAIVisual.GetTarget();
-                if (!IsActorAlive(target) || target.ActorType != 0)
+                BattleActor target = owner.AIActorAIVisual == null ? null : owner.AIActorAIVisual.GetTarget();
+                if (!WemobaAiVisionAndDodge.CanTarget(owner, target) || target.ActorType != 0)
                 {
                     return 0;
                 }
@@ -1107,7 +1104,7 @@ namespace WemobaLan
             for (int i = 0; i < neutrals.Count; i++)
             {
                 BattleActor n = neutrals[i];
-                if (!IsActorAlive(n) || n.actorInfo.attrib == null || n.actorInfo.Transform == null) continue;
+                if (!WemobaAiVisionAndDodge.CanTarget(owner, n)) continue;
                 // Dragon/Baron Boss (ActorType == 3) or large Jungle Buff monster (ActorType == 2)
                 if (n.ActorType != 3 && n.ActorType != 2) continue;
                 int hp = n.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
@@ -1174,7 +1171,7 @@ namespace WemobaLan
             int ownerLv = GetHeroLevel(owner);
             LogicVector3 ownerPos = owner.actorInfo.Transform.position;
 
-            bool hasTarget = IsActorAlive(primaryTarget) && primaryTarget.actorInfo.Transform != null;
+            bool hasTarget = IsActorAlive(primaryTarget) && !primaryTarget.IsInWuDi() && primaryTarget.actorInfo.Transform != null;
             int targetDistD4 = hasTarget ? DistXZ_D4(ownerPos, primaryTarget.actorInfo.Transform.position) : int.MaxValue;
             int targetHpPct = hasTarget ? GetHpPctD4(primaryTarget) : 10000;
 
@@ -1199,7 +1196,7 @@ namespace WemobaLan
                     continue;
                 }
 
-                if (!IsSummonerReady(owner, sk)) continue;
+                if (vr != SUMMONER_SMITE && !IsSummonerReady(owner, sk)) continue;
 
                 // Stasis (24000009) / Barrier (24000004): before lethal hit or heavy incoming burst
                 if (vr == SUMMONER_STASIS || vr == SUMMONER_BARRIER)
@@ -1223,7 +1220,7 @@ namespace WemobaLan
                     BattleActor obj = FindSmiteableObjective(owner, smiteDmg, smiteRange);
                     if (obj != null)
                     {
-                        if (CastSummonerTarget(sk, obj))
+                        if (WemobaHeroFixes.PlaySmite(sk, obj))
                         {
                             _heroSlots[slotIdx].LastSummonerCastMs = nowMs;
                             return true;

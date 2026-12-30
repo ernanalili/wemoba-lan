@@ -62,6 +62,12 @@ namespace WemobaLan
 
         public static bool FlashGesturePreClick(MobaSkill skill, bool showText, bool preCheck)
         {
+            if (WemobaHeroFixes.SmiteWindow(skill))
+            {
+                if (!BattleUitls.IsArenaMode() && WemobaHeroFixes.CanSmite(skill)) return true;
+                if (showText) skill.PreClick(true, preCheck);
+                return false;
+            }
             return skill.PreClick(showText, preCheck || (skill.skillData.iSkillId == FlashId &&
                 FlashComboWindow(skill.owner.behavior.logicMovement.state)));
         }

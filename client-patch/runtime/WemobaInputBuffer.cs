@@ -79,6 +79,9 @@ namespace WemobaLan
             internal int ActorId, SkillId, FingerIndex;
             internal bool IsManual, WasControlled;
             internal float DragThreshold, WheelRadius;
+            internal float PressTime, OuterRadius, CancelGrace;
+            internal int CancelMode;
+            internal SkillRecognize DirectDrag;
             internal Vector2 WheelCenter;
             internal LogicVector3 Pos, Dir;
             internal WemobaFlashIntent.Frozen Frozen;
@@ -177,6 +180,7 @@ namespace WemobaLan
                 if (source != null && !source.skill.IsNormalSkill() && current.GetSkillLSMethod().IsInQianYao())
                     return true;
             }
+            if (skill.skillData.iSkillId == WemobaHeroFixes.SmiteId) return !WemobaHeroFixes.SmiteWindow(skill) || !WemobaHeroFixes.CanSmite(skill);
             if (skill.iRestCoolDownFrames > 0 || (skill.skillData.StatusChange == 0 &&
                 actor.mCommCD.IsInCDByCapIndex(skill.skillData.iCapIndex))) return true;
             // CmdPre handles direct casts before the windup and RunAttack checks.
@@ -275,11 +279,24 @@ namespace WemobaLan
             MobaSkill skill = EligibleSkill(actor, id);
             if (skill == null || skill.IsNormalSkill()) return;
             MobaSkillData.TargetType type = skill.skillData.targetType;
-            bool drag = type == MobaSkillData.TargetType.Dir || type == MobaSkillData.TargetType.Area;
+            bool drag = id == WemobaHeroFixes.SmiteId || type == MobaSkillData.TargetType.Dir || type == MobaSkillData.TargetType.Area;
             Capture(actor, skill, drag ? BufferSource.PendingRelease : BufferSource.UiRejectedSkill,
                 index, false, LogicVector3.Zero(), LogicVector3.Zero());
             if (_slot.Source != BufferSource.PendingRelease) return;
             AidSkillRecocgnize aid = rec as AidSkillRecocgnize;
+            if (id == WemobaHeroFixes.SmiteId)
+            {
+                _slot.PressTime = Time.realtimeSinceStartup;
+                _slot.CancelMode = WemobaSkillCancelFix.CancelMode;
+                _slot.DirectDrag = rec as SkillRecognize;
+                if (aid != null)
+                {
+                    _slot.OuterRadius = aid.ZoneRadius * WemobaSkillCancelFix.GetNativeOutCoe();
+                    _slot.CancelGrace = aid.CancelTime / 10000f;
+                }
+                if (_slot.CancelMode != WemobaSkillCancelFix.CancelModeOuterOnly)
+                    WemobaSkillCancelFix.PrepareRejectedZone(aid, _slot.DirectDrag);
+            }
             if (aid == null) _slot.DragThreshold = ((SkillRecognize)rec).swipeTolerance;
             else
             {
@@ -287,6 +304,26 @@ namespace WemobaLan
                 _slot.WheelRadius = aid.ZoneRadius;
                 _slot.WheelCenter = MAMI.UIManager.Instance.uiCamera.camera.WorldToScreenPoint(aid.aidLightRing.transform.position);
             }
+        }
+
+        internal static bool PendingSmiteZone(int finger)
+        {
+            return _slot.Source == BufferSource.PendingRelease && _slot.FingerIndex == finger &&
+                _slot.SkillId == WemobaHeroFixes.SmiteId && _slot.CancelMode != WemobaSkillCancelFix.CancelModeOuterOnly;
+        }
+
+        private static bool CancelRejectedSmite(FingerEvent e)
+        {
+            if (PendingSmiteZone(e.Finger.Index) && WemobaSkillCancelFix.InRejectedZone(e.Position)) return true;
+            if (_slot.CancelMode == WemobaSkillCancelFix.CancelModeZoneOnly ||
+                !WemobaFlashIntent.Drag(e, _slot.DragThreshold)) return false;
+            if (_slot.DirectDrag != null) return _slot.DirectDrag.CheckIsOutSide(e.Position);
+            if (_slot.OuterRadius <= 0f || (_slot.CancelGrace > 0f &&
+                Time.realtimeSinceStartup - _slot.PressTime <= _slot.CancelGrace)) return false;
+            Vector2 d = e.Position - _slot.WheelCenter;
+            d.x /= VirtualScreen.xRatio;
+            d.y /= VirtualScreen.yRatio;
+            return d.sqrMagnitude > _slot.OuterRadius * _slot.OuterRadius;
         }
 
         internal static void OnPreFingerUp(FingerEvent e)
@@ -300,6 +337,7 @@ namespace WemobaLan
         internal static void OnPostFingerUp(FingerEvent e)
         {
             InFingerEvent = false;
+            WemobaSkillCancelFix.EndSmiteDrag();
             WemobaFlashIntent.EndLift();
             BattleActor actor = ActiveOwner();
             if (e == null || e.Finger == null || actor == null) return;
@@ -307,7 +345,8 @@ namespace WemobaLan
             bool rejected = (_slot.Source == BufferSource.PendingRelease || _slot.Source == BufferSource.UiRejectedSkill) &&
                 _slot.FingerIndex == index;
             if (WemobaSkillCancelFix.WasLastFingerCancelled(index) ||
-                (rejected && WemobaSkillCancelFix.IsRejectedReleaseInCancelZone(index, e.Position)))
+                (rejected && (_slot.SkillId == WemobaHeroFixes.SmiteId ? CancelRejectedSmite(e)
+                    : WemobaSkillCancelFix.IsRejectedReleaseInCancelZone(index, e.Position))))
             {
                 Clear("cancel");
                 return;
@@ -439,7 +478,8 @@ namespace WemobaLan
             if (pending || frame <= _slot.EnqueueFrame ||
                 (_slot.Source == BufferSource.LogicBlockedSkill && age < 0.050f) || Blocked(actor, skill)) return;
             string failure = string.Empty;
-            if (skill.IsNormalSkill() ? !actor.m_BuffCtrlEffect.IsCanCastNormalSkill(ref failure)
+            if (WemobaHeroFixes.SmiteWindow(skill) ? !WemobaHeroFixes.CanSmite(skill)
+                : skill.IsNormalSkill() ? !actor.m_BuffCtrlEffect.IsCanCastNormalSkill(ref failure)
                 : !skill.IsDirectCast() && !actor.m_BuffCtrlEffect.IsCanCastSkill(ref failure,
                     _slot.SkillId == LanHooks.FlashId && LanHooks.FlashComboWindow(actor.behavior.logicMovement.state))) return;
 

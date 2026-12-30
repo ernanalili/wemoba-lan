@@ -258,8 +258,207 @@ namespace WemobaLan
             return WindowChangesDeferred;
         }
 
+        private const string HeroLoaded = "UI_AwardHeroMgr_HeroLoaded";
+        private static Delegate _modelListeners;
+        private static UIHeroModelCtrl _dragModel;
+        private static GameObject _dragHero;
+        private static UnityEngine.Object[] _previews;
+        private static GameObject[] _checkedHeroes;
+        private static UIPanel[] _panels = new UIPanel[0];
+        private static UICamera.MouseOrTouch _pointer;
+        private static float _lastX, _extremeX;
+        private static int _direction, _reversals;
+
+        private static void BindHeroPreviews()
+        {
+            _previews = UnityEngine.Object.FindObjectsOfType(typeof(UIHeroModelCtrl));
+            _checkedHeroes = new GameObject[_previews.Length];
+            for (int i = 0; i < _previews.Length; ++i)
+            {
+                UIHeroModelCtrl model = (UIHeroModelCtrl)_previews[i];
+                CheckPreview(model, i);
+                if (model.rect == null) continue;
+                UIEventListener listener = UIEventListener.Get(model.rect.gameObject);
+                if (listener.onPress == null || !object.ReferenceEquals(listener.onPress.Target, model) ||
+                    listener.onClick == null || !object.ReferenceEquals(listener.onClick.Target, model)) continue;
+                model.CancelInvoke("HeroRadian");
+                listener.onPress = PressHero;
+            }
+        }
+
+        private static void CheckPreview(UIHeroModelCtrl model, int index)
+        {
+            if (model == null || model.heroSkin != 10731 || model.m_Hero == null ||
+                model.m_Animation == null || _checkedHeroes[index] == model.m_Hero) return;
+            WemobaHiddenSkinsAndAudio.RepairQueenPreview(model);
+            _checkedHeroes[index] = model.m_Hero;
+        }
+
+        private static void EndHeroDrag()
+        {
+            _pointer = null;
+            _dragModel = null;
+            _dragHero = null;
+            _direction = _reversals = 0;
+        }
+
+        private static void PressHero(GameObject go, bool down)
+        {
+            UICamera.MouseOrTouch touch = UICamera.currentTouch;
+            if (!down)
+            {
+                if (_pointer == touch)
+                {
+                    RotateHero();
+                    EndHeroDrag();
+                }
+                return;
+            }
+            if (touch == null || _pointer != null) return;
+            UIEventListener.VoidDelegate click = UIEventListener.Get(go).onClick;
+            UIHeroModelCtrl model = click == null ? null : click.Target as UIHeroModelCtrl;
+            if (model == null || model.heroBody == null || model.m_Hero == null) return;
+            _dragHero = model.m_Hero;
+            _dragModel = model;
+            _pointer = touch;
+            _lastX = _extremeX = touch.pos.x;
+            _direction = _reversals = 0;
+        }
+
+        private static void RotateHero()
+        {
+            if (_pointer == null) return;
+            if (_dragModel == null || _dragHero == null || _dragModel.m_Hero != _dragHero ||
+                _dragModel.rect == null || _dragModel.heroBody == null ||
+                !_dragModel.gameObject.activeInHierarchy || _pointer.pressed != _dragModel.rect.gameObject)
+            {
+                EndHeroDrag();
+                return;
+            }
+            float x = _pointer.pos.x;
+            if (x == _lastX) return;
+            _dragModel.heroBody.transform.Rotate(Vector3.up, (_lastX - x) * 0.5f);
+            _lastX = x;
+
+            // Count turns only after moving 8 px away from the last extremum.
+            float travel = x - _extremeX;
+            if (travel * _direction <= 0f)
+            {
+                if (Mathf.Abs(travel) < 8f) return;
+                if (_direction != 0 && ++_reversals > 5)
+                {
+                    _reversals = 0;
+                    _dragModel.ShowHerostun();
+                }
+                _direction = travel > 0f ? 1 : -1;
+            }
+            _extremeX = x;
+        }
+
+        private static void TickHeroPreviews()
+        {
+            // Both sync and async loaders broadcast this event. Messenger.Cleanup clears it on scene changes.
+            Delegate listeners;
+            if (!Messenger.eventTable.TryGetValue(HeroLoaded, out listeners) ||
+                !object.ReferenceEquals(listeners, _modelListeners))
+            {
+                Messenger.RemoveListener(HeroLoaded, BindHeroPreviews);
+                Messenger.AddListener(HeroLoaded, BindHeroPreviews);
+                _modelListeners = Messenger.eventTable[HeroLoaded];
+                _previews = null;
+            }
+            // LoadHero yields with the new instance inactive before ChangeAct and its delayed broadcast.
+            // Discover new UI panels on activation, then compare only the tracked model references.
+            if (BattleUitls.CurrentBattle == null)
+            {
+                int count = UIPanel.list.size;
+                bool changed = _previews == null || _panels.Length != count;
+                if (_panels.Length != count) _panels = new UIPanel[count];
+                for (int i = 0; i < count; ++i)
+                {
+                    UIPanel panel = UIPanel.list.buffer[i];
+                    if (!object.ReferenceEquals(_panels[i], panel)) changed = true;
+                    _panels[i] = panel;
+                }
+                if (changed) BindHeroPreviews();
+            }
+            if (_previews != null)
+                for (int i = 0; i < _previews.Length; ++i) CheckPreview((UIHeroModelCtrl)_previews[i], i);
+            RotateHero();
+        }
+
+        private sealed class ScrollMomentum
+        {
+            internal readonly UIScrollView View;
+            internal float BaseMomentum, LastApplied;
+
+            internal ScrollMomentum(UIScrollView view)
+            {
+                View = view;
+                BaseMomentum = LastApplied = view.momentumAmount;
+            }
+        }
+
+        private static readonly System.Collections.ArrayList Scrolls = new System.Collections.ArrayList();
+        private static float _scrollFps;
+
+        private static void TrackScroll(UIScrollView view)
+        {
+            if (view == null) return;
+            for (int i = 0; i < Scrolls.Count; ++i)
+                if (object.ReferenceEquals(((ScrollMomentum)Scrolls[i]).View, view)) return;
+            Scrolls.Add(new ScrollMomentum(view));
+        }
+
+        private static void TickScrollMomentum()
+        {
+            float dt = RealTime.deltaTime;
+            if (_scrollFps == 0f) _scrollFps = Mathf.Clamp(WemobaGraphicsQuality.ResolveTargetFps(), 30f, 144f);
+            else if (dt > 0f)
+                _scrollFps = Mathf.Lerp(_scrollFps, Mathf.Clamp(1f / dt, 30f, 144f), 0.08f);
+            float scale = _scrollFps <= 31f ? 1f : 30f / _scrollFps;
+
+            PVPTeamPanelCtrl room = WemobaLanNativeRoomUI.ActiveTeamPanel;
+            if (room != null && room.friendScrollView != null) TrackScroll(room.friendScrollView.ScrollView);
+            bool down = Input.GetMouseButtonDown(0);
+            for (int i = 0, count = Input.touchCount; !down && i < count; ++i)
+                down = Input.GetTouch(i).phase == TouchPhase.Began;
+            if (down)
+            {
+                GameObject hit = UICamera.hoveredObject;
+                for (Transform t = hit == null ? null : hit.transform; t != null; t = t.parent)
+                {
+                    UIDragScrollView drag = t.GetComponent(typeof(UIDragScrollView)) as UIDragScrollView;
+                    UIScrollView view = drag != null && drag.scrollView != null ? drag.scrollView :
+                        t.GetComponent(typeof(UIScrollView)) as UIScrollView;
+                    if (view == null) continue;
+                    TrackScroll(view);
+                    break;
+                }
+                // UICamera may update after this overlay, or hover a different finger.
+                for (int i = 0; i < UIScrollView.list.size; ++i)
+                    TrackScroll(UIScrollView.list.buffer[i]);
+            }
+
+            for (int i = Scrolls.Count - 1; i >= 0; --i)
+            {
+                ScrollMomentum entry = (ScrollMomentum)Scrolls[i];
+                UIScrollView view = entry.View;
+                if (view == null) { Scrolls.RemoveAt(i); continue; }
+                if (!view.enabled || !view.gameObject.activeInHierarchy) continue;
+                float current = view.momentumAmount;
+                // Dynamic lists can supply their own tuning after the view was registered.
+                if (current != entry.LastApplied) entry.BaseMomentum = entry.LastApplied = current;
+                float target = entry.BaseMomentum * scale;
+                if (current != target && (!view.isDragging || Mathf.Abs(current - target) > 0.25f))
+                    view.momentumAmount = entry.LastApplied = target;
+            }
+        }
+
         internal static void TickDisplaySettings()
         {
+            TickScrollMomentum();
+            TickHeroPreviews();
             if (WindowChangesDeferred)
             {
                 if (AndroidInputActive()) return;

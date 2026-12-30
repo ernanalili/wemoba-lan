@@ -89,7 +89,7 @@ namespace WemobaLan
             SetCancelMode((CancelMode + 1) % 3);
         }
 
-        private static float GetNativeOutCoe()
+        internal static float GetNativeOutCoe()
         {
             // BaseConfig(242) == 15000 (1.5f) in official table; avoid generic GetGameData<T> MethodSpec.
             return NativeDefaultOutCoe;
@@ -99,15 +99,16 @@ namespace WemobaLan
         {
             if (aid == null) return false;
             SkillGestureHandle h = aid.GetHandle() as SkillGestureHandle;
-            return h != null && h.IsSuppotAid;
+            return h != null && (h.IsSuppotAid || aid.SkillID == WemobaHeroFixes.SmiteId);
         }
 
         internal static void EnforceTapSkillOutCoe(AidSkillRecocgnize aid)
         {
-            if (aid != null && !IsAidDragSupported(aid))
-            {
+            if (aid == null) return;
+            if (aid.SkillID == WemobaHeroFixes.SmiteId)
+                aid.outCoe = aid.visible && OuterCancelEnabled ? GetNativeOutCoe() : DisableOuterOutCoe;
+            else if (!IsAidDragSupported(aid))
                 aid.outCoe = DisableOuterOutCoe;
-            }
         }
 
         private static void ApplyCancelModeToRecognizers()
@@ -221,6 +222,7 @@ namespace WemobaLan
 
         public static void ResetMatchState()
         {
+            EndSmiteDrag();
             WemobaRespawnInputFix.Reset();
             RestoreHover();
             DetachFingerListeners();
@@ -475,7 +477,15 @@ namespace WemobaLan
 
             AidSkillRecocgnize activeAid = FindActiveAidForFinger(fingerIdx);
             SkillRecognize activeDrag = (activeAid == null) ? FindActiveDragForFinger(fingerIdx) : null;
-            if (activeAid == null && activeDrag == null) return;
+            if (activeAid == null && activeDrag == null)
+            {
+                if (WemobaInputBuffer.PendingSmiteZone(fingerIdx) && dragDistPx >= DragRevealThresholdPx)
+                {
+                    ShowCancelButton(fingerIdx);
+                    SetCancelButtonHoverState(IsInCancelButtonHitZone(e.Position));
+                }
+                return;
+            }
             if (activeAid != null && !IsAidDragSupported(activeAid)) return;
 
             if (!ZoneCancelEnabled)
@@ -532,6 +542,27 @@ namespace WemobaLan
                 }
             }
             try { BattleIndicator.HideAllIndicator(); } catch { }
+        }
+
+        // NormalSkillRecoginzeHandle drops manual releases. Borrow the native position
+        // sender for this release only, after the recognizer has accepted the finger.
+        private static readonly SkillHandler SmitePosition = new CircSkillSpecialAreaHandle(WemobaHeroFixes.SmiteId);
+        private static SkillGestureHandle _smiteGesture;
+        private static SkillHandler _smiteOriginal;
+
+        internal static void BeginSmiteDrag(SkillFingerGestureBaseUI rec)
+        {
+            _smiteGesture = (SkillGestureHandle)rec.GetHandle();
+            _smiteOriginal = _smiteGesture.Handler;
+            _smiteGesture.Handler = SmitePosition;
+        }
+
+        internal static void EndSmiteDrag()
+        {
+            if (_smiteGesture == null) return;
+            if (_smiteGesture.Handler == SmitePosition) _smiteGesture.Handler = _smiteOriginal;
+            _smiteGesture = null;
+            _smiteOriginal = null;
         }
 
         private static void OnGlobalFingerUp(FingerEvent e)
@@ -821,9 +852,20 @@ namespace WemobaLan
         }
 
         // A rejected press never owns a native gesture, so its cancel circle may not exist yet.
+        internal static void PrepareRejectedZone(AidSkillRecocgnize aid, SkillRecognize direct)
+        {
+            EnsureCancelButtonUi(aid, direct);
+            if (!_cancelBtnVisible) UpdateCancelButtonLayout(Screen.width, Screen.height, ReadUiModeSafe());
+        }
+
         internal static bool IsRejectedReleaseInCancelZone(int finger, Vector2 position)
         {
             return finger == _activeCancelFinger && IsInCancelButtonHitZone(position);
+        }
+
+        internal static bool InRejectedZone(Vector2 position)
+        {
+            return IsInCancelButtonHitZone(position, true);
         }
 
         private static void ShowCancelButton(int fingerIdx)
@@ -869,9 +911,9 @@ namespace WemobaLan
             }
         }
 
-        private static bool IsInCancelButtonHitZone(Vector2 screenPos)
+        private static bool IsInCancelButtonHitZone(Vector2 screenPos, bool rejected = false)
         {
-            if (_cancelBtnRoot == null || !_cancelBtnVisible) return false;
+            if (_cancelBtnRoot == null || (!rejected && !_cancelBtnVisible)) return false;
             Camera uiCam = ResolveUiCamera();
             if (uiCam == null) return false;
             try

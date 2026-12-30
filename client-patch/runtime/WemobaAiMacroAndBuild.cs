@@ -27,6 +27,7 @@ namespace WemobaLan
         public const int DIRECTIVE_DEFEND_BASE_RECALL = 2;
         public const int DIRECTIVE_CONTEST_DRAGON = 3;
         public const int DIRECTIVE_FORCE_RETREAT = 4;
+        public const int DIRECTIVE_DEFEND_BARON = 5;
 
         // Feature toggle (enabled by default for SmartAiV3)
         public static bool SmartAiV3Enabled = true;
@@ -40,7 +41,6 @@ namespace WemobaLan
         private const long DIST_TOWER_THREAT_SQ = 120000L * 120000L;
         private const int DIST_BASE_CRISIS_D4 = 280000;        // 28.0m
         private const long DIST_BASE_CRISIS_SQ = 280000L * 280000L;
-        private const long DIST_BASE_ALREADY_HOME_SQ = 280000L * 280000L;
         private const long DIST_DRAGON_CONTEST_SQ = 150000L * 150000L;
 
         private const int MACRO_TICK_INTERVAL_MS = 1000;
@@ -62,6 +62,8 @@ namespace WemobaLan
             public int BestPushPathId;
             public int RecallActorId1;
             public int RecallActorId2;
+            public int DefensePath, Defender1, Defender2, VisibleBaronId;
+            public LogicVector3 DefensePos;
         }
 
         private struct TeamSignalState
@@ -201,8 +203,7 @@ namespace WemobaLan
 
         private static bool IsAliveActor(BattleActor actor)
         {
-            return actor != null && !actor.IsInvalid && actor.actorInfo != null &&
-                   actor.actorInfo.attrib != null && !actor.actorInfo.IsDead();
+            return WemobaAiVisionAndDodge.IsActorAliveValid(actor);
         }
 
         private static bool IsEnemyFairVisible(BattleActor viewer, BattleActor enemy)
@@ -210,7 +211,7 @@ namespace WemobaLan
             if (!IsAliveActor(viewer) || !IsAliveActor(enemy)) return false;
             if (viewer.AIActorAIVisual != null)
             {
-                return viewer.AIActorAIVisual.IsTargetValid(enemy);
+                return WemobaAiVisionAndDodge.CanTarget(viewer, enemy);
             }
             return true;
         }
@@ -249,7 +250,7 @@ namespace WemobaLan
             for (int i = 0; i < team.Members.Count; ++i)
             {
                 BattleActor e = team.Members[i];
-                if (e != null && e.ActorType == 7 && !e.IsInvalid && e.actorInfo != null &&
+                if (e != null && e.ActorType == 7 && !e.m_isInvalid && e.actorInfo != null &&
                     DistSqXZ(owner.GetPosition(), e.GetPosition()) <= DIST_FOUNTAIN_DANGER_SQ &&
                     (result == null || e.ActorId < result.ActorId)) result = e;
             }
@@ -369,7 +370,7 @@ namespace WemobaLan
                 for (int i = 0; i < enemies.Count; i++)
                 {
                     BattleActor e = enemies[i];
-                    if (e == null || e.IsInvalid) continue;
+                    if (e == null || e.m_isInvalid) continue;
                     if (e.ActorType == 7)
                     {
                         if (DistSqXZ(myPos, e.GetPosition()) <= DIST_FOUNTAIN_DANGER_SQ)
@@ -489,6 +490,7 @@ namespace WemobaLan
                     continue;
                 }
 
+                if (hero.behavior == null || hero.behavior.HasBuff(30000017) || DefendingBaron(TeamToIndex(myTeam.m_TeamType), hero.ActorId)) continue;
                 // The escape node owns building retreats. Do not latch a second Gank escape.
                 if (WemobaSmartAiV2.IsHeroInEscapeNode(hero) ||
                     WemobaSmartAiV2.OverrideCheckUnderTowerEscape(hero) == 1) continue;
@@ -575,6 +577,12 @@ namespace WemobaLan
                 int home;
                 if (a == null || a.ActorType != 0 || !_homeLane.TryGetValue(a.ActorId, out home) ||
                     WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA) continue;
+                if (DefendingBaron(idx, a.ActorId))
+                {
+                    if (!WemobaSmartAiV2.IsHeroInEscapeNode(a))
+                        SetLane(a, _teamMacro[idx].VisibleBaronId == 0 ? home : _teamMacro[idx].DefensePath);
+                    continue;
+                }
                 if (push && WemobaSmartAiV2.IsHeroInEscapeNode(a)) continue;
                 SetLane(a, push && IsAliveActor(a) ? _teamMacro[idx].BestPushPathId : home);
             }
@@ -894,6 +902,87 @@ namespace WemobaLan
             return false;
         }
 
+        // A hidden siege may alert the base but cannot redirect a lane.
+        // Recompute at the normal macro cadence so ApplyTeamLanes restores home paths after the siege.
+        private static bool DefendingBaron(int idx, int actorId)
+        {
+            return idx >= 0 && actorId > 0 &&
+                (actorId == _teamMacro[idx].Defender1 || actorId == _teamMacro[idx].Defender2);
+        }
+
+        private static void AssignBaronDefense(Battle battle, BattleTeam team, BattleTeam enemy, int idx)
+        {
+            _teamMacro[idx].DefensePath = _teamMacro[idx].Defender1 = _teamMacro[idx].Defender2 = 0;
+            List<BattleActor> monsters = WemobaAiVisionAndDodge.Alive(enemy, 2);
+            BattleActor threat = null;
+            BattleActor alarm = null;
+            long nearest = long.MaxValue;
+            for (int i = 0; i < monsters.Count; ++i)
+            {
+                BattleActor m = monsters[i];
+                if (!WemobaSmartAiV2.IsLaneBaron(m) || !IsAliveActor(m)) continue;
+                bool visible = WemobaAiVisionAndDodge.IsEnemyFairlyVisibleToTeam(team, m);
+                List<BattleActor> buildings = WemobaAiVisionAndDodge.Alive(team, 5);
+                for (int j = 0; j < buildings.Count; ++j)
+                {
+                    BattleActor t = buildings[j];
+                    if (!IsAliveActor(t) || (t.ActorType != 5 && t.ActorType != 6)) continue;
+                    if (!visible)
+                    {
+                        // Crisis is a binary alert. Hidden coordinates must not affect lane or responder selection.
+                        if (t.ActorType == 6 && DistSqXZ(m.actorInfo.Position, t.actorInfo.Position) <= DIST_BASE_CRISIS_SQ)
+                            alarm = t;
+                        continue;
+                    }
+                    if (!WemobaAiVisionAndDodge.CanTarget(t, m)) continue;
+                    long d = DistSqXZ(m.actorInfo.Position, t.actorInfo.Position);
+                    long reach = t.ActorType == 6 ? DIST_BASE_CRISIS_D4 : WemobaSmartAiV2.GetSpecificTowerRangeD4(t, m);
+                    if (d > reach * reach) continue;
+                    if (t.ActorType == 6) d -= DIST_BASE_CRISIS_SQ;
+                    if (d < nearest || (d == nearest && m.ActorId < threat.ActorId))
+                    {
+                        threat = m;
+                        nearest = d;
+                    }
+                }
+            }
+            if (alarm != null && nearest >= 0) threat = null;
+            if (threat == null && alarm == null) return;
+            _teamMacro[idx].VisibleBaronId = threat == null ? 0 : threat.ActorId;
+            _teamMacro[idx].DefensePos = (threat ?? alarm).actorInfo.Position;
+
+            long best = long.MaxValue;
+            for (int i = 0; threat != null && i < _lanes[idx].Count; ++i)
+            {
+                int pid = _lanes[idx][i];
+                long d = LaneDistanceSq(threat.actorInfo.Position, battle.m_AIMapPathSystem.GetMobaSeekPath(pid));
+                if (d >= best) continue;
+                best = d;
+                _teamMacro[idx].DefensePath = pid;
+            }
+            long first = long.MaxValue, second = long.MaxValue;
+            for (int i = 0; i < team.Members.Count; ++i)
+            {
+                BattleActor a = team.Members[i];
+                if (!IsAliveActor(a) || a.ActorType != 0 || a.behavior == null || a.behavior.HasBuff(30000017) ||
+                    (WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA &&
+                     !WemobaSmartAiV2.IsOfflineEasyBotHero(a))) continue;
+                long d = DistSqXZ(a.actorInfo.Position, _teamMacro[idx].DefensePos);
+                if (d < first || (d == first && a.ActorId < _teamMacro[idx].Defender1))
+                {
+                    second = first;
+                    _teamMacro[idx].Defender2 = _teamMacro[idx].Defender1;
+                    first = d;
+                    _teamMacro[idx].Defender1 = a.ActorId;
+                }
+                else if (d < second || (d == second && a.ActorId < _teamMacro[idx].Defender2))
+                {
+                    second = d;
+                    _teamMacro[idx].Defender2 = a.ActorId;
+                }
+            }
+        }
+
         private static void TickTeamMacro(Battle battle, BattleTeamType teamType, int nowMs)
         {
             int idx = TeamToIndex(teamType);
@@ -907,7 +996,11 @@ namespace WemobaLan
             }
 
             bool threeLanes = ThreeLaneMap(battle);
-            if (threeLanes) CacheLanes(battle, myTeam);
+            if (threeLanes)
+            {
+                CacheLanes(battle, myTeam);
+                AssignBaronDefense(battle, myTeam, enemyTeam, idx);
+            }
 
             // Reset expired directive
             if (_teamMacro[idx].ExpireMs <= nowMs)
@@ -947,7 +1040,7 @@ namespace WemobaLan
             BattleActor myBase = FindTeamBase(myTeam);
             if (myBase != null)
             {
-                LogicVector3 basePos = myBase.GetPosition();
+                LogicVector3 basePos = myBase.actorInfo.Position;
                 bool enemyThreatNearBase = false;
 
                 for (int i = 0; i < enemies.Count; i++)
@@ -956,7 +1049,7 @@ namespace WemobaLan
                     if (!IsAliveActor(e)) continue;
                     if (e.ActorType == 0 || e.ActorType == 1 || WemobaSmartAiV2.IsLaneBaron(e))
                     {
-                        if (DistSqXZ(basePos, e.GetPosition()) <= DIST_BASE_CRISIS_SQ)
+                        if (DistSqXZ(basePos, e.actorInfo.Position) <= DIST_BASE_CRISIS_SQ)
                         {
                             enemyThreatNearBase = true;
                             break;
@@ -981,17 +1074,12 @@ namespace WemobaLan
                         BattleActor a = allies[i];
                         if (!IsAliveActor(a) || a.ActorType != 0) continue;
                         if (LanHooks.ShouldSkipGankGroupMember(localOwner, a) ||
-                            WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA)
+                            (WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA &&
+                             !DefendingBaron(idx, a.ActorId)))
                         {
                             continue;
                         }
-                        long dBaseSq = DistSqXZ(a.GetPosition(), basePos);
-                        if (dBaseSq <= DIST_BASE_ALREADY_HOME_SQ)
-                        {
-                            // Already near base/fountain: let hero walk out and fight directly instead of channeling Recall!
-                            assigned++;
-                            continue;
-                        }
+                        if (!WemobaSmartAiV2.CanRecallForBase(a)) continue;
                         if (assigned == 0) _teamMacro[idx].RecallActorId1 = a.ActorId;
                         else _teamMacro[idx].RecallActorId2 = a.ActorId;
                         assigned++;
@@ -1153,13 +1241,32 @@ namespace WemobaLan
                 return true;
             }
 
+            bool recall = _teamMacro[idx].DirectiveType == DIRECTIVE_DEFEND_BASE_RECALL &&
+                _teamMacro[idx].ExpireMs > nowMs && (owner.ActorId == _teamMacro[idx].RecallActorId1 ||
+                owner.ActorId == _teamMacro[idx].RecallActorId2) && WemobaSmartAiV2.CanRecallForBase(owner);
+            if (DefendingBaron(idx, owner.ActorId) && !recall)
+            {
+                targetPos = _teamMacro[idx].DefensePos;
+                if (_teamMacro[idx].VisibleBaronId != 0)
+                {
+                    BattleActor dragon = owner.OwnerBattle.ActorManager.GetActorById(_teamMacro[idx].VisibleBaronId);
+                    if (!WemobaSmartAiV2.IsLaneBaron(dragon) || !WemobaAiVisionAndDodge.CanTarget(owner, dragon))
+                    {
+                        BattleActor crystal = FindTeamBase(owner.Team);
+                        if (crystal == null || _teamMacro[idx].DirectiveType != DIRECTIVE_DEFEND_BASE_RECALL) return false;
+                        targetPos = crystal.actorInfo.Position;
+                    }
+                }
+                directiveType = DIRECTIVE_DEFEND_BARON;
+                return true;
+            }
+
             // Team 1Hz macro directive
             if (_teamMacro[idx].DirectiveType != DIRECTIVE_NONE && _teamMacro[idx].ExpireMs > nowMs)
             {
                 if (_teamMacro[idx].DirectiveType == DIRECTIVE_DEFEND_BASE_RECALL)
                 {
-                    if (owner.ActorId == _teamMacro[idx].RecallActorId1 ||
-                        owner.ActorId == _teamMacro[idx].RecallActorId2)
+                    if (recall)
                     {
                         directiveType = DIRECTIVE_DEFEND_BASE_RECALL;
                         targetPos = _teamMacro[idx].TargetPos;

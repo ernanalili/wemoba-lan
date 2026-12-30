@@ -281,6 +281,50 @@ namespace WemobaLan
             return orig;
         }
 
+        private static bool RestoreWeapon(Transform dummy, string path, Vector3 rest)
+        {
+            Transform bone = dummy.Find(path);
+            if (bone == null) return false;
+            bone.parent = dummy;
+            bone.localPosition = rest;
+            bone.localRotation = new Quaternion(0.5f, -0.5f, 0.5f, 0.5f);
+            bone.localScale = Vector3.one;
+            return true;
+        }
+
+        // UIHeroModelCtrl renames the instance to its audio key. Match the skin and
+        // the two confirmed bad paths, never the already-correct battle skeleton.
+        internal static void RepairQueenPreview(UIHeroModelCtrl model)
+        {
+            if (model.heroSkin != 10731 || model.m_Hero == null || model.m_Animation == null) return;
+            Transform dummy = model.m_Hero.transform.Find("Dummy001");
+            if (dummy == null) return;
+            const string spine = "Bip001/Bip001 Pelvis/Bip001 Spine/Bip001 Spine1/";
+            bool changed = RestoreWeapon(dummy, spine + "Bip001 L Clavicle/Bip001 L UpperArm/Bip001 L Forearm/Bip001 L Hand/B_bone20_position",
+                new Vector3(-1.94172156f, 0.04804175f, 1.46418369f));
+            changed |= RestoreWeapon(dummy, spine + "Bip001 R Clavicle/Bip001 R UpperArm/Bip001 R Forearm/Bip001 R Hand/B_bone21_position",
+                new Vector3(1.92327571f, 0.04804194f, 1.46418369f));
+            if (!changed) return;
+
+            // LoadHero yields before activation. On a late bind, keep every live AnimationState:
+            // the stripped player cannot read weights, layers or blend modes, and stopping even
+            // one side of a CrossFade discards its native fade clock.
+            Animation anim = model.m_Animation;
+            AnimationClip defaultClip = anim.clip;
+            string[] idle = new string[anim.GetClipCount()];
+            int count = 0;
+            foreach (AnimationState state in anim)
+                if (!anim.IsPlaying(state.name)) idle[count++] = state.name;
+            for (int i = 0; i < count; ++i)
+            {
+                AnimationClip clip = anim.GetClip(idle[i]);
+                anim.RemoveClip(idle[i]);
+                anim.AddClip(clip, idle[i]);
+            }
+            if (anim.clip != defaultClip) anim.clip = defaultClip;
+            if (anim.isPlaying) anim.Sample();
+        }
+
         // PVPHeroSelectCtrl shares the model loader with non-selection previews.
         private static PVPHeroSelectCtrl _selection;
         private static GameObject _voicedModel;

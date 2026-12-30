@@ -269,7 +269,7 @@ namespace WemobaLan
 
             LanHooks.ResetOnlineBattleHooksState();
             WemobaLanDesyncBlackbox.Reset();
-            WemobaSuperCreepSystem.Reset();
+            WemobaSuperCreepSystem.ResetWaves();
             WemobaLanDeterministicMoveAgent.FilterLogicMovePos = LanHooks.ClampOnlineFountainDoorMove;
             WemobaLanSession.OnDesyncDiagRequested = WemobaLanLockstepDriver.BuildHeroDesyncDiagJson;
 
@@ -2139,6 +2139,7 @@ namespace WemobaLan
                 _syncCmd.mSyncCmd.AfterLogicUpdate();
                 WemobaLanDesyncBlackbox.SampleSubPhaseCrc(CurrentBattle, fb.FrameNo, 3);
                 LanHooks.TickAuthoritativeBattleTimer(CurrentBattle, (int)fb.FrameNo);
+                WemobaSuperCreepSystem.RetryWaves(CurrentBattle);
                 WemobaSurrenderAndModeRules.TickAuthoritativeFrame(fb.FrameNo, isCatchingUp);
                 WemobaLanDesyncBlackbox.SampleSubPhaseCrc(CurrentBattle, fb.FrameNo, 4);
                 EnforceHumanHeroesNoAutoAI();

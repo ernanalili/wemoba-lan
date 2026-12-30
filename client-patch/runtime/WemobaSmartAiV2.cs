@@ -83,6 +83,8 @@ namespace WemobaLan
         {
             public int ActorId;
             public int LastVisionEvalMs;
+            public int InvulnerableTargetId;
+            public bool ResumeAfterStasis, LostTarget, SteppedBack;
             public int LastPokeScanMs;
             public int LastTargetSwitchMs;
             public int LastTargetActorId;
@@ -377,26 +379,32 @@ namespace WemobaLan
 
         internal static bool IsLaneBaron(BattleActor actor)
         {
-            if (actor.ActorType != 2 || (actor.Team.m_TeamType != BattleTeamType.TeamType_Red &&
+            if (actor == null || actor.ActorType != 2 || actor.Team == null || actor.actorInfo == null || (actor.Team.m_TeamType != BattleTeamType.TeamType_Red &&
                 actor.Team.m_TeamType != BattleTeamType.TeamType_Blue)) return false;
             int id = actor.actorInfo.iRole;
-            return id == 2537 || id == 2538 || id == 2734 || id == 2735;
+            // SpawnFriendMonster creates type 2 even though the resource table says DOGFACE.
+            return id == 2498 || id == 2499 || id == 2537 || id == 2538 || id == 2577 || id == 2578 ||
+                id == 2599 || id == 2600 || id == 2661 || id == 2662 || id == 2734 || id == 2735;
         }
 
         // Called after the monster visual's own lock checks, before it retains a building.
         internal static bool KeepMonsterTarget(ActorAIVisual visual, BattleActor target)
         {
             BattleActor owner = visual.m_Owner;
-            if (target != null && target.ActorType >= 4 && target.ActorType <= 6 &&
-                IsLaneBaron(owner) && !ForcedTarget(owner))
+            if (IsLaneBaron(owner) && !ForcedTarget(owner) &&
+                (target == null || !WemobaAiVisionAndDodge.CanTarget(owner, target) || target.ActorType == 1 ||
+                 (target.ActorType >= 4 && target.ActorType <= 6)))
             {
+                // LastTargetValid requires attack range. Keep a legal minion while closing the gap.
+                if (target != null && target.ActorType == 1 && WemobaAiVisionAndDodge.CanTarget(owner, target) &&
+                    DistanceSq(owner, target) <= RangeSq(visual.m_VisualRange)) return true;
                 List<BattleActor> enemies = owner.OwnerBattle.GetOppositeTeam(owner.Team).Members;
                 BattleActor nearest = null;
                 long best = RangeSq(visual.m_VisualRange);
                 for (int i = 0; i < enemies.Count; i++)
                 {
                     BattleActor m = enemies[i];
-                    if (m == null || m.ActorType != 1 || !visual.IsTargetValid(m)) continue;
+                    if (m == null || m.ActorType != 1 || !WemobaAiVisionAndDodge.CanTarget(owner, m)) continue;
                     long d = DistanceSq(owner, m);
                     if (d > best || (d == best && nearest != null && m.ActorId >= nearest.ActorId)) continue;
                     nearest = m;
@@ -408,6 +416,8 @@ namespace WemobaLan
                     return true;
                 }
             }
+            if (IsLaneBaron(owner))
+                return WemobaAiVisionAndDodge.CanTarget(owner, target) && visual.IsTargetInNormalAttackRange(target);
             return visual.LastTargetValid(target);
         }
 
@@ -416,12 +426,25 @@ namespace WemobaLan
             if (visual == null || visual.m_Owner == null) return false;
             BattleActor owner = visual.m_Owner;
             int tier = ResolveHeroAiTier(owner);
-            if (tier == TIER_VANILLA) return false;
+            if (tier == TIER_VANILLA && !IsOfflineEasyBotHero(owner)) return false;
 
             Battle battle = owner.OwnerBattle;
             EnsureBattleFresh(battle);
 
-            visual.OnCheckCmdTarget();
+            // Preserve the native command lock timeout without IsTargetValid's scene-object check.
+            if (tier != TIER_VANILLA && visual.m_LastCmdTarget != null)
+            {
+                BattleActor cmd = visual.m_LastCmdTarget;
+                if (!WemobaAiVisionAndDodge.IsActorAliveValid(cmd) || (visual.m_bTrigLockCmdTarget &&
+                    (battle.AccuTime - visual.m_TrigLockCmdTargeStartTime > visual.m_TrigLockCmdTargetWaitTime ||
+                     !visual.IsTargetInVisual(cmd))))
+                {
+                    visual.m_LastCmdTarget = null;
+                    visual.m_bTrigLockCmdTarget = false;
+                }
+                else if (visual.m_bTrigLockCmdTarget && WemobaAiVisionAndDodge.CanTarget(owner, cmd) &&
+                    visual.IsTargetInVisualMax(cmd)) owner.OnAILockTargetCmdTarget(cmd);
+            }
             if (owner.m_AISystem != null && owner.m_AISystem.GetAIAutoHostMode() == Bev_AIAutoHostMode.BEV_SEMI_AUTO)
             {
                 return false;
@@ -438,29 +461,70 @@ namespace WemobaLan
             int slotIdx = GetSlotIndex(owner);
             UpdateBurstHpTracker(ref _slots[slotIdx], owner, nowMs);
 
+            // Remember the loss before lock validation or the staggered scan drops the target.
+            if (!ForcedTarget(owner)) CheckInvulnerableTarget(visual, ref _slots[slotIdx]);
+
+            // Leave ordinary easy-bot decisions to the stock visual.
+            BattleTeam enemies = battle.GetOppositeTeam(owner.Team);
+            if (enemies == null || (tier == TIER_VANILLA && WemobaAiVisionAndDodge.Alive(enemies, 2).Count == 0))
+                return false;
+
             // Validate existing lock state
             if (visual.m_LockTargetType == AILockTargetType.LOCK_NORMAL)
             {
-                if (!visual.IsTargetValid(visual.m_Target) || !visual.IsTargetInVisual(visual.m_Target))
+                if (!WemobaAiVisionAndDodge.CanTarget(owner, visual.m_Target) || !visual.IsTargetInVisual(visual.m_Target))
                 {
                     visual.UnLockTarget();
                 }
             }
             else if (visual.m_LockTargetType == AILockTargetType.LOCK_DURALTIME)
             {
-                if (!visual.IsTargetValid(visual.m_Target) || (nowMs - visual.m_LockStartTime > visual.m_LockDual))
+                if (!WemobaAiVisionAndDodge.CanTarget(owner, visual.m_Target) || (nowMs - visual.m_LockStartTime > visual.m_LockDual))
                 {
                     visual.UnLockTarget();
                 }
             }
             else if (visual.m_LockTargetType == AILockTargetType.LOCK_OUTVISUAL)
             {
-                if (!visual.IsTargetValid(visual.m_Target) || !visual.IsTargetInVisualMax(visual.m_Target))
+                if (!WemobaAiVisionAndDodge.CanTarget(owner, visual.m_Target) || !visual.IsTargetInVisualMax(visual.m_Target))
                 {
                     visual.UnLockTarget();
                 }
             }
 
+            // A timed last-hit lock must not outlive the arrival of a siege monster.
+            if (!ForcedTarget(owner) && (visual.m_LockTargetType == AILockTargetType.LOCK_NONE ||
+                (visual.m_LockTargetType == AILockTargetType.LOCK_DURALTIME && visual.m_Target != null &&
+                 visual.m_Target.ActorType == 1)))
+            {
+                List<BattleActor> monsters = WemobaAiVisionAndDodge.Alive(enemies, 2);
+                BattleActor focus = null;
+                long best = RangeSq(visual.m_VisualRange);
+                for (int i = 0; i < monsters.Count; ++i)
+                {
+                    BattleActor candidate = monsters[i];
+                    if (!IsLaneBaron(candidate) || !WemobaAiVisionAndDodge.CanTarget(owner, candidate)) continue;
+                    long d = DistanceSq(owner, candidate);
+                    if (d > best || (d == best && focus != null && candidate.ActorId >= focus.ActorId)) continue;
+                    focus = candidate;
+                    best = d;
+                }
+                if (focus != null)
+                {
+                    if (visual.IsLockTarget()) visual.UnLockTarget();
+                    owner.m_AISystem.SetLastHitParam(false, null);
+                    if (visual.m_Target != focus)
+                    {
+                        _slots[slotIdx].LastTargetActorId = focus.ActorId;
+                        _slots[slotIdx].LastTargetSwitchMs = nowMs;
+                    }
+                    visual.m_Target = focus;
+                    visual.OnCheckTargetChange();
+                    return true;
+                }
+            }
+
+            if (tier == TIER_VANILLA) return false;
             if (visual.m_LockTargetType != AILockTargetType.LOCK_NONE || ForcedTarget(owner))
             {
                 visual.OnCheckTargetChange();
@@ -473,14 +537,14 @@ namespace WemobaLan
             if ((battle.FrameCount & 3) != (owner.ActorId & 3) && elapsed < 460)
             {
                 // LastTargetValid includes normal attack range. Keep a valid chase outside it.
-                if (visual.m_Target != null && (!visual.IsTargetValid(visual.m_Target) ||
+                if (visual.m_Target != null && (!WemobaAiVisionAndDodge.CanTarget(owner, visual.m_Target) ||
                     !visual.IsTargetInVisual(visual.m_Target))) visual.m_Target = null;
                 visual.OnCheckTargetChange();
                 return true;
             }
             int adv = GetAsymmetricAdvantage(owner);
             bool curValid = visual.m_Target != null && visual.m_Target.actorInfo != null &&
-                visual.LastTargetValid(visual.m_Target);
+                WemobaAiVisionAndDodge.CanTarget(owner, visual.m_Target) && visual.IsTargetInNormalAttackRange(visual.m_Target);
             if (curValid && elapsed < GetVisionReevalIntervalMs(tier, adv))
             {
                 visual.OnCheckTargetChange();
@@ -519,15 +583,13 @@ namespace WemobaLan
             long bestBuildingDistSq = long.MaxValue;
 
             BattleActor bestMinion = null;
-            BattleActor baron = null;
-            long baronSq = long.MaxValue;
             int bestMinionScore = int.MinValue;
 
             List<BattleActor> oppMembers = oppTeam.Members;
             for (int i = 0; i < oppMembers.Count; i++)
             {
                 BattleActor cand = oppMembers[i];
-                if (cand == null || !visual.IsTargetValid(cand)) continue;
+                if (cand == null || !WemobaAiVisionAndDodge.CanTarget(owner, cand)) continue;
                 long distSq = DistanceSq(owner, cand);
                 if (distSq > RangeSq(visualRange)) continue;
 
@@ -572,14 +634,6 @@ namespace WemobaLan
                         bestMinion = cand;
                     }
                 }
-                else if (IsLaneBaron(cand))
-                {
-                    if (distSq < baronSq || (distSq == baronSq && cand.ActorId < baron.ActorId))
-                    {
-                        baron = cand;
-                        baronSq = distSq;
-                    }
-                }
                 else if (cType == 6)
                 {
                     // Base Crystal: NEVER target while shielded by unbroken lane towers (mKBNode.HasBefore / !CanBeDoHurt)
@@ -614,7 +668,7 @@ namespace WemobaLan
 
             // Decision hierarchy:
             // 1) Immediate execute hero <= 18% HP
-            // 2) Lane baron, then guaranteed 1-hit last-hit minion
+            // 2) Guaranteed 1-hit last-hit minion
             // 3) Exposed Base Crystal when oppDead >= 2 or minions tanking
             // 4) High-value enemy hero with 650ms / +1200 hysteresis protection
             // 5) Minion-tanked Tower/Building
@@ -627,11 +681,6 @@ namespace WemobaLan
             {
                 chosen = bestImmExecHero;
                 chosenScore = bestImmExecScore;
-            }
-            else if (baron != null)
-            {
-                chosen = baron;
-                chosenScore = 16000;
             }
             else if (bestLastHitMinion != null)
             {
@@ -784,7 +833,7 @@ namespace WemobaLan
 
         private static bool IsBuildingDamageable(BattleActor owner, BattleActor bldg)
         {
-            if (bldg == null || bldg.IsInvalid || bldg.actorInfo == null || bldg.actorInfo.IsDead())
+            if (!WemobaAiVisionAndDodge.IsActorAliveValid(bldg))
             {
                 return false;
             }
@@ -939,7 +988,7 @@ namespace WemobaLan
                 if (distSq > RangeSq(visualRange) || distSq >= bestDistSq) continue;
                 // Avoid aggroing jungle monsters across thick pit walls when passing by in lane
                 if (distSq > RangeSq(50000) && LanHooks.HasWallObstructBetween(owner, n)) continue;
-                if (visual.IsTargetValid(n))
+                if (WemobaAiVisionAndDodge.CanTarget(owner, n))
                 {
                     bestDistSq = distSq;
                     best = n;
@@ -976,7 +1025,7 @@ namespace WemobaLan
         {
             if (slot.RetreatTowerActorId == 0 || owner.OwnerBattle.ActorManager == null) return null;
             BattleActor t = owner.OwnerBattle.ActorManager.GetActorById(slot.RetreatTowerActorId);
-            if (t == null || t.IsInvalid || t.Team == owner.Team || t.actorInfo == null) return null;
+            if (t == null || t.m_isInvalid || t.Team == owner.Team || t.actorInfo == null) return null;
             if (t.ActorType == 7) return t;
             return (t.ActorType == 5 || t.ActorType == 6) && !t.actorInfo.IsDead() ? t : null;
         }
@@ -1112,8 +1161,8 @@ namespace WemobaLan
                         aggro = true;
                         if (_slots[idx].TowerAggroStartMs == 0) _slots[idx].TowerAggroStartMs = nowMs;
                         BattleActor target = actor.AIActorAIVisual == null ? null : actor.AIActorAIVisual.GetTarget();
-                        if (covered && GetHpPctD4(actor) >= 6500 && nowMs - _slots[idx].TowerAggroStartMs <= 900 &&
-                            target != null && target.ActorType == 0 && GetHpPctD4(target) <= 1600) continue;
+                        if (covered && !_slots[idx].LostTarget && GetHpPctD4(actor) >= 6500 && nowMs - _slots[idx].TowerAggroStartMs <= 900 &&
+                            target != null && target.ActorType == 0 && WemobaAiVisionAndDodge.CanTarget(actor, target) && GetHpPctD4(target) <= 1600) continue;
                     }
                     else if (covered) continue;
                     if (danger == null || distance < nearest || (distance == nearest && t.ActorId < danger.ActorId))
@@ -1136,7 +1185,7 @@ namespace WemobaLan
             if (input == null || input.owner == null) return -1;
             BattleActor owner = input.owner;
             int tier = ResolveHeroAiTier(owner);
-            if (tier == TIER_VANILLA) return -1;
+            if (tier == TIER_VANILLA && (!IsOfflineEasyBotHero(owner) || !_slots[GetSlotIndex(owner)].InTowerRetreat)) return -1;
             if (ForcedTarget(owner)) return 0;
 
             if (owner.m_BuffCtrlEffect == null || !owner.m_BuffCtrlEffect.IsCanMove()) return 0;
@@ -1225,7 +1274,7 @@ namespace WemobaLan
             return 0;
         }
 
-        private static bool IsOfflineEasyBotHero(BattleActor actor)
+        internal static bool IsOfflineEasyBotHero(BattleActor actor)
         {
             if (actor == null || actor.OwnerBattle == null || actor.actorInfo == null) return false;
             if (LanHooks.ShouldUseAuthoritativeNav()) return false;
@@ -1268,6 +1317,39 @@ namespace WemobaLan
                 return false;
             }
             return tpSkill.CanCast();
+        }
+
+        // Match BevActionTp's quadtree cells, bypassing GetRangeActors' scene-object filter.
+        private static List<BattleActor> _recallNearby = new List<BattleActor>(32);
+
+        private static bool RecallEnemyNear(BattleActor owner)
+        {
+            _recallNearby.Clear();
+            owner.OwnerBattle.GetMapQuadTreeMgr().GetRangeActorList(ref _recallNearby,
+                owner.actorInfo.Position, owner.AIActorAIVisual.GetVisualRange());
+            bool near = false;
+            for (int i = 0; i < _recallNearby.Count; ++i)
+            {
+                BattleActor e = _recallNearby[i];
+                if (e == null || (e.ActorType != 0 && e.ActorType != 1) ||
+                    !WemobaAiVisionAndDodge.IsActorAliveValid(e) || e.Team.m_TeamType == owner.Team.m_TeamType) continue;
+                near = true;
+                break;
+            }
+            _recallNearby.Clear();
+            return near;
+        }
+
+        internal static bool CanRecallForBase(BattleActor owner)
+        {
+            return owner.m_AISystem != null && owner.AIActorAIVisual != null && owner.mAutoCtrl != null && !ForcedTarget(owner) &&
+                !owner.OwnerBattle.IsPveMobaMode() && !BattleUitls.IsRANDOMPVP() &&
+                !WemobaSurrenderAndModeRules.IsAramMap(BattleServerLogicCtrl.iMapID) &&
+                DistanceSq(owner.actorInfo.Position, owner.actorInfo.m_SpawnPos) > RangeSq(280000) &&
+                TpPermission.CheckBevTomatoOrConfig(owner, Bev_AIAutoControlType.BEV_AUTO_TP) &&
+                owner.BuffCtrl != null && owner.BuffCtrl.IsCanMove() && !owner.m_AISystem.IsInBattle() &&
+                !IsInDangerForRecall(owner) && !RecallEnemyNear(owner) &&
+                IsTpSkillCastableStrict(owner);
         }
 
         public static int OverrideHeroCondTp(BevNodeInputParam input)
@@ -1324,7 +1406,7 @@ namespace WemobaLan
             int macroTpDir;
             LogicVector3 macroTpPos;
             // Never trigger base-defense Recall when already within 28m of own fountain/base (walk out and defend instead!)
-            bool baseRecallUrgent = (fountainSq > RangeSq(280000)) &&
+            bool baseRecallUrgent =
                 WemobaAiMacroAndBuild.TryGetMacroDirective(owner, out macroTpDir, out macroTpPos) && (macroTpDir == 2);
             bool needRecall = baseRecallUrgent || (myHpPct <= tpHpGate) || (hasManaBar && myHpPct <= 4500 && myMpPct <= 1200);
             if (!needRecall)
@@ -1347,7 +1429,7 @@ namespace WemobaLan
             // when DoUseTpSkill would skip casting and trigger CheckDeBuffFinished Frame-1 thrash.
             bool tpSkillReady = IsTpSkillCastableStrict(owner);
             bool inBattle = (owner.m_AISystem != null && owner.m_AISystem.IsInBattle());
-            bool visualEnemyNear = (ActorAIUtils.GetTpAllEnemyCntByVisualRange(owner) > 0);
+            bool visualEnemyNear = RecallEnemyNear(owner);
 
             // Safe Recall Gate: NEVER channel recall under enemy tower, with nearby/visual enemies,
             // during 3s combat timer, or while TP skill is on CD; retreat via BevActionEscape first!
@@ -1825,10 +1907,10 @@ namespace WemobaLan
             int tier = ResolveHeroAiTier(owner);
             if (tier == TIER_VANILLA && !IsOfflineEasyBotHero(owner)) return -1;
             EnsureBattleFresh(owner.OwnerBattle);
-            if (owner.OwnerBattle.AccuTime < _slots[GetSlotIndex(owner)].DetourUntilMs) return 0;
+            if (_slots[GetSlotIndex(owner)].InTowerRetreat || owner.OwnerBattle.AccuTime < _slots[GetSlotIndex(owner)].DetourUntilMs) return 0;
             if (tier == TIER_VANILLA) return -1;
 
-            if (owner.AIActorAIVisual == null || !owner.AIActorAIVisual.IsTargetValid()) return -1;
+            if (owner.AIActorAIVisual == null || !WemobaAiVisionAndDodge.CanTarget(owner, owner.AIActorAIVisual.GetTarget())) return -1;
             BattleActor target = owner.AIActorAIVisual.GetTarget();
             if (target != null && BlocksAdvance(owner, target.GetPosition())) return 0;
             if (target == null || (target.ActorType != 2 && target.ActorType != 3) ||
@@ -1846,6 +1928,86 @@ namespace WemobaLan
                 return 1;
             }
             return -1;
+        }
+
+        private static bool SoftControlled(BattleActor owner)
+        {
+            return owner.mTomatoMgr.HasTomato(Moba.Tomato.TomatoDef.Charm) ||
+                owner.mTomatoMgr.HasTomato(Moba.Tomato.TomatoDef.Fear) ||
+                owner.mTomatoMgr.HasTomato(Moba.Tomato.TomatoDef.Escape);
+        }
+
+        private static void CheckInvulnerableTarget(ActorAIVisual visual, ref HeroTacticalSlot slot)
+        {
+            BattleActor target = visual.GetTarget();
+            if (target == null || target.ActorType != 0 || !target.IsInWuDi()) return;
+            slot.InvulnerableTargetId = target.ActorId;
+            slot.LostTarget = true;
+            slot.SteppedBack = false;
+            visual.UnLockTarget();
+        }
+
+        // Foundation runs even while a running attack/seek/debuff node has disabled vision.
+        private static void RecoverVision(BattleActor owner, ref HeroTacticalSlot slot, int now)
+        {
+            AISystem ai = owner.m_AISystem;
+            ActorAIVisual visual = owner.AIActorAIVisual;
+            if (visual == null || ai == null || ai.m_BevRootNode == null || ai.m_BevTreeInputData == null ||
+                ai.GetAIAutoHostMode() == Bev_AIAutoHostMode.BEV_SEMI_AUTO) return;
+            CheckInvulnerableTarget(visual, ref slot);
+            bool refresh = slot.ResumeAfterStasis || slot.LostTarget;
+            if (slot.InvulnerableTargetId != 0)
+            {
+                BattleActor old = owner.OwnerBattle.ActorManager.GetActorById(slot.InvulnerableTargetId);
+                if (!WemobaAiVisionAndDodge.IsActorAliveValid(old) || !old.IsInWuDi())
+                {
+                    slot.InvulnerableTargetId = 0;
+                    slot.LostTarget = refresh = true;
+                }
+            }
+            bool idle = !WemobaAiVisionAndDodge.CanTarget(owner, visual.GetTarget());
+            bool tower = (refresh || idle || slot.InvulnerableTargetId != 0) && OverrideCheckUnderTowerEscape(owner) == 1;
+            if (!refresh && !tower && slot.InvulnerableTargetId == 0) return;
+            LogicState state = owner.behavior.logicMovement.state;
+            if (state == null || !owner.BuffCtrl.IsCanMove() || SoftControlled(owner) || owner.IsCmdMoving() ||
+                state.stateId == ActorStateId.Spell || state.stateId == ActorStateId.RunAttack ||
+                WemobaHeroFixes.IsActorInProtectedSkillCast(owner)) return;
+
+            BevNode active = ai.m_BevRootNode.GetActiveNode();
+            if (IsHeroInEscapeNode(owner) && !slot.ResumeAfterStasis) return;
+            if (refresh || tower)
+            {
+                ai.m_BevRootNode.Transition(ai.m_BevTreeInputData);
+                if (active is BevActionNormalSkill || active is BevActionSkill)
+                    ai.SetCastSkillState(Bev_SkillCastState.BEVSKILL_CAST_ALL_FINISHED);
+                if (state.stateId == ActorStateId.Attacking && state.GetSkillLSMethod() != null &&
+                    !state.GetSkillLSMethod().IsSkillFlowValid())
+                    owner.behavior.logicMovement.SetStand();
+                ai.SetGankFinished();
+                ai.SetGrindBloodParamParam(false, null);
+                ai.SetLastHitParam(false, null);
+                ai.EnableVisual(true);
+                if (idle) visual.UnLockTarget();
+                slot.HoldAaUntilMs = slot.DetourUntilMs = slot.RunSinceMs = 0;
+                slot.LastVisionEvalMs = slot.LastTargetSwitchMs = now - 2000;
+                visual.UpdateVision();
+                slot.ResumeAfterStasis = slot.LostTarget = false;
+            }
+            // One short step home while there is no alternative. Stand only stops on entry.
+            if (!tower && slot.InvulnerableTargetId != 0 && !slot.SteppedBack &&
+                !refresh && active is BevActionStand && !WemobaAiVisionAndDodge.CanTarget(owner, visual.GetTarget()))
+            {
+                LogicVector3 pos = owner.actorInfo.Position;
+                LogicVector3 home = owner.actorInfo.m_SpawnPos - pos;
+                if (!NormalizeXZ(ref home)) return;
+                LogicVector3 dest = pos + home * 2;
+                if (BlocksAdvance(owner, dest)) return;
+                _kitePathBuf.Clear();
+                _kitePathBuf.Add(pos);
+                _kitePathBuf.Add(dest);
+                owner.behavior.logicMovement.MoveByPath(_kitePathBuf, null);
+                slot.SteppedBack = true;
+            }
         }
 
         public static bool InterceptHeroFoundationUpdate(ActorAIHeroFoundtion found)
@@ -1874,10 +2036,17 @@ namespace WemobaLan
                 _slots[slotIdx] = new HeroTacticalSlot { ActorId = owner.ActorId, DeathCount = _slots[slotIdx].DeathCount };
             }
             _slots[slotIdx].AtSpawn = atSpawn;
-            if ((tier != TIER_VANILLA || _slots[slotIdx].HeldSeekPath) && !owner.actorInfo.IsDead())
+            if (!owner.actorInfo.IsDead() && owner.IsInWuDi() && owner.behavior != null && owner.behavior.HasBuff(30000017))
+            {
+                _slots[slotIdx].ResumeAfterStasis = true;
+                return true;
+            }
+            if (!owner.actorInfo.IsDead() && owner.BuffCtrl != null && owner.behavior != null &&
+                owner.behavior.logicMovement != null) RecoverVision(owner, ref _slots[slotIdx], nowMs);
+            if ((tier != TIER_VANILLA || _slots[slotIdx].HeldSeekPath || _slots[slotIdx].InTowerRetreat) && !owner.actorInfo.IsDead())
                 GuardLane(owner, ref _slots[slotIdx]);
             if (owner.actorInfo.IsDead() || owner.BuffCtrl == null ||
-                owner.BuffCtrl.IsInDebuff() || owner.BuffCtrl.IsInSoftCtrl())
+                owner.BuffCtrl.IsInDebuff() || SoftControlled(owner))
             {
                 _slots[slotIdx].RunSinceMs = _slots[slotIdx].DetourUntilMs = 0;
                 return tier != TIER_VANILLA;
@@ -1886,11 +2055,36 @@ namespace WemobaLan
                 owner.m_AISystem.m_BevRootNode == null ||
                 !(owner.m_AISystem.m_BevRootNode.GetActiveNode() is BevActionEscape)))
                 _slots[slotIdx].TowerOnlyEscape = false;
-            if (_slots[slotIdx].InTowerRetreat || _slots[slotIdx].TowerOnlyEscape) return true;
+            if (_slots[slotIdx].InTowerRetreat || _slots[slotIdx].TowerOnlyEscape ||
+                _slots[slotIdx].ResumeAfterStasis || _slots[slotIdx].LostTarget) return true;
             // A sideways detour can keep resetting a displacement-based stall timer.
             // Give the lane walk exclusive recovery while leaving a safe fountain.
             if (TickFountainDeparture(owner, ref _slots[slotIdx], nowMs)) return true;
             if (RecoverBlockedRun(owner, nowMs, ref _slots[slotIdx])) return true;
+            if (owner.AIActorAIVisual != null && owner.AIActorAIVisual.GetTarget() == null &&
+                owner.m_AISystem != null && owner.m_AISystem.m_BevRootNode != null &&
+                owner.BuffCtrl.IsCanMove() && !owner.IsCmdMoving() && nowMs - _slots[slotIdx].LastKiteMs >= 600)
+            {
+                BevNode active = owner.m_AISystem.m_BevRootNode.GetActiveNode();
+                BevActionSeekPath walk = active as BevActionSeekPath;
+                int directive;
+                LogicVector3 dest;
+                if ((walk != null || active is BevActionStand || active is BevActionPvp5v5SeekPath) &&
+                    WemobaAiMacroAndBuild.TryGetMacroDirective(owner, out directive, out dest) &&
+                    directive == WemobaAiMacroAndBuild.DIRECTIVE_DEFEND_BARON &&
+                    DistanceSq(owner.actorInfo.Position, dest) > RangeSq(40000) && !BlocksAdvance(owner, dest))
+                {
+                    _kitePathBuf.Clear();
+                    _kitePathBuf.Add(owner.actorInfo.Position);
+                    _kitePathBuf.Add(dest);
+                    if (walk != null) owner.behavior.logicMovement.MoveByPath(_kitePathBuf, walk.OnLeaveFinished);
+                    else if (active is BevActionPvp5v5SeekPath)
+                        owner.behavior.logicMovement.MoveByPath(_kitePathBuf, ((BevActionPvp5v5SeekPath)active).OnLeaveFinished);
+                    else owner.behavior.logicMovement.MoveByPath(_kitePathBuf, null);
+                    _slots[slotIdx].LastKiteMs = nowMs;
+                    return true;
+                }
+            }
             if (tier == TIER_VANILLA) return false;
 
             bool isEscaping = IsHeroInEscapeNode(owner);
@@ -1921,7 +2115,7 @@ namespace WemobaLan
 
             // 1. Armor-mitigated last-hit + 340ms hold-AA freeze window for impending last-hits
             BattleTeam oppTeam = owner.OwnerBattle.GetOppositeTeam(owner.Team);
-            if (((owner.OwnerBattle.FrameCount + owner.ActorId) & 1) == 0 &&
+            if (!IsLaneBaron(curVisTarget) && ((owner.OwnerBattle.FrameCount + owner.ActorId) & 1) == 0 &&
                 oppTeam != null && oppTeam.Members != null && owner.AIActorAIVisual != null)
             {
                 int lastHitRadius = owner.GetAIBattleConfig().Get_AILastHitRadius();
@@ -1936,7 +2130,7 @@ namespace WemobaLan
                 for (int i = 0; i < members.Count; i++)
                 {
                     BattleActor m = members[i];
-                    if (m == null || m.ActorType != 1 || !owner.AIActorAIVisual.IsTargetValid(m)) continue;
+                    if (m == null || m.ActorType != 1 || !WemobaAiVisionAndDodge.CanTarget(owner, m)) continue;
                     if (DistanceSq(owner, m) > RangeSq(lastHitRadius)) continue;
 
                     int mHp = m.actorInfo.attrib.GetAttrValue(AttrType.EN_ATTR_HP);
@@ -1955,7 +2149,7 @@ namespace WemobaLan
                     }
                 }
 
-                if (killableMinion != null && (curVisTarget == null || !IsLaneBaron(curVisTarget)))
+                if (killableMinion != null)
                 {
                     _slots[slotIdx].HoldAaUntilMs = 0;
                     owner.m_AISystem.SetLastHitParam(true, killableMinion);
@@ -1971,24 +2165,42 @@ namespace WemobaLan
                 }
             }
 
+            if (IsLaneBaron(curVisTarget) && WemobaAiVisionAndDodge.CanTarget(owner, curVisTarget))
+            {
+                owner.m_AISystem.SetGrindBloodParamParam(true, curVisTarget);
+                return true;
+            }
+
             // 2. GrindBlood trigger WITHOUT locking nearest front-line tank for 2000ms!
             // BUG-AI-01 FIX: also allow non-hero waveclear/jungle/dragon target into grindBloodParam so OverrideHeroCondSkill is reachable
             if (owner.m_AISystem != null && !owner.m_AISystem.GetBevLGrindBloodParam().bTrigger && owner.AIActorAIVisual != null)
             {
                 BattleActor curTarget = curVisTarget;
                 BattleActor pokeTarget = curTarget;
-                if (curTarget == null || curTarget.ActorType != 0 || !owner.AIActorAIVisual.IsTargetValid(curTarget))
+                if (curTarget == null || curTarget.ActorType != 0 || !WemobaAiVisionAndDodge.CanTarget(owner, curTarget))
                 {
                     // Offset the enemy roster scan and idle macro work from last hits.
                     // Bound deferral if a batched driver skips the assigned parity.
                     int elapsed = nowMs - _slots[slotIdx].LastPokeScanMs;
                     if (((owner.OwnerBattle.FrameCount + slotIdx) & 1) == 0 && elapsed < 200) return true;
                     _slots[slotIdx].LastPokeScanMs = nowMs;
-                    pokeTarget = owner.AIActorAIVisual.GetVisualNearestHero();
+                    // Stock GetVisualNearestHero uses local player preferences and scene-object validity.
+                    pokeTarget = null;
+                    long nearest = RangeSq(owner.AIActorAIVisual.GetVisualRange());
+                    List<BattleActor> heroes = WemobaAiVisionAndDodge.Alive(owner.OwnerBattle.GetOppositeTeam(owner.Team), 0);
+                    for (int i = 0; i < heroes.Count; ++i)
+                    {
+                        BattleActor hero = heroes[i];
+                        if (!WemobaAiVisionAndDodge.CanTarget(owner, hero) || hero.GetPassiveAI()) continue;
+                        long d = DistanceSq(owner, hero);
+                        if (d > nearest || (d == nearest && pokeTarget != null && hero.ActorId >= pokeTarget.ActorId)) continue;
+                        nearest = d;
+                        pokeTarget = hero;
+                    }
                 }
                 if (pokeTarget == null && curTarget != null &&
                     (curTarget.ActorType == 1 || curTarget.ActorType == 2 || curTarget.ActorType == 3) &&
-                    owner.AIActorAIVisual.IsTargetValid(curTarget))
+                    WemobaAiVisionAndDodge.CanTarget(owner, curTarget))
                 {
                     pokeTarget = curTarget;
                 }
@@ -2098,7 +2310,7 @@ namespace WemobaLan
                 (owner.behavior.logicMovement.state != null && owner.behavior.logicMovement.state.stateId == ActorStateId.Spell) ||
                 WemobaHeroFixes.IsActorInProtectedSkillCast(owner) ||
                 CountNearbyHeroes(owner, owner.OwnerBattle.GetOppositeTeam(owner.Team), 140000) > 0 ||
-                (owner.AIActorAIVisual.IsTargetValid() && owner.AIActorAIVisual.IsTargetInVisual(owner.AIActorAIVisual.GetTarget())))
+                (WemobaAiVisionAndDodge.CanTarget(owner, owner.AIActorAIVisual.GetTarget()) && owner.AIActorAIVisual.IsTargetInVisual(owner.AIActorAIVisual.GetTarget())))
             {
                 slot.FountainHealStartMs = slot.FountainStallStartMs = slot.FountainLane = 0;
                 return false;
@@ -2454,7 +2666,7 @@ namespace WemobaLan
                 return 0;
             }
             // Fix vanilla copy-paste bug: validate gankParam.target instead of grindBloodParam.target!
-            if (!owner.AIActorAIVisual.IsTargetValid(input.gankParam.target))
+            if (!WemobaAiVisionAndDodge.CanTarget(owner, input.gankParam.target))
             {
                 owner.m_AISystem.SetGankFinished();
                 return 0;
@@ -2468,7 +2680,9 @@ namespace WemobaLan
             BattleActor owner = input.owner;
             if (ForcedTarget(owner)) return -1;
             int tier = ResolveHeroAiTier(owner);
-            if (tier == TIER_VANILLA) return -1;
+            if (tier == TIER_VANILLA && (!IsOfflineEasyBotHero(owner) || owner.AIActorAIVisual == null ||
+                !IsLaneBaron(owner.AIActorAIVisual.GetTarget()))) return -1;
+            if (_slots[GetSlotIndex(owner)].InTowerRetreat) return 0;
 
             if (!cond.CheckBevTomatoOrConfig(owner, Bev_AIAutoControlType.BEV_AUTO_CASTSKILL)) return 0;
             string failOut = string.Empty;
@@ -2480,7 +2694,7 @@ namespace WemobaLan
                 if (skills[i] != null && skills[i].IsPlaying()) return 0;
             }
 
-            if (owner.AIActorAIVisual == null || !owner.AIActorAIVisual.IsTargetValid())
+            if (owner.AIActorAIVisual == null || !WemobaAiVisionAndDodge.CanTarget(owner, owner.AIActorAIVisual.GetTarget()))
             {
                 // Global ally-save check (e.g. #91 Wild Force ult 守护天降 saving a low-HP teammate)
                 if (TryCastGlobalAllySupportSkill(owner))
@@ -2515,7 +2729,7 @@ namespace WemobaLan
             int mpPct = GetMpPctD4(owner);
 
             // Non-hero waveclear / jungle / boss skill unlock (never waste Ult on non-heroes)
-            if (!targetIsHero)
+            if (!targetIsHero && !IsLaneBaron(target))
             {
                 int cType = (int)target.ActorType;
                 // Do not cast skills at neutral camps from outside leash range or across pit walls
@@ -2541,6 +2755,14 @@ namespace WemobaLan
                 MobaSkill waveSkill = PickBestSkillSmart(owner, target, false, true);
                 if (waveSkill == null) return 0;
                 AssignSkillCommandWithPrediction(owner, target, waveSkill, null);
+                return 1;
+            }
+
+            if (IsLaneBaron(target))
+            {
+                MobaSkill siegeSkill = PickBestSkillSmart(owner, target, false, true);
+                if (siegeSkill == null) return 0;
+                AssignSkillCommandWithPrediction(owner, target, siegeSkill, null);
                 return 1;
             }
 
@@ -2751,7 +2973,7 @@ namespace WemobaLan
                 if (forbidUlt && isUlt) continue;
 
                 // For waveclear (forbidUlt && target not hero), skip long CD (>12s) utility skills
-                if (target.ActorType != 0 && sk.skillData.iCoolDown > 120000) continue;
+                if (target.ActorType != 0 && !IsLaneBaron(target) && sk.skillData.iCoolDown > 120000) continue;
 
                 if (sk.skillData.enemyInRange > 0 && targetSq > RangeSq(sk.skillData.enemyInRange)) continue;
 
@@ -2849,6 +3071,7 @@ namespace WemobaLan
             if (ForcedTarget(owner)) return -1;
             int tier = ResolveHeroAiTier(owner);
             if (tier == TIER_VANILLA) return -1;
+            if (_slots[GetSlotIndex(owner)].InTowerRetreat) return 0;
 
             EnsureBattleFresh(owner.OwnerBattle);
             int nowMs = owner.OwnerBattle.AccuTime;
@@ -2865,7 +3088,7 @@ namespace WemobaLan
 
             string failOut = string.Empty;
             if (owner.m_BuffCtrlEffect == null || !owner.m_BuffCtrlEffect.IsCanCastNormalSkill(ref failOut)) return 0;
-            if (owner.AIActorAIVisual == null || !owner.AIActorAIVisual.IsTargetValid()) return 0;
+            if (owner.AIActorAIVisual == null || !WemobaAiVisionAndDodge.CanTarget(owner, owner.AIActorAIVisual.GetTarget())) return 0;
 
             BattleActor target = owner.AIActorAIVisual.GetTarget();
             if (target == null) return 0;
