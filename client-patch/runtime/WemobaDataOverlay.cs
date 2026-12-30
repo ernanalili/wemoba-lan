@@ -640,6 +640,23 @@ namespace WemobaLan
                 ((GameData<DataKey1, SkillTipsDesc>)table).dataTable.TryGetValue(DataKey1.Key(1902001), out tip))
                 GameDataMgr.StringToDBBytes(tip.szSkillTips, WemobaHeroFixes.FlowerTip);
 
+            HeroDisplayInfo cancer;
+            if (dm.gameTables.TryGetValue(typeof(HeroDisplayInfo).GetHashCode(), out table) && table != null &&
+                ((GameData<DataKey1, HeroDisplayInfo>)table).dataTable != null &&
+                ((GameData<DataKey1, HeroDisplayInfo>)table).dataTable.TryGetValue(DataKey1.Key(92), out cancer) && cancer != null)
+            {
+                if (GameDataMgr.GetDBString(cancer.szLowModel) == "Prefab/Character/h_quanshi/h_quanshi_low")
+                {
+                    System.Array.Clear(cancer.szLowModel, 0, cancer.szLowModel.Length);
+                    GameDataMgr.StringToDBBytes(cancer.szLowModel, "Prefab/Character/h_quanshi/h_quanshi_pre_low");
+                }
+                if (GameDataMgr.GetDBString(cancer.szDieeff) == "SkillFlow/MonsterDie/h_quanshi_die")
+                {
+                    System.Array.Clear(cancer.szDieeff, 0, cancer.szDieeff.Length);
+                    GameDataMgr.StringToDBBytes(cancer.szDieeff, "SkillFlow/MonsterDie/quanshi_die");
+                }
+            }
+
             try
             {
                 object rawTable;
