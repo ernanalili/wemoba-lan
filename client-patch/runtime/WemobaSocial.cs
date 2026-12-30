@@ -9,15 +9,15 @@ namespace WemobaLan
 {
     internal static class WemobaSocial
     {
-        // This socket never joins a match. The gameplay socket can go idle or reconnect independently.
         private static readonly WemobaLanSocket wire = new WemobaLanSocket();
         private static readonly List<RawWirePacket> packets = new List<RawWirePacket>();
         private static readonly List<FChatInfo> accepted = new List<FChatInfo>();
         private static string ticket = "";
-        private static bool opened, denied, paused, suspended;
-        private static float retry, nextDirectory, nextQuery;
-        private static string key = "state", profile = "";
-        private static int page;
+        private static bool opened, denied, paused, suspended, profileInitialized;
+        private static float retry, nextDirectory, nextProfileCheck;
+        private static string syncedNick = "";
+        private static int syncedAvatarId = 15, syncedAvatarType = 0, syncedFrameId = 1;
+        private static string pendingProfileAccount = "";
         private static JsonData pending;
         private static string pendingMatch;
         internal static JsonData Self;
@@ -30,6 +30,21 @@ namespace WemobaLan
             if (value) Close();
         }
 
+        internal static void ForceSync()
+        {
+            retry = 0f;
+            nextDirectory = 0f;
+        }
+
+        internal static void MarkProfileSynced(string nick, int avatarId, int avatarType, int frameId)
+        {
+            if (!string.IsNullOrEmpty(nick)) syncedNick = nick;
+            if (avatarId > 0) syncedAvatarId = avatarId;
+            syncedAvatarType = avatarType;
+            if (frameId > 0) syncedFrameId = frameId;
+            profileInitialized = true;
+        }
+
         private static void Close()
         {
             if (opened || wire.IsConnected || wire.IsConnecting) wire.Disconnect();
@@ -40,8 +55,10 @@ namespace WemobaLan
         internal static void Logout()
         {
             Close();
-            ticket = profile = "";
-            denied = false;
+            ticket = pendingProfileAccount = "";
+            denied = profileInitialized = false;
+            syncedNick = "";
+            syncedAvatarId = 15; syncedAvatarType = 0; syncedFrameId = 1;
             pending = Self = null;
             accepted.Clear();
             WemobaSocialPanel.Reset();
@@ -69,6 +86,18 @@ namespace WemobaLan
 
         internal static void Tick()
         {
+            try
+            {
+                TickInner();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaSocial] Tick error: " + ex.Message);
+            }
+        }
+
+        private static void TickInner()
+        {
             if (suspended && WemobaLanSession.IsOnlineGame) return;
             if (!WemobaAccountAuth.IsLoggedIn)
             {
@@ -91,7 +120,12 @@ namespace WemobaLan
                 }
                 return;
             }
-            suspended = false;
+            if (suspended)
+            {
+                suspended = false;
+                retry = 0f; // Reconnect immediately on returning from battle!
+                nextDirectory = 0f;
+            }
             float now = Time.realtimeSinceStartup;
             WemobaSocialPanel.Tick(now);
             if (opened) Drain();
@@ -114,47 +148,92 @@ namespace WemobaLan
             {
                 JsonData req = Request("open");
                 req["token"] = ticket;
-                req["name"] = WemobaLanSession.ResolveInGamePlayerNickname() ?? "";
+                string localNick = WemobaLanSession.ResolveInGamePlayerNickname() ?? "";
+                req["name"] = WemobaWordFilter.IsPlaceholderNickname(localNick) ? "" : localNick;
                 WemobaClientSecurity.Attach(req);
                 wire.SendJson(MsgType.SOCIAL_REQ, req);
                 opened = true;
                 nextDirectory = now + 20f;
-                nextQuery = now + .3f;
             }
             wire.TickHeartbeat();
             if (!Ready) return;
-            if (now >= nextDirectory && (!WemobaSocialPanel.Visible || now < nextQuery))
+            if (now >= nextProfileCheck)
+            {
+                nextProfileCheck = now + 0.6f;
+                CheckLocalProfileEdits();
+            }
+            if (pendingProfileAccount.Length != 0)
+            {
+                JsonData pReq = Request("profile");
+                pReq["account"] = pendingProfileAccount;
+                pendingProfileAccount = "";
+                wire.SendJson(MsgType.SOCIAL_REQ, pReq);
+            }
+            if (now >= nextDirectory)
             {
                 JsonData sync = Request("sync");
-                sync["games"] = (int)Self["row"]["games"];
+                sync["games"] = Self != null && LanProtocol.HasKey(Self, "row") ? LanProtocol.GetInt(Self["row"], "games", 0) : 0;
+                sync["nickname"] = syncedNick;
+                sync["avatar_id"] = syncedAvatarId;
                 wire.SendJson(MsgType.SOCIAL_REQ, sync);
                 nextDirectory = now + 20f;
-                nextQuery = now + .35f;
-            }
-            if (WemobaSocialPanel.Visible && now >= nextQuery)
-            {
-                JsonData req = Request(profile.Length == 0 ? "list" : "profile");
-                req["account"] = profile;
-                req["key"] = key;
-                req["page"] = page;
-                wire.SendJson(MsgType.SOCIAL_REQ, req);
-                nextQuery = now + 3f;
             }
         }
 
-        internal static void Query(string sort, int index, string id)
+        private static void CheckLocalProfileEdits()
         {
-            key = sort;
-            page = index;
-            profile = id;
-            nextQuery = 0;
+            if (!profileInitialized || RoleInfoCache.playerBase == null) return;
+            string curName = PlayerPrefs.GetString("godx.local.profile.name", "").Trim();
+            int curLogo = PlayerPrefs.HasKey("godx.local.profile.logo") ? PlayerPrefs.GetInt("godx.local.profile.logo", 15) : syncedAvatarId;
+            int curType = PlayerPrefs.HasKey("godx.local.profile.logo.type") ? PlayerPrefs.GetInt("godx.local.profile.logo.type", 0) : syncedAvatarType;
+            int curFrame = PlayerPrefs.HasKey("godx.local.profile.frame") ? PlayerPrefs.GetInt("godx.local.profile.frame", 1) : syncedFrameId;
+
+            bool nameChanged = curName.Length > 0 && curName != syncedNick;
+            bool avatarChanged = curLogo != syncedAvatarId || curType != syncedAvatarType || curFrame != syncedFrameId;
+            if (!nameChanged && !avatarChanged) return;
+
+            if (nameChanged && (WemobaWordFilter.IsPlaceholderNickname(curName) || WemobaWordFilter.ContainsSensitive(curName)))
+            {
+                WemobaAccountAuth.HydrateLocalProfile(syncedNick, syncedAvatarId, syncedAvatarType, syncedFrameId);
+                WemobaLanNativeRoomUI.ShowToast("昵称包含敏感词或无效，已恢复原昵称");
+                return;
+            }
+
+            JsonData req = Request("update_profile");
+            if (nameChanged) req["nickname"] = curName;
+            if (avatarChanged)
+            {
+                req["avatar_id"] = curLogo > 0 ? curLogo : 15;
+                req["avatar_type"] = curType >= 0 && curType <= 3 ? curType : 0;
+                req["frame_id"] = curFrame > 0 ? curFrame : 1;
+            }
+            if (nameChanged)
+            {
+                syncedNick = curName;
+                WemobaLanSession.Nickname = curName;
+                WemobaAccountAuth.UpdateCachedProfile(curName, curLogo, curType, curFrame);
+            }
+            if (avatarChanged)
+            {
+                syncedAvatarId = curLogo;
+                syncedAvatarType = curType;
+                syncedFrameId = curFrame;
+                WemobaAccountAuth.UpdateCachedProfile(syncedNick, curLogo, curType, curFrame);
+            }
+            wire.SendJson(MsgType.SOCIAL_REQ, req);
+        }
+
+        internal static void RequestProfile(string account)
+        {
+            if (!string.IsNullOrEmpty(account)) pendingProfileAccount = account;
         }
 
         internal static bool CanInvite(JsonData row)
         {
-            return Ready && WemobaLanSession.IsOnlineRoom && WemobaLanSession.RoomHeroSelectSignal == 0 &&
-                (bool)row["available"] && (string)row["account"] != Account &&
-                (string)row["room"] != WemobaLanSession.RoomCode;
+            return Ready && row != null && WemobaLanSession.IsOnlineRoom && WemobaLanSession.RoomHeroSelectSignal == 0 &&
+                LanProtocol.GetBool(row, "available", false) &&
+                LanProtocol.GetString(row, "account", "") != Account &&
+                LanProtocol.GetString(row, "room", "") != WemobaLanSession.RoomCode;
         }
 
         internal static void Invite(string id)
@@ -172,7 +251,7 @@ namespace WemobaLan
 
         internal static void Decline(string token)
         {
-            if (!Ready) return;
+            if (!Ready || string.IsNullOrEmpty(token)) return;
             JsonData req = Request("decline");
             req["token"] = token;
             wire.SendJson(MsgType.SOCIAL_REQ, req);
@@ -181,8 +260,10 @@ namespace WemobaLan
         internal static bool SendChat(string text)
         {
             if (!Ready) { WemobaLanNativeRoomUI.ShowToast("世界频道连接中，请稍后重试"); return false; }
+            string clean = WemobaWordFilter.Mask((text ?? "").Trim());
+            if (clean.Length == 0) { WemobaLanNativeRoomUI.ShowToast("发言不能为空"); return false; }
             JsonData req = Request("chat");
-            req["text"] = text;
+            req["text"] = clean;
             wire.SendJson(MsgType.SOCIAL_REQ, req);
             return true;
         }
@@ -191,12 +272,24 @@ namespace WemobaLan
 
         private static void Receive(JsonData d)
         {
+            if (d == null) return;
             string op = LanProtocol.GetString(d, "op", "");
             if (op == "expired")
             {
                 denied = true;
                 Close();
                 WemobaSocialPanel.Disconnected();
+            }
+            if (op == "profile_rejected")
+            {
+                string nick = LanProtocol.GetString(d, "nickname", syncedNick);
+                int avId = LanProtocol.GetInt(d, "avatar_id", syncedAvatarId);
+                int avType = LanProtocol.GetInt(d, "avatar_type", syncedAvatarType);
+                int frameId = LanProtocol.GetInt(d, "frame_id", syncedFrameId);
+                WemobaAccountAuth.HydrateLocalProfile(nick, avId, avType, frameId);
+                MarkProfileSynced(nick, avId, avType, frameId);
+                WemobaLanNativeRoomUI.ShowToast(LanProtocol.GetString(d, "message", "资料修改失败"));
+                return;
             }
             if (op == "expired" || op == "notice" || op == "")
             {
@@ -205,45 +298,42 @@ namespace WemobaLan
             }
             if (op == "changed")
             {
-                nextDirectory = Math.Min(nextDirectory,Time.realtimeSinceStartup + .3f);
+                nextDirectory = Math.Min(nextDirectory, Time.realtimeSinceStartup + .3f);
                 return;
             }
             if (op == "wait")
             {
-                if (LanProtocol.GetString(d,"request","") == "sync") nextDirectory = Time.realtimeSinceStartup + .4f;
-                else nextQuery = Time.realtimeSinceStartup + .3f;
+                nextDirectory = Time.realtimeSinceStartup + .4f;
                 return;
             }
             if (op == "directory") { WemobaSocialNative.Directory(d); return; }
             if (op == "invite") { WemobaSocialPanel.Invitation(d); return; }
             if (op == "profile")
             {
-                string id = (string)d["row"]["account"];
+                string id = LanProtocol.HasKey(d, "row") ? LanProtocol.GetString(d["row"], "account", "") : "";
                 if (id == Account)
                 {
                     Ready = true;
                     Self = d;
                     WemobaSocialNative.ApplySelf();
                 }
-                if (profile == id && WemobaSocialPanel.Visible) WemobaSocialPanel.Profile(d);
-                return;
-            }
-            if (op == "list" && profile.Length == 0 && key == (string)d["key"] && WemobaSocialPanel.Visible)
-            {
-                WemobaSocialPanel.List(d);
+                else if (id.Length > 0)
+                {
+                    WemobaSocialNative.ApplyOtherProfile(d);
+                }
                 return;
             }
             if (op == "chat")
             {
-                FChatMgr mgr = CoreEntry.gameContext.chatMgr;
+                FChatMgr mgr = CoreEntry.gameContext != null ? CoreEntry.gameContext.chatMgr : null;
                 if (mgr == null) return;
-                string id = (string)d["account"];
+                string id = LanProtocol.GetString(d, "account", "");
                 ulong uid = WemobaSocialNative.Uid(id);
-                string name = (string)d["nickname"];
+                string name = LanProtocol.GetString(d, "nickname", id);
                 FChatInfo info = new FChatInfo();
                 info.chn = EChatChn.World;
                 info.sender = new FChatPlayer(uid, name);
-                info.text = (string)d["text"];
+                info.text = WemobaWordFilter.Mask(LanProtocol.GetString(d, "text", ""));
                 if (accepted.Count == 160) accepted.RemoveAt(0);
                 accepted.Add(info);
                 mgr.dicChatPlayer[uid] = name;
@@ -251,7 +341,7 @@ namespace WemobaLan
             }
         }
 
-        // Capture before deinit. END_MATCH_REQ may be resent after reconnect.
+        // Capture ALL roster slots (human + AI) before deinit so server saves full match history.
         internal static void Capture(MatchInitData init, Battle battle)
         {
             pending = null;
@@ -267,18 +357,19 @@ namespace WemobaLan
             pending = new JsonData();
             pending.SetJsonType(JsonType.Array);
             List<int> slots = new List<int>();
-            AddTeam(battle.BlueTeam,slots);
-            AddTeam(battle.RedTeam,slots);
+            AddTeam(battle.BlueTeam, slots);
+            AddTeam(battle.RedTeam, slots);
         }
 
         private static void AddTeam(BattleTeam team, List<int> slots)
         {
+            if (team == null || team.Members == null) return;
             for (int i = 0; i < team.Members.Count; i++)
             {
                 BattleActor actor = team.Members[i];
                 if (actor == null || actor.ActorType != 0 || actor.actorInfo == null || actor.actorInfo.RoleData == null) continue;
                 MatchRosterSlot slot = WemobaLanSession.GetSlotForActor(actor);
-                if (slot == null || slot.IsAi || slots.Contains(slot.Slot)) continue;
+                if (slot == null || slots.Contains(slot.Slot)) continue;
                 slots.Add(slot.Slot);
                 JsonData row = new JsonData();
                 row["slot"] = slot.Slot;
@@ -286,6 +377,7 @@ namespace WemobaLan
                 row["deaths"] = (int)actor.actorInfo.RoleData.DeathNum;
                 row["assists"] = (int)actor.actorInfo.RoleData.AssistNum;
                 row["mvp"] = actor.actorInfo.MVP;
+                if (slot.IsAi) row["is_ai"] = true;
                 pending.Add(row);
             }
         }

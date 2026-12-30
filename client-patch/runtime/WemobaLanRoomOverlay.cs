@@ -57,7 +57,8 @@ namespace WemobaLan
                 WemobaLanSession.PollNetwork();
             }
             WemobaLanNativeRoomUI.Tick();
-            WemobaSocial.Tick();
+            try { WemobaSocial.Tick(); } catch { }
+            try { WemobaCustomHudLayout.TickLobbyEditor(); } catch { }
             WemobaOfflineCustomRoom.Tick();
             LanHooks.TickPendingColdStartNotice();
             LanHooks.TickHoldNormalAttack();

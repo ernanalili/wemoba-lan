@@ -900,12 +900,13 @@ namespace WemobaLan
                         WemobaLanNativeRoomUI.ShowToast("与服务器连接已断开，消息暂未发送");
                         return true;
                     }
-                    WemobaLanSession.RequestSendRoomChat(trimmed, "room", 0, WemobaLanSession.SelectedHeroId);
+                    string cleanRoomText = WemobaWordFilter.Mask(trimmed);
+                    WemobaLanSession.RequestSendRoomChat(cleanRoomText, "room", 0, WemobaLanSession.SelectedHeroId);
                     try
                     {
                         if (mgr != null)
                         {
-                            mgr.LAST_CHAT_CONTENT = trimmed;
+                            mgr.LAST_CHAT_CONTENT = cleanRoomText;
                             mgr.CUR_INPUT_CONTENT = string.Empty;
                         }
                         BroadcastTyped1("UI_CHAT_SET_CONTENT", string.Empty);
@@ -983,12 +984,13 @@ namespace WemobaLan
                         heroId = WemobaLanSession.SelectedHeroId;
                     }
 
-                    WemobaLanSession.RequestSendRoomChat(trimmed, scope, 0, heroId);
+                    string cleanBattleText = WemobaWordFilter.Mask(trimmed);
+                    WemobaLanSession.RequestSendRoomChat(cleanBattleText, scope, 0, heroId);
                     try
                     {
                         if (channel != null)
                         {
-                            channel.LAST_CHAT_CONTENT = trimmed;
+                            channel.LAST_CHAT_CONTENT = cleanBattleText;
                             channel.CUR_INPUT_CONTENT = string.Empty;
                         }
                     }
@@ -1239,7 +1241,7 @@ namespace WemobaLan
                                 bInfo.sender.id = senderRoleId;
                                 bInfo.sender.name = senderName;
                                 bInfo.sender.roleName = heroRoleName;
-                                bInfo.text = chat.Text;
+                                bInfo.text = WemobaWordFilter.Mask(chat.Text);
                                 bcc.addChatInfo(bInfo, false);
                             }
 
@@ -1290,10 +1292,11 @@ namespace WemobaLan
                             ? ("玩家#" + (chat.Slot + 1))
                             : chat.SenderName;
 
+                        string filteredRoomText = WemobaWordFilter.Mask(chat.Text);
                         FChatInfo info = new FChatInfo();
                         info.chn = EChatChn.Team;
                         info.sender = new FChatPlayer(senderUid, senderName);
-                        info.text = chat.Text;
+                        info.text = filteredRoomText;
 
                         if (mgr.dicChatPlayer != null)
                         {
@@ -1312,7 +1315,7 @@ namespace WemobaLan
                                 roomBInfo.sender.id = senderUid;
                                 roomBInfo.sender.name = senderName;
                                 // Prefix before BattleChatText measures the wrapped row.
-                                roomBInfo.text = WemobaBattleChatGuard.SelectChatText(senderName, chat.Text);
+                                roomBInfo.text = WemobaBattleChatGuard.SelectChatText(senderName, filteredRoomText);
                                 bcc.addChatInfo(roomBInfo, false);
                                 PVPHeroSelectCtrl panel = WemobaLanNativeRoomUI.ActiveHeroSelectPanel;
                                 if (panel != null) WemobaBattleChatGuard.HideSelectChatHeads(panel.chatView);
@@ -1522,7 +1525,7 @@ namespace WemobaLan
             WemobaEffectSanitizer.ResetMatchTransientState();
             WemobaSmartAiV2.ResetMatchState();
             WemobaTargetRingOverlay.Reset();
-            WemobaCustomHudLayout.Reset();
+            try { WemobaCustomHudLayout.Reset(); } catch { }
             WemobaSkillCancelFix.ResetMatchState();
             WemobaGraphicsQuality.ClearBattleSceneSelection();
             if (WemobaLanSession.IsOnlineGame)
@@ -4711,7 +4714,7 @@ namespace WemobaLan
             _originalArtworkSize.Clear();
             _lastArtworkEntry = null;
             WemobaTargetRingOverlay.Reset();
-            WemobaCustomHudLayout.Reset();
+            try { WemobaCustomHudLayout.Reset(); } catch { }
             WemobaSkillCancelFix.ResetMatchState();
             WemobaShopAndGems.ResetInBattlePreOrder();
             WemobaSurrenderAndModeRules.OnBattleReset();
@@ -5247,7 +5250,8 @@ namespace WemobaLan
             catch (Exception ex) { CameraModuleError(2, "target", ex); }
             try { WemobaSkillCancelFix.TickInBattle(); }
             catch (Exception ex) { CameraModuleError(4, "cancel", ex); }
-            WemobaCustomHudLayout.Tick();
+            try { WemobaCustomHudLayout.Tick(); }
+            catch (Exception ex) { CameraModuleError(5, "hud", ex); }
             if (!WemobaCustomHudLayout.Editing) WemobaInputBuffer.TickInBattle();
             try
             {
@@ -5317,7 +5321,7 @@ namespace WemobaLan
 
         public static void OnUnitHeadUpdateName(UnitHeadInfo head)
         {
-            if (!WemobaLanSession.IsOnlineGame || head == null || head.levelInfo == null || head.attachedActor == null)
+            if (head == null || head.levelInfo == null || head.attachedActor == null)
             {
                 return;
             }
@@ -5328,17 +5332,37 @@ namespace WemobaLan
                 actor = actor.GetStatisticsActor();
                 if (actor == null) return;
             }
-            MatchRosterSlot rs = WemobaLanSession.GetSlotForActor(actor);
-            if (rs != null && !string.IsNullOrEmpty(rs.Nickname))
+            if (WemobaLanSession.IsOnlineGame)
             {
-                head.levelInfo.SetPlayerName(rs.Nickname);
-                if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null && CoreEntry.gameContext.battleInfo.showPlayerName)
+                MatchRosterSlot rs = WemobaLanSession.GetSlotForActor(actor);
+                if (rs != null && !string.IsNullOrEmpty(rs.Nickname))
                 {
-                    head.levelInfo.EnablePlayerName();
+                    head.levelInfo.SetPlayerName(rs.Nickname);
+                    if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null && CoreEntry.gameContext.battleInfo.showPlayerName)
+                    {
+                        head.levelInfo.EnablePlayerName();
+                    }
+                    else
+                    {
+                        head.levelInfo.DisablePlayerName();
+                    }
                 }
-                else
+                return;
+            }
+            if (actor == BattleUitls.GetOwnerControlledActor())
+            {
+                string localNick = WemobaLanSession.ResolveInGamePlayerNickname();
+                if (!string.IsNullOrEmpty(localNick))
                 {
-                    head.levelInfo.DisablePlayerName();
+                    head.levelInfo.SetPlayerName(localNick);
+                    if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null && CoreEntry.gameContext.battleInfo.showPlayerName)
+                    {
+                        head.levelInfo.EnablePlayerName();
+                    }
+                    else
+                    {
+                        head.levelInfo.DisablePlayerName();
+                    }
                 }
             }
         }
@@ -5686,7 +5710,7 @@ namespace WemobaLan
             _originalArtworkSize.Clear();
             _lastArtworkEntry = null;
             WemobaTargetRingOverlay.Reset();
-            WemobaCustomHudLayout.Reset();
+            try { WemobaCustomHudLayout.Reset(); } catch { }
             WemobaSkillCancelFix.ResetMatchState();
             try
             {
@@ -12389,6 +12413,10 @@ namespace WemobaLan
 
         public static void OnAfterBattleStageTeamsCreated(Moba.BattleCreator creator)
         {
+            if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
+            {
+                CoreEntry.gameContext.battleInfo.showPlayerName = true;
+            }
             if (creator != null && creator.mSavedBattle != null)
             {
                 WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(creator.mSavedBattle);
@@ -12602,8 +12630,7 @@ namespace WemobaLan
             WemobaSingleplayerCampaign.SanitizeBotNamePool();
             WemobaSingleplayerCampaign.CleanMainEntryDeadButtons(ctrl);
             WemobaHomeThemeDrawer.AttachToMainEntry(ctrl);
-            WemobaDataOverlay.EnsurePoseidonInRoster();
-            WemobaSocialPanel.Attach(ctrl);
+            try { WemobaDataOverlay.EnsurePoseidonInRoster(); } catch { }
         }
 
         public static void OnQualifyingShowPkg3(QualifyingSystemCtrl ctrl)

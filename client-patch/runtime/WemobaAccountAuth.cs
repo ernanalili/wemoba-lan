@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using LitJson;
 using MAMI;
+using Moba;
 using UnityEngine;
 
 namespace WemobaLan
@@ -14,6 +15,7 @@ namespace WemobaLan
         private static readonly string NickKey = "Wemoba_Auth_Nickname_v1";
         private static readonly string ServerKey = "Wemoba_Auth_Server_v1";
         private static string account = "", token = "", nickname = "", server = "";
+        private static int avatarId = 15, avatarType = 0, frameId = 1;
         private static long expires;
         private static bool started, prepared, activating;
         private static string message = "";
@@ -35,6 +37,69 @@ namespace WemobaLan
         public static string CurrentAccount { get { return account; } }
         public static string CurrentToken { get { return token; } }
         public static string CurrentNickname { get { return nickname; } }
+        public static int CurrentAvatarId { get { return avatarId; } }
+        public static int CurrentAvatarType { get { return avatarType; } }
+        public static int CurrentFrameId { get { return frameId; } }
+
+        internal static void UpdateCachedProfile(string nick, int avId, int avType, int frId)
+        {
+            if (!string.IsNullOrEmpty(nick) && !WemobaWordFilter.IsPlaceholderNickname(nick))
+            {
+                nickname = nick;
+                PlayerPrefs.SetString(NickKey, nickname);
+            }
+            if (avId > 0) avatarId = avId;
+            if (avType >= 0 && avType <= 3) avatarType = avType;
+            if (frId > 0) frameId = frId;
+            PlayerPrefs.Save();
+        }
+
+        internal static void HydrateLocalProfile(string serverNick, int avId, int avType, int frId)
+        {
+            try
+            {
+                string resolved = (!string.IsNullOrEmpty(serverNick) && !WemobaWordFilter.IsPlaceholderNickname(serverNick))
+                    ? serverNick.Trim()
+                    : (!string.IsNullOrEmpty(account) ? account : "");
+                if (resolved.Length > 0)
+                {
+                    nickname = resolved;
+                    PlayerPrefs.SetString(NickKey, resolved);
+                    PlayerPrefs.SetString("godx.local.profile.name", resolved);
+                    WemobaLanSession.Nickname = resolved;
+                }
+                if (avId > 0)
+                {
+                    avatarId = avId;
+                    avatarType = (avType >= 0 && avType <= 3) ? avType : 0;
+                    PlayerPrefs.SetInt("godx.local.profile.logo", avatarId);
+                    PlayerPrefs.SetInt("godx.local.profile.logo.type", avatarType);
+                }
+                if (frId > 0)
+                {
+                    frameId = frId;
+                    PlayerPrefs.SetInt("godx.local.profile.frame", frameId);
+                }
+                PlayerPrefs.Save();
+                if (RoleInfoCache.playerBase != null)
+                {
+                    GodxLocalProfile.Restore(RoleInfoCache.playerBase);
+                    if (RoleInfoCache.playerID != 0UL)
+                    {
+                        MOBAProtocol.CSSimRole existing;
+                        OtherPlayersInfoMgr.s_playerRoleInfoDict.TryGetValue(RoleInfoCache.playerID, out existing);
+                        GodxLocalProfile.SelfRole(RoleInfoCache.playerID, existing);
+                    }
+                    Messenger.Broadcast("UI_NameSetSuccess");
+                    LanHooks.BroadcastTyped1("UI_RoleHeadChange", true);
+                    Messenger.Broadcast("UI_RoleBorderChange");
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaAuth] HydrateLocalProfile failed: " + ex.Message);
+            }
+        }
 
         public static void Logout()
         {
@@ -131,6 +196,9 @@ namespace WemobaLan
                 account = id;
                 token = ticket;
                 nickname = LanProtocol.GetString(data, "nickname", "");
+                avatarId = LanProtocol.GetInt(data, "avatar_id", 15);
+                avatarType = LanProtocol.GetInt(data, "avatar_type", 0);
+                frameId = LanProtocol.GetInt(data, "frame_id", 1);
                 expires = exp;
                 PlayerPrefs.SetString(AccountKey, account);
                 PlayerPrefs.SetString(TokenKey, token);
@@ -138,7 +206,7 @@ namespace WemobaLan
                 PlayerPrefs.SetString(NickKey, nickname);
                 PlayerPrefs.SetString(ServerKey, server);
                 PlayerPrefs.Save();
-                WemobaLanSession.Nickname = nickname;
+                HydrateLocalProfile(nickname, avatarId, avatarType, frameId);
                 WemobaBalanceOverlay.Login();
                 activating = false;
                 fields[0].value = account;

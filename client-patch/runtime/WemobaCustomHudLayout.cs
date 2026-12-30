@@ -8,6 +8,7 @@ namespace WemobaLan
     internal static partial class WemobaCustomHudLayout
     {
         const string Pref = "Wemoba.Hud.1.";
+        const int ControlCount = 17;
         const int Stick = 0, Cancel = 12, Map = 13;
         static readonly string[] Names = { "移动", "普攻", "补兵", "推塔", "Q", "W", "E / R", "R",
             "召唤1", "召唤2", "治疗", "回城", "取消", "地图", "商店", "切英雄", "切小兵" };
@@ -48,8 +49,8 @@ namespace WemobaLan
                 }
             }
         }
-        static readonly Binding[] Nodes = new Binding[Names.Length];
-        static readonly Setting[,] Layouts = new Setting[3, Names.Length];
+        static readonly Binding[] Nodes = new Binding[ControlCount];
+        static readonly Setting[,] Layouts = new Setting[3, ControlCount];
         static int plan, mode, width, height, retry;
         static SkillListCtrl skills;
         static GamePlay game;

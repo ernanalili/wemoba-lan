@@ -85,6 +85,7 @@ namespace WemobaLan
         private static UILabel _powerSaverAllyVfxLabel;
 
         private const string WildRiftOpSectionName = "__WemobaWildRiftOpSection__";
+        private const string CustomHudOpBtnName = "__WemobaOpCustomHud__";
         private static readonly string[] WildRiftOpBtnTitles = new string[]
         {
             "原版切敌",
@@ -261,6 +262,7 @@ namespace WemobaLan
             {
                 CleanupBaseSettingsFooterAndOtherSet(ctrl);
                 AttachWildRiftTargetingToOperationTab(ctrl);
+                AttachCustomHudButtonToOperationTab(ctrl);
                 SetupPersonalSettingsTab(ctrl);
                 RefreshAllThemeViews();
             }
@@ -288,6 +290,35 @@ namespace WemobaLan
             {
                 ctrl.m_BaseInfoButtonOrientation.transform.parent.gameObject.SetActive(false);
             }
+        }
+
+        private static void AttachCustomHudButtonToOperationTab(SystemSetingsCtrl ctrl)
+        {
+            if (ctrl == null || ctrl.OperSetPanel == null || ctrl.openMyVideoBtn == null) return;
+            Transform opBgTr = ctrl.OperSetPanel.transform.Find("BG");
+            if (opBgTr == null || opBgTr.Find(CustomHudOpBtnName) != null) return;
+            int uiLayer = opBgTr.gameObject.layer;
+            Font ttfFont = null;
+            UIFont bmpFont = null;
+            UILabel anyOpLbl = opBgTr.GetComponentInChildren(typeof(UILabel)) as UILabel;
+            HarvestFont(anyOpLbl, ctrl.openMyVideoBtn, out ttfFont, out bmpFont);
+
+            GameObject holder = new GameObject(CustomHudOpBtnName);
+            holder.layer = uiLayer;
+            holder.transform.parent = opBgTr;
+            holder.transform.localPosition = Vector3.zero;
+            holder.transform.localRotation = Quaternion.identity;
+            holder.transform.localScale = Vector3.one;
+
+            UISprite sp;
+            UILabel lb;
+            CloneOptionButton(
+                ctrl.openMyVideoBtn, holder.transform, "BtnOpCustomHud", "自定义键位布局",
+                365f, 118f, 240, 48, 20,
+                new UIEventListener.VoidDelegate(WemobaCustomHudLayout.OpenFromLobby),
+                out sp, out lb);
+            if (sp != null) sp.color = ColorSelectedBg;
+            if (lb != null) lb.color = ColorSelectedText;
         }
 
         // ==================== Tab 2: Wild Rift Target-Lock Section inside Operation Tab ====================
@@ -708,6 +739,16 @@ namespace WemobaLan
                 322f, -302f, 396, 48, 19,
                 new UIEventListener.VoidDelegate(OnPowerSaverAllyVfxClicked),
                 out _powerSaverAllyVfxSprite, out _powerSaverAllyVfxLabel);
+
+            UISprite hudSp;
+            UILabel hudLb;
+            CloneOptionButton(
+                btnTemplate, root.transform, "BtnLobbyCustomHud", "自定义按键布局（拖拽位置 / 大小 / 透明度）",
+                116f, -360f, 808, 50, 20,
+                new UIEventListener.VoidDelegate(WemobaCustomHudLayout.OpenFromLobby),
+                out hudSp, out hudLb);
+            if (hudSp != null) hudSp.color = ColorSelectedBg;
+            if (hudLb != null) hudLb.color = ColorSelectedText;
         }
 
         // ==================== Event Callbacks ====================

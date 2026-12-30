@@ -1,4 +1,5 @@
 import { SocialHub } from './social_hub.ts';
+import { filterSensitiveText, isPlaceholderNickname } from './word_filter.ts';
 import { AccountStore, normalizeAccount, type AuthAction } from './account_store.ts';
 import type { AuthResponse } from './protocol.ts';
 import { Buffer } from 'node:buffer';
@@ -149,7 +150,9 @@ function sanitizeBoundedSingleLine(
 }
 
 function sanitizeNickname(raw: unknown, fallback: string): string {
-  return sanitizeBoundedSingleLine(raw, 32, 96, fallback);
+  const cleaned = sanitizeBoundedSingleLine(raw, 32, 96, fallback);
+  if (isPlaceholderNickname(cleaned)) return fallback;
+  return filterSensitiveText(cleaned);
 }
 
 const MAX_CHAT_CHARS = 120;
@@ -1613,7 +1616,7 @@ export class RoomManager {
     const roomCode = this.generateUniqueRoomCode();
     const nickname = sanitizeNickname(
       req.nickname,
-      `Player-${playerId.slice(-4)}`,
+      this.social.resolveNickname(playerId) || `Player-${playerId.slice(-4)}`,
     );
 
     const hostPlayer: RoomPlayer = {
@@ -1978,7 +1981,7 @@ export class RoomManager {
     const team: TeamId = freeSlot < room.teamSize ? 1 : 2;
     const nickname = sanitizeNickname(
       req.nickname,
-      `Player-${playerId.slice(-4)}`,
+      this.social.resolveNickname(playerId) || `Player-${playerId.slice(-4)}`,
     );
 
     room.joinSeqCounter += 1;
@@ -2639,7 +2642,7 @@ export class RoomManager {
 
     const req = parseJsonPayload<RoomChatReq>(payload);
     const rawLen = typeof req.text === 'string' ? req.text.trim().length : 0;
-    const text = sanitizeChatText(req.text);
+    const text = filterSensitiveText(sanitizeChatText(req.text));
     if (text.length === 0) {
       this.rejectWithLog(
         session,
@@ -4210,7 +4213,7 @@ export class RoomManager {
         ? Number(((nowMs - room.battleStartedAtMs) / 1000).toFixed(1))
         : 0;
 
-    this.social.store.finish(room, winningTeam, nowMs);
+    const settlement = this.social.store.finish(room, winningTeam, nowMs);
     this.social.changed();
     this.clearRoomTimers(room);
     this.persistRoomReplayBeforeClear(room, winningTeam, reason, nowMs);
@@ -4316,6 +4319,7 @@ export class RoomManager {
       reason,
       final_frame: finalFrame,
       room: this.buildRoomSnapshot(room),
+      ...(settlement ? { settlement } : {}),
     };
     this.broadcastJsonToRoom(room, MsgType.MATCH_ENDED, endedMsg);
   }

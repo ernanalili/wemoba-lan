@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using LitJson;
 using MAMI;
 using MAMI_Logic;
 using Moba;
@@ -432,7 +433,7 @@ namespace WemobaLan
             if (mBattle == null || init == null)
             {
                 base.Start();
-            WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(mBattle);
+                WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(mBattle);
                 return;
             }
             if (string.IsNullOrEmpty(_boundMatchId) && !string.IsNullOrEmpty(init.MatchId))
@@ -578,6 +579,26 @@ namespace WemobaLan
 
             base.Start();
             WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(mBattle);
+            try
+            {
+                if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
+                {
+                    CoreEntry.gameContext.battleInfo.showPlayerName = true;
+                }
+                if (BattleServerLogicCtrl.matchNameDict != null && RoleInfoCache.playerID != 0UL)
+                {
+                    string myNick = WemobaLanSession.ResolveInGamePlayerNickname() ?? WemobaLanSession.Nickname;
+                    if (!string.IsNullOrEmpty(myNick))
+                    {
+                        BattleServerLogicCtrl.matchNameDict[RoleInfoCache.playerID] = myNick;
+                    }
+                }
+                RefreshTeamOverheadNames(mBattle.BlueTeam);
+                RefreshTeamOverheadNames(mBattle.RedTeam);
+            }
+            catch
+            {
+            }
 
             // Re-align deterministic RNG barrier right after all scene singletons, BattleActors,
             // and EliteSkillMgr nodes finish initializing so cold-start & warm-second-match start Frame 1 identically.
@@ -593,6 +614,19 @@ namespace WemobaLan
             WemobaLanSession.SendBattleLoaded();
         }
 
+        private static void RefreshTeamOverheadNames(BattleTeam team)
+        {
+            if (team == null || team.Members == null) return;
+            for (int i = 0; i < team.Members.Count; i++)
+            {
+                BattleActor ba = team.Members[i];
+                if (ba != null && ba.actorInfo != null && ba.actorInfo.headInfo != null)
+                {
+                    ba.actorInfo.headInfo.UpdateName();
+                }
+            }
+        }
+
         private static void ApplyInitialActorNameAndAI(BattleActor actor, MatchRosterSlot rs, int slot)
         {
             if (actor == null || rs == null) return;
@@ -604,18 +638,59 @@ namespace WemobaLan
                 actor.m_AISystem.SetAIAutoHostMode((Bev_AIAutoHostMode)0);
             }
 
-            if (!rs.IsAi)
+            ulong roleId = WemobaLanSession.GetOnlineSlotRoleId(slot);
+            actor.playerRoleID = roleId;
+            string displayName = !string.IsNullOrEmpty(rs.Nickname)
+                ? rs.Nickname
+                : (rs.IsAi ? ("AI#" + (slot + 1)) : ("玩家#" + (slot + 1)));
+
+            if (BattleServerLogicCtrl.matchNameDict != null)
             {
-                ulong roleId = WemobaLanSession.GetOnlineSlotRoleId(slot);
-                actor.playerRoleID = roleId;
-                if (BattleServerLogicCtrl.matchNameDict != null && !string.IsNullOrEmpty(rs.Nickname))
-                {
-                    BattleServerLogicCtrl.matchNameDict[roleId] = rs.Nickname;
-                }
+                BattleServerLogicCtrl.matchNameDict[roleId] = displayName;
             }
-            else
+
+            try
             {
-                actor.playerRoleID = 0UL;
+                MOBAProtocol.CSSimRole sim = null;
+                if (OtherPlayersInfoMgr.s_playerRoleInfoDict != null)
+                {
+                    OtherPlayersInfoMgr.s_playerRoleInfoDict.TryGetValue(roleId, out sim);
+                }
+                if (sim == null) sim = new MOBAProtocol.CSSimRole();
+                sim.ullRoleID = roleId;
+                if (sim.stSimBaseInfo != null)
+                {
+                    if (sim.stSimBaseInfo.stLogoID == null) sim.stSimBaseInfo.stLogoID = new MOBAProtocol.IdTypeItem();
+                    WemobaSocialNative.Name(sim.stSimBaseInfo.szName, displayName);
+                    int avId = 15, avType = 0, frId = 1;
+                    if (!rs.IsAi && slot == WemobaLanSession.MySlot)
+                    {
+                        avId = WemobaAccountAuth.CurrentAvatarId;
+                        avType = WemobaAccountAuth.CurrentAvatarType;
+                        frId = WemobaAccountAuth.CurrentFrameId;
+                    }
+                    else if (!rs.IsAi && !string.IsNullOrEmpty(rs.PlayerId))
+                    {
+                        JsonData socialRow = WemobaSocialNative.GetRowForAccount(rs.PlayerId);
+                        if (socialRow != null)
+                        {
+                            avId = LanProtocol.GetInt(socialRow, "avatar_id", 15);
+                            avType = LanProtocol.GetInt(socialRow, "avatar_type", 0);
+                            frId = LanProtocol.GetInt(socialRow, "frame_id", 1);
+                        }
+                    }
+                    sim.stSimBaseInfo.stLogoID.wID = (ushort)(avId > 0 ? avId : 15);
+                    sim.stSimBaseInfo.stLogoID.bType = (byte)(avType >= 0 && avType <= 3 ? avType : 0);
+                    sim.stSimBaseInfo.wLogoFrameID = (ushort)(frId > 0 ? frId : 1);
+                }
+                if (sim.stSimSnsInfo != null)
+                {
+                    WemobaSocialNative.Name(sim.stSimSnsInfo.szNickName, displayName);
+                }
+                OtherPlayersInfoMgr.AddPlayerRoleInfo(sim, false);
+            }
+            catch
+            {
             }
 
             try
@@ -625,7 +700,8 @@ namespace WemobaLan
                     LanHooks.EnsureOnlineFastChatBubbleInitialized(actor.actorInfo.headInfo);
                     if (actor.actorInfo.headInfo.levelInfo != null)
                     {
-                        actor.actorInfo.headInfo.levelInfo.SetPlayerName(rs.Nickname);
+                        actor.actorInfo.headInfo.levelInfo.SetPlayerName(displayName);
+                        actor.actorInfo.headInfo.levelInfo.EnablePlayerName();
                     }
                 }
             }

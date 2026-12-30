@@ -3,6 +3,7 @@ import type { AccountStore } from './account_store.ts';
 import { MsgType, ProtocolError } from './protocol.ts';
 import type { ClientSession, Room } from './room_manager.ts';
 import { SocialStore, modeName } from './social_store.ts';
+import { filterSensitiveText, hasSensitiveWord, isPlaceholderNickname } from './word_filter.ts';
 
 type Invite = { from:string; to:string; code:string; created:number; expires:number };
 type Request = Record<string,unknown>;
@@ -31,7 +32,7 @@ export class SocialHub {
   private readonly roomPresence = new WeakMap<Room,string>();
   roomChanged(room:Room) {
     const status=JSON.stringify([room.state,modeName(room),this.waiting(room),
-      ...[...room.slots.values()].filter(p=>!p.isAi && p.connected).map(p=>p.playerId)]);
+      ...[...room.slots.values()].filter(p=>!p.isAi && p.connected).map(p=>p.playerId+':'+p.nickname)]);
     if (this.roomPresence.get(room)===status) return;
     this.roomPresence.set(room,status);
     this.changed();
@@ -62,12 +63,12 @@ export class SocialHub {
     if (s.authenticatedAccount && s.roomCode && this.active.get(s.authenticatedAccount)===s) {
       this.changed();
       if (!this.online(s.authenticatedAccount))
-        this.store.seenAt(s.authenticatedAccount,this.store.nickname(s.authenticatedAccount) ?? s.authenticatedAccount);
+        this.store.seenAt(s.authenticatedAccount,this.resolveNickname(s.authenticatedAccount));
     }
     if (id && this.peers.get(id)===s) {
       this.peers.delete(id);
       this.changed();
-      this.store.seenAt(id,this.store.nickname(id) ?? id);
+      this.store.seenAt(id,this.resolveNickname(id));
     }
   }
   sweep(now:number) {
@@ -94,14 +95,31 @@ export class SocialHub {
     if (current && !this.waiting(current)) throw new ProtocolError('BUSY','已选人或开局，无法切换房间');
     this.invites.delete(token as string);
   }
+  resolveNickname(account:string): string {
+    const acc = this.accounts.getProfile(account);
+    const fromAcc = acc ? clean(acc.nickname) : '';
+    if (fromAcc && !isPlaceholderNickname(fromAcc) && fromAcc !== account) return fromAcc;
+    const fromSeen = this.store.nickname(account);
+    if (fromSeen && !isPlaceholderNickname(fromSeen)) return fromSeen;
+    return fromAcc || account;
+  }
   private roster() {
-    return this.accounts.socialAccounts().map(({account,nickname,login})=>{
+    return this.accounts.socialAccounts().map(({account,nickname,avatar_id,avatar_type,frame_id,login})=>{
       const room=this.room(account);
       const state=room ? (room.state==='IN_BATTLE'||room.state==='LOADING' ? 3 : 2) : this.online(account) ? 1 : 0;
-      return {account,nickname:this.store.nickname(account)||clean(nickname)||account,state,last:Math.max(login,this.store.lastSeen(account)),
-        available:this.online(account) && (!room || this.waiting(room)),room:room?.roomCode ?? '',mode:room ? modeName(room) : '',
+      const cleanAcc = clean(nickname);
+      const resolvedNick = (!isPlaceholderNickname(cleanAcc) && cleanAcc !== account)
+        ? cleanAcc
+        : (this.store.nickname(account) || cleanAcc || account);
+      return {
+        account, nickname: resolvedNick,
+        avatar_id, avatar_type, frame_id, level: 30,
+        state, last:Math.max(login,this.store.lastSeen(account)),
+        available:this.online(account) && (!room || this.waiting(room)),
+        room:room?.roomCode ?? '', mode:room ? modeName(room) : '',
         count:room ? [...room.slots.values()].filter(p=>!p.isAi && p.connected).length : 0,
-        capacity:room?.maxPlayers ?? 0,...this.store.summary(account)};
+        capacity:room?.maxPlayers ?? 0, ...this.store.summary(account),
+      };
     });
   }
   handle(s:ClientSession, req:Request) {
@@ -111,8 +129,14 @@ export class SocialHub {
         throw new ProtocolError('AUTH_REQUIRED','请先登录社交服务');
       const auth=this.accounts.verifyToken(req.token,req,s.clientIp);
       if (!auth.ok) { s.sendJson(MsgType.SOCIAL_EVENT,{op:'expired',message:auth.message}); return; }
-      const name=typeof req.name==='string' ? Array.from(clean(req.name)).slice(0,32).join('') : '';
-      this.store.seenAt(auth.account,name||this.store.nickname(auth.account)||clean(auth.nickname)||auth.account);
+      const rawName=typeof req.name==='string' ? Array.from(clean(req.name)).slice(0,16).join('') : '';
+      const serverNick = clean(auth.nickname);
+      // Only adopt client-supplied local name if server still has default account_id AND client name is valid/non-placeholder.
+      if (rawName && !isPlaceholderNickname(rawName) && !hasSensitiveWord(rawName) &&
+          (isPlaceholderNickname(serverNick) || serverNick === auth.account)) {
+        this.accounts.updateProfile(auth.account, { nickname: rawName });
+      }
+      this.store.seenAt(auth.account, this.resolveNickname(auth.account));
       const previous=this.peers.get(auth.account);
       s.socialAccount=auth.account;
       s.authenticatedToken=auth.token;
@@ -127,6 +151,39 @@ export class SocialHub {
     const auth=this.accounts.verifyToken(s.authenticatedToken,'bearer');
     if (this.peers.get(id)!==s || !auth.ok) return s.close('social_expired');
     const send=(body:unknown)=>s.sendJson(MsgType.SOCIAL_EVENT,body);
+
+    if (req.op==='update_profile') {
+      const key = id + ':profile';
+      if ((this.cooldown.get(key) ?? 0) > now) throw new ProtocolError('RATE_LIMITED', '修改资料太频繁，请稍候');
+      this.cooldown.set(key, now + 1000);
+      const updated = this.accounts.updateProfile(id, {
+        nickname: req.nickname,
+        avatar_id: req.avatar_id,
+        avatar_type: req.avatar_type,
+        frame_id: req.frame_id,
+      });
+      if (!updated.ok) {
+        send({ op: 'profile_rejected', code: updated.code, message: updated.message,
+          nickname: this.resolveNickname(id),
+          avatar_id: auth.avatar_id ?? 15, avatar_type: auth.avatar_type ?? 0, frame_id: auth.frame_id ?? 1 });
+        return;
+      }
+      this.store.setNickname(id, updated.nickname);
+      const activeRoom = this.room(id);
+      if (activeRoom && activeRoom.state === 'LOBBY') {
+        for (const p of activeRoom.slots.values()) {
+          if (!p.isAi && p.playerId === id) {
+            p.nickname = updated.nickname;
+          }
+        }
+      }
+      this.changed();
+      const rows = this.roster();
+      const me = rows.find(v => v.account === id)!;
+      send({ op: 'profile', row: me, ...this.store.detail(id) });
+      return;
+    }
+
     if (req.op==='open' || req.op==='sync' || req.op==='list' || req.op==='profile') {
       if ((this.requests.get(s) ?? 0)>now) return send({op:'wait',request:req.op});
       this.requests.set(s,now+200);
@@ -136,7 +193,8 @@ export class SocialHub {
         for (let i=0;i<rows.length;i+=64)
           send({op:'directory',first:i===0,last:i+64>=rows.length,rows:rows.slice(i,i+64)});
         if (req.op==='sync') {
-          if (req.games!==me.games) send({op:'profile',row:me,...this.store.detail(id)});
+          if (req.games!==me.games || req.nickname!==me.nickname || req.avatar_id!==me.avatar_id)
+            send({op:'profile',row:me,...this.store.detail(id)});
           return;
         }
       }
@@ -153,7 +211,7 @@ export class SocialHub {
         Math.max(0,Math.min(req.page,Math.ceil(list.length/6)-1)) : 0;
       return send({op:'list',key,page,total:list.length,rows:list.slice(page*6,page*6+6),me});
     }
-    const nickname=this.store.nickname(id)||clean(auth.nickname)||id;
+    const nickname=this.resolveNickname(id);
     if (req.op==='decline' && typeof req.token==='string') {
       const invite=this.invites.get(req.token);
       if (invite?.to===id) {
@@ -167,11 +225,13 @@ export class SocialHub {
     if ((this.cooldown.get(key) ?? 0)>now) throw new ProtocolError('RATE_LIMITED','操作太快，请稍后');
     this.cooldown.set(key,now+1000);
     if (req.op==='chat') {
-      const text=typeof req.text==='string' ? clean(req.text) : '';
-      if (!text || text.length>120) throw new ProtocolError('CHAT_LENGTH','世界发言须为 1–120 字');
+      const rawText=typeof req.text==='string' ? clean(req.text) : '';
+      if (!rawText || rawText.length>120) throw new ProtocolError('CHAT_LENGTH','世界发言须为 1–120 字');
+      const text = filterSensitiveText(rawText);
       for (const [target,peer] of this.peers) {
         if (this.online(target) && this.room(target)?.state!=='IN_BATTLE')
-          peer.sendJson(MsgType.SOCIAL_EVENT,{op:'chat',account:id,nickname,text});
+          peer.sendJson(MsgType.SOCIAL_EVENT,{op:'chat',account:id,nickname,
+            avatar_id:auth.avatar_id ?? 15, avatar_type:auth.avatar_type ?? 0, frame_id:auth.frame_id ?? 1, text});
       }
       return;
     }
@@ -189,8 +249,14 @@ export class SocialHub {
     this.cooldown.set(pair,now+30000);
     const token=randomBytes(24).toString('hex');
     this.invites.set(token,{from:id,to,code:room.roomCode,created:room.createdAtMs,expires:now+30000});
-    this.peers.get(to)!.sendJson(MsgType.SOCIAL_EVENT,{op:'invite',account:id,nickname,room:room.roomCode,
-      mode:modeName(room),token,ttl:30});
+    const matchType = room.aram ? 7 : room.mapId === 1914 ? 8 : room.mapId === 1913 ? 9 : 0;
+    const teamType = room.mode === '1v1' ? 4 : room.mode === '3v3' ? 6 : 9;
+    this.peers.get(to)!.sendJson(MsgType.SOCIAL_EVENT,{
+      op:'invite', account:id, nickname,
+      avatar_id:auth.avatar_id ?? 15, avatar_type:auth.avatar_type ?? 0, frame_id:auth.frame_id ?? 1,
+      room:room.roomCode, mode:modeName(room), map_id:room.mapId, match_type:matchType, team_type:teamType,
+      token, ttl:30,
+    });
     send({op:'notice',message:'邀请已发出，30 秒内有效'});
   }
 }

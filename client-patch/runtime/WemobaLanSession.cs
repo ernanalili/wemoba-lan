@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v24-hf1";
+        public const string CLIENT_HOTFIX_VERSION = "v24-hf2";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -158,7 +158,7 @@ namespace WemobaLan
                     if (!string.IsNullOrEmpty(roleName))
                     {
                         string trimmed = roleName.Trim();
-                        if (trimmed.Length > 0)
+                        if (trimmed.Length > 0 && !WemobaWordFilter.IsPlaceholderNickname(trimmed))
                         {
                             return trimmed;
                         }
@@ -167,6 +167,16 @@ namespace WemobaLan
             }
             catch
             {
+            }
+            string authNick = WemobaAccountAuth.CurrentNickname;
+            if (!string.IsNullOrEmpty(authNick) && !WemobaWordFilter.IsPlaceholderNickname(authNick))
+            {
+                return authNick.Trim();
+            }
+            string authAcc = WemobaAccountAuth.CurrentAccount;
+            if (!string.IsNullOrEmpty(authAcc))
+            {
+                return authAcc.Trim();
             }
             return null;
         }
@@ -178,7 +188,7 @@ namespace WemobaLan
             {
                 Nickname = inGameName;
             }
-            else if (string.IsNullOrEmpty(Nickname))
+            else if (string.IsNullOrEmpty(Nickname) || WemobaWordFilter.IsPlaceholderNickname(Nickname))
             {
                 Nickname = MakeDefaultAsciiNick();
             }
@@ -217,13 +227,13 @@ namespace WemobaLan
                 CreateRoomSecret = PlayerPrefs.GetString("wemoba_lan_create_secret", "") ?? "";
 
                 string savedNick = PlayerPrefs.GetString("wemoba_lan_nick", "");
-                if (!string.IsNullOrEmpty(savedNick))
+                if (!string.IsNullOrEmpty(savedNick) && !WemobaWordFilter.IsPlaceholderNickname(savedNick))
                 {
                     Nickname = savedNick;
                 }
                 else
                 {
-                    Nickname = MakeDefaultAsciiNick();
+                    Nickname = ResolveInGamePlayerNickname() ?? MakeDefaultAsciiNick();
                 }
 
                 SelectedHeroId = PlayerPrefs.GetInt("wemoba_lan_hero", 0);
@@ -2776,12 +2786,14 @@ namespace WemobaLan
                                 PendingAutoRejoinRoomCode = autoRejoin;
                                 _pendingAutoRejoinReadyAt = Time.realtimeSinceStartup + 1.5f;
                             }
+                            ShowOnlineSettlementSyncToast(jd);
                         }
                         catch
                         {
                             LastMatchWinningTeam = 0;
                             LastMatchEndReason = "";
                         }
+                        WemobaSocial.ForceSync();
                         _nextAutoReconnectTime = 0f;
                         if (Socket.IsConnected)
                         {
@@ -3709,6 +3721,34 @@ namespace WemobaLan
             if (!IsOnlineGame || CurrentMatchInit == null) return;
             bool next = !IsMyAutoAiEnabled();
             QueueExtCommand(ExtCmdId.SET_AUTO_AI, next ? 1 : 0, 0, 0);
+        }
+
+        private static void ShowOnlineSettlementSyncToast(JsonData jd)
+        {
+            try
+            {
+                if (jd == null || !LanProtocol.HasKey(jd, "settlement")) return;
+                JsonData map = jd["settlement"];
+                string acc = WemobaAccountAuth.CurrentAccount;
+                if (map == null || !map.IsObject || string.IsNullOrEmpty(acc) || !LanProtocol.HasKey(map, acc)) return;
+                JsonData mine = map[acc];
+                if (mine == null || !mine.IsObject) return;
+                bool rated = LanProtocol.GetBool(mine, "rated", false);
+                int delta = LanProtocol.GetInt(mine, "delta", 0);
+                int points = LanProtocol.GetInt(mine, "points", 0);
+                if (rated)
+                {
+                    string sign = (delta >= 0) ? ("+" + delta.ToString()) : delta.ToString();
+                    WemobaLanNativeRoomUI.ShowToast("结算已同步云端 · 排位积分 " + sign + "（当前 " + points + "）", 3.2f);
+                }
+                else
+                {
+                    WemobaLanNativeRoomUI.ShowToast("本局战绩已同步至云端", 2.4f);
+                }
+            }
+            catch
+            {
+            }
         }
     }
 }

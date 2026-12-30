@@ -290,6 +290,9 @@ export interface AuthSuccess {
   token: string;
   expires_at_ms: number;
   nickname: string;
+  avatar_id?: number;
+  avatar_type?: number;
+  frame_id?: number;
 }
 export interface AuthFailure { ok: false; code: string; message: string }
 export type AuthResponse = AuthSuccess | AuthFailure;
@@ -478,10 +481,18 @@ export interface ReconnectResp {
 }
 
 export interface EndMatchReq {
-  scoreboard?: Array<{slot:number; kills:number; deaths:number; assists:number; mvp:boolean}>;
+  scoreboard?: Array<{slot:number; kills:number; deaths:number; assists:number; mvp:boolean; is_ai?:boolean}>;
   match_id?: string;
   winning_team?: number;
   reason?: string;
+}
+
+export interface SettlementSummary {
+  delta: number;
+  points: number;
+  games: number;
+  wins: number;
+  rated: boolean;
 }
 
 export interface MatchEndedPayload {
@@ -492,6 +503,7 @@ export interface MatchEndedPayload {
   final_frame: number;
   room: RoomSnapshot;
   auto_rejoin_room_code?: string;
+  settlement?: Record<string, SettlementSummary>;
 }
 
 // ---------------- Binary Framing & Codecs ----------------

@@ -5,6 +5,7 @@ import { embedAccountWatermark, extractAccountWatermark } from './dll_watermark.
 import { logger } from './logger.ts';
 import type { ServerConfig } from './config.ts';
 import type { AuthFailure, AuthResponse, AuthSuccess } from './protocol.ts';
+import { hasSensitiveWord, isPlaceholderNickname } from './word_filter.ts';
 
 type Digest = { salt: string; hash: string };
 interface Account {
@@ -12,6 +13,9 @@ interface Account {
   status: 'unclaimed' | 'active' | 'disabled';
   token_version: number;
   nickname: string;
+  avatar_id?: number;
+  avatar_type?: number;
+  frame_id?: number;
   note: string;
   bound_devices: string[];
   max_devices?: number;
@@ -63,7 +67,9 @@ function deviceId(value: unknown): string {
 
 function summary(a: Account) {
   return {
-    account: a.account_id, status: a.status, nickname: a.nickname, note: a.note,
+    account: a.account_id, status: a.status, nickname: a.nickname,
+    avatar_id: a.avatar_id ?? 15, avatar_type: a.avatar_type ?? 0, frame_id: a.frame_id ?? 1,
+    note: a.note,
     bound_devices: [...a.bound_devices], max_devices: a.max_devices,
     last_device_id: a.last_device_id, last_apk_sig: a.last_apk_sig,
     last_ip: a.last_ip, last_login_at_ms: a.last_login_at_ms,
@@ -120,8 +126,99 @@ export class AccountStore {
 
   socialAccounts() {
     return [...this.accounts.values()].filter(a=>a.status==='active').map(a=>({
-      account:a.account_id, nickname:a.nickname, login:a.last_login_at_ms ?? 0,
+      account:a.account_id, nickname:a.nickname,
+      avatar_id:a.avatar_id ?? 15, avatar_type:a.avatar_type ?? 0, frame_id:a.frame_id ?? 1,
+      login:a.last_login_at_ms ?? 0,
     }));
+  }
+
+  getProfile(accountId: string) {
+    const row = this.accounts.get(normalizeAccount(accountId));
+    if (!row || row.status !== 'active') return null;
+    return {
+      account: row.account_id,
+      nickname: row.nickname,
+      avatar_id: row.avatar_id ?? 15,
+      avatar_type: row.avatar_type ?? 0,
+      frame_id: row.frame_id ?? 1,
+    };
+  }
+
+  updateProfile(
+    accountId: string,
+    patch: { nickname?: unknown; avatar_id?: unknown; avatar_type?: unknown; frame_id?: unknown },
+  ): { ok: true; nickname: string; avatar_id: number; avatar_type: number; frame_id: number } | AuthFailure {
+    const row = this.accounts.get(normalizeAccount(accountId));
+    if (!row || row.status !== 'active') return failure('NO_ACCOUNT', '账号不存在或已禁用');
+    let nextNick = row.nickname;
+    let nextAvatarId = row.avatar_id ?? 15;
+    let nextAvatarType = row.avatar_type ?? 0;
+    let nextFrameId = row.frame_id ?? 1;
+    let changed = false;
+    if (patch.nickname !== undefined) {
+      if (typeof patch.nickname !== 'string') return badInput;
+      const cleaned = patch.nickname.replace(/[\u0000-\u001f\u007f\[\]<>\u202a-\u202e\u2066-\u2069]/g, '').trim();
+      const len = Array.from(cleaned).length;
+      if (len < 1 || len > 16 || Buffer.byteLength(cleaned, 'utf8') > 30) {
+        return failure('INVALID_NICKNAME', '昵称须为 1–16 个字符');
+      }
+      if (isPlaceholderNickname(cleaned)) {
+        return failure('INVALID_NICKNAME', '不能使用默认占位昵称');
+      }
+      if (hasSensitiveWord(cleaned)) {
+        return failure('SENSITIVE_NICKNAME', '昵称包含敏感词，请更换');
+      }
+      if (cleaned !== nextNick) {
+        nextNick = cleaned;
+        changed = true;
+      }
+    }
+    if (patch.avatar_id !== undefined) {
+      if (typeof patch.avatar_id !== 'number' || !Number.isInteger(patch.avatar_id) ||
+          patch.avatar_id < 1 || patch.avatar_id > 65535) {
+        return badInput;
+      }
+      if (patch.avatar_id !== nextAvatarId) {
+        nextAvatarId = patch.avatar_id;
+        changed = true;
+      }
+    }
+    if (patch.avatar_type !== undefined) {
+      if (typeof patch.avatar_type !== 'number' || !Number.isInteger(patch.avatar_type) ||
+          patch.avatar_type < 0 || patch.avatar_type > 3) {
+        return badInput;
+      }
+      if (patch.avatar_type !== nextAvatarType) {
+        nextAvatarType = patch.avatar_type;
+        changed = true;
+      }
+    }
+    if (patch.frame_id !== undefined) {
+      if (typeof patch.frame_id !== 'number' || !Number.isInteger(patch.frame_id) ||
+          patch.frame_id < 1 || patch.frame_id > 65535) {
+        return badInput;
+      }
+      if (patch.frame_id !== nextFrameId) {
+        nextFrameId = patch.frame_id;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.commit([{
+        ...row,
+        nickname: nextNick,
+        avatar_id: nextAvatarId,
+        avatar_type: nextAvatarType,
+        frame_id: nextFrameId,
+      }]);
+    }
+    return {
+      ok: true,
+      nickname: nextNick,
+      avatar_id: nextAvatarId,
+      avatar_type: nextAvatarType,
+      frame_id: nextFrameId,
+    };
   }
 
   // Single writer. Never publish a transition before its atomic rename succeeds.
@@ -311,6 +408,7 @@ export class AccountStore {
       acc: row.account_id, ver: row.token_version, iat, exp,
     })).toString('base64url');
     return { ok: true, account: row.account_id, nickname: row.nickname,
+      avatar_id: row.avatar_id ?? 15, avatar_type: row.avatar_type ?? 0, frame_id: row.frame_id ?? 1,
       token: body + '.' + this.sign(body), expires_at_ms: exp * 1000 };
   }
 
@@ -330,7 +428,9 @@ export class AccountStore {
       const rejected = this.admit(row, input, ip, login);
       if (rejected) return rejected;
     }
-    return { ok: true, account: acc, nickname: row.nickname, token, expires_at_ms: exp * 1000 };
+    return { ok: true, account: acc, nickname: row.nickname,
+      avatar_id: row.avatar_id ?? 15, avatar_type: row.avatar_type ?? 0, frame_id: row.frame_id ?? 1,
+      token, expires_at_ms: exp * 1000 };
   }
 
   refreshToken(token: unknown, input: Input = {}, ip = ''): AuthResponse {

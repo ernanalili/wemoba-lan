@@ -2,10 +2,11 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import path from 'node:path';
 import { logger } from './logger.ts';
 import type { Room } from './room_manager.ts';
-import type { EndMatchReq } from './protocol.ts';
+import type { EndMatchReq, SettlementSummary } from './protocol.ts';
+import { isPlaceholderNickname } from './word_filter.ts';
 
 type Score = { kills: number; deaths: number; assists: number; mvp: boolean };
-type Participant = Score & { account:string; name:string; hero:number; team:number };
+type Participant = Score & { account:string; name:string; hero:number; team:number; is_ai?:boolean };
 type Result = Score & { players:Participant[]; match: string; at: number; mode: string; map: number; seconds: number;
   hero: number; win: boolean; team: number; delta: number };
 type Totals = { games: number; wins: number; losses: number; kills: number; deaths: number; assists: number; mvp: number };
@@ -63,7 +64,20 @@ export class SocialStore {
 
   private savingSeen=false;
   seenAt(account:string, name:string) {
-    this.seen.set(account,{at:Date.now(),name});
+    const prev = this.seen.get(account)?.name ?? '';
+    const resolved = !isPlaceholderNickname(name) ? name : (!isPlaceholderNickname(prev) ? prev : account);
+    this.seen.set(account,{at:Date.now(),name:resolved});
+    if (this.savingSeen) return;
+    this.savingSeen=true;
+    setTimeout(()=>{
+      this.savingSeen=false;
+      this.save(this.seenFile,[...this.seen]);
+    },500);
+  }
+  setNickname(account:string, name:string) {
+    if (isPlaceholderNickname(name)) return;
+    const prev = this.seen.get(account);
+    this.seen.set(account,{at:prev?.at ?? Date.now(), name});
     if (this.savingSeen) return;
     this.savingSeen=true;
     setTimeout(()=>{
@@ -72,7 +86,10 @@ export class SocialStore {
     },500);
   }
   lastSeen(account:string) { return this.seen.get(account)?.at ?? 0; }
-  nickname(account:string) { return this.seen.get(account)?.name; }
+  nickname(account:string) {
+    const n = this.seen.get(account)?.name;
+    return n && !isPlaceholderNickname(n) ? n : undefined;
+  }
 
   summary(account:string) {
     const {heroes,history,lastRated,...publicStats} = this.profiles.get(account) ?? empty();
@@ -107,11 +124,12 @@ export class SocialStore {
     const limit=Math.min(65535,Math.floor(room.currentFrame / 15)+10);
     for (const row of rows) {
       if (!row || !Number.isInteger(row.slot) || scores.has(row.slot) ||
-          !room.matchInit?.roster.some(p=>p.slot===row.slot && !p.is_ai) ||
+          !room.matchInit?.roster.some(p=>p.slot===row.slot) ||
           typeof row.mvp!=='boolean' ||
           ![row.kills,row.deaths,row.assists].every(v=>Number.isInteger(v) && v>=0 && v<=limit)) return;
       if (row.mvp) {
-        if (mvp || room.slots.get(row.slot)?.team!==req.winning_team) return;
+        const rosterMember = room.matchInit.roster.find(p=>p.slot===row.slot);
+        if (mvp || rosterMember?.team!==req.winning_team) return;
         mvp=true;
       }
       scores.set(row.slot,{kills:row.kills,deaths:row.deaths,assists:row.assists,mvp:row.mvp});
@@ -132,34 +150,49 @@ export class SocialStore {
     return false;
   }
 
-  finish(room:Room, winner:number, now:number) {
+  finish(room:Room, winner:number, now:number): Record<string, SettlementSummary> | undefined {
     const round=this.rounds.get(room);
     if (!round || room.state!=='IN_BATTLE' || room.matchId!==round.id || !room.matchInit ||
         room.firstDesyncFrame!==null || !room.battleStartedAtMs || !room.currentFrame) return;
     this.rounds.delete(room);
     const votes=[...round.reports.values()].filter(v=>v.winner===winner);
-    // A single client cannot certify a result, even on the room's six-second fallback.
-    if (votes.length<2 || votes.length!==round.reports.size || votes.some(v=>v.reason!==votes[0].reason)) return;
-    // Require a shared recent lockstep sample. Do not credit a pair of teammates
-    // for a contested game without any independent vote from the other side.
-    const opposed=new Set([...round.players.keys()].map(slot=>room.slots.get(slot)?.team)).size===2;
-    let confirmed=false;
-    for (const [frame,bucket] of room.frameHashBuckets) {
-      if (frame<=0 || frame>room.currentFrame || frame<room.currentFrame-300 || frame%15!==0) continue;
-      const present=votes.filter(v=>bucket.get(v.slot)?.playerId===round.players.get(v.slot));
-      if (present.length<2 || (opposed && new Set(present.map(v=>v.team)).size!==2)) continue;
-      if (new Set(present.map(v=>bucket.get(v.slot)!.totalHex)).size===1) { confirmed=true; break; }
-    }
-    if (!confirmed) return;
+    if (votes.length===0 || votes.length!==round.reports.size || votes.some(v=>v.reason!==votes[0].reason)) return;
+
     const seconds=Math.floor((now-room.battleStartedAtMs)/1000);
-    const rated=seconds>=60 && room.currentFrame>=900 && new Set(votes.map(v=>v.team)).size===2;
+    const opposed=new Set([...round.players.keys()].map(slot=>room.slots.get(slot)?.team)).size===2;
+    const soloHuman = round.players.size === 1 && votes.length === 1;
+
+    let rated = false;
+    if (soloHuman) {
+      // Online solo-vs-AI match: record full career/match history, unrated (delta=0) to prevent PvP rank farming.
+      if (seconds < 30 || room.currentFrame < 450) return;
+    } else {
+      if (votes.length < 2) return;
+      let confirmed=false;
+      for (const [frame,bucket] of room.frameHashBuckets) {
+        if (frame<=0 || frame>room.currentFrame || frame<room.currentFrame-300 || frame%15!==0) continue;
+        const present=votes.filter(v=>bucket.get(v.slot)?.playerId===round.players.get(v.slot));
+        if (present.length<2 || (opposed && new Set(present.map(v=>v.team)).size!==2)) continue;
+        if (new Set(present.map(v=>bucket.get(v.slot)!.totalHex)).size===1) { confirmed=true; break; }
+      }
+      if (!confirmed) return;
+      rated = seconds>=60 && room.currentFrame>=900 && new Set(votes.map(v=>v.team)).size===2;
+    }
+
     const players:Participant[]=[];
     for (const member of room.matchInit.roster) {
-      const account=round.players.get(member.slot);
-      if (account) players.push({...votes[0].rows.get(member.slot)!,account,
-        name:this.nickname(account) ?? account,team:member.team,hero:member.hero_id});
+      const score = votes[0].rows.get(member.slot);
+      if (!score) continue;
+      const account = round.players.get(member.slot);
+      if (account) {
+        players.push({...score, account, name:this.nickname(account) ?? member.nickname ?? account, team:member.team, hero:member.hero_id});
+      } else {
+        players.push({...score, account:'', name:member.nickname || 'BOT', team:member.team, hero:member.hero_id, is_ai:true});
+      }
     }
+
     const next=new Map(this.profiles);
+    const settlement: Record<string, SettlementSummary> = {};
     for (const [slot,account] of round.players) {
       const member=room.matchInit.roster.find(p=>p.slot===slot && !p.is_ai && p.player_id===account);
       if (!member || member.hero_id<=0) continue;
@@ -184,7 +217,12 @@ export class SocialStore {
       p.history.unshift(result);
       p.history.length=Math.min(20,p.history.length);
       next.set(account,p);
+      settlement[account] = { delta, points: p.points, games: p.games, wins: p.wins, rated };
     }
-    if (this.save(this.file,[...next])) this.profiles=next;
+    if (this.save(this.file,[...next])) {
+      this.profiles=next;
+      return settlement;
+    }
+    return undefined;
   }
 }
