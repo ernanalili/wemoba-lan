@@ -166,6 +166,17 @@ namespace WemobaLan
             catch { }
         }
 
+        private static bool HasActiveChild(UIGrid grid)
+        {
+            if (grid == null) return false;
+            Transform t = grid.transform;
+            for (int i = 0; i < t.childCount; i++)
+            {
+                if (t.GetChild(i).gameObject.activeSelf) return true;
+            }
+            return false;
+        }
+
         private static void EnsureRoleHeadChangePanelPopulated()
         {
             try
@@ -178,16 +189,21 @@ namespace WemobaLan
                 }
                 int id = panel.GetInstanceID();
                 if (lastPopulatedHeadPanelId == id) return;
-                if (panel.RoleCommonHeadContainer != null && panel.RoleCommonHeadContainer.transform.childCount > 0)
+                // Note: RoleCommonHeadContainer contains an inactive template child "01" in the prefab,
+                // so check activeSelf children rather than raw childCount!
+                if (HasActiveChild(panel.RoleCommonHeadContainer) || HasActiveChild(panel.RoleHeroHeadContainer))
                 {
                     lastPopulatedHeadPanelId = id;
                     return;
                 }
-                if (RoleHeadAndBorderMgr.headCommList == null || RoleHeadAndBorderMgr.headCommList.Count == 0)
+                bool empty = (RoleHeadAndBorderMgr.headCommList == null || RoleHeadAndBorderMgr.headCommList.Count == 0) &&
+                             (RoleHeadAndBorderMgr.headheroList == null || RoleHeadAndBorderMgr.headheroList.Count == 0);
+                if (empty)
                 {
                     GodxLocalProfile.FillHeads(1);
                 }
-                if (RoleHeadAndBorderMgr.headCommList != null && RoleHeadAndBorderMgr.headCommList.Count > 0)
+                if ((RoleHeadAndBorderMgr.headCommList != null && RoleHeadAndBorderMgr.headCommList.Count > 0) ||
+                    (RoleHeadAndBorderMgr.headheroList != null && RoleHeadAndBorderMgr.headheroList.Count > 0))
                 {
                     lastPopulatedHeadPanelId = id;
                     Messenger.Broadcast("UI_RoleHeadListUpdate");
