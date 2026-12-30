@@ -1,4 +1,5 @@
 using System.Reflection;
+using MAMI;
 using Moba;
 using UnityEngine;
 
@@ -8,16 +9,22 @@ namespace WemobaLan
     internal static partial class WemobaCustomHudLayout
     {
         const string Pref = "Wemoba.Hud.1.";
-        const int ControlCount = 17;
-        const int Stick = 0, Cancel = 12, Map = 13;
-        // Slots 2, 3, 7 are disabled (legacy placeholder / unused 4th skill); keep 17 slots for PlayerPrefs compatibility.
-        static readonly string[] Names = { "移动摇杆", "普通攻击", "补兵", "推塔", "1技能", "2技能", "大招", "4技能",
-            "召唤师2", "召唤师1", "治疗", "回城", "取消施法", "小地图", "快捷商店", "选英雄", "选小怪" };
+        const int ControlCount = 24;
+        const int Stick = 0, Cancel = 12, Map = 13, Shop = 14, BuffBar = 17, ChatBtn = 18, FastChatBtn = 19,
+            ScoreBar = 20, TargetBar = 21, SignalBtn = 22, VoiceBar = 23;
+        // Slots 2, 3, 7 are disabled (legacy placeholder / unused 4th skill); keep 0..16 indices for PlayerPrefs compatibility.
+        static readonly string[] Names = {
+            "移动摇杆", "普通攻击", "补兵", "推塔", "1技能", "2技能", "大招", "4技能",
+            "召唤师2", "召唤师1", "治疗", "回城", "取消施法", "小地图", "快捷商店", "选英雄", "选小怪",
+            "Buff栏", "聊天", "快捷语", "战绩栏", "目标栏", "地图信号", "语音"
+        };
+
         struct Setting
         {
             internal int x, y, size, alpha;
             internal bool Active { get { return size != 0; } }
         }
+
         sealed class Binding
         {
             internal Transform root;
@@ -31,6 +38,7 @@ namespace WemobaLan
             internal float[] opacity, written;
             internal bool applied;
             int children;
+
             internal void Fade(int percent)
             {
                 if (widgets == null || children != root.childCount)
@@ -52,6 +60,7 @@ namespace WemobaLan
                 }
             }
         }
+
         static readonly Binding[] Nodes = new Binding[ControlCount];
         static readonly Setting[,] Layouts = new Setting[3, ControlCount];
         static int plan, mode, width, height, retry;
@@ -64,6 +73,7 @@ namespace WemobaLan
         static float radius, touch, dead, normal;
         static Setting stickLayout;
         static bool resetStick;
+
         internal static bool CustomDownRow
         {
             get
@@ -73,9 +83,33 @@ namespace WemobaLan
                 return false;
             }
         }
+
+        internal static bool CustomBuffBar
+        {
+            get { return Nodes[BuffBar] != null && Nodes[BuffBar].applied; }
+        }
+
         static Vector2 response, view, offset, customOffset;
         static readonly FieldInfo AnchorField = typeof(EasyJoystick).GetField("anchorPosition",
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        static readonly FieldInfo AidRingLocalPosField = typeof(AidSkillRecocgnize).GetField("aidLightRingLocalPos",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+        // Multi-child containers whose root pivot is offset from their visual center in local NGUI space.
+        static Vector3 VisualLocalOffset(int i)
+        {
+            if (i == BuffBar) return new Vector3(41f, -165f, 0f);
+            if (i == ScoreBar) return new Vector3(95f, 0f, 0f);
+            if (i == TargetBar) return new Vector3(-30f, 0f, 0f);
+            if (i == VoiceBar) return new Vector3(0f, -141f, 0f);
+            return Vector3.zero;
+        }
+
+        static Vector3 VisualWorldPos(int i, Transform t)
+        {
+            Vector3 off = VisualLocalOffset(i);
+            return off.sqrMagnitude > 0.01f ? t.TransformPoint(off) : t.position;
+        }
 
         static void Preferences(bool save)
         {
@@ -86,7 +120,7 @@ namespace WemobaLan
                 prefsLoaded = true;
             }
             for (int p = 0; p < 3; ++p)
-                for (int i = 0; i < Names.Length; ++i)
+                for (int i = 0; i < ControlCount; ++i)
                 {
                     string key = Pref + p + "." + i;
                     Setting a = Layouts[p, i];
@@ -125,6 +159,62 @@ namespace WemobaLan
             b.position = b.root.localPosition;
             b.scale = b.root.localScale;
             Nodes[id] = b;
+        }
+
+        static void DiscoverExtraHud()
+        {
+            // 17: Buff栏 (BuffListCtrl.BuffItemRoot)
+            GameObject buffRoot = null;
+            if (UIManager.Instance != null)
+            {
+                GameObject bl = UIManager.Instance.GetInterface("BuffList");
+                if (bl != null)
+                {
+                    BuffListCtrl ctrl = bl.GetComponent(typeof(BuffListCtrl)) as BuffListCtrl;
+                    if (ctrl != null && ctrl.BuffItemRoot != null) buffRoot = ctrl.BuffItemRoot;
+                }
+            }
+            if (buffRoot == null)
+            {
+                BuffListCtrl ctrl = Object.FindObjectOfType(typeof(BuffListCtrl)) as BuffListCtrl;
+                if (ctrl != null && ctrl.BuffItemRoot != null) buffRoot = ctrl.BuffItemRoot;
+            }
+            Bind(BuffBar, buffRoot);
+
+            // 18/20/21/23: GamePlay Panel widgets (Chat/Switch, ScoreBoard, HeroTargetHead, Voice)
+            Transform gpPanel = game != null ? game.transform.Find("Panel") : null;
+            if (gpPanel != null)
+            {
+                Transform chatSw = gpPanel.Find("Chat/Switch");
+                Bind(ChatBtn, chatSw != null ? chatSw.gameObject : null);
+                Transform score = gpPanel.Find("ScoreBoard");
+                Bind(ScoreBar, score != null ? score.gameObject : null);
+                Transform target = gpPanel.Find("HeroTargetHead");
+                Bind(TargetBar, target != null ? target.gameObject : null);
+                Transform voice = gpPanel.Find("Voice");
+                Bind(VoiceBar, (voice != null && voice.gameObject.activeInHierarchy) ? voice.gameObject : null);
+            }
+
+            // 19: 快捷语 (active FastChat in 5v5 / 大乱斗)
+            GameObject fcGo = null;
+            Object[] fcs = Object.FindObjectsOfType(typeof(FastChat));
+            if (fcs != null)
+            {
+                for (int i = 0; i < fcs.Length; i++)
+                {
+                    FastChat fc = fcs[i] as FastChat;
+                    if (fc != null && fc.gameObject.activeInHierarchy) { fcGo = fc.gameObject; break; }
+                }
+            }
+            Bind(FastChatBtn, fcGo);
+
+            // 22: 地图信号 (MobaMiniMap.signalSel) & fallback Voice under MiniMap
+            Bind(SignalBtn, (map != null && map.signalSel != null && map.signalSel.activeInHierarchy) ? map.signalSel : null);
+            if ((Nodes[VoiceBar] == null || Nodes[VoiceBar].root == null) && map != null)
+            {
+                Transform mv = map.transform.Find("MiniMap/Voice");
+                if (mv != null && mv.gameObject.activeInHierarchy) Bind(VoiceBar, mv.gameObject);
+            }
         }
 
         static void Discover()
@@ -167,10 +257,11 @@ namespace WemobaLan
             if (map == null) map = Object.FindObjectOfType(typeof(MobaMiniMap)) as MobaMiniMap;
             Transform t = map == null ? null : map.transform.Find("MiniMap");
             if (t != null) Bind(Map, t.gameObject);
-            if (QuickShopCtrl.inst != null) Bind(14, QuickShopCtrl.inst.shopEntry);
+            if (QuickShopCtrl.inst != null) Bind(Shop, QuickShopCtrl.inst.shopEntry);
+            DiscoverExtraHud();
+
             if (joy == null)
             {
-                // EasyJoystick lives under HUDContainer/FingerGesture/EasyJoystic (sibling of SkillListCtrl).
                 EasyJoystick j = (HudInput.inst != null && HudInput.inst.easyJoystick != null)
                     ? HudInput.inst.easyJoystick
                     : (Object.FindObjectOfType(typeof(EasyJoystick)) as EasyJoystick);
@@ -185,7 +276,6 @@ namespace WemobaLan
             }
         }
 
-        // OnFingerDown recomputes the stock anchor. MoveStart fires before CalcJoystickTouch.
         static void StartStick(MovingJoystick move)
         {
             if (move.joystick == joy && Nodes[Stick] != null && Nodes[Stick].applied)
@@ -213,6 +303,18 @@ namespace WemobaLan
             customOffset = center - (Vector2)AnchorField.GetValue(joy);
             joy.PositionOffset = customOffset;
             AnchorField.SetValue(joy, center);
+        }
+
+        static void SyncMovedSkillAidRing(Transform skillRoot)
+        {
+            if (skillRoot == null || AidRingLocalPosField == null) return;
+            AidSkillRecocgnize aid = skillRoot.GetComponentInChildren(typeof(AidSkillRecocgnize)) as AidSkillRecocgnize;
+            if (aid == null || aid.aidLightRing == null || aid.GestureIndex >= 0) return;
+            if (aid.aidLightRing.transform.localPosition != Vector3.zero)
+            {
+                aid.aidLightRing.transform.localPosition = Vector3.zero;
+                AidRingLocalPosField.SetValue(aid, Vector2.zero);
+            }
         }
 
         static void Restore(int id)
@@ -252,11 +354,20 @@ namespace WemobaLan
                 if (!b.applied || b.root.localScale != b.lastScale) b.scale = b.root.localScale;
                 if (b.uiAnchor != null && b.uiAnchor.enabled) b.uiAnchor.enabled = false;
                 if (b.anchor != null) b.anchor.updateAnchors = UIRect.AnchorUpdate.OnEnable;
-                Vector3 pt = cam.WorldToScreenPoint(b.root.position);
-                Vector3 target = new Vector3(width * a.x * .0001f, height * a.y * .0001f, pt.z);
-                if ((pt - target).sqrMagnitude > .01f) b.root.position = cam.ScreenToWorldPoint(target);
+
+                // Apply scale BEFORE shifting position so VisualLocalOffset stays centered at any scale
                 Vector3 scale = b.scale * (a.size * .01f);
                 if (b.root.localScale != scale) b.root.localScale = scale;
+
+                Vector3 curWorld = VisualWorldPos(i, b.root);
+                Vector3 pt = cam.WorldToScreenPoint(curWorld);
+                Vector3 target = new Vector3(width * a.x * .0001f, height * a.y * .0001f, pt.z);
+                if ((pt - target).sqrMagnitude > .01f)
+                {
+                    Vector3 targetWorld = cam.ScreenToWorldPoint(target);
+                    b.root.position += (targetWorld - curWorld);
+                }
+                if ((i >= 4 && i <= 6) || (i >= 8 && i <= 11)) SyncMovedSkillAidRing(b.root);
                 b.last = b.root.localPosition;
                 b.lastScale = scale;
             }
@@ -302,7 +413,10 @@ namespace WemobaLan
             for (int i = 0; i < Nodes.Length; ++i) { Restore(i); Nodes[i] = null; }
             EasyJoystick.On_JoystickMoveStart -= StartStick;
             if (editor != null) Object.Destroy(editor);
-            for (int i = 0; i < Handles.Length; ++i) { Handles[i] = null; HandleRims[i] = null; Captions[i] = null; }
+            for (int i = 0; i < HandleRoots.Length; ++i)
+            {
+                HandleRoots[i] = null; Handles[i] = null; HandleRims[i] = null; Captions[i] = null;
+            }
             for (int i = 0; i < Tabs.Length; ++i) { Tabs[i] = null; TabBgs[i] = null; }
             title = sizeValLbl = alphaValLbl = moveToggleLbl = null;
             bar = null; outline = alphaKnob = sizeKnob = crossH = crossV = null;

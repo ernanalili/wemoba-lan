@@ -277,20 +277,24 @@ namespace WemobaLan
 
                     // BuffListCtrl starts at (100,-165), with five slots spaced 59 apart.
                     // Reserve the shadow (27), count (+34) and lower badge (-35).
-                    // Keep the row on the left of the target links even on wide screens.
-                    float x = Mathf.Min(-60f, corner.x - 34f - 12f);
-                    float y = center.y;
-                    if (x - 4f * 59f - 27f < left)
+                    // Keep the row on the left of the target links even on wide screens,
+                    // unless the player customized the Buff bar position in Custom HUD Layout.
+                    if (!WemobaCustomHudLayout.CustomBuffBar)
                     {
-                        x = Mathf.Max(-60f, left + 4f * 59f + 27f);
-                        y = corner.y + 35f + 12f;
+                        float x = Mathf.Min(-60f, corner.x - 34f - 12f);
+                        float y = center.y;
+                        if (x - 4f * 59f - 27f < left)
+                        {
+                            x = Mathf.Max(-60f, left + 4f * 59f + 27f);
+                            y = corner.y + 35f + 12f;
+                        }
+                        Transform parent = _buffPanel.parent;
+                        Vector3 dock = parent.InverseTransformPoint(root.TransformPoint(new Vector3(x, y, 0f)));
+                        dock.x -= 100f;
+                        dock.y += 165f;
+                        dock.z = 0f;
+                        if (_buffPanel.localPosition != dock) _buffPanel.localPosition = dock;
                     }
-                    Transform parent = _buffPanel.parent;
-                    Vector3 dock = parent.InverseTransformPoint(root.TransformPoint(new Vector3(x, y, 0f)));
-                    dock.x -= 100f;
-                    dock.y += 165f;
-                    dock.z = 0f;
-                    if (_buffPanel.localPosition != dock) _buffPanel.localPosition = dock;
                 }
             }
             if (_list == null || !Enabled)
