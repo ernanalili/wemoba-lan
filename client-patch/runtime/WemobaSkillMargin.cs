@@ -32,7 +32,8 @@ namespace WemobaLan
 
         private static UILabel _pvpValueLabel;
         private static UILabel _targetLabel;
-        private static UILabel _pvpCancelModeLabel;
+        private static UITexture[] _pvpCancelBgs;
+        private static UILabel[] _pvpCancelLabels;
         private static UILabel _pvpSyncLabel;
         private static UILabel _sysMarginLabel;
         private static UILabel _sysSyncLabel;
@@ -364,15 +365,39 @@ namespace WemobaLan
                     // Centered cleanly on left side of "设置" title (absolute X = 310 - 610 = -300, Y = +223; no FPS button in battle).
                     _targetLabel = CreateButton(root, "BtnTargetStyle", WemobaWildRiftTargeting.Label, -610f, 0f, 176, 34, btnBg, borderGold, 10, uiLayer,
                         new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle));
-                    _pvpCancelModeLabel = null;
+                    _pvpCancelBgs = null;
+                    _pvpCancelLabels = null;
                 }
                 else
                 {
                     _targetLabel = null;
-                    CreateButton(root, "BtnCustomHud", "自定义键位", -740f, 0f, 128, 34, btnBg, borderGold, 10, uiLayer,
+                    // Top-left bar cleanly spaced: [自定义键位] + [修复黑屏]
+                    CreateButton(root, "BtnCustomHud", "自定义键位", -606f, 0f, 146, 34, btnBg, borderGold, 10, uiLayer,
                         new UIEventListener.VoidDelegate(WemobaCustomHudLayout.Open));
-                    _pvpCancelModeLabel = CreateButton(root, "BtnCancelMode", WemobaSkillCancelFix.ModeShortLabel, -592f, 0f, 152, 34, btnBg, borderGold, 10, uiLayer,
-                        new UIEventListener.VoidDelegate(WemobaSkillCancelFix.CycleCancelMode));
+
+                    // Bottom-right free strip (Y = -259 -> local Y = -482, right of "确定" button at X=+137):
+                    // All 3 cancel modes split out side-by-side for direct 1-tap selection
+                    GameObject cancelRow = new GameObject("PvpCancelModeRow");
+                    cancelRow.layer = uiLayer;
+                    cancelRow.transform.parent = root.transform;
+                    cancelRow.transform.localPosition = new Vector3(108f, -482f, 0f);
+                    cancelRow.transform.localRotation = Quaternion.identity;
+                    cancelRow.transform.localScale = Vector3.one;
+
+                    _pvpCancelBgs = new UITexture[3];
+                    _pvpCancelLabels = new UILabel[3];
+                    string[] cNames = new string[] { "指定区取消", "拖出范围", "双模式" };
+                    int[] cWidths = new int[] { 102, 88, 76 };
+                    float[] cXs = new float[] { -98f, 3f, 91f };
+                    UIEventListener.VoidDelegate cDel = new UIEventListener.VoidDelegate(OnPvpCancelModeClicked);
+                    for (int i = 0; i < 3; i++)
+                    {
+                        UITexture bgTex;
+                        _pvpCancelLabels[i] = CreateSelectableButton(
+                            cancelRow, "PvpCancel_" + i, cNames[i], cXs[i], 0f, cWidths[i], 36,
+                            btnBg, borderGold, 10, uiLayer, cDel, out bgTex);
+                        _pvpCancelBgs[i] = bgTex;
+                    }
                 }
                 // Absolute X [-200,-92], to the left of title (starts -77).
                 CreateButton(root, "BtnRepairRender", "修复黑屏", -456f, 0f, 108, 34, btnBg, borderGold, 10, uiLayer,
@@ -464,13 +489,37 @@ namespace WemobaLan
             return _syncLeft ? "对称:开" : "对称:关";
         }
 
+        private static void OnPvpCancelModeClicked(GameObject go)
+        {
+            if (go == null || string.IsNullOrEmpty(go.name)) return;
+            const string prefix = "PvpCancel_";
+            if (!go.name.StartsWith(prefix, StringComparison.Ordinal)) return;
+            int mode;
+            if (int.TryParse(go.name.Substring(prefix.Length), out mode))
+            {
+                WemobaSkillCancelFix.SetCancelMode(mode);
+            }
+        }
+
         internal static void RefreshAllLabels()
         {
             string mText = FormatMarginShort();
             string sText = FormatSyncShort();
             if (_pvpValueLabel != null) _pvpValueLabel.text = mText;
             if (_targetLabel != null) _targetLabel.text = WemobaWildRiftTargeting.Label;
-            if (_pvpCancelModeLabel != null) _pvpCancelModeLabel.text = WemobaSkillCancelFix.ModeShortLabel;
+            if (_pvpCancelBgs != null && _pvpCancelLabels != null)
+            {
+                int cur = WemobaSkillCancelFix.CancelMode;
+                Color selBg = new Color(0.56f, 0.40f, 0.10f, 0.96f);
+                Color normBg = new Color(0.12f, 0.18f, 0.28f, 0.94f);
+                Color selText = new Color(1.0f, 0.96f, 0.72f, 1.0f);
+                for (int i = 0; i < _pvpCancelBgs.Length && i < _pvpCancelLabels.Length; i++)
+                {
+                    bool active = (i == cur);
+                    if (_pvpCancelBgs[i] != null) _pvpCancelBgs[i].color = active ? selBg : normBg;
+                    if (_pvpCancelLabels[i] != null) _pvpCancelLabels[i].color = active ? selText : Color.white;
+                }
+            }
             if (_pvpSyncLabel != null) _pvpSyncLabel.text = sText;
             if (_sysMarginLabel != null) _sysMarginLabel.text = mText;
             if (_sysSyncLabel != null) _sysSyncLabel.text = _syncLeft ? "左右对称:开" : "左右对称:关";
@@ -481,6 +530,15 @@ namespace WemobaLan
             int w, int h, Color bgColor, Color borderColor, int depth, int layer,
             UIEventListener.VoidDelegate onClick)
         {
+            UITexture unusedBg;
+            return CreateSelectableButton(parent, name, text, x, y, w, h, bgColor, borderColor, depth, layer, onClick, out unusedBg);
+        }
+
+        private static UILabel CreateSelectableButton(
+            GameObject parent, string name, string text, float x, float y,
+            int w, int h, Color bgColor, Color borderColor, int depth, int layer,
+            UIEventListener.VoidDelegate onClick, out UITexture bgTex)
+        {
             GameObject btn = new GameObject(name);
             btn.layer = layer;
             btn.transform.parent = parent.transform;
@@ -489,7 +547,7 @@ namespace WemobaLan
             btn.transform.localScale = Vector3.one;
 
             CreateSolidRect(btn, "Border", w + 2, h + 2, borderColor, depth, layer);
-            CreateSolidRect(btn, "Bg", w, h, bgColor, depth + 1, layer);
+            bgTex = CreateSolidRect(btn, "Bg", w, h, bgColor, depth + 1, layer);
 
             BoxCollider col = btn.AddComponent(typeof(BoxCollider)) as BoxCollider;
             if (col != null)
@@ -525,7 +583,7 @@ namespace WemobaLan
             return lbl;
         }
 
-        private static void CreateSolidRect(GameObject parent, string name, int w, int h, Color c, int depth, int layer)
+        private static UITexture CreateSolidRect(GameObject parent, string name, int w, int h, Color c, int depth, int layer)
         {
             GameObject go = new GameObject(name);
             go.layer = layer;
@@ -544,6 +602,7 @@ namespace WemobaLan
                 tex.color = c;
                 tex.depth = depth;
             }
+            return tex;
         }
 
         private static void EnsureWhiteTex()

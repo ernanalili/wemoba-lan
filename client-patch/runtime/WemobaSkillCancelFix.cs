@@ -65,9 +65,9 @@ namespace WemobaLan
             }
         }
 
-        internal static void CycleCancelMode(GameObject go)
+        internal static void SetCancelMode(int mode)
         {
-            int next = (CancelMode + 1) % 3;
+            int next = (mode >= 0 && mode <= 2) ? mode : CancelModeBoth;
             _cancelMode = next;
             PlayerPrefs.SetInt(PrefCancelModeKey, next);
             PlayerPrefs.Save();
@@ -76,12 +76,17 @@ namespace WemobaLan
             WemobaSkillMargin.RefreshAllLabels();
             WemobaHomeBgSettingsUi.RefreshCancelModeLabel();
             string tip = next == CancelModeZoneOnly
-                ? "取消施法：已切换为「仅拖至指定位置」（连招快滑永不误取消）"
+                ? "取消施法：指定区域取消（拖至取消区取消，防连招误取消）"
                 : (next == CancelModeOuterOnly
-                    ? "取消施法：已切换为「原版拖出施法范围」（隐藏取消区按钮）"
-                    : "取消施法：已切换为「双模式」（指定位置 + 拖出范围均可用）");
+                    ? "取消施法：拖出范围取消（原版滑出施法范围取消）"
+                    : "取消施法：双模式（指定区域 + 拖出范围均可取消）");
             try { TipsMgr.ShowTransParentTips(tip, Color.white, new Vector3(0f, 160f, 0f), 1.8f, string.Empty); }
             catch { }
+        }
+
+        internal static void CycleCancelMode(GameObject go)
+        {
+            SetCancelMode((CancelMode + 1) % 3);
         }
 
         private static float GetNativeOutCoe()

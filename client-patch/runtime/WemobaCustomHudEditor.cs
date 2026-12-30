@@ -9,33 +9,50 @@ namespace WemobaLan
     {
         const int EditorPanelDepth = 9200;
         const int ToolbarPanelDepth = 9240;
-        static readonly Color Navy = new Color(.04f, .11f, .19f, .96f);
-        static readonly Color Blue = new Color(.08f, .27f, .39f, .94f);
-        static readonly Color Gold = new Color(.98f, .77f, .33f, 1f);
-        static readonly Color CancelRed = new Color(.48f, .16f, .16f, .96f);
-        static readonly Color SaveGreen = new Color(.14f, .44f, .26f, .96f);
+
+        static readonly Color PanelGlass = new Color(.04f, .09f, .15f, .95f);
+        static readonly Color PanelBorder = new Color(.84f, .68f, .32f, .86f);
+        static readonly Color BtnNormal = new Color(.10f, .20f, .31f, .94f);
+        static readonly Color BtnActive = new Color(.64f, .46f, .12f, .98f);
+        static readonly Color Gold = new Color(.99f, .82f, .38f, 1f);
+        static readonly Color CyanRim = new Color(.44f, .80f, .98f, .86f);
+        static readonly Color CancelRed = new Color(.54f, .15f, .15f, .96f);
+        static readonly Color SaveGreen = new Color(.13f, .48f, .27f, .96f);
+
         // CRITICAL: Never reference Names.Length here — mcs compiles Editor.cs before Layout.cs!
         static readonly UITexture[] Handles = new UITexture[ControlCount];
-        static readonly UILabel[] Tabs = new UILabel[3];
+        static readonly UITexture[] HandleRims = new UITexture[ControlCount];
         static readonly UILabel[] Captions = new UILabel[ControlCount];
-        // Default 0..10000 normalized screen fractions (X left->right, Y bottom->top) for lobby preview.
-        static readonly int[] DefX = { 1350, 8950, 8000, 9450, 7450, 7950, 8800, 9350, 5600, 6250, 6900, 4950, 8750, 1150, 9150, 7400, 8250 };
-        static readonly int[] DefY = { 2300, 1950, 1050, 3450, 1450, 3150, 4550, 5750, 1150, 1150, 1150, 1150, 7850, 8250, 8750, 4400, 4400 };
-        static readonly int[] DefW = { 136, 108, 62, 62, 86, 86, 86, 86, 68, 68, 68, 68, 82, 152, 88, 72, 72 };
-        static readonly int[] DefH = { 136, 108, 54, 54, 86, 86, 86, 86, 68, 68, 68, 68, 82, 152, 64, 72, 72 };
+        static readonly UITexture[] TabBgs = new UITexture[3];
+        static readonly UILabel[] Tabs = new UILabel[3];
+
+        // Exact 1:1 native in-battle HUD normalized coords (0..10000, X left->right, Y bottom->top)
+        // verified from HUDContainer_SkillListCtrl.json & live 20:9 gameplay screenshot:
+        // 0:摇杆, 1:普攻, 2/3:disabled, 4:1技能(Skill01 top), 5:2技能(Skill02 mid), 6:大招(Skill03 left), 7:disabled,
+        // 8:召唤2(Slot01), 9:召唤1(Slot02), 10:治疗(Slot03), 11:回城(Slot04), 12:取消, 13:小地图, 14:商店, 15:选英雄, 16:选小怪
+        static readonly int[] DefX = { 1450, 8620, 0, 0, 8650, 7960, 7520, 0, 6850, 6250, 5650, 5050, 9380, 950, 9150, 9220, 7980 };
+        static readonly int[] DefY = { 2600, 2150, 0, 0, 4550, 3560, 1980, 0, 1050, 1050, 1050, 1050, 7150, 7850, 9000, 3580, 780 };
+        static readonly int[] DefW = { 148, 112, 0, 0, 84, 84, 84, 0, 64, 64, 64, 64, 78, 148, 72, 62, 62 };
+        static readonly int[] DefH = { 148, 112, 0, 0, 84, 84, 84, 0, 64, 64, 64, 64, 78, 148, 68, 62, 62 };
+        static readonly string[] ShortCaptions = { "", "普攻", "", "", "1技能", "2技能", "大招", "",
+            "召唤2", "召唤1", "治疗", "回城", "取消", "小地图", "商店", "英雄", "小怪" };
+
         static GameObject editor, bar;
         static Camera editorCam;
         static GameObject editorHost;
         static bool lobbyPreview;
         static Font font;
         static UIFont bitmap;
-        static UILabel title;
-        static UITexture sizeKnob, alphaKnob, outline;
+        static UILabel title, sizeValLbl, alphaValLbl, moveToggleLbl;
+        static UITexture sizeKnob, alphaKnob, outline, crossH, crossV;
         static int selected, finger, lastId, lastSize, lastAlpha;
         static Vector2 grab;
         static bool bottom;
         static float openedAt;
         internal static bool Editing { get { return editor != null; } }
+
+        static bool IsDisabledSlot(int i) { return i < 0 || i >= ControlCount || i == 2 || i == 3 || i == 7; }
+        static bool IsRectControl(int i) { return i == Map || i == 14; }
 
         static GameObject Panel(GameObject host, string name, int depth)
         {
@@ -49,6 +66,30 @@ namespace WemobaLan
             return g;
         }
 
+        static UITexture MakeTexWidget(GameObject parent, string name, float x, float y, int w, int h,
+            Texture2D tex, Color color, int depth, bool hit)
+        {
+            GameObject go = new GameObject(name);
+            go.layer = parent.layer;
+            go.transform.parent = parent.transform;
+            go.transform.localPosition = new Vector3(x, y, 0f);
+            go.transform.localRotation = Quaternion.identity;
+            go.transform.localScale = Vector3.one;
+            UITexture ut = go.AddComponent(typeof(UITexture)) as UITexture;
+            ut.mainTexture = tex;
+            ut.shader = Shader.Find("Unlit/Transparent Colored");
+            ut.width = w;
+            ut.height = h;
+            ut.color = color;
+            ut.depth = depth;
+            if (hit)
+            {
+                BoxCollider col = go.AddComponent(typeof(BoxCollider)) as BoxCollider;
+                col.size = new Vector3((float)w, (float)h, 2f);
+            }
+            return ut;
+        }
+
         static UITexture Rect(GameObject parent, string name, float x, float y, int w, int h, Color color, int depth, bool hit)
         {
             UITexture r = WemobaPracticeSandbox.CreateSolidRect(parent, name, x, y, w, h, color, depth, parent.layer);
@@ -56,27 +97,31 @@ namespace WemobaLan
             return r;
         }
 
-        static UILabel Label(GameObject parent, string text, int w, int depth)
+        static UILabel Label(GameObject parent, string text, int w, int fontSize, int depth)
         {
-            return WemobaPracticeSandbox.CreateHudLabel(parent, "Title", 0, 0, w, 32, 17, text, Color.white, depth,
+            return WemobaPracticeSandbox.CreateHudLabel(parent, "Title", 0, 0, w, 30, fontSize, text, Color.white, depth,
                 parent.layer, font, bitmap, NGUIText.Alignment.Center);
         }
 
-        static UILabel Button(GameObject parent, string text, int x, int y, int w, Color bg, UIEventListener.VoidDelegate action)
+        static UILabel RoundButton(GameObject parent, string name, string text, int x, int y, int w, int h,
+            Color bg, UIEventListener.VoidDelegate action, out UITexture bgTex)
         {
-            UITexture btn = Rect(parent, text, x, y, w, 42, bg, 42, true);
-            UIEventListener.Get(btn.gameObject).onClick = action;
-            return Label(btn.gameObject, text, w - 4, 43);
+            bgTex = MakeTexWidget(parent, name, x, y, w, h, WemobaCustomHudArt.RoundedRect, bg, 42, true);
+            MakeTexWidget(bgTex.gameObject, "Rim", 0, 0, w, h, WemobaCustomHudArt.RoundedFrame,
+                new Color(.62f, .76f, .92f, .35f), 43, false);
+            UIEventListener.Get(bgTex.gameObject).onClick = action;
+            return Label(bgTex.gameObject, text, w - 6, 16, 44);
         }
 
         static UITexture Slider(string name, int x)
         {
-            UITexture track = Rect(bar, name, x, -30, 184, 40, Blue, 42, true);
+            UITexture track = MakeTexWidget(bar, name, x, -30, 174, 34, WemobaCustomHudArt.RoundedRect,
+                new Color(.07f, .15f, .24f, .92f), 42, true);
             UIEventListener e = UIEventListener.Get(track.gameObject);
             e.onPress = Press;
             e.onDrag = Drag;
-            Rect(track.gameObject, "Rail", 0, 0, 160, 4, Color.white, 43, false);
-            return Rect(track.gameObject, "Thumb", 0, 0, 14, 32, Gold, 44, false);
+            Rect(track.gameObject, "Rail", 0, 0, 148, 4, new Color(.78f, .86f, .96f, .85f), 43, false);
+            return MakeTexWidget(track.gameObject, "Thumb", 0, 0, 22, 22, WemobaCustomHudArt.CircleDisc, Gold, 44, false);
         }
 
         static bool ShouldAutoCloseBattleEditor()
@@ -156,58 +201,139 @@ namespace WemobaLan
             RefreshEditor();
         }
 
+        static Color PreviewDiscColor(int i)
+        {
+            if (i == Stick) return new Color(.65f, .82f, .96f, .92f);
+            if (i == 1 || i == 15 || i == 16) return new Color(.22f, .17f, .08f, .90f);
+            if (i == 6) return new Color(.22f, .16f, .10f, .90f);
+            if (i == Cancel) return new Color(.26f, .07f, .08f, .90f);
+            if (i == Map) return Color.white;
+            if (i == 14) return new Color(.18f, .15f, .08f, .92f);
+            return new Color(.07f, .16f, .24f, .90f);
+        }
+
+        static Color PreviewRimColor(int i)
+        {
+            if (i == 1 || i == 6 || i == 14 || i == 15 || i == 16) return new Color(.94f, .76f, .34f, .92f);
+            if (i == Cancel) return new Color(.95f, .32f, .30f, .94f);
+            if (i == 10) return new Color(.36f, .88f, .54f, .88f);
+            if (i == 11) return new Color(.38f, .80f, 1.0f, .88f);
+            if (i == 8 || i == 9) return new Color(.95f, .74f, .32f, .88f);
+            return CyanRim;
+        }
+
         static void OpenEditorUi(int depth)
         {
+            WemobaCustomHudArt.Ensure();
             lastId = -1;
             finger = int.MinValue;
             bottom = false;
             openedAt = Time.realtimeSinceStartup;
             selected = FirstAvailableControl();
             editor = Panel(editorHost, "HudEditor", depth);
-            Color bgTint = lobbyPreview ? new Color(.03f, .08f, .14f, .94f) : new Color(.01f, .04f, .08f, .52f);
+
+            // In-battle: subtle dark scrim so live native icons remain 100% visible.
+            // Lobby preview: clean deep tactical backdrop hiding settings text behind.
+            Color bgTint = lobbyPreview ? new Color(.03f, .07f, .12f, .96f) : new Color(.01f, .03f, .06f, .26f);
             Rect(editor, "Shield", 0, 0, 6000, 4000, bgTint, 1, true);
-            UILabel hint = Label(editor,
-                lobbyPreview
-                    ? "大厅键位预览 · 拖动按键调整位置，保存后进入所有对局自动生效"
-                    : "自定义键位 · 拖动高亮框调整位置，点击「保存生效」或「放弃」退出",
-                820, 3);
-            hint.color = new Color(.84f, .92f, 1f, .82f);
-            hint.transform.localPosition = new Vector3(0f, 30f, 0f);
-            outline = Rect(editor, "Selection", 0, 0, 92, 92, Gold, 7, false);
+
+            // Wild Rift style thin alignment guide crosshairs for the selected control
+            Color guideCol = new Color(.98f, .82f, .38f, .24f);
+            crossH = Rect(editor, "CrossH", 0, 0, 4000, 2, guideCol, 3, false);
+            crossV = Rect(editor, "CrossV", 0, 0, 2, 2400, guideCol, 3, false);
+
+            if (lobbyPreview)
+            {
+                UILabel hint = Label(editor, "原版默认布局预览 · 拖动按键调整位置，点击顶部调节大小/透明度，保存后全模式生效", 840, 17, 3);
+                hint.color = new Color(.78f, .88f, .98f, .72f);
+                hint.transform.localPosition = new Vector3(0f, 68f, 0f);
+            }
+
+            outline = MakeTexWidget(editor, "Selection", 0, 0, 96, 96, WemobaCustomHudArt.DoubleRing, Gold, 12, false);
+
             for (int i = 0; i < ControlCount; i++)
             {
-                if (i == 2 || i == 3) { Handles[i] = null; Captions[i] = null; continue; }
+                if (IsDisabledSlot(i)) { Handles[i] = null; HandleRims[i] = null; Captions[i] = null; continue; }
                 int w = DefW[i];
                 int h = DefH[i];
-                UITexture handle = Rect(editor, Names[i], 0, 0, w, h, Blue, 5, true);
+                Texture2D bodyTex = (i == Stick && lobbyPreview) ? WemobaCustomHudArt.JoystickPad
+                    : (i == Map && lobbyPreview) ? WemobaCustomHudArt.MiniMapPreview
+                    : (IsRectControl(i) ? WemobaCustomHudArt.RoundedRect : WemobaCustomHudArt.CircleDisc);
+                Color bodyCol = lobbyPreview ? PreviewDiscColor(i) : new Color(.14f, .32f, .48f, .08f);
+                UITexture handle = MakeTexWidget(editor, Names[i], 0, 0, w, h, bodyTex, bodyCol, 5, true);
                 Handles[i] = handle;
-                Captions[i] = Label(handle.gameObject, Names[i], Mathf.Max(60, w - 4), 6);
+
+                if (i == Stick && lobbyPreview)
+                {
+                    MakeTexWidget(handle.gameObject, "Thumb", 0, 0, 56, 56,
+                        WemobaCustomHudArt.JoystickThumb, new Color(.92f, .96f, 1f, .92f), 6, false);
+                }
+
+                Texture2D rimTex = IsRectControl(i) ? WemobaCustomHudArt.RoundedFrame : WemobaCustomHudArt.CircleRing;
+                Color rimCol = lobbyPreview ? PreviewRimColor(i) : new Color(.62f, .86f, 1f, .72f);
+                UITexture rim = MakeTexWidget(handle.gameObject, "Rim", 0, 0, w, h, rimTex, rimCol, 6, false);
+                HandleRims[i] = rim;
+
+                string cap = ShortCaptions[i];
+                if (lobbyPreview && cap.Length > 0)
+                {
+                    UILabel lbl = Label(handle.gameObject, cap, Mathf.Max(56, w - 4), i == 1 ? 20 : 16, 7);
+                    lbl.color = (i == 1 || i == 6 || i == 14) ? new Color(1f, .94f, .76f, 1f) : new Color(.94f, .97f, 1f, .96f);
+                    if (i == Map) lbl.transform.localPosition = new Vector3(0f, -48f, 0f);
+                    Captions[i] = lbl;
+                }
+                else
+                {
+                    Captions[i] = null;
+                }
+
                 UIEventListener e = UIEventListener.Get(handle.gameObject);
                 e.onPress = Press;
                 e.onDrag = Drag;
             }
+
+            // Wild Rift style compact rounded floating toolbar
             GameObject toolbarPanel = Panel(editor, "ToolsPanel", ToolbarPanelDepth);
-            bar = Rect(toolbarPanel, "Tools", 0, 0, 834, 124, Navy, 40, true).gameObject;
-            for (int i = 0; i < 3; i++) Tabs[i] = Button(bar, "方案" + (i + 1), -370 + i * 82, 30, 76, Blue, Click);
-            title = Label(bar, "", 240, 41);
-            ((BoxCollider)title.gameObject.AddComponent(typeof(BoxCollider))).size = new Vector3(240, 40, 2);
-            UIEventListener.Get(title.gameObject).onClick = NextControl;
-            title.transform.localPosition = new Vector3(-45, 30, 0);
-            Button(bar, "恢复默认", 129, 30, 96, Blue, Click);
-            Button(bar, "上下移", 222, 30, 78, Blue, Click);
-            Button(bar, "放弃", 299, 30, 68, CancelRed, Click);
-            Button(bar, "保存生效", 376, 30, 78, SaveGreen, Click);
-            Label(bar, "大小", 54, 42).transform.localPosition = new Vector3(-382, -30, 0);
-            sizeKnob = Slider("Size", -258);
-            Label(bar, "透明度", 64, 42).transform.localPosition = new Vector3(-126, -30, 0);
-            alphaKnob = Slider("Alpha", 0);
-            string[] arrows = { "左", "右", "上", "下" };
-            for (int i = 0; i < 4; i++) Button(bar, arrows[i], 146 + i * 75, -30, 66, Blue, Click);
+            UITexture barTex = MakeTexWidget(toolbarPanel, "Tools", 0, 0, 886, 122, WemobaCustomHudArt.RoundedRect, PanelGlass, 40, true);
+            MakeTexWidget(barTex.gameObject, "ToolsRim", 0, 0, 886, 122, WemobaCustomHudArt.RoundedFrame, PanelBorder, 41, false);
+            bar = barTex.gameObject;
+
+            UITexture unusedBg;
+            for (int i = 0; i < 3; i++)
+                Tabs[i] = RoundButton(bar, "方案" + (i + 1), "方案" + (i + 1), -396 + i * 74, 29, 68, 38, BtnNormal, Click, out TabBgs[i]);
+
+            title = RoundButton(bar, "CurCtrl", "", -120, 29, 174, 38, new Color(.08f, .16f, .26f, .95f), NextControl, out unusedBg);
+            title.color = Gold;
+
+            moveToggleLbl = RoundButton(bar, "上下移", "移至底部", 22, 29, 86, 38, BtnNormal, Click, out unusedBg);
+            RoundButton(bar, "重置此键", "重置此键", 116, 29, 86, 38, BtnNormal, Click, out unusedBg);
+            RoundButton(bar, "恢复默认", "全部默认", 210, 29, 86, 38, BtnNormal, Click, out unusedBg);
+            RoundButton(bar, "放弃", "放弃", 297, 29, 72, 38, CancelRed, Click, out unusedBg);
+            RoundButton(bar, "保存生效", "保存生效", 386, 29, 90, 38, SaveGreen, Click, out unusedBg);
+
+            Label(bar, "大小", 44, 16, 42).transform.localPosition = new Vector3(-406, -30, 0);
+            sizeKnob = Slider("Size", -292);
+            sizeValLbl = Label(bar, "100%", 54, 16, 42);
+            sizeValLbl.color = Gold;
+            sizeValLbl.transform.localPosition = new Vector3(-174, -30, 0);
+
+            Label(bar, "透明", 44, 16, 42).transform.localPosition = new Vector3(-118, -30, 0);
+            alphaKnob = Slider("Alpha", -4);
+            alphaValLbl = Label(bar, "100%", 54, 16, 42);
+            alphaValLbl.color = Gold;
+            alphaValLbl.transform.localPosition = new Vector3(114, -30, 0);
+
+            string[] arrowKeys = { "左", "右", "上", "下" };
+            string[] arrowSyms = { "←", "→", "↑", "↓" };
+            for (int i = 0; i < 4; i++)
+                RoundButton(bar, arrowKeys[i], arrowSyms[i], 190 + i * 66, -30, 58, 36, BtnNormal, Click, out unusedBg);
+
             RefreshEditor();
         }
 
         static int FirstAvailableControl()
         {
+            if (ControlAvailable(4)) return 4;
             if (ControlAvailable(1)) return 1;
             for (int i = 0; i < ControlCount; i++)
                 if (ControlAvailable(i)) return i;
@@ -220,9 +346,11 @@ namespace WemobaLan
             if (a.Active) return new Vector2(width * a.x * .0001f, height * a.y * .0001f);
             if (lobbyPreview)
             {
-                bool leftMode = WemobaSkillCancelFix.ReadUiModeSafe() == 1;
-                int fx = leftMode ? (10000 - DefX[i]) : DefX[i];
-                return new Vector2(width * fx * .0001f, height * DefY[i] * .0001f);
+                int fx = DefX[i];
+                int fy = DefY[i];
+                // Denglong layout shifts Cancel/Shop slightly inward without flipping left/right hands
+                if (WemobaSkillCancelFix.ReadUiModeSafe() == 1 && i == Cancel) { fx = 8820; fy = 6650; }
+                return new Vector2(width * fx * .0001f, height * fy * .0001f);
             }
             Transform t = (i == Stick && joy != null && joy.areaSprite != null) ? joy.areaSprite.transform : Nodes[i].root;
             return editorCam.WorldToScreenPoint(t.position);
@@ -242,7 +370,7 @@ namespace WemobaLan
 
         static bool ControlAvailable(int i)
         {
-            if (i < 0 || i >= ControlCount || i == 2 || i == 3) return false;
+            if (IsDisabledSlot(i)) return false;
             if (lobbyPreview) return true;
             if (i == Stick) return joy != null && joy.areaSprite != null && Nodes[Stick] != null && Nodes[Stick].root != null;
             Binding b = Nodes[i];
@@ -256,9 +384,11 @@ namespace WemobaLan
                 finger = int.MinValue;
             if (!ControlAvailable(selected)) selected = FirstAvailableControl();
             float unit = UIRoot.GetPixelSizeAdjustment(editorHost);
-            float scale = Mathf.Min(1f, width * unit / 850f);
+            float scale = Mathf.Min(1f, width * unit / 910f);
             bar.transform.localScale = Vector3.one * scale;
-            bar.transform.localPosition = Vector3.up * ((bottom ? -1 : 1) * (height * unit * .5f - 68 * scale));
+            bar.transform.localPosition = Vector3.up * ((bottom ? -1 : 1) * (height * unit * .5f - 66 * scale));
+            if (moveToggleLbl != null) moveToggleLbl.text = bottom ? "移至顶部" : "移至底部";
+
             for (int i = 0; i < ControlCount; i++)
             {
                 UITexture r = Handles[i];
@@ -266,6 +396,7 @@ namespace WemobaLan
                 bool available = ControlAvailable(i);
                 if (r.gameObject.activeSelf != available) r.gameObject.SetActive(available);
                 if (!available) continue;
+
                 Setting a = Layouts[plan, i];
                 float k = a.Active ? a.size * .01f : 1f;
                 float al = a.Active ? a.alpha * .01f : 1f;
@@ -277,34 +408,64 @@ namespace WemobaLan
                 pt.x = Mathf.Clamp(pos.x, halfW, width - halfW);
                 pt.y = Mathf.Clamp(pos.y, halfH, height - halfH);
                 r.transform.position = editorCam.ScreenToWorldPoint(pt);
-                Color c = i == selected
-                    ? new Color(.78f, .46f, .06f, (lobbyPreview ? .92f : .62f) * al)
-                    : new Color(.06f, .28f, .46f, (lobbyPreview ? .78f : .44f) * al);
-                r.color = c;
-                r.depth = i == selected ? 8 : 5;
-                Captions[i].depth = r.depth + 1;
-                if (i == selected)
+
+                bool isSel = (i == selected);
+                if (lobbyPreview)
                 {
+                    Color bc = PreviewDiscColor(i);
+                    r.color = new Color(bc.r, bc.g, bc.b, bc.a * al);
+                    if (HandleRims[i] != null)
+                    {
+                        Color rc = isSel ? Gold : PreviewRimColor(i);
+                        HandleRims[i].color = new Color(rc.r, rc.g, rc.b, rc.a * (isSel ? 1f : al));
+                    }
+                }
+                else
+                {
+                    // In-battle: keep center transparent so native skill/attack icons stay crisp & unobstructed
+                    r.color = isSel ? new Color(.98f, .78f, .24f, .16f) : new Color(.22f, .52f, .76f, .06f);
+                    if (HandleRims[i] != null)
+                        HandleRims[i].color = isSel ? Gold : new Color(.64f, .86f, 1f, .74f);
+                }
+
+                r.depth = isSel ? 9 : 5;
+                if (HandleRims[i] != null) HandleRims[i].depth = r.depth + 1;
+                if (Captions[i] != null) Captions[i].depth = r.depth + 2;
+
+                if (isSel)
+                {
+                    outline.mainTexture = IsRectControl(i) ? WemobaCustomHudArt.RoundedFrame : WemobaCustomHudArt.DoubleRing;
                     outline.transform.position = r.transform.position;
-                    outline.width = r.width + 6;
-                    outline.height = r.height + 6;
+                    outline.width = r.width + 14;
+                    outline.height = r.height + 14;
                     outline.transform.localScale = r.transform.localScale;
+                    if (crossH != null) crossH.transform.position = r.transform.position;
+                    if (crossV != null) crossV.transform.position = r.transform.position;
                 }
             }
+
             bool showOutline = selected >= 0 && selected < ControlCount && Handles[selected] != null && Handles[selected].gameObject.activeSelf;
-            if (outline.gameObject.activeSelf != showOutline)
-                outline.gameObject.SetActive(showOutline);
-            for (int i = 0; i < 3; i++) Tabs[i].color = i == plan ? Gold : Color.white;
+            if (outline.gameObject.activeSelf != showOutline) outline.gameObject.SetActive(showOutline);
+            if (crossH != null && crossH.gameObject.activeSelf != showOutline) crossH.gameObject.SetActive(showOutline);
+            if (crossV != null && crossV.gameObject.activeSelf != showOutline) crossV.gameObject.SetActive(showOutline);
+
+            for (int i = 0; i < 3; i++)
+            {
+                if (Tabs[i] != null) Tabs[i].color = i == plan ? Color.white : new Color(.78f, .86f, .96f, .90f);
+                if (TabBgs[i] != null) TabBgs[i].color = i == plan ? BtnActive : BtnNormal;
+            }
+
             Setting cur = Layouts[plan, selected];
             int s = cur.Active ? cur.size : 100, v = cur.Active ? cur.alpha : 100;
             if (lastId != selected || lastSize != s || lastAlpha != v || title.text.Length == 0)
             {
                 lastId = selected; lastSize = s; lastAlpha = v;
-                title.text = Names[selected] + "  >   " + s + "%   /   " + v + "%";
+                title.text = Names[selected] + " ▾";
+                if (sizeValLbl != null) sizeValLbl.text = s + "%";
+                if (alphaValLbl != null) alphaValLbl.text = v + "%";
             }
-            title.color = Gold;
-            sizeKnob.transform.localPosition = Vector3.right * ((s - 60) * 160f / 90 - 80);
-            alphaKnob.transform.localPosition = Vector3.right * ((v - 30) * 160f / 70 - 80);
+            sizeKnob.transform.localPosition = Vector3.right * ((s - 60) * 148f / 90f - 74f);
+            alphaKnob.transform.localPosition = Vector3.right * ((v - 30) * 148f / 70f - 74f);
         }
 
         static void Change(Vector2 pos, int size, int alpha)
@@ -354,7 +515,7 @@ namespace WemobaLan
             {
                 Vector3 pt = editorCam.WorldToScreenPoint(go.transform.position);
                 pt.x = pos.x;
-                float value = Mathf.Clamp01(.5f + go.transform.InverseTransformPoint(editorCam.ScreenToWorldPoint(pt)).x / 160f);
+                float value = Mathf.Clamp01(.5f + go.transform.InverseTransformPoint(editorCam.ScreenToWorldPoint(pt)).x / 148f);
                 bool size = go.name == "Size";
                 Change(Center(selected), size ? 60 + Mathf.RoundToInt(value * 90) : 0, size ? 0 : 30 + Mathf.RoundToInt(value * 70));
             }
@@ -371,11 +532,11 @@ namespace WemobaLan
                 editor.SetActive(false);
                 UnityEngine.Object.Destroy(editor);
             }
-            for (int i = 0; i < ControlCount; i++) { Handles[i] = null; Captions[i] = null; }
-            for (int i = 0; i < 3; i++) Tabs[i] = null;
+            for (int i = 0; i < ControlCount; i++) { Handles[i] = null; HandleRims[i] = null; Captions[i] = null; }
+            for (int i = 0; i < 3; i++) { Tabs[i] = null; TabBgs[i] = null; }
             editor = bar = null;
-            outline = sizeKnob = alphaKnob = null;
-            title = null;
+            outline = sizeKnob = alphaKnob = crossH = crossV = null;
+            title = sizeValLbl = alphaValLbl = moveToggleLbl = null;
             finger = int.MinValue;
             bool wasLobby = lobbyPreview;
             lobbyPreview = false;
@@ -397,6 +558,16 @@ namespace WemobaLan
                 {
                     for (int i = 0; i < Nodes.Length; i++) Apply(i);
                     WemobaWildRiftTargeting.RefreshSkillOverlapGuard();
+                }
+                return;
+            }
+            if (key == "重置此键")
+            {
+                if (ControlAvailable(selected))
+                {
+                    Layouts[plan, selected] = new Setting();
+                    if (!lobbyPreview) { Apply(selected); WemobaWildRiftTargeting.RefreshSkillOverlapGuard(); }
+                    RefreshEditor();
                 }
                 return;
             }

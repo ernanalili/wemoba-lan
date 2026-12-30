@@ -83,12 +83,26 @@ namespace WemobaLan
         private static UILabel _inputBufferLabel;
         private static UISprite _powerSaverAllyVfxSprite;
         private static UILabel _powerSaverAllyVfxLabel;
-        private static UISprite _cancelModeSprite;
-        private static UILabel _cancelModeLabel;
-        private static UILabel _opCancelModeLabel;
+        private static UISprite[] _personalCancelSprites;
+        private static UILabel[] _personalCancelLabels;
+        private static GameObject[] _opCancelChecks;
+        private static UILabel[] _opCancelLabels;
 
         private const string WildRiftOpSectionName = "__WemobaWildRiftOpSection__";
         private const string CustomHudOpBtnName = "__WemobaOpCustomHud__";
+        private const string CancelOpSectionName = "__WemobaOpCancelSection__";
+        private static readonly string[] CancelModeTitles = new string[]
+        {
+            "指定区域取消",
+            "拖出范围取消",
+            "双模式取消"
+        };
+        private static readonly string[] CancelModeHints = new string[]
+        {
+            "(拖入取消区)",
+            "(原版滑出范围)",
+            "(推荐·两者皆可)"
+        };
         private static readonly string[] WildRiftOpBtnTitles = new string[]
         {
             "原版切敌",
@@ -293,44 +307,333 @@ namespace WemobaLan
             {
                 ctrl.m_BaseInfoButtonOrientation.transform.parent.gameObject.SetActive(false);
             }
+
+            // Hide legacy gamepad diagram section ("手柄操作说明" / HandelControlerSet) and collapse void height
+            if (ctrl.m_GamepadSoundControlerLayer != null)
+            {
+                ctrl.m_GamepadSoundControlerLayer.SetActive(false);
+            }
+            if (ctrl.BaseSetPanel != null)
+            {
+                Transform baseBgTr = ctrl.BaseSetPanel.transform.Find("BG");
+                Transform spriteBgTr = (baseBgTr != null) ? baseBgTr.Find("SpriteBG") : null;
+                if (spriteBgTr != null)
+                {
+                    Transform gamepadSet = spriteBgTr.Find("HandelControlerSet");
+                    if (gamepadSet != null) gamepadSet.gameObject.SetActive(false);
+
+                    // Shrink SpriteBG/bg (black_bg originally h=1582 @ y=-523) to fit BaseSet + PushSet tightly
+                    Transform darkBgTr = spriteBgTr.Find("bg");
+                    UISprite darkBgSp = (darkBgTr != null) ? (darkBgTr.GetComponent(typeof(UISprite)) as UISprite) : null;
+                    if (darkBgSp != null && darkBgSp.height > 900)
+                    {
+                        darkBgSp.height = 840;
+                        Vector3 p = darkBgTr.localPosition;
+                        darkBgTr.localPosition = new Vector3(p.x, -152f, p.z);
+                    }
+                }
+                UIScrollView baseSv = ctrl.BaseSetPanel.GetComponent(typeof(UIScrollView)) as UIScrollView;
+                if (baseSv != null)
+                {
+                    baseSv.ResetPosition();
+                    baseSv.UpdateScrollbars(true);
+                }
+            }
         }
 
         private static void AttachCustomHudButtonToOperationTab(SystemSetingsCtrl ctrl)
         {
             if (ctrl == null || ctrl.OperSetPanel == null || ctrl.openMyVideoBtn == null) return;
             Transform opBgTr = ctrl.OperSetPanel.transform.Find("BG");
-            if (opBgTr == null || opBgTr.Find(CustomHudOpBtnName) != null) return;
+            if (opBgTr == null) return;
+
+            UIScrollView opSv = ctrl.OperSetPanel.GetComponent(typeof(UIScrollView)) as UIScrollView;
             int uiLayer = opBgTr.gameObject.layer;
             Font ttfFont = null;
             UIFont bmpFont = null;
             UILabel anyOpLbl = opBgTr.GetComponentInChildren(typeof(UILabel)) as UILabel;
             HarvestFont(anyOpLbl, ctrl.openMyVideoBtn, out ttfFont, out bmpFont);
 
-            GameObject holder = new GameObject(CustomHudOpBtnName);
-            holder.layer = uiLayer;
-            holder.transform.parent = opBgTr;
-            holder.transform.localPosition = Vector3.zero;
-            holder.transform.localRotation = Quaternion.identity;
-            holder.transform.localScale = Vector3.one;
+            // 1. Place "自定义键位布局" cleanly in the empty right half of the "操作模式" top header bar (Y=196)
+            if (opBgTr.Find(CustomHudOpBtnName) == null)
+            {
+                GameObject holder = new GameObject(CustomHudOpBtnName);
+                holder.layer = uiLayer;
+                holder.transform.parent = opBgTr;
+                holder.transform.localPosition = Vector3.zero;
+                holder.transform.localRotation = Quaternion.identity;
+                holder.transform.localScale = Vector3.one;
 
-            UISprite sp;
-            UILabel lb;
-            CloneOptionButton(
-                ctrl.openMyVideoBtn, holder.transform, "BtnOpCustomHud", "自定义键位布局",
-                365f, 118f, 240, 48, 20,
-                new UIEventListener.VoidDelegate(WemobaCustomHudLayout.OpenFromLobby),
-                out sp, out lb);
-            if (sp != null) sp.color = ColorSelectedBg;
-            if (lb != null) lb.color = ColorSelectedText;
+                UISprite sp;
+                UILabel lb;
+                CloneOptionButton(
+                    ctrl.openMyVideoBtn, holder.transform, "BtnOpCustomHud", "自定义键位布局",
+                    420f, 196f, 212, 44, 19,
+                    new UIEventListener.VoidDelegate(WemobaCustomHudLayout.OpenFromLobby),
+                    out sp, out lb);
+                if (sp != null) { sp.color = ColorSelectedBg; sp.depth = 6; }
+                if (lb != null) { lb.color = ColorSelectedText; lb.depth = 7; }
+                BindDragScrollView(holder, opSv);
+            }
 
-            UISprite cSp;
-            CloneOptionButton(
-                ctrl.openMyVideoBtn, holder.transform, "BtnOpCancelMode", WemobaSkillCancelFix.ModeShortLabel,
-                110f, 118f, 240, 48, 20,
-                new UIEventListener.VoidDelegate(WemobaSkillCancelFix.CycleCancelMode),
-                out cSp, out _opCancelModeLabel);
-            if (cSp != null) cSp.color = ColorNormalBg;
-            if (_opCancelModeLabel != null) _opCancelModeLabel.color = ColorNormalText;
+            // 2. Insert dedicated native-styled "取消施法模式" 3-way radio section between "操作模式" and "选敌模式"
+            if (opBgTr.Find(CancelOpSectionName) != null)
+            {
+                RefreshCancelModeLabel();
+                return;
+            }
+
+            const float shiftY = -188f;
+            Transform bgGroup = null;
+            GameObject headerStripTpl = null;
+            GameObject dividerLineTpl = null;
+            GameObject titlePillTpl = null;
+            GameObject radioToggleTpl = null;
+
+            for (int i = 0; i < opBgTr.childCount; i++)
+            {
+                Transform ch = opBgTr.GetChild(i);
+                if (ch == null || ch.name == CustomHudOpBtnName) continue;
+                string nm = ch.name;
+                if (nm == "bg")
+                {
+                    bgGroup = ch;
+                    for (int j = 0; j < ch.childCount; j++)
+                    {
+                        Transform sub = ch.GetChild(j);
+                        if (sub == null) continue;
+                        UISprite bgSp = sub.GetComponent(typeof(UISprite)) as UISprite;
+                        if (bgSp != null && bgSp.height >= 1000)
+                        {
+                            bgSp.height += 188;
+                            Vector3 bp = sub.localPosition;
+                            sub.localPosition = new Vector3(bp.x, bp.y - 94f, bp.z);
+                        }
+                        else
+                        {
+                            if (bgSp != null && bgSp.spriteName == "baikuai" && headerStripTpl == null)
+                                headerStripTpl = sub.gameObject;
+                            if (bgSp != null && bgSp.spriteName == "T_Icon_BlackXian_01" && dividerLineTpl == null)
+                                dividerLineTpl = sub.gameObject;
+                            if (sub.localPosition.y < -70f)
+                            {
+                                Vector3 bp = sub.localPosition;
+                                sub.localPosition = new Vector3(bp.x, bp.y + shiftY, bp.z);
+                            }
+                        }
+                    }
+                }
+                else if (nm == "checkbox")
+                {
+                    for (int j = 0; j < ch.childCount; j++)
+                    {
+                        Transform sub = ch.GetChild(j);
+                        if (sub == null) continue;
+                        if (radioToggleTpl == null && sub.name == "2" && sub.localPosition.y > 50f)
+                            radioToggleTpl = sub.gameObject;
+                        // checkbox parent sits at Y=-23.7, so localY < -46 corresponds to BG Y < -70
+                        if (sub.localPosition.y < -46f)
+                        {
+                            Vector3 bp = sub.localPosition;
+                            sub.localPosition = new Vector3(bp.x, bp.y + shiftY, bp.z);
+                        }
+                    }
+                }
+                else
+                {
+                    if (titlePillTpl == null && nm == "Sprite" && ch.localPosition.y < -80f && ch.localPosition.y > -160f)
+                        titlePillTpl = ch.gameObject;
+                    if (ch.localPosition.y < -70f)
+                    {
+                        Vector3 bp = ch.localPosition;
+                        ch.localPosition = new Vector3(bp.x, bp.y + shiftY, bp.z);
+                    }
+                }
+            }
+
+            // Native section header bar aligned with bgGroup (X=66 inside bgGroup -> BG X=96)
+            if (bgGroup != null)
+            {
+                if (headerStripTpl != null)
+                {
+                    GameObject strip = UnityEngine.Object.Instantiate(headerStripTpl) as GameObject;
+                    if (strip != null)
+                    {
+                        strip.name = "__WemobaCancelStrip__";
+                        strip.transform.parent = bgGroup;
+                        strip.transform.localPosition = new Vector3(66f, -115f, 0f);
+                        strip.transform.localRotation = Quaternion.identity;
+                        strip.transform.localScale = Vector3.one;
+                    }
+                }
+                if (dividerLineTpl != null)
+                {
+                    GameObject topLine = UnityEngine.Object.Instantiate(dividerLineTpl) as GameObject;
+                    if (topLine != null)
+                    {
+                        topLine.name = "__WemobaCancelLineTop__";
+                        topLine.transform.parent = bgGroup;
+                        topLine.transform.localPosition = new Vector3(66f, -72f, 0f);
+                        topLine.transform.localRotation = Quaternion.identity;
+                        topLine.transform.localScale = Vector3.one;
+                    }
+                    GameObject botLine = UnityEngine.Object.Instantiate(dividerLineTpl) as GameObject;
+                    if (botLine != null)
+                    {
+                        botLine.name = "__WemobaCancelLineBot__";
+                        botLine.transform.parent = bgGroup;
+                        botLine.transform.localPosition = new Vector3(66f, -158f, 0f);
+                        botLine.transform.localRotation = Quaternion.identity;
+                        botLine.transform.localScale = Vector3.one;
+                    }
+                }
+            }
+
+            GameObject sec = new GameObject(CancelOpSectionName);
+            sec.layer = uiLayer;
+            sec.transform.parent = opBgTr;
+            sec.transform.localPosition = Vector3.zero;
+            sec.transform.localRotation = Quaternion.identity;
+            sec.transform.localScale = Vector3.one;
+
+            if (titlePillTpl != null)
+            {
+                GameObject pill = UnityEngine.Object.Instantiate(titlePillTpl) as GameObject;
+                if (pill != null)
+                {
+                    pill.name = "CancelModeTitle";
+                    pill.transform.parent = sec.transform;
+                    pill.transform.localPosition = new Vector3(66f, -117f, 0f);
+                    pill.transform.localRotation = Quaternion.identity;
+                    pill.transform.localScale = Vector3.one;
+                    UILabel pLbl = pill.GetComponentInChildren(typeof(UILabel)) as UILabel;
+                    if (pLbl != null)
+                    {
+                        pLbl.width = 160;
+                        pLbl.text = "取消施法模式";
+                    }
+                }
+            }
+            else
+            {
+                CreateSectionLabel(
+                    sec.transform, "CancelModeTitle", "取消施法模式",
+                    66f, -117f, 220, 32, 22, ColorSectionTitle,
+                    UIWidget.Pivot.Center, NGUIText.Alignment.Center, uiLayer, ttfFont, bmpFont);
+            }
+
+            // Build 3 native-style radio checkmarks side-by-side: 指定区域取消 | 拖出范围取消 | 双模式取消
+            _opCancelChecks = new GameObject[3];
+            _opCancelLabels = new UILabel[3];
+            UISprite tplUnchecked = (radioToggleTpl != null && radioToggleTpl.transform.Find("norm") != null)
+                ? (radioToggleTpl.transform.Find("norm").GetComponent(typeof(UISprite)) as UISprite) : null;
+            UISprite tplCheck = (radioToggleTpl != null && radioToggleTpl.transform.Find("check") != null)
+                ? (radioToggleTpl.transform.Find("check").GetComponent(typeof(UISprite)) as UISprite) : null;
+
+            float[] colX = new float[] { -224f, 96f, 416f };
+            UIEventListener.VoidDelegate cancelDel = new UIEventListener.VoidDelegate(OnOpCancelModeRadioClicked);
+            for (int i = 0; i < 3; i++)
+            {
+                GameObject item = new GameObject("OpCancelMode_" + i);
+                item.layer = uiLayer;
+                item.transform.parent = sec.transform;
+                item.transform.localPosition = new Vector3(colX[i], -206f, 0f);
+                item.transform.localRotation = Quaternion.identity;
+                item.transform.localScale = Vector3.one;
+
+                BoxCollider col = item.AddComponent(typeof(BoxCollider)) as BoxCollider;
+                if (col != null)
+                {
+                    col.size = new Vector3(296f, 82f, 2f);
+                    col.center = new Vector3(0f, -6f, 0f);
+                }
+                UIDragScrollView drag = item.AddComponent(typeof(UIDragScrollView)) as UIDragScrollView;
+                if (drag != null && opSv != null) drag.scrollView = opSv;
+                UIEventListener ev = UIEventListener.Get(item);
+                if (ev != null) ev.onClick = cancelDel;
+
+                UILabel mainLbl = CreateSectionLabel(
+                    item.transform, "MainLbl", CancelModeTitles[i],
+                    -22f, 6f, 184, 30, 22, ColorNormalText,
+                    UIWidget.Pivot.Center, NGUIText.Alignment.Center, uiLayer, ttfFont, bmpFont);
+                _opCancelLabels[i] = mainLbl;
+
+                CreateSectionLabel(
+                    item.transform, "SubLbl", CancelModeHints[i],
+                    -22f, -24f, 196, 24, 16, ColorHintText,
+                    UIWidget.Pivot.Center, NGUIText.Alignment.Center, uiLayer, ttfFont, bmpFont);
+
+                if (tplUnchecked != null)
+                {
+                    GameObject normGo = UnityEngine.Object.Instantiate(tplUnchecked.gameObject) as GameObject;
+                    if (normGo != null)
+                    {
+                        normGo.name = "norm";
+                        normGo.transform.parent = item.transform;
+                        normGo.transform.localPosition = new Vector3(96f, 4f, 0f);
+                        normGo.transform.localRotation = Quaternion.identity;
+                        normGo.transform.localScale = Vector3.one;
+                        normGo.SetActive(true);
+                    }
+                }
+                if (tplCheck != null)
+                {
+                    GameObject chkGo = UnityEngine.Object.Instantiate(tplCheck.gameObject) as GameObject;
+                    if (chkGo != null)
+                    {
+                        chkGo.name = "check";
+                        chkGo.transform.parent = item.transform;
+                        chkGo.transform.localPosition = new Vector3(98f, 2f, 0f);
+                        chkGo.transform.localRotation = Quaternion.identity;
+                        chkGo.transform.localScale = Vector3.one;
+                        UISprite chkSp = chkGo.GetComponent(typeof(UISprite)) as UISprite;
+                        if (chkSp != null) chkSp.alpha = 1f;
+                        _opCancelChecks[i] = chkGo;
+                    }
+                }
+            }
+
+            if (opSv != null)
+            {
+                opSv.UpdateScrollbars(true);
+            }
+            RefreshCancelModeLabel();
+        }
+
+        private static void OnOpCancelModeRadioClicked(GameObject go)
+        {
+            if (go == null || string.IsNullOrEmpty(go.name)) return;
+            const string prefix = "OpCancelMode_";
+            if (!go.name.StartsWith(prefix, StringComparison.Ordinal)) return;
+            int mode;
+            if (int.TryParse(go.name.Substring(prefix.Length), out mode))
+            {
+                WemobaSkillCancelFix.SetCancelMode(mode);
+            }
+        }
+
+        private static void OnPersonalCancelModeClicked(GameObject go)
+        {
+            if (go == null || string.IsNullOrEmpty(go.name)) return;
+            const string prefix = "PersonalCancelMode_";
+            if (!go.name.StartsWith(prefix, StringComparison.Ordinal)) return;
+            int mode;
+            if (int.TryParse(go.name.Substring(prefix.Length), out mode))
+            {
+                WemobaSkillCancelFix.SetCancelMode(mode);
+            }
+        }
+
+        private static void BindDragScrollView(GameObject root, UIScrollView sv)
+        {
+            if (root == null || sv == null) return;
+            Component[] drags = root.GetComponentsInChildren(typeof(UIDragScrollView), true);
+            if (drags == null) return;
+            for (int i = 0; i < drags.Length; i++)
+            {
+                UIDragScrollView d = drags[i] as UIDragScrollView;
+                if (d != null) d.scrollView = sv;
+            }
         }
 
         // ==================== Tab 2: Wild Rift Target-Lock Section inside Operation Tab ====================
@@ -529,7 +832,8 @@ namespace WemobaLan
             // 5. Repurpose native OpenVideoToggle -> Winter Snow & Red-Fu switch
             SetupWinterToggle(ctrl);
 
-            // 6. Build or reuse __WemobaPersonalRoot__
+            // 6. Build or reuse __WemobaPersonalRoot__ & enable full vertical scrolling
+            ConfigurePersonalScrollContainer(bgTr);
             Transform existingRoot = bgTr.Find(PersonalRootName);
             if (existingRoot == null)
             {
@@ -538,6 +842,12 @@ namespace WemobaLan
             else
             {
                 _personalRoot = existingRoot.gameObject;
+            }
+            UIScrollView personalSv = (_videoScrollPanel != null)
+                ? (_videoScrollPanel.GetComponent(typeof(UIScrollView)) as UIScrollView) : null;
+            if (_personalRoot != null && personalSv != null)
+            {
+                BindDragScrollView(_personalRoot, personalSv);
             }
 
             // 7. Sync initial visibility so inactive transparent tab NEVER intercepts Tab 1/2 clicks
@@ -756,25 +1066,124 @@ namespace WemobaLan
             UILabel hudLb;
             CloneOptionButton(
                 btnTemplate, root.transform, "BtnLobbyCustomHud", "自定义按键布局（位置 / 大小 / 透明度）",
-                -90f, -360f, 396, 50, 19,
+                116f, -360f, 808, 48, 20,
                 new UIEventListener.VoidDelegate(WemobaCustomHudLayout.OpenFromLobby),
                 out hudSp, out hudLb);
             if (hudSp != null) hudSp.color = ColorSelectedBg;
             if (hudLb != null) hudLb.color = ColorSelectedText;
 
-            CloneOptionButton(
-                btnTemplate, root.transform, "BtnLobbyCancelMode", WemobaSkillCancelFix.ModeLongLabel,
-                322f, -360f, 396, 50, 18,
-                new UIEventListener.VoidDelegate(WemobaSkillCancelFix.CycleCancelMode),
-                out _cancelModeSprite, out _cancelModeLabel);
-            if (_cancelModeSprite != null) _cancelModeSprite.color = ColorNormalBg;
-            if (_cancelModeLabel != null) _cancelModeLabel.color = ColorNormalText;
+            CreateSectionLabel(
+                root.transform, "SecTitle_CancelMode", "取消施法模式（实时同步至操作设置与局内）",
+                -288f, -416f, 640, 28, 20, ColorSectionTitle,
+                UIWidget.Pivot.Left, NGUIText.Alignment.Left, uiLayer, ttfFont, bmpFont);
+
+            _personalCancelSprites = new UISprite[3];
+            _personalCancelLabels = new UILabel[3];
+            UIEventListener.VoidDelegate pCancelDel = new UIEventListener.VoidDelegate(OnPersonalCancelModeClicked);
+            float[] pCancelXs = new float[] { -159f, 116f, 391f };
+            string[] pCancelLabels = new string[] { "指定区域取消", "拖出范围取消", "双模式（推荐）" };
+            for (int i = 0; i < 3; i++)
+            {
+                CloneOptionButton(
+                    btnTemplate, root.transform, "PersonalCancelMode_" + i, pCancelLabels[i],
+                    pCancelXs[i], -464f, 258, 48, 19, pCancelDel,
+                    out _personalCancelSprites[i], out _personalCancelLabels[i]);
+            }
+
+            // Invisible bottom spacer so NGUI scroll bounds comfortably clear the bottom screen bezel on 20:9/21:9
+            GameObject spacer = new GameObject("__WemobaBottomSpacer__");
+            spacer.layer = uiLayer;
+            spacer.transform.parent = root.transform;
+            spacer.transform.localPosition = new Vector3(116f, -536f, 0f);
+            spacer.transform.localRotation = Quaternion.identity;
+            spacer.transform.localScale = Vector3.one;
+            UIWidget spWidget = spacer.AddComponent(typeof(UIWidget)) as UIWidget;
+            if (spWidget != null)
+            {
+                spWidget.width = 100;
+                spWidget.height = 48;
+            }
+            RefreshCancelModeLabel();
+        }
+
+        private static void ConfigurePersonalScrollContainer(Transform bgTr)
+        {
+            if (bgTr == null || _videoScrollPanel == null) return;
+            UIScrollView scroll = _videoScrollPanel.GetComponent(typeof(UIScrollView)) as UIScrollView;
+            if (scroll != null)
+            {
+                scroll.movement = UIScrollView.Movement.Vertical;
+                scroll.mDisableMove = false;
+                scroll.disableDragIfFits = false;
+                scroll.dragEffect = UIScrollView.DragEffect.MomentumAndSpring;
+                scroll.restrictWithinPanel = true;
+            }
+
+            // Expand dark card background (originally h=520 @ y=-110) so bottom rows sit on solid card & exceed clip height
+            Transform bgHolder = bgTr.Find("bg");
+            if (bgHolder != null)
+            {
+                for (int i = 0; i < bgHolder.childCount; i++)
+                {
+                    Transform ch = bgHolder.GetChild(i);
+                    if (ch == null) continue;
+                    UISprite sp = ch.GetComponent(typeof(UISprite)) as UISprite;
+                    if (sp != null && sp.spriteName == "black_bg")
+                    {
+                        sp.height = 760;
+                        Vector3 p = ch.localPosition;
+                        ch.localPosition = new Vector3(p.x, -230f, p.z);
+                    }
+                }
+            }
+
+            // Ensure BG itself has a full-area BoxCollider + UIDragScrollView so dragging blank background scrolls smoothly
+            BoxCollider bgCol = bgTr.GetComponent(typeof(BoxCollider)) as BoxCollider;
+            if (bgCol == null)
+            {
+                bgCol = bgTr.gameObject.AddComponent(typeof(BoxCollider)) as BoxCollider;
+            }
+            if (bgCol != null)
+            {
+                bgCol.center = new Vector3(96f, -190f, 0f);
+                bgCol.size = new Vector3(1040f, 940f, 2f);
+                bgCol.enabled = true;
+            }
+            UIDragScrollView bgDrag = bgTr.GetComponent(typeof(UIDragScrollView)) as UIDragScrollView;
+            if (bgDrag == null)
+            {
+                bgDrag = bgTr.gameObject.AddComponent(typeof(UIDragScrollView)) as UIDragScrollView;
+            }
+            if (bgDrag != null && scroll != null)
+            {
+                bgDrag.scrollView = scroll;
+            }
         }
 
         internal static void RefreshCancelModeLabel()
         {
-            if (_cancelModeLabel != null) _cancelModeLabel.text = WemobaSkillCancelFix.ModeLongLabel;
-            if (_opCancelModeLabel != null) _opCancelModeLabel.text = WemobaSkillCancelFix.ModeShortLabel;
+            int cur = WemobaSkillCancelFix.CancelMode;
+            if (_opCancelChecks != null)
+            {
+                for (int i = 0; i < _opCancelChecks.Length; i++)
+                {
+                    if (_opCancelChecks[i] != null)
+                    {
+                        _opCancelChecks[i].SetActive(i == cur);
+                    }
+                    if (_opCancelLabels != null && i < _opCancelLabels.Length && _opCancelLabels[i] != null)
+                    {
+                        _opCancelLabels[i].color = (i == cur) ? ColorSelectedText : ColorNormalText;
+                    }
+                }
+            }
+            if (_personalCancelSprites != null && _personalCancelLabels != null)
+            {
+                for (int i = 0; i < _personalCancelSprites.Length && i < _personalCancelLabels.Length; i++)
+                {
+                    ApplyButtonStyle(_personalCancelSprites[i], _personalCancelLabels[i], i == cur);
+                }
+            }
         }
 
         // ==================== Event Callbacks ====================
@@ -810,6 +1219,10 @@ namespace WemobaLan
                 if (scroll != null)
                 {
                     scroll.movement = UIScrollView.Movement.Vertical;
+                    scroll.mDisableMove = false;
+                    scroll.disableDragIfFits = false;
+                    scroll.restrictWithinPanel = true;
+                    scroll.ResetPosition();
                     scroll.UpdateScrollbars(true);
                 }
                 _videoScrollPanel.RebuildAllDrawCalls();
@@ -1005,6 +1418,7 @@ namespace WemobaLan
 
             // 4. Controls & singleplayer extension buttons
             RefreshTargetStyle();
+            RefreshCancelModeLabel();
             if (_skillMarginLabel != null)
             {
                 _skillMarginLabel.text = FormatSkillMarginText();

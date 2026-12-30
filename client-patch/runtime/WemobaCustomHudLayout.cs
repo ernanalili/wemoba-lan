@@ -10,8 +10,9 @@ namespace WemobaLan
         const string Pref = "Wemoba.Hud.1.";
         const int ControlCount = 17;
         const int Stick = 0, Cancel = 12, Map = 13;
-        static readonly string[] Names = { "移动", "普攻", "补兵", "推塔", "Q", "W", "E / R", "R",
-            "召唤1", "召唤2", "治疗", "回城", "取消", "地图", "商店", "切英雄", "切小兵" };
+        // Slots 2, 3, 7 are disabled (legacy placeholder / unused 4th skill); keep 17 slots for PlayerPrefs compatibility.
+        static readonly string[] Names = { "移动摇杆", "普通攻击", "补兵", "推塔", "1技能", "2技能", "大招", "4技能",
+            "召唤师2", "召唤师1", "治疗", "回城", "取消施法", "小地图", "快捷商店", "选英雄", "选小怪" };
         struct Setting
         {
             internal int x, y, size, alpha;
@@ -146,7 +147,7 @@ namespace WemobaLan
                 Bind(16, b != null ? b.gameObject : null);
             }
             if (skills.MiddleSkillContainer != null)
-                for (int i = 0; i < skills.MiddleSkillContainer.Length && i < 4; i++)
+                for (int i = 0; i < skills.MiddleSkillContainer.Length && i < 3; i++)
                     Bind(4 + i, skills.MiddleSkillContainer[i]);
             if (skills.downSlots != null)
             {
@@ -239,6 +240,7 @@ namespace WemobaLan
 
         static void Apply(int i)
         {
+            if (i == 2 || i == 3 || i == 7) return;
             Binding b = Nodes[i];
             if (b == null || b.root == null) return;
             Setting a = Layouts[plan, i];
@@ -300,9 +302,10 @@ namespace WemobaLan
             for (int i = 0; i < Nodes.Length; ++i) { Restore(i); Nodes[i] = null; }
             EasyJoystick.On_JoystickMoveStart -= StartStick;
             if (editor != null) Object.Destroy(editor);
-            for (int i = 0; i < Handles.Length; ++i) { Handles[i] = null; Captions[i] = null; }
-            for (int i = 0; i < Tabs.Length; ++i) Tabs[i] = null;
-            title = null; bar = null; outline = alphaKnob = sizeKnob = null;
+            for (int i = 0; i < Handles.Length; ++i) { Handles[i] = null; HandleRims[i] = null; Captions[i] = null; }
+            for (int i = 0; i < Tabs.Length; ++i) { Tabs[i] = null; TabBgs[i] = null; }
+            title = sizeValLbl = alphaValLbl = moveToggleLbl = null;
+            bar = null; outline = alphaKnob = sizeKnob = crossH = crossV = null;
             font = null; bitmap = null;
             editor = null;
             editorHost = null;
