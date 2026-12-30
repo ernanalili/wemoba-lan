@@ -530,6 +530,8 @@ namespace WemobaLan
             return false;
         }
 
+        internal static int[] PickerIds() { return (int[])CANONICAL_PLAYABLE_HERO_IDS.Clone(); }
+
         public static string ResolveHeroName(int heroId)
         {
             if (heroId <= 0) return "随机英雄";

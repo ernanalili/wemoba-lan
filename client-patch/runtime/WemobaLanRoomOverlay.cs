@@ -57,6 +57,7 @@ namespace WemobaLan
                 WemobaLanSession.PollNetwork();
             }
             WemobaLanNativeRoomUI.Tick();
+            WemobaSocial.Tick();
             WemobaOfflineCustomRoom.Tick();
             LanHooks.TickPendingColdStartNotice();
             LanHooks.TickHoldNormalAttack();
@@ -181,6 +182,7 @@ namespace WemobaLan
         private void OnApplicationPause(bool paused)
         {
             if (paused) WemobaBattleChatGuard.ResetInputStateCleanly();
+            WemobaSocial.Pause(paused);
             WemobaLanSession.Socket.SetBackgroundPaused(paused);
             if (!paused)
             {

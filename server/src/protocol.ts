@@ -28,6 +28,8 @@ export const MsgType = {
   AUTH_LOGIN_RESP: 0x06,
   AUTH_VERIFY_REQ: 0x07,
   AUTH_VERIFY_RESP: 0x08,
+  SOCIAL_REQ: 0x09,
+  SOCIAL_EVENT: 0x0a,
   ERROR: 0x0f,
 
   // Room & Lobby Control (0x10 - 0x2F, JSON payload)
@@ -321,6 +323,7 @@ export interface CreateRoomResp {
 }
 
 export interface JoinRoomReq extends HelloReq, GeometryHandshake, ClientIdentity {
+  invite_token?: string;
   auth_token?: string;
   room_code: string;
   nickname?: string;
@@ -475,6 +478,7 @@ export interface ReconnectResp {
 }
 
 export interface EndMatchReq {
+  scoreboard?: Array<{slot:number; kills:number; deaths:number; assists:number; mvp:boolean}>;
   match_id?: string;
   winning_team?: number;
   reason?: string;

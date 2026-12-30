@@ -2360,7 +2360,7 @@ namespace WemobaLan
             return skill;
         }
 
-        private static UIRoot FindParentUIRoot(Transform tr)
+        internal static UIRoot FindParentUIRoot(Transform tr)
         {
             while (tr != null)
             {

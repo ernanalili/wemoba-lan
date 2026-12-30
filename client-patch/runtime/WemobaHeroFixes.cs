@@ -1241,6 +1241,9 @@ namespace WemobaLan
             }
             int sid = data.iSkillId;
 
+            // 传染 starts its projectile flow before a cancellable wind-up finishes.
+            if (sid >= 1940200 && sid <= 1940204) data.mCoolDownType = CoolDownType.CDT_PUSH;
+
             if (sid == 1902000 || sid == 1902001)
             {
                 data.description = FlowerTip;

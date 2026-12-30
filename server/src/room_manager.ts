@@ -1,3 +1,4 @@
+import { SocialHub } from './social_hub.ts';
 import { AccountStore, normalizeAccount, type AuthAction } from './account_store.ts';
 import type { AuthResponse } from './protocol.ts';
 import { Buffer } from 'node:buffer';
@@ -357,6 +358,7 @@ export class ClientSession {
   hotfixVersion = '';
   roomCode: string | null = null;
   playerId: string | null = null;
+  socialAccount: string | null = null;
   authenticatedAccount: string | null = null;
   authenticatedToken: string | null = null;
   chatTimestampsMs: number[] = [];
@@ -658,6 +660,7 @@ export class RoomManager {
   readonly replayRunner: ReplayRunner;
   private readonly rooms = new Map<string, Room>();
   readonly accounts: AccountStore;
+  private readonly social: SocialHub;
   private readonly activeAccounts = new Map<string, ClientSession>();
   private readonly accountFailures = new Map<string, number[]>();
   private readonly sessions = new Set<ClientSession>();
@@ -672,6 +675,7 @@ export class RoomManager {
 
   constructor(config: ServerConfig) {
     this.accounts = new AccountStore(config);
+    this.social = new SocialHub(config.accountDataDir, this.accounts, this.activeAccounts, this.rooms);
     this.requiredHotfixVersion = createHotfixVersionReader(config);
     this.config = config;
     this.replayStore = new ReplayStore(config);
@@ -808,6 +812,7 @@ export class RoomManager {
 
   sweepDeadSessions(nowMs: number = Date.now()): number {
     this.sweepExpiredAuthFailures(nowMs);
+    this.social.sweep(nowMs);
     let evicted = 0;
     for (const session of Array.from(this.sessions)) {
       const idleMs = nowMs - session.lastSeenMs;
@@ -823,7 +828,7 @@ export class RoomManager {
         });
         session.close('heartbeat_timeout');
         this.handleDisconnect(session, 'heartbeat_timeout');
-      } else if (session.roomCode === null && session.playerId === null) {
+      } else if (!session.socialAccount && session.roomCode === null && session.playerId === null) {
         if (session.detachedAtMs === null) {
           session.detachedAtMs = nowMs;
         } else if (nowMs - session.detachedAtMs > DETACHED_IDLE_TTL_MS) {
@@ -888,7 +893,7 @@ export class RoomManager {
     const result = this.accounts.admin(action, input);
     if (result.ok && 'account' in result && (action === 'disable' || action === 'reset' || action === 'unbind-devices')) {
       for (const session of this.sessions) {
-        if (session.authenticatedAccount === result.account || session.playerId === result.account) {
+        if (session.socialAccount === result.account || session.authenticatedAccount === result.account || session.playerId === result.account) {
           session.close('account_revoked');
           // The transport close event runs handleDisconnect and records metrics once.
         }
@@ -954,7 +959,12 @@ export class RoomManager {
     session.touch();
 
     try {
+      if (session.socialAccount && msgType !== MsgType.SOCIAL_REQ && msgType !== MsgType.PING)
+        throw new ProtocolError('FORBIDDEN','社交连接不可执行房间操作');
       switch (msgType) {
+        case MsgType.SOCIAL_REQ:
+          this.social.handle(session, parseJsonPayload<Record<string, unknown>>(payload));
+          return;
         case MsgType.PING:
           this.handlePing(session, payload);
           return;
@@ -1067,6 +1077,7 @@ export class RoomManager {
     errCode?: string,
   ): void {
     this.sessions.delete(session);
+    this.social.disconnect(session);
     const account = session.authenticatedAccount;
     if (account && this.activeAccounts.get(account) === session) this.activeAccounts.delete(account);
     const roomCode = session.roomCode;
@@ -1767,6 +1778,8 @@ export class RoomManager {
       );
       return;
     }
+
+    if (req.invite_token !== undefined) this.social.consume(session, roomCode, req.invite_token);
 
     if (this.replayRunner.hasVirtualRoom(roomCode)) {
       if (session.roomCode && session.roomCode !== roomCode) {
@@ -3094,6 +3107,7 @@ export class RoomManager {
     }
 
     room.state = 'LOADING';
+    this.social.changed();
     room.matchId = matchId;
     room.randomSeed = randomSeed;
     room.loadingStartedAtMs = nowMs;
@@ -3836,6 +3850,9 @@ export class RoomManager {
         }
       }
 
+      if (session.authenticatedAccount === player.playerId &&
+          this.accounts.verifyToken(session.authenticatedToken,'bearer').ok)
+        this.social.store.report(room, player.slot, player.playerId, req);
       const onlineHumans = this.countConnectedHumans(room);
       if (onlineHumans >= 2 || room.pendingEndMatchVotes.size > 0) {
         room.pendingEndMatchVotes.set(player.slot, {
@@ -3849,7 +3866,7 @@ export class RoomManager {
             matchingVotes += 1;
           }
         }
-        if (matchingVotes < 2) {
+        if (matchingVotes < 2 || this.social.store.needsOpponent(room, winningTeam)) {
           logger.info('MATCH', 'end_match_vote_pending', {
             roomCode: room.roomCode,
             matchId: room.matchId,
@@ -3936,6 +3953,7 @@ export class RoomManager {
       room.loadingStartedAtMs !== null ? nowMs - room.loadingStartedAtMs : 0;
 
     room.state = 'IN_BATTLE';
+    this.social.store.begin(room);
     this.opsMetrics.matchesStarted++;
     room.battleStartedAtMs = nowMs;
     room.lastActivityAtMs = nowMs;
@@ -4192,6 +4210,8 @@ export class RoomManager {
         ? Number(((nowMs - room.battleStartedAtMs) / 1000).toFixed(1))
         : 0;
 
+    this.social.store.finish(room, winningTeam, nowMs);
+    this.social.changed();
     this.clearRoomTimers(room);
     this.persistRoomReplayBeforeClear(room, winningTeam, reason, nowMs);
 
@@ -4857,6 +4877,7 @@ export class RoomManager {
   }
 
   private broadcastRoomState(room: Room): void {
+    this.social.roomChanged(room);
     this.broadcastJsonToRoom(
       room,
       MsgType.ROOM_STATE,
@@ -5699,6 +5720,7 @@ export class RoomManager {
 
     room.bpState = null;
     room.state = 'LOADING';
+    this.social.changed();
     room.matchId = matchId;
     room.randomSeed = randomSeed;
     room.loadingStartedAtMs = nowMs;
@@ -6091,6 +6113,7 @@ export class RoomManager {
     room.pendingCmdCountBySlot.clear();
     room.slots.clear();
     this.rooms.delete(room.roomCode);
+    this.social.changed();
 
     logger.info('ROOM', 'room_destroyed', {
       roomCode: room.roomCode,

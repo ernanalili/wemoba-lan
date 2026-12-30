@@ -110,7 +110,7 @@ namespace WemobaLan
         private static BattleActor ActiveOwner()
         {
             BattleDriver driver = BattleDriver.Instance;
-            if (IsEnabled && !WemobaLanSession.IsReplayMode &&
+            if (IsEnabled && !WemobaCustomHudLayout.Editing && !WemobaLanSession.IsReplayMode &&
                 driver != null && driver.CurrentInputCollection != null && !driver.IsPause() && !driver.IsBattleFinished() &&
                 driver.CurrentBattle != null && !driver.CurrentBattle.CheckRunningComplete() &&
                 !driver.CurrentBattle.IsGuideMode() && !BattleUitls.IsArenaMode() &&

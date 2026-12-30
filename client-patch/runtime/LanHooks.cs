@@ -880,6 +880,11 @@ namespace WemobaLan
 
                 public static bool InterceptSendChatReq(FChatMgr mgr, EChatChn chn, string content)
                 {
+                    if (chn == EChatChn.World || chn == EChatChn.All)
+                    {
+                        if (WemobaSocial.SendChat(content)) BroadcastTyped1("UI_CHAT_SET_CONTENT", string.Empty);
+                        return true;
+                    }
                     if (!WemobaLanSession.IsOnlineRoom)
                     {
                         return false;
@@ -1517,6 +1522,7 @@ namespace WemobaLan
             WemobaEffectSanitizer.ResetMatchTransientState();
             WemobaSmartAiV2.ResetMatchState();
             WemobaTargetRingOverlay.Reset();
+            WemobaCustomHudLayout.Reset();
             WemobaSkillCancelFix.ResetMatchState();
             WemobaGraphicsQuality.ClearBattleSceneSelection();
             if (WemobaLanSession.IsOnlineGame)
@@ -4188,6 +4194,7 @@ namespace WemobaLan
 
         public static bool InterceptOnlineCreatePickInput(Mediator mediator, int actorId)
         {
+            if (WemobaCustomHudLayout.Editing) return true;
             if (!WemobaLanSession.IsOnlineGame)
             {
                 if (actorId <= 0 || !WemobaWildRiftTargeting.InBattle) return false;
@@ -4278,6 +4285,17 @@ namespace WemobaLan
         }
 
         public static bool InterceptOnlineCreateLockInput(Mediator mediator, BattleInputArgs_Lock.LockType lockType)
+        {
+            return WemobaCustomHudLayout.Editing || CreateBasicLock(mediator, lockType, 0);
+        }
+
+        internal static void AttackGroup(int group)
+        {
+            if (WemobaWildRiftTargeting.InBattle && !WemobaCustomHudLayout.Editing)
+                CreateBasicLock(V.M, BattleInputArgs_Lock.LockType.LockDogFace, group);
+        }
+
+        private static bool CreateBasicLock(Mediator mediator, BattleInputArgs_Lock.LockType lockType, int group)
         {
             bool online = WemobaLanSession.IsOnlineGame;
             if (!online && lockType != BattleInputArgs_Lock.LockType.LockAny &&
@@ -4381,7 +4399,7 @@ namespace WemobaLan
             int lt = (int)lockType;
             BattleActor chosen = null;
             bool pendingPick = false;
-            bool isThreeBtnStyle = (SkillHandlerMgr.Instance != null &&
+            bool isThreeBtnStyle = group != 0 || (SkillHandlerMgr.Instance != null &&
                                     SkillHandlerMgr.Instance.isBtnSwitch &&
                                     SkillHandlerMgr.Instance.btnSwitchStyle == 1);
             int atkRangeTolGlobal = atkRange + 5000;
@@ -4506,7 +4524,24 @@ namespace WemobaLan
                         AddUniqueCandidate(_lockCandidateScratch, _lockBuildingScratch[i]);
                 }
 
-                chosen = PickNextUnvisitedTarget(_lockCandidateScratch, _onlineVisitedDogfaceIds, _onlineVisitedDogfaceTimes, anchorId);
+                if (group == 0)
+                    chosen = PickNextUnvisitedTarget(_lockCandidateScratch, _onlineVisitedDogfaceIds, _onlineVisitedDogfaceTimes, anchorId);
+                else
+                {
+                    List<BattleActor> pool = group == 1 ? _lockMinionScratch : _lockBuildingScratch;
+                    int nearest = int.MaxValue;
+                    for (int i = 0; i < pool.Count; i++)
+                    {
+                        BattleActor candidate = pool[i];
+                        if (!CanBasicAttackSeek(myActor, candidate)) continue;
+                        int distance = ActorAIUtils.GetTargetDistance(myActor, candidate);
+                        if (chosen == null || distance < nearest || (distance == nearest && candidate.ActorId < chosen.ActorId))
+                        {
+                            chosen = candidate;
+                            nearest = distance;
+                        }
+                    }
+                }
             }
             else if (lt == 0)
             {
@@ -4534,7 +4569,8 @@ namespace WemobaLan
 
             if (chosen == null)
             {
-                string message = CoreEntry.dataMgr.GetString("1016");
+                string message = group == 2 ? "附近没有可攻击的防御塔或基地" :
+                    group == 1 ? "附近没有可攻击的小兵或野怪" : CoreEntry.dataMgr.GetString("1016");
                 if (string.IsNullOrEmpty(message))
                     message = lt == 1 ? "附近没有可攻击的敌方英雄" : "附近没有可攻击的小兵或防御塔";
                 TipsMgr.ShowTransParentTips(message, new Color(0.99607843f, 0.99607843f, 0.99607843f),
@@ -4675,6 +4711,7 @@ namespace WemobaLan
             _originalArtworkSize.Clear();
             _lastArtworkEntry = null;
             WemobaTargetRingOverlay.Reset();
+            WemobaCustomHudLayout.Reset();
             WemobaSkillCancelFix.ResetMatchState();
             WemobaShopAndGems.ResetInBattlePreOrder();
             WemobaSurrenderAndModeRules.OnBattleReset();
@@ -5210,7 +5247,8 @@ namespace WemobaLan
             catch (Exception ex) { CameraModuleError(2, "target", ex); }
             try { WemobaSkillCancelFix.TickInBattle(); }
             catch (Exception ex) { CameraModuleError(4, "cancel", ex); }
-            WemobaInputBuffer.TickInBattle();
+            WemobaCustomHudLayout.Tick();
+            if (!WemobaCustomHudLayout.Editing) WemobaInputBuffer.TickInBattle();
             try
             {
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
@@ -5648,6 +5686,7 @@ namespace WemobaLan
             _originalArtworkSize.Clear();
             _lastArtworkEntry = null;
             WemobaTargetRingOverlay.Reset();
+            WemobaCustomHudLayout.Reset();
             WemobaSkillCancelFix.ResetMatchState();
             try
             {
@@ -5706,6 +5745,7 @@ namespace WemobaLan
             {
             }
 
+            if (!WemobaLanSession.MatchEndReported) WemobaSocial.Capture(WemobaLanSession.CurrentMatchInit,battle);
             WemobaLanSession.ReportEndMatch(winTeam, isSurrEnd ? "SURRENDER" : "BASE_DESTROYED");
             if (WemobaLanSession.IsOnlineGame && !WemobaLanSession.IsReplayMode)
             {
@@ -8185,7 +8225,7 @@ namespace WemobaLan
                     {
                         return false;
                     }
-                    return !IsLocalHumanWorldSender(mgr, info.sender);
+                    return !WemobaSocial.Verified(info) && !IsLocalHumanWorldSender(mgr, info.sender);
                 }
 
                 private static FChatInfo CreateCanonicalOpenSourceChatInfo()
@@ -8246,7 +8286,7 @@ namespace WemobaLan
                             continue;
                         }
 
-                        if ((item.chn == EChatChn.World || item.chn == EChatChn.All) && !IsLocalHumanWorldSender(mgr, item.sender))
+                        if ((item.chn == EChatChn.World || item.chn == EChatChn.All) && !WemobaSocial.Verified(item) && !IsLocalHumanWorldSender(mgr, item.sender))
                         {
                             rec.chats.RemoveAt(i--);
                             changed = true;
@@ -9685,7 +9725,7 @@ namespace WemobaLan
         private static void CommitDraggedTarget(BattleActor owner, BattleActor target)
         {
             if (owner == null || target == null || V.M == null) return;
-            bool attack = CanBasicAttackNow(owner, target) &&
+            bool attack = CanBasicAttackSeek(owner, target) &&
                           !IsActorCastingNonNormalSkill(owner) &&
                           (owner.m_BuffCtrlEffect == null || !owner.m_BuffCtrlEffect.IsNoNormalAttInDebuff());
 
@@ -9785,6 +9825,7 @@ namespace WemobaLan
 
         public static void TickHoldNormalAttack()
         {
+            if (WemobaCustomHudLayout.Editing) return;
             // Only an observed combat exit ends a manual lock. A hero selected for
             // observation can be idle. Online, use the same Pick(0) as a second tap.
             if (_explicitUserLockedTargetId != 0 && !WemobaLanSession.IsReplayMode && WemobaWildRiftTargeting.InBattle)
@@ -11982,7 +12023,16 @@ namespace WemobaLan
         // Runtime Resource Override: SkillFlow XMLs (SkillFlowTemplate::ParseTemplatePath / ParseByTextAsset)
         public static string OverrideSkillFlowXml(string origXml, string path)
         {
-            return WemobaDataOverlay.ResolveSkillFlowXml(origXml, path);
+            string xml = WemobaDataOverlay.ResolveSkillFlowXml(origXml, path);
+            if (xml != null && path != null &&
+                (path.EndsWith("h_huniu_skilla03_fire", StringComparison.OrdinalIgnoreCase) ||
+                 path.EndsWith("h_huniu_skilla03_fire.xml", StringComparison.OrdinalIgnoreCase)))
+            {
+                // PvP RangeHit #5, phase 0. Leave the original enemy filter and hit cap intact.
+                const string flag = "<var name=\"bOnlyHero\" desc=\"仅搜索英雄\" type=\"System.Boolean\" val=\"";
+                return xml.Replace(flag + "True\"", flag + "False\"");
+            }
+            return xml;
         }
 
         // Runtime Resource Override: AI Behavior Tree XMLs (BevTreeSerializer::LoadXml)
@@ -12076,7 +12126,22 @@ namespace WemobaLan
             {
                 BattleActorPicker.SetTarget(owner, next.actorInfo, true);
             }
-            return !object.ReferenceEquals(owner.curAim, next) || !CanBasicAttackSeek(owner, next);
+            if (!object.ReferenceEquals(owner.curAim, next) || !CanBasicAttackSeek(owner, next)) return true;
+            if (CanBasicAttackNow(owner, next)) return false;
+            if (owner.IsCmdMoving()) return true;
+            // CmdSkill checks the attack cooldown before arming pursuit. A stationary
+            // attack can approach during that cooldown, but must still cast via native AI.
+            if (!ai.HasSkillStart() && owner.AIActorAIVisual != null &&
+                owner.m_BuffCtrlEffect != null && owner.m_BuffCtrlEffect.IsCanMove() &&
+                !ai.GetAICmdSystem().HasDelayFrameCmd(Bev_Command.BEVCMD_CASTSKILL) &&
+                !ai.GetAICmdSystem().HasCurFrameCmd(Bev_Command.BEVCMD_CASTSKILL))
+            {
+                owner.AIActorAIVisual.LockTarget(next, AILockTargetType.LOCK_OUTVISUAL, AITargetInputType.TARGET_INTPUT_CMD);
+                ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_NORMALSKILL, true);
+                ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, true);
+                ai.SetAIAutoHostMode(Bev_AIAutoHostMode.BEV_SEMI_AUTO);
+            }
+            return false;
         }
 
         // ==================== M4: Shop Compose Links Fix, Recipe Tree Text & In-Battle Pre-Order ====================
@@ -12537,6 +12602,8 @@ namespace WemobaLan
             WemobaSingleplayerCampaign.SanitizeBotNamePool();
             WemobaSingleplayerCampaign.CleanMainEntryDeadButtons(ctrl);
             WemobaHomeThemeDrawer.AttachToMainEntry(ctrl);
+            WemobaDataOverlay.EnsurePoseidonInRoster();
+            WemobaSocialPanel.Attach(ctrl);
         }
 
         public static void OnQualifyingShowPkg3(QualifyingSystemCtrl ctrl)
@@ -12838,9 +12905,7 @@ namespace WemobaLan
                     bool basic = autoNormal || (hasCast && cast != null && cast.mobaSkill != null && cast.mobaSkill.IsNormalSkill());
                     if (basic && !nonNormal)
                     {
-                        if (owner.IsCmdMoving() || (commands != null &&
-                            (commands.HasCurFrameCmd(Bev_Command.BEVCMD_MOVEPOS) ||
-                             commands.HasDelayFrameCmd(Bev_Command.BEVCMD_MOVEPOS)))) return 0;
+                        if (owner.IsCmdMoving()) return 0;
                         BattleActor target = owner.AIActorAIVisual.GetTarget();
                         if (!CanBasicAttackSeek(owner, target))
                         {
@@ -12848,11 +12913,8 @@ namespace WemobaLan
                             return 0;
                         }
                         if (owner.AIActorAIVisual.IsTargetInNormalAttackRange(target)) return 0;
-                        // MoveEnd clears SEEK. Only a still-pending directed opener may re-arm it.
-                        if (autoNormal && owner.skillInMove && cast != null &&
-                            cast.castState == Bev_SkillCastState.BEVSKILL_CAST_START &&
-                            object.ReferenceEquals(cast.lockTarget, target) && object.ReferenceEquals(owner.curAim, target) &&
-                            cast.mobaSkill.IsNormalSkill() && !ai.HasSkillStart() &&
+                        // MoveEnd clears SEEK even when the explicit normal command is still active.
+                        if (autoNormal && object.ReferenceEquals(owner.curAim, target) && !ai.HasSkillStart() &&
                             !ai.GetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET))
                             ai.SetAutoFlag(Bev_AIAutoControlType.BEV_AUTO_SEEKTARGET, true);
                         return -1;

@@ -21,6 +21,38 @@ namespace WemobaLan
     /// </summary>
     public static class WemobaDataOverlay
     {
+        internal static void EnsurePoseidonInRoster()
+        {
+            if (GodxRankedLocal.IsRankedDraft() || !MAMI.CoreEntry.gameContext.IDIPInfo.IsHeroShow(59)) return;
+            HeroDescCompress config = Moba.HeroCache.GetHeroConfigByID(59);
+            if (config == null)
+            {
+                GameData<DataKey1, HeroDescCompress> table = (GameData<DataKey1, HeroDescCompress>)
+                    MAMI.CoreEntry.dataMgr.gameTables[typeof(HeroDescCompress).GetHashCode()];
+                config = table.dataTable[DataKey1.Key(59)];
+                Moba.HeroCache.heroConfigList[59] = config;
+            }
+            if (config.bHeroState != 0) return;
+            List<Moba.MBHeroData> roster = Moba.HeroCache.heroList;
+            Moba.MBHeroData row = null;
+            for (int i = 0; i < roster.Count; ++i)
+                if (roster[i].heroID == 59) { row = roster[i]; break; }
+            // LoginHeroInit refreshes existing entries only after the first login.
+            bool missing = row == null;
+            if (missing) row = Moba.HeroCache.GetHeroDataByID(59, true);
+            if (row == null) row = new Moba.MBHeroData();
+            row.heroID = 59;
+            row.HeroConfig = config;
+            // Before Growth35.Ready, GetHeroSeverDataByID can return an empty HeroDataCS.
+            if (row.heroSeverData == null || row.heroSeverData.wID != 59 || missing && row.heroSeverData.dwExpireTime != 0)
+                row.heroSeverData = Growth35.Build(59);
+            uint skin = row.heroSeverData.dwUsingSkin;
+            if (skin >= 10592 && skin <= 10595 && HeroSkinMgr.GetSkinDesc((int)skin) == null)
+                row.heroSeverData.dwUsingSkin = (ushort)config.stDefaultSkin.iSkinID;
+            Moba.HeroCache.AllHeroList[59] = row;
+            if (missing) roster.Add(row);
+        }
+
         // SkillDesc still owns its raw TDR byte arrays here, before MobaSkillData.AddPhase.
         public static void RepairSkillFormula(SkillDesc row)
         {

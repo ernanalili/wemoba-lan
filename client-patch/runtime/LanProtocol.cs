@@ -19,6 +19,8 @@ namespace WemobaLan
         public const byte AUTH_LOGIN_RESP = 0x06;
         public const byte AUTH_VERIFY_REQ = 0x07;
         public const byte AUTH_VERIFY_RESP = 0x08;
+        public const byte SOCIAL_REQ = 0x09;
+        public const byte SOCIAL_EVENT = 0x0A;
         public const byte ERROR = 0x0F;
 
         public const byte CREATE_ROOM_REQ = 0x10;

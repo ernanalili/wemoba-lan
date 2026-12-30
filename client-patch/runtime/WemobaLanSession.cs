@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v24";
+        public const string CLIENT_HOTFIX_VERSION = "v24-hf1";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -792,7 +792,13 @@ namespace WemobaLan
             StatusMessage = "CREATING ROOM (" + SelectedMode.ToUpperInvariant() + ")...";
         }
 
+        private static string joinInvite;
         public static void RequestJoinRoom(string code)
+        {
+            JoinWithInvite(code, null);
+        }
+
+        internal static void JoinWithInvite(string code, string token)
         {
             if (!RequireAccount()) return;
             _pendingIdleDisconnectAt = 0f;
@@ -829,10 +835,11 @@ namespace WemobaLan
                 return;
             }
             _offlineMode = false;
+            joinInvite = token;
             _lastJoinRequestTime = nowJoin;
             _lastJoinAttemptRoomCode = trimmed;
 
-            if (IsOnlineRoom && Socket.IsConnected && RoomCode != trimmed)
+            if (token == null && IsOnlineRoom && Socket.IsConnected && RoomCode != trimmed)
             {
                 JsonData leaveReq = new JsonData();
                 leaveReq.SetJsonType(JsonType.Object);
@@ -864,6 +871,8 @@ namespace WemobaLan
             EnsureDefaultHeroSelected();
             SelectedSkinId = NormalizeHeroSkinId(SelectedHeroId, SelectedSkinId);
             JsonData req = new JsonData();
+            if (joinInvite != null) req["invite_token"] = joinInvite;
+            joinInvite = null;
             req["room_code"] = code;
             req["nickname"] = Nickname;
             if (!AttachAccount(req)) return;
@@ -1042,6 +1051,7 @@ namespace WemobaLan
             req["match_id"] = matchId ?? "";
             req["winning_team"] = winningTeam;
             req["reason"] = string.IsNullOrEmpty(reason) ? "MATCH_SETTLED" : reason;
+            WemobaSocial.AttachResult(req, matchId);
             Socket.SendJson(MsgType.END_MATCH_REQ, req);
 
             JsonData leaveReq = new JsonData();

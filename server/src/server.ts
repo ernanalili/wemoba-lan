@@ -420,7 +420,7 @@ export class WeMobaLanServer {
           this.roomManager.handlePacket(session, pkt.msgType, pkt.payload);
           if (
             !hasBoundRoomOnce &&
-            (session.playerId !== null || session.roomCode !== null)
+            (session.socialAccount !== null || session.playerId !== null || session.roomCode !== null)
           ) {
             hasBoundRoomOnce = true;
             if (unauthTimer !== null) {

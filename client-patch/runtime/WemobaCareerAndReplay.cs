@@ -324,7 +324,7 @@ namespace WemobaLan
             }
 
             SaveCareerToDisk();
-            RefreshInMemoryMatchAndHeroRecords();
+            if (!WemobaAccountAuth.IsLoggedIn) RefreshInMemoryMatchAndHeroRecords();
         }
 
         private static void RefreshInMemoryMatchAndHeroRecords()
@@ -376,8 +376,12 @@ namespace WemobaLan
 
         public static bool InterceptSendGetRecordData()
         {
-            EnsureCareerLoaded();
-            RefreshInMemoryMatchAndHeroRecords();
+            if (WemobaAccountAuth.IsLoggedIn) WemobaSocialNative.Records(WemobaSocial.Self);
+            else
+            {
+                EnsureCareerLoaded();
+                RefreshInMemoryMatchAndHeroRecords();
+            }
 
             Messenger.Broadcast("UI_GetPVPRecordData");
             Messenger.Broadcast("UI_UpdatePVPRecordData");
@@ -386,6 +390,11 @@ namespace WemobaLan
 
         public static bool InterceptSendSaveRecordData(int recordIdx, bool save)
         {
+            if (WemobaAccountAuth.IsLoggedIn)
+            {
+                WemobaLanNativeRoomUI.ShowToast("联机战绩由服务器保留最近 20 场");
+                return true;
+            }
             EnsureCareerLoaded();
 
             StoredMatch target = null;
@@ -527,6 +536,11 @@ namespace WemobaLan
 
         public static void HydrateRoleAchievementInfo(PvpAchievementInfoCS info)
         {
+            if (WemobaAccountAuth.IsLoggedIn)
+            {
+                WemobaSocialNative.Achievement(info);
+                return;
+            }
             if (info == null)
             {
                 return;

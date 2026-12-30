@@ -75,7 +75,8 @@ namespace WemobaLan
         private static UILabel _pickerPageLabel = null;
         private static readonly UILabel[] _pickerCellLabels = new UILabel[16];
         private static readonly int[] _pickerCellHeroIds = new int[16];
-        private static List<HeroChoiceInfo> _pickerCatalog = null;
+        private static readonly int[] PickerIds = WemobaLanDetRandom.PickerIds();
+        private static readonly string[] PickerNames = new string[PickerIds.Length];
         private static int _pickerPageIdx = 0;
         private static bool _pickerTargetEnemy = false;
         private static FieldInfo _fiHeroInfoActor = null;
@@ -345,7 +346,7 @@ namespace WemobaLan
             return _solidWhiteTex;
         }
 
-        private static void HarvestHudFont(GamePlay gp, out Font outTtf, out UIFont outBitmap)
+        internal static void HarvestHudFont(GamePlay gp, out Font outTtf, out UIFont outBitmap)
         {
             outTtf = null;
             outBitmap = null;
@@ -427,7 +428,7 @@ namespace WemobaLan
             outBitmap = fallbackBitmap;
         }
 
-        private static UITexture CreateSolidRect(GameObject parent, string name, float x, float y, int width, int height, Color color, int depth, int layer)
+        internal static UITexture CreateSolidRect(GameObject parent, string name, float x, float y, int width, int height, Color color, int depth, int layer)
         {
             GameObject go = new GameObject(name);
             go.layer = layer;
@@ -449,7 +450,7 @@ namespace WemobaLan
             return tex;
         }
 
-        private static UILabel CreateHudLabel(GameObject parent, string name, float x, float y, int width, int height, int fontSize, string text, Color color, int depth, int layer, Font ttf, UIFont bmFont, NGUIText.Alignment align)
+        internal static UILabel CreateHudLabel(GameObject parent, string name, float x, float y, int width, int height, int fontSize, string text, Color color, int depth, int layer, Font ttf, UIFont bmFont, NGUIText.Alignment align)
         {
             GameObject go = new GameObject(name);
             go.layer = layer;
@@ -494,8 +495,9 @@ namespace WemobaLan
             btnGo.transform.localScale = Vector3.one;
 
             CreateSolidRect(btnGo, "Border", 0f, 0f, width + 2, height + 2, borderColor, baseDepth, layer);
-            CreateSolidRect(btnGo, "Bg", 0f, 0f, width, height, bgColor, baseDepth + 1, layer);
+            UITexture surface = CreateSolidRect(btnGo, "Bg", 0f, 0f, width, height, bgColor, baseDepth + 1, layer);
 
+            if (name == "BtnPrevPage" || name == "BtnNextPage") btnGo = surface.gameObject;
             BoxCollider bc = btnGo.AddComponent(typeof(BoxCollider)) as BoxCollider;
             if (bc != null)
             {
@@ -1480,12 +1482,12 @@ namespace WemobaLan
             if (_drawerRoot == null || _drawerRoot.transform == null || _drawerRoot.transform.parent == null) return;
 
             EnsureHeroPickerUi(_drawerRoot.transform.parent.gameObject);
-            _pickerCatalog = WemobaLanDetRandom.GetValidHeroCatalog();
+
             _pickerPageIdx = 0;
             RefreshHeroPickerUi();
             if (_pickerRoot != null)
             {
-                FitSandboxPanel(_pickerRoot, PickerWidth + 4, 340f, 360f);
+                FitSandboxPanel(_pickerRoot, PickerWidth + 4, 120f, 120f);
                 _drawerRoot.SetActive(false);
                 _pickerRoot.SetActive(true);
             }
@@ -1559,18 +1561,19 @@ namespace WemobaLan
                     _pickerRoot, btnName, cx, cy, cellW, cellH,
                     btnSlate, borderSlate, "", 15, 10, uiLayer, hudTtf, hudBitmap,
                     new UIEventListener.VoidDelegate(OnPickerHeroCellClicked));
+                _pickerCellLabels[i].effectStyle = UILabel.Effect.None;
+                _pickerCellLabels[i].overflowMethod = UILabel.Overflow.ClampContent;
             }
 
-            CreateFlatButton(_pickerRoot, "BtnPrevPage", -160f, -158f, 120, 34, btnAccent, borderSlate, "上一页", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnPickerPrevPageClicked));
+            CreateFlatButton(_pickerRoot, "BtnPrevPage", -160f, -153f, 148, 54, btnAccent, borderSlate, "上一页", 18, 30, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnPickerPrevPageClicked));
             _pickerPageLabel = CreateHudLabel(_pickerRoot, "LblPage", 0f, -158f, 160, 30, 16, "1 / 5", Color.white, 12, uiLayer, hudTtf, hudBitmap, NGUIText.Alignment.Center);
-            CreateFlatButton(_pickerRoot, "BtnNextPage", 160f, -158f, 120, 34, btnAccent, borderSlate, "下一页", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnPickerNextPageClicked));
+            CreateFlatButton(_pickerRoot, "BtnNextPage", 160f, -153f, 148, 54, btnAccent, borderSlate, "下一页", 18, 30, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnPickerNextPageClicked));
         }
 
         private static void RefreshHeroPickerUi()
         {
             if (_pickerRoot == null) return;
-            if (_pickerCatalog == null) _pickerCatalog = WemobaLanDetRandom.GetValidHeroCatalog();
-            int total = (_pickerCatalog != null) ? _pickerCatalog.Count : 0;
+            int total = PickerIds.Length;
             int totalPages = (total > 0) ? ((total + 15) / 16) : 1;
             if (_pickerPageIdx < 0) _pickerPageIdx = 0;
             if (_pickerPageIdx >= totalPages) _pickerPageIdx = totalPages - 1;
@@ -1594,10 +1597,14 @@ namespace WemobaLan
 
                 if (idx < total)
                 {
-                    HeroChoiceInfo info = _pickerCatalog[idx];
-                    _pickerCellHeroIds[i] = info.HeroId;
-                    lbl.text = info.Name + "\n[99b8d8]#" + info.HeroId + "[-]";
-                    cellGo.SetActive(true);
+                    int id = PickerIds[idx];
+                    _pickerCellHeroIds[i] = id;
+                    if (PickerNames[idx] == null)
+                    {
+                        PickerNames[idx] = HeroCache.GetHeroName(id) + "\n[99b8d8]#" + id + "[-]";
+                    }
+                    lbl.text = PickerNames[idx];
+                    if (!cellGo.activeSelf) cellGo.SetActive(true);
                 }
                 else
                 {
@@ -1617,6 +1624,7 @@ namespace WemobaLan
         private static void OnPickerPrevPageClicked(GameObject go)
         {
             if (WemobaLanSession.IsOnlineGame) return;
+            if (_pickerPageIdx == 0) return;
             _pickerPageIdx--;
             RefreshHeroPickerUi();
         }
@@ -1624,6 +1632,7 @@ namespace WemobaLan
         private static void OnPickerNextPageClicked(GameObject go)
         {
             if (WemobaLanSession.IsOnlineGame) return;
+            if ((_pickerPageIdx + 1) * 16 >= PickerIds.Length) return;
             _pickerPageIdx++;
             RefreshHeroPickerUi();
         }

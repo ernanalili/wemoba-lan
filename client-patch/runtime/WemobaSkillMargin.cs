@@ -367,6 +367,8 @@ namespace WemobaLan
                 else
                 {
                     _targetLabel = null;
+                    CreateButton(root, "BtnCustomHud", "自定义键位", -610f, 0f, 176, 34, btnBg, borderGold, 10, uiLayer,
+                        new UIEventListener.VoidDelegate(WemobaCustomHudLayout.Open));
                 }
                 // Absolute X [-200,-92], to the left of title (starts -77).
                 CreateButton(root, "BtnRepairRender", "修复黑屏", -456f, 0f, 108, 34, btnBg, borderGold, 10, uiLayer,

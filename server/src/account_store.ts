@@ -118,6 +118,12 @@ export class AccountStore {
     }
   }
 
+  socialAccounts() {
+    return [...this.accounts.values()].filter(a=>a.status==='active').map(a=>({
+      account:a.account_id, nickname:a.nickname, login:a.last_login_at_ms ?? 0,
+    }));
+  }
+
   // Single writer. Never publish a transition before its atomic rename succeeds.
   private commit(changes: Account[]): void {
     const next = new Map(this.accounts);

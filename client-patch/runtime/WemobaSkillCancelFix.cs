@@ -59,6 +59,17 @@ namespace WemobaLan
 
         // ---- 动态取消按钮 UI 句柄（纯静态托管，无 MonoBehaviour） ----
         private static GameObject _cancelBtnRoot;
+        internal static GameObject CancelRoot
+        {
+            get
+            {
+                // Bind before the first drag, including when the editor opens immediately.
+                if (_cancelBtnRoot == null)
+                    EnsureCancelButtonUi(_cachedAids.Length > 0 ? _cachedAids[0] : null,
+                        _cachedDragRecs.Length > 0 ? _cachedDragRecs[0] : null);
+                return _cancelBtnRoot;
+            }
+        }
         private static Transform _cancelBtnBody;
         private static UITexture _cancelBtnBg;
         private static UITexture _cancelBtnRing;
@@ -400,6 +411,17 @@ namespace WemobaLan
             }
         }
 
+        internal static void CancelEditorGestures()
+        {
+            HideCancelButton();
+            for (int i = 0; i < _cachedAids.Length; ++i)
+                if (_cachedAids[i] != null && _cachedAids[i].GestureIndex >= 0)
+                    ForceCancelAidSkill(_cachedAids[i]);
+            for (int i = 0; i < _cachedDragRecs.Length; ++i)
+                if (_cachedDragRecs[i] != null && _cachedDragRecs[i].GestureIndex >= 0)
+                    ForceCancelDragSkill(_cachedDragRecs[i]);
+        }
+
         private static void ForceCancelAidSkill(AidSkillRecocgnize aid)
         {
             if (aid == null) return;
@@ -631,6 +653,7 @@ namespace WemobaLan
             Camera cam = ResolveUiCamera();
             Transform root = _cancelBtnRoot.transform;
             if (cam == null) return;
+            if (WemobaCustomHudLayout.PlaceCancel(root)) return;
             float scale;
             root.position = cam.ScreenToWorldPoint(CancelButtonCenter(cam, root, sw, sh, uiMode, out scale));
         }
@@ -978,7 +1001,7 @@ namespace WemobaLan
             return -1;
         }
 
-        private static int ReadUiModeSafe()
+        internal static int ReadUiModeSafe()
         {
             try
             {

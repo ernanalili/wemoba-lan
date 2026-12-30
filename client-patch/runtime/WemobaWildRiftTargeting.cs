@@ -265,7 +265,7 @@ namespace WemobaLan
                     Vector3 corner = root.InverseTransformPoint(slot.TransformPoint(new Vector3(-64f, 64f, 0f)));
                     float aspect = (float)Screen.width / Screen.height;
                     float left = _buffRoot.activeHeight * aspect * (WemobaSkillMargin.GetBattleLeftInsetRatio(aspect) - .5f) + 12f;
-                    if (corner.x < left)
+                    if (corner.x < left && !WemobaCustomHudLayout.CustomDownRow)
                     {
                         // On narrow screens keep the four buttons together inside the safe edge.
                         Transform row = _skills.downSlotCtrl.transform;

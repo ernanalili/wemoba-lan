@@ -678,7 +678,7 @@ namespace WemobaLan
             return _pill;
         }
 
-        private static UIWidget CreatePanelSurface(
+        internal static UIWidget CreatePanelSurface(
             GameObject parent, string name, float x, float y,
             int width, int height, Color color, int depth, int layer)
         {
@@ -721,7 +721,7 @@ namespace WemobaLan
             return null;
         }
 
-        private static UILabel CreateLabel(
+        internal static UILabel CreateLabel(
             GameObject parent, string name, float x, float y,
             int width, int height, int fontSize, string text,
             Color color, NGUIText.Alignment alignment, int depth, int layer)
@@ -759,7 +759,7 @@ namespace WemobaLan
             return lbl;
         }
 
-        private static void CreateDrawerButton(
+        internal static void CreateDrawerButton(
             GameObject parent, string name, float x, float y,
             int width, int height, Color bgColor, string text,
             int fontSize, int baseDepth, int layer,
@@ -965,7 +965,7 @@ namespace WemobaLan
             return null;
         }
 
-        private static void HarvestFont(GameObject root)
+        internal static void HarvestFont(GameObject root)
         {
             if (_cachedTtfFont != null || _cachedUiFont != null || root == null)
             {
@@ -1008,7 +1008,7 @@ namespace WemobaLan
             }
         }
 
-        private static void EnsureWhiteTex()
+        internal static void EnsureWhiteTex()
         {
             if (_whiteTex != null)
             {
