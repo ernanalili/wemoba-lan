@@ -83,6 +83,13 @@ namespace WemobaLan
                 PlayerPrefs.Save();
                 if (RoleInfoCache.playerBase != null)
                 {
+                    string prevName = (RoleInfoCache.playerBase.szName != null)
+                        ? (GameDataMgr.GetDBString(RoleInfoCache.playerBase.szName) ?? "")
+                        : "";
+                    int prevLogo = (RoleInfoCache.playerBase.stLogoID != null) ? (int)RoleInfoCache.playerBase.stLogoID.wID : 0;
+                    int prevType = (RoleInfoCache.playerBase.stLogoID != null) ? (int)RoleInfoCache.playerBase.stLogoID.bType : 0;
+                    int prevFrame = (int)RoleInfoCache.playerBase.wLogoFrameID;
+
                     GodxLocalProfile.Restore(RoleInfoCache.playerBase);
                     if (RoleInfoCache.playerID != 0UL)
                     {
@@ -90,9 +97,20 @@ namespace WemobaLan
                         OtherPlayersInfoMgr.s_playerRoleInfoDict.TryGetValue(RoleInfoCache.playerID, out existing);
                         GodxLocalProfile.SelfRole(RoleInfoCache.playerID, existing);
                     }
-                    Messenger.Broadcast("UI_NameSetSuccess");
-                    LanHooks.BroadcastTyped1("UI_RoleHeadChange", true);
-                    Messenger.Broadcast("UI_RoleBorderChange");
+
+                    string nextName = (RoleInfoCache.playerBase.szName != null)
+                        ? (GameDataMgr.GetDBString(RoleInfoCache.playerBase.szName) ?? "")
+                        : "";
+                    int nextLogo = (RoleInfoCache.playerBase.stLogoID != null) ? (int)RoleInfoCache.playerBase.stLogoID.wID : 0;
+                    int nextType = (RoleInfoCache.playerBase.stLogoID != null) ? (int)RoleInfoCache.playerBase.stLogoID.bType : 0;
+                    int nextFrame = (int)RoleInfoCache.playerBase.wLogoFrameID;
+
+                    if (nextName != prevName) Messenger.Broadcast("UI_NameSetSuccess");
+                    // Pass false so MainMenuCtrl refreshes avatar silently without showing "头像更换成功" popup!
+                    if (nextLogo != prevLogo || nextType != prevType)
+                        LanHooks.BroadcastTyped1("UI_RoleHeadChange", false);
+                    if (nextFrame != prevFrame || nextLogo != prevLogo || nextType != prevType)
+                        Messenger.Broadcast("UI_RoleBorderChange");
                 }
             }
             catch (Exception ex)

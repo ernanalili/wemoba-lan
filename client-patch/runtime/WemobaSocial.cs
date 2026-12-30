@@ -219,6 +219,17 @@ namespace WemobaLan
                 syncedAvatarType = curType;
                 syncedFrameId = curFrame;
                 WemobaAccountAuth.UpdateCachedProfile(syncedNick, curLogo, curType, curFrame);
+                try
+                {
+                    if (RoleInfoCache.playerID != 0UL)
+                    {
+                        MOBAProtocol.CSSimRole existing;
+                        OtherPlayersInfoMgr.s_playerRoleInfoDict.TryGetValue(RoleInfoCache.playerID, out existing);
+                        GodxLocalProfile.SelfRole(RoleInfoCache.playerID, existing);
+                    }
+                    Messenger.Broadcast("UI_RoleBorderChange");
+                }
+                catch { }
             }
             wire.SendJson(MsgType.SOCIAL_REQ, req);
         }
