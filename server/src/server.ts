@@ -10,6 +10,7 @@ import { createAdminPanel } from './admin_panel.ts';
 import { adminActions } from './account_store.ts';
 import { parseListenAddr, type ListenEndpoint, type ServerConfig } from './config.ts';
 import { formatOpcode, logger } from './logger.ts';
+import { VoiceRelay } from './voice_relay.ts';
 import {
   encodeJsonPacket,
   FrameDecoder,
@@ -44,6 +45,7 @@ function isValidJsonObjectPayload(payload: Buffer): boolean {
 export interface BoundEndpoints {
   tcp: ListenEndpoint;
   http: ListenEndpoint;
+  voiceUdp?: ListenEndpoint;
   authHttp?: ListenEndpoint;
   adminHttp?: ListenEndpoint;
 }
@@ -56,6 +58,7 @@ export interface HttpQueryResult {
 export class WeMobaLanServer {
   readonly config: ServerConfig;
   readonly roomManager: RoomManager;
+  readonly voiceRelay: VoiceRelay;
 
   private readonly tcpServer: net.Server;
   private adminHttpServer?: http.Server;
@@ -74,6 +77,7 @@ export class WeMobaLanServer {
     this.balance = new BalanceStore(config.accountDataDir);
     this.config = config;
     this.roomManager = new RoomManager(config);
+    this.voiceRelay = this.roomManager.voiceRelay;
 
     this.tcpServer = net.createServer((socket) => {
       socket.setNoDelay(true);
@@ -122,11 +126,14 @@ export class WeMobaLanServer {
     if (adminEndpoint) this.adminHttpServer = createAdminPanel(this.config, this.roomManager, this.balance,
       (req, res, path, reply) => this.serveHotfix(req, res, normalizeClientIp(req.socket.remoteAddress),
         path === '/hotfix/runtime.dll', reply));
-    const tcp = await this.listenTcp(this.config.tcpAddr);
+    let voiceUdp: ListenEndpoint | undefined;
+    let tcp: ListenEndpoint;
     let httpEp: ListenEndpoint;
     let authHttp: ListenEndpoint | undefined;
     let adminHttp: ListenEndpoint | undefined;
     try {
+      voiceUdp = await this.voiceRelay.start();
+      tcp = await this.listenTcp(this.config.tcpAddr);
       httpEp = await this.listenHttp(this.config.httpAddr, this.httpServer);
       if (this.config.authHttpAddr) {
         const ep = parseListenAddr(this.config.authHttpAddr, '0.0.0.0', 19102, 'AUTH_HTTP_ADDR');
@@ -143,7 +150,7 @@ export class WeMobaLanServer {
     this.boundHttp = httpEp;
 
     this.startHeartbeatSweep();
-    return { tcp, http: httpEp, authHttp, adminHttp };
+    return { tcp, http: httpEp, authHttp, adminHttp, voiceUdp };
   }
 
   startHeartbeatSweep(): void {
@@ -152,6 +159,7 @@ export class WeMobaLanServer {
     }
     this.heartbeatTimer = setInterval(() => {
       this.roomManager.sweepDeadSessions();
+      this.voiceRelay.sweepStale();
     }, this.config.heartbeatSweepMs);
     this.heartbeatTimer.unref();
   }
@@ -170,6 +178,7 @@ export class WeMobaLanServer {
     this.roomManager.shutdownAll();
 
     await Promise.all([
+      this.voiceRelay.stop(),
       new Promise<void>((resolve) => {
         if (this.adminHttpServer?.listening) this.adminHttpServer.close(() => resolve());
         else resolve();
@@ -496,6 +505,8 @@ export class WeMobaLanServer {
           uptime_sec: Number(((Date.now() - this.startedAtMs) / 1000).toFixed(2)),
           tcp_addr: this.formatEndpoint(this.boundTcp ?? this.config.tcpAddr),
           http_addr: this.formatEndpoint(this.boundHttp ?? this.config.httpAddr),
+          voice_udp_port: this.voiceRelay.port,
+          voice_relay: this.voiceRelay.getHealth(),
           tick_ms: this.config.tickMs,
           active_rooms:
             this.roomManager.getRoomCount() +

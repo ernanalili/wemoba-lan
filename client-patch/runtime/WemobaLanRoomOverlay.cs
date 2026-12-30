@@ -57,6 +57,7 @@ namespace WemobaLan
                 WemobaLanSession.PollNetwork();
             }
             WemobaLanNativeRoomUI.Tick();
+            WemobaVoiceClient.Tick();
             try { WemobaSocial.Tick(); } catch { }
             try { WemobaCustomHudLayout.TickLobbyEditor(); } catch { }
             WemobaOfflineCustomRoom.Tick();
@@ -183,6 +184,7 @@ namespace WemobaLan
         private void OnApplicationPause(bool paused)
         {
             if (paused) WemobaBattleChatGuard.ResetInputStateCleanly();
+            WemobaVoiceClient.SetPaused(paused);
             WemobaSocial.Pause(paused);
             WemobaLanSession.Socket.SetBackgroundPaused(paused);
             if (!paused)
@@ -196,6 +198,7 @@ namespace WemobaLan
 
         private void OnApplicationFocus(bool hasFocus)
         {
+            WemobaVoiceClient.SetFocus(hasFocus);
             if (hasFocus)
             {
                 WemobaBattleRenderGuard.RequestCheck("focus");
@@ -240,6 +243,7 @@ namespace WemobaLan
         {
             if (Instance == this)
             {
+                WemobaVoiceClient.Shutdown();
                 WemobaLanSession.Socket.Disconnect();
                 Instance = null;
             }

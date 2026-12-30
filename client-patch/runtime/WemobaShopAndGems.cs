@@ -329,6 +329,7 @@ namespace WemobaLan
         private const string PreOrderNamePrefix = "[ffd700][预购][-]";
 
         private static uint _inBattlePreOrderArmId = 0u;
+        private static uint _inBattlePreOrderTargetCount = 0u;
         private static GameObject _preOrderBtnGo;
         private static UILabel _preOrderBtnLbl;
         private static GameShopingPanelCtrl _preOrderOwnerShop;
@@ -343,6 +344,7 @@ namespace WemobaLan
         public static void ResetInBattlePreOrder()
         {
             _inBattlePreOrderArmId = 0u;
+            _inBattlePreOrderTargetCount = 0u;
             _lastSelectedDetailArmId = 0u;
             _preOrderBtnGo = null;
             _preOrderBtnLbl = null;
@@ -373,6 +375,27 @@ namespace WemobaLan
             CheckPreOrderCompletedAndSyncOwnerId();
         }
 
+        internal static void OnLocalArmSold()
+        {
+            if (_inBattlePreOrderArmId == 0u) return;
+            uint before = _inBattlePreOrderTargetCount;
+            CheckPreOrderCompletedAndSyncOwnerId();
+            if (_inBattlePreOrderTargetCount >= before || CoreEntry.uiMgr == null || CoreEntry.uiMgr.DataRoot == null) return;
+            MobaGameHeroInfo hero = CoreEntry.uiMgr.DataRoot.gameHeroInfo;
+            if (hero != null && hero.armRecommendRule != null) hero.armRecommendRule.bQuickItemsReady = false;
+        }
+
+        private static bool CompletePreOrderIfReady(int objId)
+        {
+            uint cnt = CoreEntry.gameContext.battleInfo.GetArmCountInList(objId, _inBattlePreOrderArmId);
+            if (_inBattlePreOrderTargetCount == 0u) _inBattlePreOrderTargetCount = 1u;
+            if (cnt + 1u < _inBattlePreOrderTargetCount) _inBattlePreOrderTargetCount = cnt + 1u;
+            if (cnt < _inBattlePreOrderTargetCount) return false;
+            _inBattlePreOrderArmId = 0u;
+            _inBattlePreOrderTargetCount = 0u;
+            return true;
+        }
+
         public static void CheckPreOrderCompletedAndSyncOwnerId()
         {
             try
@@ -393,11 +416,10 @@ namespace WemobaLan
                         int objId = (owner.actorInfo != null && owner.actorInfo.behavior != null)
                             ? owner.actorInfo.behavior.objID
                             : owner.ActorId;
-                        uint cnt = CoreEntry.gameContext.battleInfo.GetArmCountInList(objId, _inBattlePreOrderArmId);
-                        if (cnt > 0u)
+                        uint targetId = _inBattlePreOrderArmId;
+                        if (CompletePreOrderIfReady(objId))
                         {
-                            string armName = ArmDataBase.GetWareName(_inBattlePreOrderArmId);
-                            _inBattlePreOrderArmId = 0u;
+                            string armName = ArmDataBase.GetWareName(targetId);
                             ForceRefreshLocalQuickItems();
                             try
                             {
@@ -471,9 +493,8 @@ namespace WemobaLan
                     int objId = (owner.actorInfo != null && owner.actorInfo.behavior != null)
                         ? owner.actorInfo.behavior.objID
                         : owner.ActorId;
-                    if (CoreEntry.gameContext.battleInfo.GetArmCountInList(objId, _inBattlePreOrderArmId) > 0u)
+                    if (CompletePreOrderIfReady(objId))
                     {
-                        _inBattlePreOrderArmId = 0u;
                         return list;
                     }
                 }
@@ -524,44 +545,42 @@ namespace WemobaLan
             }
         }
 
-        /// <summary>
-        /// Post-hook on ArmRecommendRule::PopulateQuickItems:
-        /// If player previously bought and sold the pre-ordered item, bump brotherNum = histCount + 1
-        /// so chkHistory does not suppress quick-buy components without duplicating list entries.
-        /// </summary>
+        // WalkRecommendTree skips a node and its entire subtree once its ordinal is owned.
+        // Share ordinals across branches, counting children only for missing parents.
+        private static void CountParts(ArmRecommendRule.QuickBuyItem parent, BattleInfo bi, int playerId,
+            Dictionary<uint, uint> counts, List<ArmRecommendRule.QuickBuyItem> parts)
+        {
+            for (int i = 0; i < parent.parts.Count; i++)
+            {
+                ArmRecommendRule.QuickBuyItem part = parent.parts[i];
+                uint count;
+                counts.TryGetValue(part.itemId, out count);
+                part.brotherNum = counts[part.itemId] = count + 1u;
+                parts.Add(part);
+                if (part.parts.Count > 0 && part.brotherNum > bi.GetArmCountInList(playerId, part.itemId))
+                    CountParts(part, bi, playerId, counts, parts);
+            }
+        }
+
         public static void OnPostPopulateQuickItems(ArmRecommendRule rule, int playerId)
         {
-            if (rule == null || _inBattlePreOrderArmId == 0u || !rule.m_useCustomRecommend)
+            if (rule == null || _inBattlePreOrderArmId == 0u || !rule.m_useCustomRecommend ||
+                rule.composeTargetItems == null || CoreEntry.gameContext == null) return;
+            BattleInfo bi = CoreEntry.gameContext.battleInfo;
+            if (bi == null) return;
+            for (int i = 0; i < rule.composeTargetItems.Count; i++)
             {
-                return;
-            }
-            try
-            {
-                BattleInfo bi = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
-                if (bi == null || rule.composeTargetItems == null)
-                {
-                    return;
-                }
-                uint histCount = bi.GetHistoryRecordCount(playerId, _inBattlePreOrderArmId);
-                for (int i = 0; i < rule.composeTargetItems.Count; i++)
-                {
-                    ArmRecommendRule.QuickBuyItem qi = rule.composeTargetItems[i];
-                    if (qi != null && qi.itemId == _inBattlePreOrderArmId)
-                    {
-                        if (qi.brotherNum <= histCount)
-                        {
-                            qi.brotherNum = histCount + 1u;
-                        }
-                        if (qi.reqNum <= bi.GetArmCountInList(playerId, _inBattlePreOrderArmId))
-                        {
-                            qi.reqNum = bi.GetArmCountInList(playerId, _inBattlePreOrderArmId) + 1u;
-                        }
-                        break;
-                    }
-                }
-            }
-            catch
-            {
+                ArmRecommendRule.QuickBuyItem qi = rule.composeTargetItems[i];
+                if (qi == null || qi.itemId != _inBattlePreOrderArmId) continue;
+                uint next = bi.GetArmCountInList(playerId, qi.itemId) + 1u;
+                uint historyNext = bi.GetHistoryRecordCount(playerId, qi.itemId) + 1u;
+                qi.reqNum = _inBattlePreOrderTargetCount > next ? _inBattlePreOrderTargetCount : next;
+                qi.brotherNum = historyNext > next ? historyNext : next;
+                Dictionary<uint, uint> counts = new Dictionary<uint, uint>();
+                List<ArmRecommendRule.QuickBuyItem> parts = new List<ArmRecommendRule.QuickBuyItem>();
+                CountParts(qi, bi, playerId, counts, parts);
+                for (int j = 0; j < parts.Count; j++) parts[j].reqNum = counts[parts[j].itemId];
+                break;
             }
         }
 
@@ -992,7 +1011,8 @@ namespace WemobaLan
                     int objId = (owner.actorInfo != null && owner.actorInfo.behavior != null)
                         ? owner.actorInfo.behavior.objID
                         : owner.ActorId;
-                    if (CoreEntry.gameContext.battleInfo.GetArmCountInList(objId, armId) > 0u)
+                    uint cnt = CoreEntry.gameContext.battleInfo.GetArmCountInList(objId, armId);
+                    if (cnt >= 6u && _inBattlePreOrderArmId != armId)
                     {
                         show = false;
                     }
@@ -1025,7 +1045,38 @@ namespace WemobaLan
             }
             uint targetId = _lastSelectedDetailArmId;
             bool wasActive = (_inBattlePreOrderArmId == targetId);
-            _inBattlePreOrderArmId = wasActive ? 0u : targetId;
+            if (wasActive)
+            {
+                _inBattlePreOrderArmId = 0u;
+                _inBattlePreOrderTargetCount = 0u;
+            }
+            else
+            {
+                if (CoreEntry.gameContext == null || CoreEntry.gameContext.battleInfo == null) return;
+                BattleActor owner = BattleUitls.GetOwnerControlledActor();
+                if (owner == null || owner.IsInvalid) return;
+                int objId = (owner.actorInfo != null && owner.actorInfo.behavior != null)
+                    ? owner.actorInfo.behavior.objID : owner.ActorId;
+                BattleInfo bi = CoreEntry.gameContext.battleInfo;
+                // Match ArmRecommendRule.ShowInQuickBuyList, including different shoes of equal quality.
+                if (ArmDataBase.GetArmType(targetId) == 4)
+                {
+                    int quality = ArmDataBase.GetArmQuality(targetId);
+                    List<CSArmDataOne> arms = bi.GetArmList(objId);
+                    for (int i = 0; arms != null && i < arms.Count; i++)
+                    {
+                        uint id = arms[i].dwArmID;
+                        if (ArmDataBase.GetArmType(id) != 4 || ArmDataBase.GetArmQuality(id) < quality) continue;
+                        TipsMgr.ShowTransParentTips("已拥有同品质或更高品质的鞋子，无法重复预购",
+                            new Color(1f, 0.84f, 0.2f), new Vector3(0f, -150f, 0f), 1.6f, string.Empty);
+                        return;
+                    }
+                }
+                uint ownedCount = bi.GetArmCountInList(objId, targetId);
+                if (ownedCount >= 6u) return;
+                _inBattlePreOrderArmId = targetId;
+                _inBattlePreOrderTargetCount = ownedCount + 1u;
+            }
             ForceRefreshLocalQuickItems();
 
             try

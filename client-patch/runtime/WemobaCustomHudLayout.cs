@@ -64,7 +64,7 @@ namespace WemobaLan
         static readonly Binding[] Nodes = new Binding[ControlCount];
         static readonly Setting[,] Layouts = new Setting[3, ControlCount];
         static int plan, mode, width, height, retry;
-        static bool prefsLoaded;
+        static bool prefsLoaded, nativeVoice;
         static SkillListCtrl skills;
         static GamePlay game;
         static Camera cam;
@@ -102,6 +102,7 @@ namespace WemobaLan
             if (i == BuffBar) return new Vector3(41f, -165f, 0f);
             if (i == ScoreBar) return new Vector3(100f, 0f, 0f);
             if (i == TargetBar) return new Vector3(-30f, 0f, 0f);
+            if (i == VoiceBar && nativeVoice) return new Vector3(0.5f, -141f, 0f);
             return Vector3.zero;
         }
 
@@ -161,6 +162,12 @@ namespace WemobaLan
             Nodes[id] = b;
         }
 
+        internal static void BindVoiceBar(GameObject bar)
+        {
+            nativeVoice = bar != null && bar.name == "Voice";
+            Bind(VoiceBar, bar);
+        }
+
         static void DiscoverExtraHud()
         {
             // 17: Buff栏 (BuffListCtrl.BuffItemRoot)
@@ -181,7 +188,7 @@ namespace WemobaLan
             }
             Bind(BuffBar, buffRoot);
 
-            // 18/20/21: GamePlay Panel widgets (Chat/Switch, ScoreBoard, HeroTargetHead); VoiceBar (23) disabled
+            // 18/20/21: GamePlay Panel widgets (Chat/Switch, ScoreBoard, HeroTargetHead)
             Transform gpPanel = game != null ? game.transform.Find("Panel") : null;
             if (gpPanel != null)
             {
@@ -192,7 +199,7 @@ namespace WemobaLan
                 Transform target = gpPanel.Find("HeroTargetHead");
                 Bind(TargetBar, target != null ? target.gameObject : null);
             }
-            Bind(VoiceBar, null);
+            BindVoiceBar(WemobaVoiceUi.BindHud(gpPanel, map));
 
             // 19: 快捷语 (active FastChat in 5v5 / 大乱斗)
             GameObject fcGo = null;
@@ -336,7 +343,7 @@ namespace WemobaLan
 
         static void Apply(int i)
         {
-            if (i == 2 || i == 3 || i == 7 || i == VoiceBar) return;
+            if (i == 2 || i == 3 || i == 7) return;
             Binding b = Nodes[i];
             if (b == null || b.root == null) return;
             Setting a = Layouts[plan, i];

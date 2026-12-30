@@ -11,6 +11,7 @@ export type ReplaySaveMode = 'desync_only' | 'all' | 'off';
 export interface ServerConfig {
   tcpAddr: ListenEndpoint;
   httpAddr: ListenEndpoint;
+  voiceUdpAddr?: ListenEndpoint;
   opsDiagnosticsEnabled?: boolean;
   tickMs: number;
   loadTimeoutMs: number;
@@ -142,6 +143,12 @@ function parseReplayDir(raw: string | undefined, fallback: string): string {
 export function loadConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): ServerConfig {
+  const voiceAddr = env.VOICE_UDP_ADDR?.trim();
+  const voiceUdpAddr = voiceAddr === '' || voiceAddr === '0' || voiceAddr?.toLowerCase() === 'off'
+    ? undefined : parseListenAddr(voiceAddr, '0.0.0.0', 19104, 'VOICE_UDP_ADDR');
+  if (voiceUdpAddr?.host.includes(':')) {
+    throw new Error('VOICE_UDP_ADDR requires IPv4 (udp4), IPv6 is unsupported');
+  }
   const signatures = env.ALLOWED_APK_SIG_SHA256?.trim();
   const allowedApkSigSha256 = signatures ? signatures.split(',').map(s => s.trim().toLowerCase()) : [];
   if (allowedApkSigSha256.some(s => !/^[a-f0-9]{64}$/.test(s))) {
@@ -150,6 +157,7 @@ export function loadConfigFromEnv(
   return {
     tcpAddr: parseListenAddr(env.TCP_ADDR, '0.0.0.0', 19100, 'TCP_ADDR'),
     httpAddr: parseListenAddr(env.HTTP_ADDR, '127.0.0.1', 19101, 'HTTP_ADDR'),
+    voiceUdpAddr,
     opsDiagnosticsEnabled: !/^(0|false)$/i.test(env.OPS_DIAGNOSTICS_ENABLED?.trim() ?? ''),
     tickMs: parseIntInRange(env.TICK_MS, 66, 10, 1000),
     loadTimeoutMs: parseIntInRange(env.LOAD_TIMEOUT_MS, 105000, 500, 300000),

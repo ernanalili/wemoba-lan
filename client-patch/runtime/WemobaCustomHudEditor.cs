@@ -35,7 +35,7 @@ namespace WemobaLan
         static readonly int[] DefX = {
             1450, 8620, 0, 0, 8650, 7960, 7520, 0,
             6850, 6250, 5650, 5050, 9380, 950, 9150, 9220, 7980,
-            3950, 780, 9560, 1400, 5230, 9560, 1600
+            3950, 780, 9560, 1400, 5230, 9560, 2350
         };
         static readonly int[] DefY = {
             2600, 2150, 0, 0, 4550, 3560, 1980, 0,
@@ -45,12 +45,12 @@ namespace WemobaLan
         static readonly int[] DefW = {
             154, 122, 0, 0, 84, 84, 84, 0,
             68, 68, 68, 68, 86, 148, 78, 68, 68,
-            186, 60, 60, 330, 220, 62, 0
+            186, 60, 60, 330, 220, 62, 127
         };
         static readonly int[] DefH = {
             154, 122, 0, 0, 84, 84, 84, 0,
             68, 68, 68, 68, 86, 148, 76, 68, 68,
-            56, 60, 60, 38, 64, 62, 0
+            56, 60, 60, 38, 64, 62, 60
         };
         static readonly string[] ShortCaptions = {
             "", "普攻", "", "", "1技能", "2技能", "大招", "",
@@ -72,7 +72,7 @@ namespace WemobaLan
         static float openedAt;
         internal static bool Editing { get { return editor != null; } }
 
-        static bool IsDisabledSlot(int i) { return i < 0 || i >= ControlCount || i == 2 || i == 3 || i == 7 || i == VoiceBar; }
+        static bool IsDisabledSlot(int i) { return i < 0 || i >= ControlCount || i == 2 || i == 3 || i == 7; }
         static bool IsSquareRectControl(int i) { return i == Map || i == Shop; }
         static bool IsWidePillControl(int i) { return i == BuffBar || i == ScoreBar || i == TargetBar || i == VoiceBar; }
         static bool AlwaysShowBattleCaption(int i) { return i == BuffBar || i == TargetBar; }

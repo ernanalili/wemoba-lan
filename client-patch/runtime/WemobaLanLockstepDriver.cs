@@ -2780,6 +2780,7 @@ namespace WemobaLan
             WemobaLanDetRandom.BeginVisualOnlyScope();
             try
             {
+                if (!isBuy) WemobaShopAndGems.OnLocalArmSold();
                 if (FmodMgr.Instance != null)
                 {
                     FmodMgr.Instance.PlayOneShot(isBuy ? "AudioEvent/General/Equipment" : "AudioEvent/General/Good");

@@ -1,4 +1,5 @@
 import { SocialHub } from './social_hub.ts';
+import { VoiceRelay } from './voice_relay.ts';
 import { filterSensitiveText, isPlaceholderNickname } from './word_filter.ts';
 import { AccountStore, normalizeAccount, type AuthAction } from './account_store.ts';
 import type { AuthResponse } from './protocol.ts';
@@ -658,6 +659,7 @@ export interface RoomObservabilitySummary {
 
 export class RoomManager {
   private readonly config: ServerConfig;
+  readonly voiceRelay: VoiceRelay;
   readonly opsMetrics = new OpsMetrics();
   readonly replayStore: ReplayStore;
   readonly replayRunner: ReplayRunner;
@@ -676,7 +678,8 @@ export class RoomManager {
 
   readonly requiredHotfixVersion: () => string;
 
-  constructor(config: ServerConfig) {
+  constructor(config: ServerConfig, voiceRelay?: VoiceRelay) {
+    this.voiceRelay = voiceRelay ?? new VoiceRelay(config.voiceUdpAddr, this.onRoomAudioActivity.bind(this));
     this.accounts = new AccountStore(config);
     this.social = new SocialHub(config.accountDataDir, this.accounts, this.activeAccounts, this.rooms);
     this.requiredHotfixVersion = createHotfixVersionReader(config);
@@ -882,6 +885,7 @@ export class RoomManager {
       this.destroyRoom(room, 'server_shutdown');
     }
     this.rooms.clear();
+    this.voiceRelay.clearAll();
     for (const session of Array.from(this.sessions)) {
       session.close('server_shutdown');
     }
@@ -910,7 +914,11 @@ export class RoomManager {
     session.authenticatedAccount = account;
     session.authenticatedToken = token;
     this.activeAccounts.set(account, session);
-    if (previous && previous.sessionId !== session.sessionId && !previous.closed) previous.kickDuplicate();
+    if (previous && previous !== session && !previous.closed) {
+      // kickDuplicate allows up to a second to flush the TCP error.
+      if (previous.roomCode && previous.playerId) this.voiceRelay.removePlayer(previous.playerId, previous.roomCode);
+      previous.kickDuplicate();
+    }
   }
 
   authenticate(ip: string, action: AuthAction, input: Record<string, unknown>,
@@ -1111,6 +1119,7 @@ export class RoomManager {
     if (player.session !== session) {
       return;
     }
+    this.voiceRelay.removePlayer(player.playerId, roomCode);
 
     if (room.state === 'LOBBY') {
       const nowMs = Date.now();
@@ -1223,6 +1232,7 @@ export class RoomManager {
     const prevStageSignal = player.summonerSkill2;
     this.clearPlayerLobbyGraceTimer(player);
     room.slots.delete(player.slot);
+    this.voiceRelay.removePlayer(player.playerId, roomCode);
     room.lastActivityAtMs = Date.now();
 
     const remainingHumans = this.countHumans(room);
@@ -1408,6 +1418,7 @@ export class RoomManager {
         ghostSession.close('ghost_lobby_slot_reclaimed');
       }
       otherRoom.slots.delete(stale.slot);
+      this.voiceRelay.removePlayer(stale.playerId, otherRoom.roomCode);
       otherRoom.lastActivityAtMs = Date.now();
 
       logger.info('ROOM', 'ghost_lobby_slot_reclaimed', {
@@ -1732,6 +1743,7 @@ export class RoomManager {
       slot: hostPlayer.slot,
       player_num_id: hostPlayer.slot + 1,
       team: hostPlayer.team,
+      ...this.voiceCredentials(room, hostPlayer),
       room: this.buildRoomSnapshot(room),
     };
     session.sendJson(MsgType.CREATE_ROOM_RESP, resp);
@@ -1900,6 +1912,7 @@ export class RoomManager {
           player_num_id: existing.slot + 1,
           team: existing.team,
           reconnected: true,
+          ...this.voiceCredentials(room, existing),
           room: this.buildRoomSnapshot(room),
         };
         session.sendJson(MsgType.JOIN_ROOM_RESP, resp);
@@ -2048,6 +2061,7 @@ export class RoomManager {
       player_num_id: freeSlot + 1,
       team,
       reconnected: false,
+      ...this.voiceCredentials(room, player),
       room: this.buildRoomSnapshot(room),
     };
     session.sendJson(MsgType.JOIN_ROOM_RESP, resp);
@@ -2165,6 +2179,7 @@ export class RoomManager {
       player.ready = false;
     }
     room.slots.set(targetSlot, player);
+    this.syncVoiceRoom(room);
     this.ensureAramPlayer(room, player);
     room.lastActivityAtMs = Date.now();
 
@@ -2323,6 +2338,7 @@ export class RoomManager {
     }
     targetPlayer.connected = false;
     room.slots.delete(targetPlayer.slot);
+    this.voiceRelay.removePlayer(targetPlayer.playerId, room.roomCode);
     room.lastActivityAtMs = Date.now();
 
     logger.info('ROOM', 'player_kicked_by_host', {
@@ -3110,6 +3126,7 @@ export class RoomManager {
     }
 
     room.state = 'LOADING';
+    this.syncVoiceRoom(room);
     this.social.changed();
     room.matchId = matchId;
     room.randomSeed = randomSeed;
@@ -3486,6 +3503,7 @@ export class RoomManager {
       state: room.state,
       current_frame: room.currentFrame,
       match_init: room.matchInit,
+      ...this.voiceCredentials(room, player),
       room: this.buildRoomSnapshot(room),
     };
     session.sendJson(MsgType.RECONNECT_RESP, resp);
@@ -3956,6 +3974,7 @@ export class RoomManager {
       room.loadingStartedAtMs !== null ? nowMs - room.loadingStartedAtMs : 0;
 
     room.state = 'IN_BATTLE';
+    this.syncVoiceRoom(room);
     this.social.store.begin(room);
     this.opsMetrics.matchesStarted++;
     room.battleStartedAtMs = nowMs;
@@ -4269,6 +4288,7 @@ export class RoomManager {
     });
 
     room.state = 'LOBBY';
+    this.syncVoiceRoom(room);
     if (room.aram) {
       room.aram = createAramState();
       for (const player of room.slots.values()) this.ensureAramPlayer(room, player);
@@ -4325,6 +4345,26 @@ export class RoomManager {
   }
 
   // ---------------- Helpers ----------------
+
+  private onRoomAudioActivity(roomCode: string, nowMs: number): void {
+    const room = this.rooms.get(roomCode);
+    if (room) room.lastActivityAtMs = nowMs;
+  }
+
+  private voiceCredentials(room: Room, player: RoomPlayer) {
+    return {
+      voice_token: this.voiceRelay.rotatePeer(
+        room.roomCode, player.playerId, player.slot, player.team, room.state,
+      ),
+      voice_udp_port: this.voiceRelay.port,
+    };
+  }
+
+  private syncVoiceRoom(room: Room): void {
+    const humans = Array.from(room.slots.values()).filter((p) =>
+      p.connected && !p.isAi && !p.leftExplicitly && !p.session?.closed);
+    this.voiceRelay.syncRoom(room.roomCode, room.state, humans);
+  }
 
   private bindSessionToExistingPlayer(
     room: Room,
@@ -4451,6 +4491,7 @@ export class RoomManager {
 
     const prevStageSignal = player.summonerSkill2;
     this.clearPlayerLobbyGraceTimer(player);
+    this.voiceRelay.removePlayer(playerId, roomCode);
     room.lastActivityAtMs = Date.now();
 
     if (room.state === 'LOBBY') {
@@ -5393,6 +5434,7 @@ export class RoomManager {
     }
 
     room.state = 'BP_DRAFT';
+    this.syncVoiceRoom(room);
     room.lastActivityAtMs = Date.now();
     room.bpState = {
       stage: 'BAN',
@@ -5724,6 +5766,7 @@ export class RoomManager {
 
     room.bpState = null;
     room.state = 'LOADING';
+    this.syncVoiceRoom(room);
     this.social.changed();
     room.matchId = matchId;
     room.randomSeed = randomSeed;
@@ -6117,6 +6160,7 @@ export class RoomManager {
     room.pendingCmdCountBySlot.clear();
     room.slots.clear();
     this.rooms.delete(room.roomCode);
+    this.voiceRelay.removeRoom(room.roomCode);
     this.social.changed();
 
     logger.info('ROOM', 'room_destroyed', {

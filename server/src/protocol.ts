@@ -315,7 +315,13 @@ export interface CreateRoomReq extends HelloReq, GeometryHandshake, ClientIdenti
   capabilities?: string[];
 }
 
-export interface CreateRoomResp {
+// Only unicast room admission responses carry credentials. Virtual replays omit them.
+interface VoiceCredentials {
+  voice_token?: string;
+  voice_udp_port?: number;
+}
+
+export interface CreateRoomResp extends VoiceCredentials {
   ok: true;
   room_code: string;
   player_id: string;
@@ -341,7 +347,7 @@ export interface JoinRoomReq extends HelloReq, GeometryHandshake, ClientIdentity
   capabilities?: string[];
 }
 
-export interface JoinRoomResp {
+export interface JoinRoomResp extends VoiceCredentials {
   ok: true;
   room_code: string;
   player_id: string;
@@ -467,7 +473,7 @@ export interface ReconnectReq extends GeometryHandshake, ClientIdentity {
   data_hash?: string;
 }
 
-export interface ReconnectResp {
+export interface ReconnectResp extends VoiceCredentials {
   ok: true;
   room_code: string;
   player_id: string;

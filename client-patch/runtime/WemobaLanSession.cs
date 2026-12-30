@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v25-hf5";
+        public const string CLIENT_HOTFIX_VERSION = "v25-hf6";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -687,6 +687,7 @@ namespace WemobaLan
 
         internal static void DisconnectAccount()
         {
+            WemobaVoiceClient.ClearSession(true);
             ClearPendingEndMatch();
             _pendingActionAfterConnect = "";
             _pendingJoinCode = "";
@@ -1620,6 +1621,7 @@ namespace WemobaLan
             int resolvedWinTeam;
             string resolvedReason;
             ResolveAuthoritativeBattleOutcome(winningTeam, reason, out resolvedWinTeam, out resolvedReason);
+            WemobaVoiceClient.ClearSession(true);
 
             MatchEndReported = true;
             SetBattleReconnectSpinner(false, null);
@@ -1664,6 +1666,7 @@ namespace WemobaLan
         {
             if (!IsOnlineGame) return;
             WemobaSuperCreepSystem.CancelClassicPool();
+            WemobaVoiceClient.ClearSession(true);
             SetBattleReconnectSpinner(false, null);
             _pendingReplayAfterSceneReady = false;
             Socket.Disconnect();
@@ -1677,6 +1680,7 @@ namespace WemobaLan
 
         public static void ResetOnlineState(string msg)
         {
+            WemobaVoiceClient.ClearSession(true);
             LanHooks.ClearHoldNormalAttackState();
             Socket.SetFastBattleWatchdog(false);
             SetBattleReconnectSpinner(false, null);
@@ -1918,6 +1922,7 @@ namespace WemobaLan
 
                 if (Socket.ConsumeUnexpectedDisconnectFlag())
                 {
+                    WemobaVoiceClient.SuspendTransportOnly();
                     StatusMessage = "DISCONNECTED";
                     if (shouldAutoReconnectInBattle)
                     {
@@ -2449,6 +2454,7 @@ namespace WemobaLan
                         RequestSelectHero(SelectedHeroId, SelectedSkinId, false, 0);
                         StatusMessage = "IN ROOM [" + RoomCode + "] SLOT #" + (MySlot + 1) + " (" + (MyTeam == 1 ? "BLUE" : "RED") + ")";
 
+                        ConfigureVoice(jd, CurrentRoom != null && CurrentRoom.State == "LOBBY", false);
                         WemobaLanNativeRoomUI.OnEnteredRoom(CurrentRoom);
                         WemobaLanNativeRoomUI.ShowToast("已进入房间 " + RoomCode + "（将6位房间号发给好友即可加入）", 2.4f);
                         break;
@@ -2515,6 +2521,7 @@ namespace WemobaLan
                             if (snap.MapId > 0) SelectedMapId = snap.MapId;
                             IsOnlineRoom = true;
                             SyncMySlotFromSnapshot(snap);
+                            WemobaVoiceClient.UpdatePhase(snap.State == "LOBBY", IsOnlineGame, MySlot);
                             WemobaLanNativeRoomUI.OnRoomStateUpdated(snap);
 
                             if (IsHost() && HostWaitingAutoStart && snap.State == "LOBBY" && AreAllConnectedHumansReady(snap))
@@ -2616,7 +2623,9 @@ namespace WemobaLan
                         if (st != "ENDED" && !(IsOnlineGame && st == "LOBBY"))
                         {
                             IsOnlineRoom = true;
+                            ConfigureVoice(jd, st == "LOBBY", st == "LOADING" || st == "IN_BATTLE");
                         }
+                        else WemobaVoiceClient.ClearSession(true);
                         _nextAutoReconnectTime = 0f;
                         if ((st == "LOADING" || st == "IN_BATTLE") &&
                             LanProtocol.HasKey(jd, "match_init") && jd["match_init"] != null && jd["match_init"].IsObject)
@@ -2753,6 +2762,7 @@ namespace WemobaLan
                     }
                     case MsgType.MATCH_ENDED:
                     {
+                        WemobaVoiceClient.ClearSession(true);
                         SetBattleReconnectSpinner(false, null);
                         bool hadPendingEnd = _hasPendingEndMatch;
                         ClearPendingEndMatch();
@@ -2965,6 +2975,36 @@ namespace WemobaLan
             {
                 Debug.LogWarning("[WemobaLan] DispatchPacket error (msg=0x" + pkt.MsgType.ToString("X2") + "): " + ex);
             }
+        }
+
+        // Main thread only. UDP receive reads a single published mask.
+        internal static int VoiceTeamMask(bool inBattle)
+        {
+            int mask = 0;
+            if (inBattle && CurrentMatchInit != null && CurrentMatchInit.Roster != null)
+            {
+                for (int i = 0; i < CurrentMatchInit.Roster.Count; i++)
+                {
+                    MatchRosterSlot p = CurrentMatchInit.Roster[i];
+                    if (p != null && p.Team == MyTeam && p.Slot >= 0 && p.Slot < 10) mask |= 1 << p.Slot;
+                }
+            }
+            else if (CurrentRoom != null)
+            {
+                for (int i = 0; i < CurrentRoom.Players.Count; i++)
+                {
+                    RoomPlayerView p = CurrentRoom.Players[i];
+                    if (p.Team == MyTeam && p.Slot >= 0 && p.Slot < 10) mask |= 1 << p.Slot;
+                }
+            }
+            return mask;
+        }
+
+        private static void ConfigureVoice(JsonData jd, bool inLobby, bool inBattle)
+        {
+            WemobaVoiceClient.ConfigureSession(ServerHost, LanProtocol.GetInt(jd, "voice_udp_port", 0),
+                LanProtocol.GetString(jd, "voice_token", ""), RoomCode);
+            WemobaVoiceClient.UpdatePhase(inLobby, inBattle, MySlot);
         }
 
         private static void SyncMySlotFromSnapshot(RoomSnapshotData snap)
@@ -3263,6 +3303,7 @@ namespace WemobaLan
                     }
                 }
 
+                WemobaVoiceClient.UpdatePhase(false, true, MySlot);
                 if (blueRoster.Count == 0)
                 {
                     blueRoster.Add(FindRosterSlot(init, 0, teamSize));

@@ -12,6 +12,7 @@ services:
     ports:
       - "0.0.0.0:19100:19100"
       - "127.0.0.1:19101:19101"
+      - "${VOICE_UDP_PUBLISH:-0.0.0.0:19104}:19104/udp"
       - "${ADMIN_HTTP_PUBLISH:-127.0.0.1:19103}:19103"
     volumes:
       - "./data:/app/data"
@@ -23,6 +24,7 @@ services:
     environment:
       TCP_ADDR: "${TCP_ADDR:-0.0.0.0:19100}"
       HTTP_ADDR: "${HTTP_ADDR:-0.0.0.0:19101}"
+      VOICE_UDP_ADDR: "${VOICE_UDP_ADDR:-0.0.0.0:19104}"
       TICK_MS: "${TICK_MS:-66}"
       LOAD_TIMEOUT_MS: "${LOAD_TIMEOUT_MS:-105000}"
       HEARTBEAT_TIMEOUT_MS: "${HEARTBEAT_TIMEOUT_MS:-75000}"

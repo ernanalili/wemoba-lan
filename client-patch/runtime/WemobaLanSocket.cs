@@ -84,6 +84,8 @@ namespace WemobaLan
         private long _resumeProbeSentAtMs;
 
         public bool IsConnected { get { return _connected; } }
+        private volatile IPAddress _lastConnectedIpv4;
+        internal IPAddress LastConnectedIpv4 { get { return _lastConnectedIpv4; } }
         public bool IsConnecting { get { return _connecting; } }
         public int RttMs { get { return _rttMs; } }
         public string Host { get { return _host; } }
@@ -207,6 +209,7 @@ namespace WemobaLan
                 }
 
                 Socket connectedSock = null;
+                IPAddress connectedIpv4 = null;
                 Exception lastEx = null;
 
                 for (int i = 0; i < addrs.Length; i++)
@@ -291,6 +294,7 @@ namespace WemobaLan
                         sock.NoDelay = true;
                         try { sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.SendTimeout, SEND_TIMEOUT_MS); } catch { }
                         connectedSock = sock;
+                        if (ipAddr.AddressFamily == AddressFamily.InterNetwork) connectedIpv4 = ipAddr;
                         break;
                     }
                     catch (Exception ex)
@@ -330,6 +334,7 @@ namespace WemobaLan
                         return;
                     }
                     _socket = connectedSock;
+                    _lastConnectedIpv4 = connectedIpv4;
                     _pingSeq = 0;
                     _connected = true;
                     _connecting = false;
