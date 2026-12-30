@@ -173,8 +173,8 @@ namespace WemobaLan
                 dst.z = src.z+(int)(dz*range/length);
             }
             LogicVector3 hit;
-            bool clipped = Nav.ClipBuildingD4(src.x,src.z,ref dst.x,ref dst.z);
-            if ((!crossTerrain || Covered(dst.x,dst.z,0,0)) && TraceD4(src,dst,out hit))
+            bool clipped = !crossTerrain && Nav.ClipBuildingD4(src.x,src.z,ref dst.x,ref dst.z);
+            if (!crossTerrain && TraceD4(src,dst,out hit))
             {
                 dst.x = hit.x; dst.z = hit.z;
                 clipped = true;
@@ -186,7 +186,7 @@ namespace WemobaLan
             if (length == 0) return src;
             int near = length, far;
             // Validate normal clearance even at oblique incidence. Stay on the cast
-            // line and never advance through another gap or a building.
+            // line and use only the adjacent walkable bank within range.
             if (!inside && !clipped && crossTerrain &&
                 Nav.TerrainBanksD4(src.x,src.z,dst.x,dst.z,length,range,out near,out far))
             {
@@ -197,8 +197,7 @@ namespace WemobaLan
                     int x = src.x+(int)(dx*t/length), z = src.z+(int)(dz*t/length);
                     if (!Nav.ContainsPointD4(x,z,out poly)) break;
                     if (!ClearForHero(x,z)) continue;
-                    if ((long)(x-src.x)*(x-src.x)+(long)(z-src.z)*(z-src.z) > (long)range*range ||
-                        Nav.ClipBuildingD4(src.x,src.z,ref x,ref z)) break;
+                    if ((long)(x-src.x)*(x-src.x)+(long)(z-src.z)*(z-src.z) > (long)range*range) break;
                     return new LogicVector3(x,dst.y,z);
                 }
             }

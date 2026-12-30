@@ -51,13 +51,11 @@ namespace WemobaLan
         private int _disableRefCount;
         private bool _forcedMoveThisTick;
         private bool _chargeThisTick;
+        private bool _crossingThisTick;
         private int _landedChargeGuid = -1;
         private int _trackGuid = -1, _trackSpeed, _trackMax, _trackAccel, _trackStop;
         private bool _isStopped;
 
-        private bool _hasPendingSpeed;
-        private float _pendingSpeed;
-        private float _lastSpeed;
         private int _speedD4;
         private int _stepRemainder;
 
@@ -260,7 +258,7 @@ namespace WemobaLan
                         activePull = FindActiveUnobstructedPull(actor);
                         if (activePull != null) flying = true;
                     }
-                    bool blocked = !ag._chargeThisTick && ag._forcedMoveThisTick && ag._hasPreTickLogicPos &&
+                    bool blocked = !ag._chargeThisTick && !ag._crossingThisTick && ag._forcedMoveThisTick && ag._hasPreTickLogicPos &&
                         LanHooks.Nav.ClipBuildingD4(ag._preTickLogicPos.x, ag._preTickLogicPos.z, ref pos.x, ref pos.z);
                     if (blocked && activePull != null && activePull.mMoveNode != null)
                     {
@@ -280,6 +278,13 @@ namespace WemobaLan
                 }
                 ag.CommitVisualAfterTick(isCatchingUp);
             }
+        }
+
+        // A node can already be in EndWait or recycled at commit. Only exempt the
+        // actual write tick from the building sweep. Landing projection still runs.
+        internal static void MarkCrossing(BattleActor actor)
+        {
+            sAgentByActorId[actor.ActorId]._crossingThisTick = true;
         }
 
         private bool ResolveSkillMoves()
@@ -494,8 +499,6 @@ namespace WemobaLan
             _disableRefCount = 0;
             _forcedMoveThisTick = false;
             _trackGuid = _landedChargeGuid = -1;
-            _hasPendingSpeed = false;
-            _lastSpeed = -1f;
             _isStopped = true;
             _hasPendingTarget = false;
             _pendingRetryTicks = 0;
@@ -545,6 +548,7 @@ namespace WemobaLan
         private void SnapVisualBeforeTick()
         {
             _chargeThisTick = false;
+            _crossingThisTick = false;
             _forcedMoveThisTick = _disableRefCount > 0;
             _steppedDxD4 = 0L;
             _steppedDzD4 = 0L;
@@ -665,7 +669,6 @@ namespace WemobaLan
             _enabled = true;
             _speedD4 = 46410;
             ClearVar();
-            _hasPendingSpeed = false;
             SyncVisualBaselineFromLogic();
         }
 
@@ -676,7 +679,6 @@ namespace WemobaLan
             _enabled = true;
             _speedD4 = 46410;
             ClearVar();
-            _hasPendingSpeed = false;
             SyncVisualBaselineFromLogic();
         }
 
@@ -689,7 +691,6 @@ namespace WemobaLan
         public override void OnReset()
         {
             ClearVar();
-            _hasPendingSpeed = false;
             SyncVisualBaselineFromLogic();
         }
 
@@ -708,22 +709,11 @@ namespace WemobaLan
 
         public override void OnRespawn()
         {
-            bool hadPendingSpeed = _hasPendingSpeed;
-            float pendingSpeedVal = _pendingSpeed;
-            int prevSpeedD4 = _speedD4;
             EnsureRegistered();
             DisableNativeNavMeshAgentIfPresent();
             _enabled = true;
-            if (prevSpeedD4 <= 0)
-            {
-                _speedD4 = 46410;
-            }
             ClearVar();
-            _hasPendingSpeed = false;
-            if (hadPendingSpeed && pendingSpeedVal >= 0f)
-            {
-                ApplySpeedFloat(pendingSpeedVal);
-            }
+            RefreshRunSpeed();
             SyncVisualBaselineFromLogic();
             // The next forced move can start on the respawn tick. Its sweep
             // must start here, never at the previous life's death position.
@@ -742,11 +732,6 @@ namespace WemobaLan
             _disableRefCount = 0;
             _isStopped = true;
             ClearPath();
-            if (_hasPendingSpeed)
-            {
-                _hasPendingSpeed = false;
-                ApplySpeedFloat(_pendingSpeed);
-            }
         }
 
         public override void AddDisableRefCount()
@@ -836,11 +821,6 @@ namespace WemobaLan
             _disableRefCount--;
             if (_disableRefCount == 0)
             {
-                if (_hasPendingSpeed)
-                {
-                    _hasPendingSpeed = false;
-                    ApplySpeedFloat(_pendingSpeed);
-                }
                 ClearPath();
             }
         }
@@ -850,29 +830,28 @@ namespace WemobaLan
             return _enabled && _disableRefCount == 0 && mActor != null && !mActor.IsInvalid;
         }
 
-        public override void SetSpeed(float fSpeed)
+        // SpeedCtrlImp rounds the piecewise map before applying its D4 ratio.
+        // Read the attribute even while disabled: an inverted slow and a normal
+        // speed can produce identical native floats, including on re-enable.
+        private static int RunSpeedD4(int value)
         {
-            if (!IsEnable())
-            {
-                _hasPendingSpeed = true;
-                _pendingSpeed = fSpeed;
-                return;
-            }
-            _hasPendingSpeed = false;
-            if (fSpeed == _lastSpeed)
-            {
-                return;
-            }
-            ApplySpeedFloat(fSpeed);
+            int mapped = value <= 220 ? 110 + value / 2 :
+                value <= 415 ? value : value <= 490 ? 415 + (value - 415) * 4 / 5 :
+                475 + (value - 490) / 2;
+            long scale = 10000L + (mapped - 320) * 10000L / 320;
+            return (int)(46410L * scale / 10000L);
         }
 
-        private void ApplySpeedFloat(float fSpeed)
+        private void RefreshRunSpeed()
         {
-            _hasPendingSpeed = false;
-            _lastSpeed = fSpeed;
-            int d4 = (int)Math.Round((double)fSpeed * (double)D4_SCALE);
-            if (d4 < 0) d4 = 0;
-            _speedD4 = d4;
+            _speedD4 = RunSpeedD4(mActor.actorInfo.attrib.GetAttr(MobaResDBMeta.AttrType.EN_ATTR_MOVE_SPEED));
+        }
+
+        public override void SetSpeed(float fSpeed)
+        {
+            // The native callback has already mapped and converted the speed to float.
+            // Route B takes only the notification and reads the final attribute itself.
+            RefreshRunSpeed();
         }
 
         private static int ComputeEffectiveStopDistD4(int requestedMinDistD4)

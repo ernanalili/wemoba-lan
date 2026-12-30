@@ -180,6 +180,7 @@ namespace WemobaLan
                 if (source != null && !source.skill.IsNormalSkill() && current.GetSkillLSMethod().IsInQianYao())
                     return true;
             }
+            if (skill.skillData.iSkillId == WemobaHeroFixes.StasisId) return !WemobaHeroFixes.CanStasis(skill);
             if (skill.skillData.iSkillId == WemobaHeroFixes.SmiteId) return !WemobaHeroFixes.SmiteWindow(skill) || !WemobaHeroFixes.CanSmite(skill);
             if (skill.iRestCoolDownFrames > 0 || (skill.skillData.StatusChange == 0 &&
                 actor.mCommCD.IsInCDByCapIndex(skill.skillData.iCapIndex))) return true;

@@ -17,6 +17,9 @@ export const COMM_SYNC_STRUCT_BYTES = 40;
 export const CMD_EXT_SET_AUTO_AI = 21;
 export const CMD_EXT_SET_SLOT_VOTE_ACTIVE = 25;
 
+// SOCIAL_REQ open accepts optional dnd. Subsequent presence updates require a boolean.
+export const SOCIAL_PRESENCE = 'presence';
+
 export const MsgType = {
   // System & Heartbeat (0x01 - 0x0F, JSON payload)
   PING: 0x01,

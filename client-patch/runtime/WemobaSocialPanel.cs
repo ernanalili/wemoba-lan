@@ -60,9 +60,19 @@ namespace WemobaLan
             }
         }
 
+        internal static void ClearInvitations()
+        {
+            inbox.Clear();
+            PVPInviteTipsCtrl.InviteTipShow.Instance.Clear();
+            if (UIManager.Instance == null) return;
+            GameObject tip = UIManager.Instance.GetInterface("PVPInviteTips");
+            if (tip != null && tip.activeInHierarchy)
+                UIManager.Instance.DisableInterface("PVPInviteTips", PVPInviteTipsCtrl.InviteTipShow.Instance);
+        }
+
         internal static void Invitation(JsonData d)
         {
-            if (d == null) return;
+            if (d == null || WemobaLanSession.DoNotDisturb) return;
             if (inbox.Count >= 5)
             {
                 WemobaSocial.Decline(LanProtocol.GetString(d, "token", ""));
@@ -82,6 +92,7 @@ namespace WemobaLan
             }
             if (inbox.Count > 0)
             {
+                if (WemobaLanSession.DoNotDisturb) { inbox.Clear(); return; }
                 JsonData d = inbox.Dequeue();
                 ShowNativeInvitePopup(d);
             }
@@ -196,6 +207,7 @@ namespace WemobaLan
         {
             if (row == null) return "";
             int state = LanProtocol.GetInt(row, "state", 0);
+            if (LanProtocol.GetBool(row, LanProtocol.Dnd, false)) return "勿扰";
             if (state == 0) return "离线 · " + Date(row, "last");
             if (state == 1) return "在线 · 大厅";
             string mode = ShortMode(row);
@@ -215,6 +227,7 @@ namespace WemobaLan
         {
             if (row == null) return "";
             int state = LanProtocol.GetInt(row, "state", 0);
+            if (LanProtocol.GetBool(row, LanProtocol.Dnd, false)) return "[bbbbbb]勿扰[-]";
             if (state == 0) return "[999999]离线 · " + Date(row, "last") + "[-]";
             if (state == 1) return "[97ff33]在线 · 大厅[-]";
             string mode = ShortMode(row);

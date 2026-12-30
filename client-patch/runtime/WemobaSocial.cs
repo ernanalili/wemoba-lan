@@ -176,6 +176,7 @@ namespace WemobaLan
             {
                 JsonData req = Request("open");
                 req["token"] = ticket;
+                req[LanProtocol.Dnd] = WemobaLanSession.DoNotDisturb;
                 string localNick = WemobaLanSession.ResolveInGamePlayerNickname() ?? "";
                 req["name"] = WemobaWordFilter.IsPlaceholderNickname(localNick) ? "" : localNick;
                 WemobaClientSecurity.Attach(req);
@@ -270,9 +271,21 @@ namespace WemobaLan
             if (!string.IsNullOrEmpty(account)) pendingProfileAccount = account;
         }
 
+        internal static void TogglePresence()
+        {
+            bool dnd = !WemobaLanSession.DoNotDisturb;
+            WemobaLanSession.DoNotDisturb = dnd;
+            if (dnd) WemobaSocialPanel.ClearInvitations();
+            if (!opened || !wire.IsConnected || ticket != WemobaAccountAuth.CurrentToken) return;
+            JsonData req = Request(LanProtocol.SocialPresence);
+            req[LanProtocol.Dnd] = dnd;
+            wire.SendJson(MsgType.SOCIAL_REQ, req);
+        }
+
         internal static bool CanInvite(JsonData row)
         {
             return Ready && row != null && WemobaLanSession.IsOnlineRoom && WemobaLanSession.RoomHeroSelectSignal == 0 &&
+                !LanProtocol.GetBool(row, LanProtocol.Dnd, false) &&
                 LanProtocol.GetBool(row, "available", false) &&
                 LanProtocol.GetString(row, "account", "") != Account &&
                 LanProtocol.GetString(row, "room", "") != WemobaLanSession.RoomCode;

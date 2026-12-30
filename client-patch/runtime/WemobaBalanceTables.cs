@@ -210,6 +210,8 @@ namespace WemobaLan
                     JsonData b = a["astBuffList"][i];
                     buff.iID = (int)b["iID"];
                     buff.iBuffID = (int)b["iBuffID"];
+                    if (buff.iBuffID == 14080002 && buff.iID == 32) buff.iID = 132;
+                    else if (buff.iBuffID == 14090002 && buff.iID == 33) buff.iID = 133;
                     buff.iPriority = (int)b["iPriority"];
                     GameDataMgr.StringToDBBytes(buff.szDesc, (string)b["szDesc"]);
                 }

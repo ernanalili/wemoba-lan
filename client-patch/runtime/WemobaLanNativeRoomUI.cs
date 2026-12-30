@@ -1465,6 +1465,73 @@ namespace WemobaLan
             }
         }
 
+        internal static bool FriendsCollapsed { get; private set; }
+
+        private static void ToggleRoomFriends(GameObject button)
+        {
+            if (button == null || button.transform.parent == null) return;
+            PVPTeamPanelCtrl panel = button.transform.parent.GetComponent(typeof(PVPTeamPanelCtrl)) as PVPTeamPanelCtrl;
+            if (panel == null) return;
+            FriendsCollapsed = !FriendsCollapsed;
+            if (WemobaOfflineCustomRoom.IsActive) WemobaOfflineCustomRoom.RefreshTeamPanel(panel);
+            else ApplyTeamPanelLayoutAndTypography(panel);
+            if (!FriendsCollapsed) RefreshRoomFriends(button);
+        }
+
+        private static void RefreshRoomFriends(GameObject button)
+        {
+            WemobaSocial.ForceSync();
+            Messenger.Broadcast("UI_PlayerOnlineStateRes");
+            WemobaSocialNative.BindNative();
+        }
+
+        private static void ToggleRoomPresence(GameObject button)
+        {
+            WemobaSocial.TogglePresence();
+            UILabel label = button.GetComponentInChildren(typeof(UILabel)) as UILabel;
+            if (label != null) label.text = WemobaLanSession.DoNotDisturb ? "勿扰" : "在线";
+        }
+
+        private static void RoomTab(PVPTeamPanelCtrl panel, string name, float x, string text,
+            UIEventListener.VoidDelegate click)
+        {
+            Transform tab = panel.transform.Find(name);
+            if (tab == null)
+            {
+                GameObject go = NGUITools.AddChild(panel.gameObject, panel.acvBtn);
+                if (go == null) return;
+                go.name = name;
+                tab = go.transform;
+                DisableAnchorIfPresent(go);
+                tab.localScale = Vector3.one;
+                UIButton native = go.GetComponent(typeof(UIButton)) as UIButton;
+                if (native != null && native.onClick != null) native.onClick.Clear();
+                UIEventListener.Get(go).onClick = click;
+                UISprite bg = go.GetComponent(typeof(UISprite)) as UISprite;
+                if (bg != null)
+                {
+                    bg.width = 60;
+                    bg.height = 38;
+                    bg.depth = 40;
+                    NGUITools.UpdateWidgetCollider(go);
+                }
+                Collider col = go.GetComponent(typeof(Collider)) as Collider;
+                if (col != null) col.enabled = true;
+                go.SetActive(true);
+            }
+            if (!tab.gameObject.activeSelf) tab.gameObject.SetActive(true);
+            tab.localPosition = new Vector3(x, 252f, 0f);
+            UILabel label = tab.GetComponentInChildren(typeof(UILabel)) as UILabel;
+            if (label == null) return;
+            label.transform.localPosition = Vector3.zero;
+            label.width = 54;
+            label.height = 30;
+            label.fontSize = 19;
+            label.depth = 41;
+            label.alignment = NGUIText.Alignment.Center;
+            label.text = text;
+        }
+
         public static void ApplyTeamPanelLayoutAndTypography(PVPTeamPanelCtrl panel)
         {
             if (panel == null || panel.transform == null)
@@ -1492,6 +1559,9 @@ namespace WemobaLan
                 float sideExpand = isWidescreen ? Mathf.Max(0f, extraHalfW - 14f) : 0f;
                 float rightChildCompensateX = 2f * sideExpand;
 
+                bool custom = WemobaLanSession.IsOnlineRoom || WemobaOfflineCustomRoom.IsActive;
+                bool collapsed = custom && FriendsCollapsed;
+
                 // 1. Left_logic (contains BOTH left map/chat AND right '我的好友' children at hardcoded +760/+766/+790!)
                 Transform leftLogicTr = panel.transform.Find("Left_logic");
                 if (leftLogicTr != null)
@@ -1510,17 +1580,22 @@ namespace WemobaLan
                     if (checkboxTr != null)
                     {
                         Vector3 cbOrig = GetOrCacheRoomOrigLocalPos(checkboxTr, false, Vector3.zero);
-                        SetRoomLocalPosXY(checkboxTr, cbOrig.x + rightChildCompensateX, cbOrig.y, cbOrig.z);
+                        // Reserve the outer 70 units for the fold tab without distorting the native text.
+                        checkboxTr.localScale = custom ? new Vector3(.72f, .72f, 1f) : Vector3.one;
+                        SetRoomLocalPosXY(checkboxTr, cbOrig.x + rightChildCompensateX - (custom ? 36f : 0f), cbOrig.y, cbOrig.z);
+                        checkboxTr.gameObject.SetActive(!collapsed);
                     }
                     Transform myFriendTr = leftLogicTr.Find("info/myfriend");
                     if (myFriendTr != null)
                     {
+                        myFriendTr.gameObject.SetActive(!collapsed);
                         Vector3 mfOrig = GetOrCacheRoomOrigLocalPos(myFriendTr, false, Vector3.zero);
                         SetRoomLocalPosXY(myFriendTr, mfOrig.x + rightChildCompensateX, mfOrig.y, mfOrig.z);
                     }
                     Transform bg02Tr = leftLogicTr.Find("bg/bg02");
                     if (bg02Tr != null)
                     {
+                        bg02Tr.gameObject.SetActive(!collapsed || WemobaOfflineCustomRoom.IsActive);
                         Vector3 b2Orig = GetOrCacheRoomOrigLocalPos(bg02Tr, false, Vector3.zero);
                         SetRoomLocalPosXY(bg02Tr, b2Orig.x + rightChildCompensateX, b2Orig.y, b2Orig.z);
                     }
@@ -1667,6 +1742,28 @@ namespace WemobaLan
                     }
                     SetRoomLocalPosXY(panel.mapTxt.transform, mapCenterX, mapTxtOrig.y, mapTxtOrig.z);
                     panel.mapTxt.MarkAsChanged();
+                }
+
+                if (panel.PlayerStateBtn != null)
+                {
+                    UIEventListener refresh = UIEventListener.Get(panel.PlayerStateBtn);
+                    refresh.onClick -= RefreshRoomFriends;
+                    if (custom) refresh.onClick += RefreshRoomFriends;
+                }
+                if (custom && panel.acvBtn != null)
+                {
+                    float edge = Mathf.Min(halfSafeW, 568f + sideExpand);
+                    RoomTab(panel, "WemobaPresence", 278f,
+                        WemobaLanSession.DoNotDisturb ? "勿扰" : "在线", ToggleRoomPresence);
+                    RoomTab(panel, "WemobaFriends", edge - 38f,
+                        FriendsCollapsed ? "展开" : "收纳", ToggleRoomFriends);
+                }
+                else
+                {
+                    Transform presence = panel.transform.Find("WemobaPresence");
+                    Transform friends = panel.transform.Find("WemobaFriends");
+                    if (presence != null) presence.gameObject.SetActive(false);
+                    if (friends != null) friends.gameObject.SetActive(false);
                 }
 
                 // 7. Ensure top Money bar '<' back button & currency strip also snap to 21:9 safe edges immediately

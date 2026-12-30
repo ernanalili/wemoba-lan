@@ -267,6 +267,9 @@ namespace WemobaLan
 
     public static class LanProtocol
     {
+        internal const string SocialPresence = "presence";
+        internal const string Dnd = "dnd";
+
         // PlaySkill t2: bit 0 manual, bits 1..30 friend actor, bit 31 wheel drag.
         internal const int WheelDrag = int.MinValue;
         internal const int FriendMask = 0x7ffffffe;

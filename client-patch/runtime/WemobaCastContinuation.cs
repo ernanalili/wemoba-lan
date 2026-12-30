@@ -119,7 +119,8 @@ namespace WemobaLan
         {
             int id = args.skillID;
             int group = id / 100;
-            if (id != 7000001 && (id % 100 > 4 || (group != 15402 && group != 16311 &&
+            bool displacement = group == 17601 || group == 16002 || group == 16012;
+            if (id != 7000001 && (id % 100 > 4 || (!displacement && group != 15402 && group != 16311 &&
                 group != 19001 && group != 19802 && group != 18602 && group != 18804))) return false;
             BattleActor actor = ai.m_Owner;
             LogicState state = actor.behavior.logicMovement.state;
@@ -129,6 +130,9 @@ namespace WemobaLan
             if (group == 18602 && (source == 18601 || source == 18603)) return false;
             if (flow == null || state.stateId != ActorStateId.Attacking ||
                 !state.GetSkillLSMethod().IsInQianYao() || flow.skill.IsNormalSkill()) return false;
+            // Only defer a different skill that CmdPre would reject for windup.
+            // Enqueue and Drain both require the exact currently equipped variant.
+            if (displacement && (source == group || state.GetSkillLSMethod().CanTurnDir())) return false;
             if (!draining && (!LanHooks.ShouldUseAuthoritativeNav() || WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame))
                 Enqueue(actor, flow, args);
             return true;

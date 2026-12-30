@@ -365,6 +365,7 @@ export class ClientSession {
   roomCode: string | null = null;
   playerId: string | null = null;
   socialAccount: string | null = null;
+  socialDnd = false;
   authenticatedAccount: string | null = null;
   authenticatedToken: string | null = null;
   chatTimestampsMs: number[] = [];

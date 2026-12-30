@@ -62,6 +62,8 @@ namespace WemobaLan
 
         public static bool FlashGesturePreClick(MobaSkill skill, bool showText, bool preCheck)
         {
+            if (skill.skillData.iSkillId == WemobaHeroFixes.StasisId)
+                return skill.PreClick(showText, true) && WemobaHeroFixes.CanStasis(skill);
             if (WemobaHeroFixes.SmiteWindow(skill))
             {
                 if (!BattleUitls.IsArenaMode() && WemobaHeroFixes.CanSmite(skill)) return true;
@@ -94,6 +96,25 @@ namespace WemobaLan
             // Never write through an actor-backed transform (including the caster itself).
             if (aim != null && aim.type == SkillVarType.Transform)
                 aim.GetTransform().position += delta;
+        }
+
+        private static void ShiftCastEffects(SkillFlow source, LogicVector3 src, LogicVector3 landing)
+        {
+            Vector3 origin = src.ToFloat(), delta = landing.ToFloat() - origin;
+            for (int i = 0; i < source.runningNode.Count; ++i)
+            {
+                SNOnePoint point = source.runningNode[i] as SNOnePoint;
+                if (point == null || point.bIsEnd || point.CurrState != NodeState.Running ||
+                    !string.IsNullOrEmpty(point.graphicObjParent)) continue;
+                SNAttack attack = point as SNAttack;
+                EffectOnActorNode effect = point as EffectOnActorNode;
+                GameObject obj = attack != null ? attack.mEffectObj : effect != null ? effect.effObject : null;
+                if (obj == null) continue;
+                Transform visual = obj.transform;
+                if (point.graphicObjVirtualParent == "Attacker" ||
+                    (string.IsNullOrEmpty(point.graphicObjVirtualParent) && (visual.position - origin).sqrMagnitude < .01f))
+                    visual.position += delta;
+            }
         }
 
         private static bool ConsumeFlash(AISystem ai, BattleInputArgs_PlaySkill args)
@@ -182,6 +203,9 @@ namespace WemobaLan
             if (source != null)
             {
                 int tier = WemobaFlashPolicy.Tier(source.skillData.iSkillId);
+                // Panda S1 is A2 because its damage also uses the shifted aim.
+                if (tier == WemobaFlashPolicy.A1 || source.skillData.iSkillId / 100 == 14001)
+                    ShiftCastEffects(source, src, landing);
                 if (tier == WemobaFlashPolicy.A2 || tier == WemobaFlashPolicy.A3)
                 {
                     ShiftAim(source, "Target", landing - src);

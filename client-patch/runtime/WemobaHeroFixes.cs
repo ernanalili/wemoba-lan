@@ -521,6 +521,15 @@ namespace WemobaLan
             if (cmd == Bev_Command.BEVCMD_MOVEPOS && input != null && input.owner != null)
             {
                 BattleActor owner = input.owner;
+                // MOVEPOS must not end these casts before the damage outlet
+                // starts the dash / publishes the mark, or during forced travel.
+                MobaSkill cast = input.cmdCastSkillParam.mobaSkill;
+                if (cast != null)
+                {
+                    int group = cast.skillData.iSkillId / 100;
+                    if ((group == 17601 || group == 16002 || group == 16012) &&
+                        IsActorInProtectedSkillCast(owner)) return false;
+                }
                 if (owner.actorInfo != null &&
                     owner.actorInfo.behavior != null &&
                     owner.actorInfo.behavior.logicMovement != null &&
@@ -1782,6 +1791,41 @@ namespace WemobaLan
             SmiteReports.Clear();
         }
 
+        internal const int StasisId = 9000011;
+        private static readonly System.Reflection.FieldInfo StateNode = typeof(ChangeActorStateBuff).GetField(
+            "mNode", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+
+        // Buff.OnEnter has registered Vertigo, but BevActionSkill has not polled
+        // IsBreakSkill yet. Keep the same input restrictions and native exit owner.
+        internal static void PreserveStasisCast(Buff buff)
+        {
+            for (int i = 0; i < buff.lstEffects.Count; ++i)
+            {
+                ChangeActorStateBuff control = buff.lstEffects[i] as ChangeActorStateBuff;
+                if (control == null || control.effectDesc.bType != (byte)BuffEffectType.BET_DIZZY) continue;
+                Moba.Tomato.BaseNode old = (Moba.Tomato.BaseNode)StateNode.GetValue(control);
+                if (old is Moba.Tomato.PullNode) continue;
+                Moba.Tomato.PullNode guard = Moba.Tomato.PullNode.Create();
+                guard.mType = old.mType;
+                guard.SetBreakSkill(false);
+                Moba.Tomato.TomatoContainer controls = buff.owner.battleActor.mTomatoMgr;
+                controls.DelNode(old);
+                StateNode.SetValue(control, guard);
+                controls.AddNode(guard);
+            }
+        }
+
+        internal static bool CanStasis(MobaSkill skill)
+        {
+            LogicState state = skill.owner.behavior.logicMovement.state;
+            if (state == null || (!SmiteWindow(state.stateId) && state.stateId != ActorStateId.SkillStart)) return false;
+            // ActorStateNode can block both attack and spell input during a channel.
+            // These counters belong to the caster's own animation, not enemy CC.
+            bool casting = state.stateId == ActorStateId.Spell || state.stateId == ActorStateId.SkillStart ||
+                state.stateId == ActorStateId.RunAttack || state.stateId == ActorStateId.Attacking;
+            return CanIndependentCast(skill, casting);
+        }
+
         internal static bool SmiteWindow(MobaSkill skill)
         {
             if (skill.skillData.iSkillId != SmiteId) return false;
@@ -1798,6 +1842,11 @@ namespace WemobaLan
         // Mirror PreClick / IsCanCastSkill except for IsNotCastingSkill. Recheck on the input frame.
         internal static bool CanSmite(MobaSkill skill)
         {
+            return CanIndependentCast(skill, false);
+        }
+
+        private static bool CanIndependentCast(MobaSkill skill, bool allowSelfBlock)
+        {
             BattleActor owner = skill.owner.battleActor;
             BattleActorBuffCtrlEffect ctrl = owner.BuffCtrl;
             string failure = string.Empty;
@@ -1806,10 +1855,12 @@ namespace WemobaLan
                 !IsSkillCasterDisabledBeforeTrigger(skill) && !skill.IsPassive() && !skill.IsPlaying() &&
                 skill.iRestCoolDownFrames <= 0 && skill.mConsume.IsEnough() &&
                 owner.OwnerBattle.GetBattleSkillPtSystem().IsSkillUnlock(owner.actorInfo, skill.skillData.iCapIndex / 10) &&
-                !ctrl.IsInStory() && !ctrl.IsInDebuff() && ctrl.mSelfCtrl.CanNormalAttack() &&
-                ctrl.mSelfCtrl.CanCastSkill() && !owner.actorInfo.attrib.GetState(ActorStateType.EPSI_CAN_NOT_SPELL_ATTACK) &&
+                !ctrl.IsInStory() && !ctrl.IsInDebuff() &&
+                (allowSelfBlock || (ctrl.mSelfCtrl.CanNormalAttack() && ctrl.mSelfCtrl.CanCastSkill())) &&
+                !owner.actorInfo.attrib.GetState(ActorStateType.EPSI_CAN_NOT_SPELL_ATTACK) &&
                 !owner.mTomatoMgr.HasTomato(Moba.Tomato.TomatoDef.Silence) &&
-                owner.mTomatoMgr.CanCastSkillEx(skill.skillData) && owner.mTomatoMgr.CanCastSkill(ref failure);
+                owner.mTomatoMgr.CanCastSkillEx(skill.skillData) &&
+                (allowSelfBlock || owner.mTomatoMgr.CanCastSkill(ref failure));
         }
 
         private static long SmiteDistanceSq(LogicVector3 a, LogicVector3 b)
@@ -1866,18 +1917,31 @@ namespace WemobaLan
         {
             if (!SmiteWindow(skill) || !CanSmite(skill) || !SmiteTarget(skill, target)) return false;
             BattleActor owner = skill.owner.battleActor;
+            return PlayIndependentSummoner(skill, owner, target);
+        }
+
+        private static bool PlayIndependentSummoner(MobaSkill skill, BattleActor owner, BattleActor target)
+        {
+            int id = skill.skillData.iSkillId;
             SkillFlowMgr mgr = BattleDriver.Instance.skillFlowMgr;
-            string path = skill.owner.GetReplaceSkillPath(SmiteId, skill.skillData.display);
-            string key = path + "#smite";
+            string path = skill.owner.GetReplaceSkillPath(id, skill.skillData.display);
+            string key = path + (id == StasisId ? "#stasis" : "#smite");
             SkillFlow flow = mgr.GetCacheFlow(key);
             if (flow == null)
             {
                 StartNode start = (StartNode)SkillFlowMgr.ParseTemplateByLowerName(path).GetStartNode();
                 NormalAttack attack = (NormalAttack)start.output.outConnections[0].nextNodeTemplate;
                 SkillFlowTemplate effects = new SkillFlowTemplate();
-                for (int i = 0; i < attack.mQiaoYaoOut.outConnections.Count; ++i)
-                    effects.mSkillNodes.Add(attack.mQiaoYaoOut.outConnections[i].nextNodeTemplate);
-                if (start.output.outConnections.Count != 1 || attack.iId != 6 || attack.mDamageOut.outConnections.Count != 0 ||
+                NodeOutPoint output = id == StasisId ? attack.mDamageOut : attack.mQiaoYaoOut;
+                for (int i = 0; i < output.outConnections.Count; ++i)
+                    effects.mSkillNodes.Add(output.outConnections[i].nextNodeTemplate);
+                if (id == StasisId)
+                {
+                    if (attack.iId != 2 || effects.mSkillNodes.Count != 1 ||
+                        !(effects.mSkillNodes[0] is HurtNode) || effects.mSkillNodes[0].iId != 5)
+                        throw new InvalidOperationException("Unexpected stasis graph: " + path);
+                }
+                else if (start.output.outConnections.Count != 1 || attack.iId != 6 || attack.mDamageOut.outConnections.Count != 0 ||
                     effects.mSkillNodes.Count != 3 || effects.mSkillNodes[0].iId != 4 || effects.mSkillNodes[1].iId != 7 ||
                     effects.mSkillNodes[2].iId != 8 || ((HurtNode)effects.mSkillNodes[2]).OutOnStart.outConnections.Count != 1 ||
                     ((HurtNode)effects.mSkillNodes[2]).OutOnStart.outConnections[0].nextNodeTemplate.iId != 5)
@@ -1890,7 +1954,7 @@ namespace WemobaLan
                 findTarget = SkillFindTarget.FindBattleActor, bIsSetAttackState = false
             };
             owner.behavior.TriggerSkillCasting(skill, param);
-            if (IsSkillCasterDisabledBeforeTrigger(skill) || !SmiteTarget(skill, target)) return false;
+            if (IsSkillCasterDisabledBeforeTrigger(skill) || (id == StasisId ? !CanStasis(skill) : !SmiteTarget(skill, target))) return false;
             SkillInfoCarrier info = SkillInfoCarrier.New().Construct();
             info.attacker = skill.owner;
             info.mobaSkill = skill;
@@ -1902,7 +1966,7 @@ namespace WemobaLan
             int guid = mgr.PlayFlow(flow, info, domain);
             flow.state = SkillFlowState.Running;
             skill.AddFlow(new SkillFlowHandle { flow = flow, iFlowGuid = guid });
-            // NormalFinishedQianYao also clears the actor's shared CD. Pay only Smite's own costs.
+            // NormalFinishedQianYao also clears the actor's shared CD. Pay only this summoner's own costs.
             skill.DoSkillCD();
             skill.mConsume.DoConsume();
             owner.behavior.TriggerFinishQianYao(skill);
@@ -1911,10 +1975,10 @@ namespace WemobaLan
             owner.behavior.OnMobaSkillCasted(skill, info);
             owner.behavior.TriggerSkillCastFinished(skill, param);
             BattleEventTriggerMgr events = owner.OwnerBattle.GetBattleEventTriggerMgr();
-            if (events != null) events.TrigBattleActorEvent(PveSpawnEventType.PVE_SPAWN_CASTSKILL, owner, SmiteId);
+            if (events != null) events.TrigBattleActorEvent(PveSpawnEventType.PVE_SPAWN_CASTSKILL, owner, id);
             owner.m_AISystem.SetEnterBattle(true);
-            SmiteReports.Add(owner);
-            WemobaInputBuffer.Accept(owner.ActorId, SmiteId);
+            if (id == SmiteId) SmiteReports.Add(owner);
+            WemobaInputBuffer.Accept(owner.ActorId, id);
             return true;
         }
 
@@ -1928,11 +1992,18 @@ namespace WemobaLan
             BattleActor owner = ai.m_Owner;
             BattleInputArgs_PlaySkill playArgs = input.args as BattleInputArgs_PlaySkill;
             if (playArgs == null) return false;
-            if (playArgs.skillID == SmiteId)
+            if (playArgs.skillID == SmiteId || playArgs.skillID == StasisId)
             {
                 if ((LanHooks.ShouldUseAuthoritativeNav() && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame) ||
                     !ai.IsEnableCmd() || !WemobaAiVisionAndDodge.IsActorAliveValid(owner) ||
                     owner.behavior == null || owner.behavior.logicMovement == null) return true;
+                if (playArgs.skillID == StasisId)
+                {
+                    MobaSkill stasis = owner.behavior.FindMobaSkillById(StasisId);
+                    if (stasis != null && stasis.skillData.iSkillId == StasisId && CanStasis(stasis))
+                        PlayIndependentSummoner(stasis, owner, owner);
+                    return true;
+                }
                 MobaSkill smite = owner.behavior.FindMobaSkillById(SmiteId);
                 if (smite != null && smite.skillData != null && SmiteWindow(smite)) CastSmite(smite, playArgs);
                 return true;

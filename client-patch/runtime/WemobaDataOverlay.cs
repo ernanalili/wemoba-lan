@@ -56,6 +56,7 @@ namespace WemobaLan
         // SkillDesc still owns its raw TDR byte arrays here, before MobaSkillData.AddPhase.
         public static void RepairSkillFormula(SkillDesc row)
         {
+            if (row != null && row.iId == WemobaHeroFixes.StasisId) row.bDirectCast = 1;
             if (row == null || row.iId != 1720104 || row.stDefaultPhase == null ||
                 row.stDefaultPhase.astEffect == null || row.stDefaultPhase.astEffect.Length == 0) return;
             SkillEffectDesc effect = row.stDefaultPhase.astEffect[0];
@@ -67,6 +68,63 @@ namespace WemobaLan
             byte[] fixedFormula = new byte[Math.Max(effect.szEffectFormula.Length, bytes.Length + 1)];
             Buffer.BlockCopy(bytes, 0, fixedFormula, 0, bytes.Length);
             effect.szEffectFormula = fixedFormula;
+        }
+
+        // EnergyBuffLocal reads the descriptor every tick and for UI messages,
+        // whereas InitHandler snapshots it. Set both from the same match table.
+        private static readonly int[] ChargeBuffIds = { 133003, 133004, 161300, 161301, 161302, 161303, 161304, 178030, 178031 };
+        private static readonly List<BuffEffectDescCompress> ChargeEffects = new List<BuffEffectDescCompress>();
+        private static readonly List<int> ChargePeriods = new List<int>();
+
+        private static Moba.Battle chargeBattle;
+        private static Moba.LocalBattleDriver chargeLocalDriver;
+
+        // The local hook runs after base.OnDeInit has detached its battle.
+        internal static void EndLocalChargePeriods()
+        {
+            if (chargeLocalDriver != null && chargeLocalDriver.CurrentBattle == null)
+                RestoreChargePeriods(chargeBattle);
+        }
+
+        internal static void RestoreChargePeriods(Moba.Battle battle)
+        {
+            if (battle == null || battle != chargeBattle) return;
+            for (int i = 0; i < ChargeEffects.Count; ++i)
+                ChargeEffects[i].iTriggerParam1 = ChargePeriods[i];
+            ChargeEffects.Clear();
+            ChargePeriods.Clear();
+            chargeBattle = null;
+            chargeLocalDriver = null;
+        }
+
+        internal static void BeginChargePeriods(Moba.Battle battle)
+        {
+            // Retire an unfinished match before reading the global descriptors again.
+            RestoreChargePeriods(chargeBattle);
+            if (!Moba.BattleUitls.IsUNLIMITED()) return;
+            chargeBattle = battle;
+            chargeLocalDriver = Moba.BattleDriver.Instance as Moba.LocalBattleDriver;
+            GameDataMgr dm = MAMI.CoreEntry.dataMgr;
+            GameData<DataKey1, BaseConfig> configs =
+                (GameData<DataKey1, BaseConfig>)dm.gameTables[typeof(BaseConfig).GetHashCode()];
+            int rate = configs.dataTable[DataKey1.Key(182)].iValue;
+            int minimum = configs.dataTable[DataKey1.Key(183)].iValue;
+            GameData<DataKey1, BuffDescCompress> buffs =
+                (GameData<DataKey1, BuffDescCompress>)dm.gameTables[typeof(BuffDescCompress).GetHashCode()];
+            // Collect first. Every descriptor is scaled independently, exactly once.
+            for (int j = 0; j < ChargeBuffIds.Length; ++j)
+            {
+                BuffDescCompress buff = buffs.dataTable[DataKey1.Key(ChargeBuffIds[j])];
+                for (int i = 0; i < buff.astEffects.Length; ++i)
+                {
+                    BuffEffectDescCompress effect = buff.astEffects[i];
+                    if (effect.bType != 84 || effect.bTrigger != 2 || ChargeEffects.Contains(effect)) continue;
+                    ChargeEffects.Add(effect);
+                    ChargePeriods.Add(effect.iTriggerParam1);
+                }
+            }
+            for (int i = 0; i < ChargeEffects.Count; ++i)
+                ChargeEffects[i].iTriggerParam1 = Math.Max(minimum, (int)((long)ChargePeriods[i] * (10000 - rate) / 10000));
         }
 
         private static readonly object InitLock = new object();
@@ -804,9 +862,13 @@ namespace WemobaLan
                     {
                         ReassignArmPassiveGroup(armTbl.dataTable, 1327, 13270003, 25, 125);
                         ReassignArmPassiveGroup(armTbl.dataTable, 1347, 13470003, 25, 125);
-                        ReassignArmPassiveGroup(armTbl.dataTable, 1408, 14080002, 32, 132);
-                        ReassignArmPassiveGroup(armTbl.dataTable, 1409, 14090002, 33, 133);
-                        ReassignArmPassiveGroup(armTbl.dataTable, 1411, 14090002, 33, 133);
+                        // The 54xx and 64xx shops reuse both the boot and jungle passive groups.
+                        foreach (int series in new int[] { 1400, 5400, 6400 })
+                        {
+                            ReassignArmPassiveGroup(armTbl.dataTable, series + 8, 14080002, 32, 132);
+                            ReassignArmPassiveGroup(armTbl.dataTable, series + 9, 14090002, 33, 133);
+                            ReassignArmPassiveGroup(armTbl.dataTable, series + 11, 14090002, 33, 133);
+                        }
                     }
                 }
             }

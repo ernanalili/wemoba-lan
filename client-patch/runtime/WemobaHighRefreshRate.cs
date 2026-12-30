@@ -1,5 +1,7 @@
 using System;
 using System.Reflection;
+using System.Collections.Generic;
+using Moba.Skill;
 using Moba;
 using UnityEngine;
 
@@ -21,6 +23,93 @@ namespace WemobaLan
     /// </summary>
     public static class WemobaHighRefreshRate
     {
+        private struct ArrowPose
+        {
+            internal int Flow;
+            internal Vector3 Start, Target, Position;
+            internal float Progress;
+        }
+
+        // Swap only the live arrows between render frames. Never retain a pooled
+        // effect transform, and never feed a displayed position back to a node.
+        private static Dictionary<ItemArrowActor, ArrowPose> previousArrows = new Dictionary<ItemArrowActor, ArrowPose>();
+        private static Dictionary<ItemArrowActor, ArrowPose> currentArrows = new Dictionary<ItemArrowActor, ArrowPose>();
+        private static readonly List<LineEffect> lines = new List<LineEffect>();
+
+        internal static void ResetArrows()
+        {
+            previousArrows.Clear();
+            currentArrows.Clear();
+            lines.Clear();
+        }
+
+        internal static void RenderArrows(SkillFlowMgr mgr, bool behind)
+        {
+            if (mgr == null) return;
+            float advance = behind ? 1f : Mathf.Clamp01(Time.deltaTime * 15f);
+            for (int i = 0; i < mgr.playingFlow.Count; ++i)
+            {
+                SkillFlow flow = mgr.playingFlow[i];
+                if (flow.state != SkillFlowState.Running) continue;
+                for (int j = 0; j < flow.runningNode.Count; ++j)
+                {
+                    SkillNode node = flow.runningNode[j];
+                    if (node.bIsEnd || node.CurrState != NodeState.Running) continue;
+                    LineEffect line = node as LineEffect;
+                    if (line != null && line.mEndPoint is LineEffect.ArrowPoint)
+                        lines.Add(line);
+                    CreateFlyArrow fly = node as CreateFlyArrow;
+                    FlyBackArrow back = node as FlyBackArrow;
+                    if (fly == null && back == null) continue;
+                    ItemArrowActor arrow = fly != null ? fly.mArrowActor : back.mArrowActor;
+                    if (arrow == null) continue;
+                    GameObject effect = fly != null ? fly.mEffectObj : back.mEffectObj;
+                    Vector3 target = (fly != null ? fly.mPos : back._Pos).ToFloat();
+                    ArrowPose pose;
+                    if (!previousArrows.TryGetValue(arrow, out pose) || pose.Flow != flow.iGuid)
+                    {
+                        Vector3 start = arrow.mStart.ToFloat();
+                        pose = new ArrowPose { Flow = flow.iGuid, Start = start, Position = start, Target = start, Progress = 1f };
+                    }
+                    if (target != pose.Target)
+                    {
+                        pose.Start = pose.Position;
+                        pose.Target = target;
+                        // A new sample overtook the previous render segment.
+                        pose.Progress = pose.Progress + advance < 1f ? 1f : 0f;
+                    }
+                    pose.Progress = Mathf.Clamp01(pose.Progress + advance);
+                    pose.Position = Vector3.Lerp(pose.Start, pose.Target, pose.Progress);
+                    currentArrows[arrow] = pose;
+                    if (effect != null) effect.transform.position = pose.Position;
+                }
+            }
+            // SyncLineEffect reads the logical ArrowPoint. Stop overriding it as
+            // soon as HD_ChangeDest switches the endpoint to a victim's bone.
+            for (int i = 0; i < lines.Count; ++i)
+            {
+                LineEffect line = lines[i];
+                ArrowPose pose;
+                if (line.mEffectTrans == null ||
+                    !currentArrows.TryGetValue(((LineEffect.ArrowPoint)line.mEndPoint).mArrow, out pose)) continue;
+                if (line.mUseNewChainCtrl)
+                {
+                    for (int j = 0; j < line.mChains.Length; ++j) line.mChains[j].endPos = pose.Position;
+                }
+                else if (line.mGrowNowTime >= line.mGrowMaxTime && line.mLength > 0f)
+                {
+                    Vector3 dir = pose.Position - line.mEffectTrans.position;
+                    line.mEffectTrans.localScale = new Vector3(1f, 1f, dir.magnitude / line.mLength);
+                    if (dir.sqrMagnitude > .000001f) line.mEffectTrans.rotation = Quaternion.LookRotation(dir);
+                }
+            }
+            lines.Clear();
+            Dictionary<ItemArrowActor, ArrowPose> scratch = previousArrows;
+            previousArrows = currentArrows;
+            currentArrows = scratch;
+            currentArrows.Clear();
+        }
+
         private const string PrefHighFpsCapKey = "Wemoba_HighFpsCap_v1";
 
         private static bool _loaded = false;

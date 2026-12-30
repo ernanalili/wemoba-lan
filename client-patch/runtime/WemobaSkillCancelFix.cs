@@ -220,8 +220,82 @@ namespace WemobaLan
         private static readonly FingerRecognizer.FingerUpHandler _onUpDelegate = OnGlobalFingerUp;
         private static readonly FingerRecognizer.FingerUpHandler _afterUp = WemobaInputBuffer.OnPostFingerUp;
 
+        // Swipe handlers publish discrete rotations and offsets. SkillIndicateFolow
+        // only translates them in LateUpdate. Never smooth SkillHandlerMgr.areaOffset,
+        // ms_ArrowDir, joystickTouch or the final finger-up sample.
+        private struct IndicatorPose
+        {
+            internal GameObject Ring;
+            internal SkillIndicateFolow Follow;
+            internal Quaternion Rotation, TargetRotation;
+            internal Vector3 Offset, TargetOffset;
+        }
+
+        private static readonly IndicatorPose[] indicators = new IndicatorPose[5];
+        private static int indicatorFrame = -1;
+
+        private static void RenderIndicator(int index, GameObject ring, Transform actor, float blend)
+        {
+            if (ring == null || !ring.activeInHierarchy || actor == null)
+            {
+                indicators[index] = default(IndicatorPose);
+                return;
+            }
+            IndicatorPose pose = indicators[index];
+            Transform visual = ring.transform;
+            bool first = pose.Ring != ring;
+            if (first)
+            {
+                pose.Ring = ring;
+                pose.Follow = ring.GetComponent(typeof(SkillIndicateFolow)) as SkillIndicateFolow;
+                pose.Rotation = pose.TargetRotation = visual.rotation;
+            }
+            if (pose.Follow != null && !pose.Follow.IsShow)
+            {
+                indicators[index] = default(IndicatorPose);
+                return;
+            }
+            if (index != 3)
+            {
+                Quaternion sample = visual.rotation;
+                if (sample != pose.Rotation) pose.TargetRotation = sample;
+                pose.Rotation = Quaternion.Slerp(pose.Rotation, pose.TargetRotation, blend);
+                visual.rotation = pose.Rotation;
+            }
+            if (index >= 3 && pose.Follow != null)
+            {
+                Vector3 sample = pose.Follow.offset;
+                if (first) pose.Offset = pose.TargetOffset = sample;
+                else if (sample != pose.Offset) pose.TargetOffset = sample;
+                pose.Offset = Vector3.Lerp(pose.Offset, pose.TargetOffset, blend);
+                // Only SkillIndicateFolow.LateUpdate reads this presentation offset.
+                pose.Follow.offset = pose.Offset;
+            }
+            visual.position = actor.position + (pose.Follow == null ? Vector3.zero : pose.Follow.offset);
+            indicators[index] = pose;
+        }
+
+        private static void RenderIndicators()
+        {
+            if (indicatorFrame == Time.frameCount) return;
+            indicatorFrame = Time.frameCount;
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            Transform actor = owner == null || owner.actorInfo == null || owner.actorInfo.IsDead()
+                ? null : owner.actorInfo.sceneObjTransform;
+            // A 12 ms time constant fills gaps between touch events at 60/90/120 Hz.
+            float dt = Time.unscaledDeltaTime;
+            float blend = dt / (.012f + dt);
+            RenderIndicator(0, BattleIndicator.arrowSpecialDirLightRing, actor, blend);
+            RenderIndicator(1, BattleIndicator.fanSpecialDirLightRing, actor, blend);
+            RenderIndicator(2, BattleIndicator.rectangleLightRing1, actor, blend);
+            RenderIndicator(3, BattleIndicator.circSpecialAreaLightRing, actor, blend);
+            RenderIndicator(4, BattleIndicator.vrRectAreaLightRing, actor, blend);
+        }
+
         public static void ResetMatchState()
         {
+            Array.Clear(indicators, 0, indicators.Length);
+            indicatorFrame = -1;
             EndSmiteDrag();
             WemobaRespawnInputFix.Reset();
             RestoreHover();
@@ -314,6 +388,7 @@ namespace WemobaLan
                 return;
             }
 
+            RenderIndicators();
             EnsureReflection();
             if (!_listenersAttached)
             {

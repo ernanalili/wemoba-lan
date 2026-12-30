@@ -335,6 +335,7 @@ namespace WemobaLan
 
             if (!isStaleMatchDriver)
             {
+                WemobaDataOverlay.RestoreChargePeriods(mBattle);
                 WemobaSmartAiV2.ResetMatchState();
                 try { WemobaGraphicsQuality.EndBattleVisuals(); }
                 catch (Exception ex) { Debug.LogWarning("[WemobaGraphics] exit " + ex.Message); }
@@ -779,6 +780,8 @@ namespace WemobaLan
                 try
                 {
                     CurrentBattle.OnUpdate(Time.deltaTime);
+                    WemobaHighRefreshRate.RenderArrows(BattleDriver.Instance.skillFlowMgr,
+                        _stepsThisRenderFrame > 1 || WemobaLanSession.HighestReceivedFrame > _currFrame);
                     // Check after the batch, including zero backlog and short
                     // reconnects which never crossed the ten-frame threshold.
                     // At low render rates the live stream may never reach zero backlog.

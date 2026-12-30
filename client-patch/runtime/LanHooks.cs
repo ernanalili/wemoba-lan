@@ -174,6 +174,11 @@ namespace WemobaLan
 
         public static void EnsureBootstrap()
         {
+            // CoreEntry.Awake has loaded Config.ini. Keep IIPS Start and its update coroutine intact.
+            if (CoreEntry.instance != null && Application.loadedLevelName == "StartScene" &&
+                CoreEntry.memoryServerMgr.LoginCGIsPlay == 0)
+                CoreEntry.memoryServerMgr.LoginCGIsPlay = 1;
+
             try
             {
                 ApplyFrameRateAndVSync();
@@ -2845,6 +2850,7 @@ namespace WemobaLan
             _sanitizedObstructInstanceIds.Clear();
             _onlineDoorOpened = false;
             _activeOnlineFlyBackArrows.Clear();
+            WemobaHighRefreshRate.ResetArrows();
             _onlineFlyBackStates.Clear();
             ClearHoldNormalAttackState();
             _lastOnlineAdjustSkillDirMoveTime = -10f;
@@ -3877,6 +3883,7 @@ namespace WemobaLan
         public static void SyncDisableDuration(Buff buff, bool overlay)
         {
             if (buff.owner == null || buff.owner.behavior == null) return;
+            if (!overlay && buff.buffId == 30000017) WemobaHeroFixes.PreserveStasisCast(buff);
             if (overlay && buff.iRestFrames > 0)
                 buff.iRestFrames = (int)DecimalMath.Product(buff.iRestFrames, 10000L - BattleDriver.Instance.toughSys.ToughTimeRate(buff));
             if (!buff.bInDisableState || buff.iRestFrames <= 0) return;
@@ -4937,6 +4944,7 @@ namespace WemobaLan
 
         public static void OnBattleInit(Battle battle)
         {
+            WemobaDataOverlay.BeginChargePeriods(battle);
             _isHoldingAllyAvatar = false;
             _holdingAllyInfo = null;
             _hasSavedCameraMoveMode = false;
@@ -5965,6 +5973,7 @@ namespace WemobaLan
 
         public static void OnBattleComplete(Battle battle)
         {
+            WemobaDataOverlay.RestoreChargePeriods(battle);
             WemobaInputBuffer.ResetForBattle();
             WemobaHdTouchProxy.Clear();
             WemobaShopAndGems.ResetInBattlePreOrder();
@@ -7414,8 +7423,29 @@ namespace WemobaLan
                 NGUITools.UpdateWidgetCollider(widget.gameObject);
         }
 
+        private static bool _splashChecked;
+
+        // v25 mainData: the first active UITexture is Launch.warnClip, after the native movie.
+        private static void SkipLaunchWarning(UITexture texture)
+        {
+            _splashChecked = true;
+            if (Application.loadedLevelName != "Splash") return;
+            Launch launch = UnityEngine.Object.FindObjectOfType(typeof(Launch)) as Launch;
+            if (launch == null || launch.warnClip != texture.gameObject) return;
+
+            // Keep the original memory gate and low-memory dialog before replacing the two waits.
+            MethodInfo check = typeof(Launch).GetMethod("IsMemoryEnough",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, Type.EmptyTypes, null);
+            if (check == null || check.ReturnType != typeof(bool)) return;
+            bool enough = (bool)check.Invoke(launch, null);
+            launch.StopAllCoroutines(); // Launch owns only LoadStartScene.
+            launch.warnClip.SetActive(false);
+            if (enough) Application.LoadLevelAsync("StartScene");
+        }
+
         public static void AdaptNonBattleFullScreenWidget(UIWidget widget)
         {
+            if (!_splashChecked && widget is UITexture && widget != null) SkipLaunchWarning((UITexture)widget);
             if (!(widget is UITexture || widget is UISprite) || widget == null ||
                 Screen.height <= 0 || Screen.width <= 0) return;
             if (widget.width < 1000 && widget.height < 1120) return;
@@ -8449,18 +8479,9 @@ namespace WemobaLan
 
         // ---------------- Native Open-Source & Anti-Resale / Anti-Traffic-Diversion Notice ----------------
 
-        private const string FullOpenSourceNoticeText =
-            "【开源免费 · 倒卖死妈 · 引流死妈】\n" +
-            "本版本完全开源免费，仅供玩家怀旧交流与技术学习，绝不收取任何费用，也无需任何关注、进群、扫码或转发引流！\n" +
-            "凡是在闲鱼、拼多多、淘宝、抖音、B站、公众号、QQ/微信群等渠道倒卖收费、变相引流割韭菜的，倒卖死妈，引流死妈！\n" +
-            "花钱买的请立刻举报退款，遇到强制关注/付费进群请直接拉黑举报！";
-
         private const string ShortOpenSourceNoticeText =
             "【开源免费声明】本版本完全免费开源，不收费不引流，倒卖死妈、引流死妈！花钱买的请立刻举报退款！";
 
-        private static bool _noticeScheduledThisLaunch = false;
-        private static bool _noticeShownThisLaunch = false;
-        private static float _pendingColdStartNoticeTime = 0f;
         private static int _nudgedLoginVersionLabelId = 0;
 
         public static void ApplyLoginVersionNotice(LoginCtrl ctrl)
@@ -8810,16 +8831,6 @@ namespace WemobaLan
                 {
                     EnsureBootstrap();
                     EnsureCleanLobbyWorldChatNotice(null);
-                    if (_noticeShownThisLaunch || _noticeScheduledThisLaunch)
-                    {
-                        return;
-                    }
-                    if (WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
-                    {
-                        return;
-                    }
-                    _noticeScheduledThisLaunch = true;
-                    _pendingColdStartNoticeTime = Time.realtimeSinceStartup + 1.2f;
                 }
 
                 public static void TickPendingColdStartNotice()
@@ -8836,77 +8847,6 @@ namespace WemobaLan
                             EnsureCleanLobbyWorldChatNotice(null);
                         }
                     }
-
-                    if (_noticeShownThisLaunch || _pendingColdStartNoticeTime <= 0f)
-                    {
-                        return;
-                    }
-                    if (now < _pendingColdStartNoticeTime)
-                    {
-                        return;
-                    }
-                    if (WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame || BattleUitls.CurrentBattle != null)
-                    {
-                        return;
-                    }
-
-                    _noticeShownThisLaunch = true;
-                    _pendingColdStartNoticeTime = 0f;
-
-                    try
-                    {
-                        if (UICamera.ProhibitUI)
-                        {
-                            UICamera.ProhibitUI = false;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.LogWarning("[WemobaLan] Reset UICamera.ProhibitUI failed: " + ex.Message);
-                    }
-
-                    try
-                    {
-                        if (UIManager.Instance != null && UIManager.Instance._interface != null)
-                        {
-                            UIInterface mbIf;
-                            if (UIManager.Instance._interface.TryGetValue("MessageBox", out mbIf) && mbIf != null)
-                            {
-                                mbIf.Destroyed = false;
-                                if (mbIf.go == null)
-                                {
-                                    mbIf.bIsLoadWaiting = false;
-                                }
-                            }
-                        }
-                        MessageBox.Clear();
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.LogWarning("[WemobaLan] MessageBox reset/clear failed: " + ex.Message);
-                    }
-
-                    try
-                    {
-                        MessageBox.Show(
-                            FullOpenSourceNoticeText,
-                            0,
-                            null,
-                            null,
-                            MESSAGEBOXTYPE.Single,
-                            "确定",
-                            string.Empty,
-                            null,
-                            "开源免费声明",
-                            false,
-                            true);
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.LogWarning("[WemobaLan] MessageBox.Show open-source notice failed: " + ex.Message);
-                    }
-
-                    EnsureCleanLobbyWorldChatNotice(null);
                 }
 
         public static void EnsureOpenSourceNoticeMessageBoxLayout(MessageBox box)
@@ -9515,31 +9455,81 @@ namespace WemobaLan
         // HeroTrackMove from render Update(Time.deltaTime) into logic FrameTick!
         // =========================================================================
 
+        private static bool SharkPull(PullBuffEffect effect, Moba.PullMove.NearMoveNode near)
+        {
+            return near != null && !near.mRefObstacle &&
+                ((near.mPullerActor != null && near.mPullerActor.iRole == 55) ||
+                 (effect.ownerBuff != null && effect.ownerBuff.buffId == 155010));
+        }
+
         public static bool InterceptOnlinePullBuffUpdate(PullBuffEffect effect)
         {
-            return WemobaLanSession.IsOnlineGame || WemobaHeroFixes.IsWallPush(effect);
+            return WemobaLanSession.IsOnlineGame || WemobaHeroFixes.IsWallPush(effect) ||
+                SharkPull(effect, effect.mMoveNode as Moba.PullMove.NearMoveNode);
+        }
+
+        // The native float anchor belongs only to NearMoveNode.Update.
+        private static void TickSharkPull(PullBuffEffect effect, Moba.PullMove.NearMoveNode near, int frames, int fps)
+        {
+            if (WemobaLanDeterministicMoveAgent.IsNearMoveFinished(near)) return;
+            LogicVector3 origin = effect.owner.Transform.position;
+            ActorInfo puller = near.mPullerActor;
+            if (puller == null || !puller.IsVaild() || puller.IsDead() || puller.Transform == null)
+            {
+                if (ShouldUseAuthoritativeNav() && effect.owner.battleActor.ActorType == 0)
+                    effect.owner.battleActor.SetActorPosition(ProjectHeroD4(origin));
+                near.OnObstacleBlock();
+                return;
+            }
+            LogicVector3 anchor = puller.Transform.position;
+            LogicVector3 pos = origin;
+            long dx = (long)anchor.x - pos.x, dz = (long)anchor.z - pos.z;
+            long distance = ISqrt64Hooks(dx * dx + dz * dz);
+            long remaining = Math.Max(0L, distance - effect.mMinDistance);
+            long step = Math.Min(remaining, (long)effect.effectDesc.iIntParam1 * frames / fps);
+            bool arrived = step == remaining;
+            if (step > 0)
+            {
+                pos.x += (int)(dx * step / distance);
+                pos.z += (int)(dz * step / distance);
+                if (arrived && ShouldUseAuthoritativeNav() && effect.owner.battleActor.ActorType == 0)
+                {
+                    pos = SkillLandingD4(origin, pos, (int)step, false);
+                    // SkillLandingD4 may first project an obstructed source.
+                    long x = (long)pos.x - origin.x, z = (long)pos.z - origin.z;
+                    if (x * x + z * z > step * step) pos = origin;
+                }
+                effect.owner.battleActor.SetActorPosition(pos);
+            }
+            // NearMoveNode.OnObstacleBlock only calls its one-shot MoveFinished.
+            // Buff.OnExit remains responsible for releasing the move agent.
+            if (arrived) near.OnObstacleBlock();
         }
 
         public static void OnOnlinePullBuffFrameTick(PullBuffEffect effect, int iFrame)
         {
             if (effect == null || effect.mMoveNode == null || iFrame <= 0) return;
             if (WemobaHeroFixes.IsWallPush(effect)) { WemobaHeroFixes.TickWallPush(effect); return; }
-            if (!WemobaLanSession.IsOnlineGame) return;
+            Moba.PullMove.NearMoveNode near = effect.mMoveNode as Moba.PullMove.NearMoveNode;
+            bool shark = SharkPull(effect, near);
+            if (!WemobaLanSession.IsOnlineGame && !shark) return;
 
             if (effect.ownerBuff != null && (effect.ownerBuff.bFinished || effect.ownerBuff.bIsStoped))
             {
                 return;
             }
             int fps = (DecimalMath.iFramesPerSecond > 0) ? DecimalMath.iFramesPerSecond : 15;
+            if (shark)
+            {
+                TickSharkPull(effect, near, iFrame, fps);
+                return;
+            }
             float dt = (float)iFrame / (float)fps;
             if (dt > 0f)
             {
-                Moba.PullMove.NearMoveNode near = effect.mMoveNode as Moba.PullMove.NearMoveNode;
                 bool wasFinished = near != null && WemobaLanDeterministicMoveAgent.IsNearMoveFinished(near);
                 effect.mMoveNode.Update(dt);
-                // Bug #27: When an unobstructed pull finishes (e.g. Shark Hook ending at mMinDistance=2.0m
-                // while Shark stands flush against a wall), snap landing from Shark's side so target never
-                // bounces back across the wall on final ProjectHeroD4.
+                // Only non-shark native pulls use the original float anchor.
                 if (near != null && !wasFinished && !near.mRefObstacle &&
                     WemobaLanDeterministicMoveAgent.IsNearMoveFinished(near) &&
                     ShouldUseAuthoritativeNav() &&
@@ -10932,29 +10922,8 @@ namespace WemobaLan
 
         public static bool InterceptOnlineCreateFlyArrowGraphicUpdateFly(Moba.Skill.CreateFlyArrow arrow, float fGraphicDeltaTime)
         {
-            if (!WemobaLanSession.IsOnlineGame)
-            {
-                return false;
-            }
-            if (arrow == null || arrow.mEffectObj == null || arrow.mArrowActor == null)
-            {
-                return true;
-            }
-            if (arrow.mNowSpeed == arrow.mArrowSpeed)
-            {
-                // Online owns this visual-only counter until the arrow resets it
-                // to zero. Keep nanoseconds per arrow and convert the total to D4.
-                arrow.mGraphicTime += (long)((double)fGraphicDeltaTime * 1000000000.0 + 0.5);
-                long graphicD4 = arrow.mGraphicTime / 100000L;
-                long dist = arrow.mArrowSpeed * graphicD4 / 10000L + arrow.mAccDistance;
-                LogicVector3 offset = default(LogicVector3);
-                offset.x = (int)((long)arrow.mFace.x * dist / 10000L);
-                offset.y = (int)((long)arrow.mFace.y * dist / 10000L);
-                offset.z = (int)((long)arrow.mFace.z * dist / 10000L);
-                LogicVector3 visualPos = arrow.mArrowActor.mStart + offset;
-                arrow.mEffectObj.transform.position = visualPos.ToFloat();
-            }
-            return true;
+            // The post-Update pass also handles acceleration, return and attached lines.
+            return WemobaLanSession.IsOnlineGame;
         }
 
         public static void OnVarCtrlFlyEffectGraphicMarkPos(Moba.Skill.VarCtrlFlyEffectNode node)
@@ -11045,6 +11014,10 @@ namespace WemobaLan
 
         public static bool InterceptOnlineHeroTimeMoveFlyFrameUpdate(Moba.Skill.HeroTimeMove node, long lLogicDeltaTime)
         {
+            if (ShouldUseAuthoritativeNav() && node != null && !node.isJudgeObstruct &&
+                node.mActor.IsVaild() && node.mActor.battleActor.ActorType == 0 &&
+                node.logicTransform == node.mActor.battleActor.actorInfo.Transform)
+                WemobaLanDeterministicMoveAgent.MarkCrossing(node.mActor.battleActor);
             if (!WemobaLanSession.IsOnlineGame || node == null || node.logicTransform != null)
             {
                 return false;
@@ -12242,8 +12215,59 @@ namespace WemobaLan
             WemobaHeroFixes.OnPreSetDirTransformStart(node);
         }
 
+        private static LogicVector3 HorizontalOffsetD4(LogicVector3 dir, int distance)
+        {
+            long x = dir.x, z = dir.z;
+            if (x == 0 && z == 0) return default(LogicVector3);
+            // Keep sub-centimetre aim vectors precise without exceeding Int64.
+            if (x*x + z*z < 10000L * 10000L) { x *= 10000; z *= 10000; }
+            long square = x*x + z*z;
+            long length = ISqrt64Hooks(square);
+            if (length * length < square) ++length;
+            return new LogicVector3((int)(x * distance / length), 0, (int)(z * distance / length));
+        }
+
         public static void OnPreHeroTimeMoveStart(Moba.Skill.HeroTimeMove node)
         {
+            if (ShouldUseAuthoritativeNav() && !node.isJudgeObstruct && node.owner.skill != null)
+            {
+                int group = node.owner.skillData.iSkillId / 100;
+                if (group == 19201 && node.posToVar == "FrontPos")
+                {
+                    // CreatePosition samples the walking mesh before the jump. Rebuild
+                    // its offset and allow the far bank only up to the actual target.
+                    List<Moba.Skill.SkillNode> nodes = node.owner.template.mSkillNodes;
+                    for (int i = 0; i < nodes.Count; ++i)
+                    {
+                        Moba.Skill.CreatePosition create = nodes[i] as Moba.Skill.CreatePosition;
+                        if (create == null || create.posName != node.posToVar) continue;
+                        LogicVector3 src = node.GetVar(create.player).GetTransform().position;
+                        LogicVector3 target = node.GetVar(create.target).GetTransform().position;
+                        LogicVector3 toward = src - target;
+                        toward.y = 0;
+                        LogicVector3 aim = target + HorizontalOffsetD4(toward, create.backOfHit ? -create.deltaDist : create.deltaDist);
+                        int range = (int)ISqrt64Hooks(toward.magnitudeSq);
+                        node.GetVar(node.posToVar).GetTransform().position = SkillLandingD4(src, aim, range);
+                        break;
+                    }
+                }
+                else if (group == 17601 && node.posToVar == "TPos")
+                {
+                    // SetDirTransform normalizes via float magnitudeD4. Use the same
+                    // authored offset with a horizontal D4 direction for this dash.
+                    List<Moba.Skill.SkillNode> nodes = node.owner.template.mSkillNodes;
+                    for (int i = 0; i < nodes.Count; ++i)
+                    {
+                        Moba.Skill.SetDirTransform set = nodes[i] as Moba.Skill.SetDirTransform;
+                        if (set == null || set.setTo != node.posToVar || set.mSetTypeParam != 0) continue;
+                        LogicTransform start = node.GetVar(set.startPoint).GetTransform();
+                        LogicVector3 dir = node.GetVar(set.faceToPoint).GetTransform().position - start.position;
+                        if (dir.x == 0 && dir.z == 0) dir = start.faceToD4;
+                        node.GetVar(node.posToVar).GetTransform().position = start.position + HorizontalOffsetD4(dir, set.mOffset);
+                        break;
+                    }
+                }
+            }
             WemobaFlashIntent.StartMove(node.owner);
             WemobaHeroFixes.OnPreHeroTimeMoveStart(node);
         }
@@ -12285,13 +12309,12 @@ namespace WemobaLan
             node.mPos = SkillLandingD4(src, node.mPos, range);
             if (node.setRot)
             {
-                LogicVector3 dir = node.mPos - src;
-                dir.y = 0;
-                dir.NormalizeD4();
+                LogicVector3 dir = HorizontalOffsetD4(node.mPos - src, 10000);
                 actor.actorInfo.behavior.logicMovement.TurnToDir(ResolveTeleportTurnDir(dir, node));
             }
             // GoOut publishes this exact D4 point as EndPos.
             actor.SetActorPosition(node.mPos);
+            WemobaLanDeterministicMoveAgent.MarkCrossing(actor);
             return true;
         }
 
@@ -13179,6 +13202,7 @@ namespace WemobaLan
 
         public static void OnLocalDriverDeInit()
         {
+            WemobaDataOverlay.EndLocalChargePeriods();
             WemobaSuperCreepSystem.Reset();
             WemobaInputBuffer.ResetForBattle();
             WemobaHdTouchProxy.Clear();

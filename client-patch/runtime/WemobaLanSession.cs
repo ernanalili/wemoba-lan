@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v25-hf7";
+        public const string CLIENT_HOTFIX_VERSION = "v25-hf8";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -22,6 +22,16 @@ namespace WemobaLan
         private const int REPLAY_BATCH_FRAMES = 900;
         private const int REPLAY_PREFETCH_LOW_WATERMARK = 450;
         private static readonly int[] SafeFallbackHeroes = new int[] { 22, 23, 28, 29, 30, 33, 34, 35, 36, 37 };
+
+        internal static bool DoNotDisturb
+        {
+            get { return PlayerPrefs.GetInt("Wemoba_Dnd_" + WemobaAccountAuth.CurrentAccount, 0) != 0; }
+            set
+            {
+                PlayerPrefs.SetInt("Wemoba_Dnd_" + WemobaAccountAuth.CurrentAccount, value ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+        }
 
         public static readonly WemobaLanSocket Socket = new WemobaLanSocket();
 

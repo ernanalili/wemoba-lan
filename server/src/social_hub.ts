@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { AccountStore } from './account_store.ts';
-import { MsgType, ProtocolError } from './protocol.ts';
+import { MsgType, ProtocolError, SOCIAL_PRESENCE } from './protocol.ts';
 import type { ClientSession, Room } from './room_manager.ts';
 import { SocialStore, modeName } from './social_store.ts';
 import { filterSensitiveText, hasSensitiveWord, isPlaceholderNickname } from './word_filter.ts';
@@ -103,10 +103,15 @@ export class SocialHub {
     if (fromSeen && !isPlaceholderNickname(fromSeen)) return fromSeen;
     return fromAcc || account;
   }
-  private roster() {
+  // hf8 sends a boolean on open even when the viewer has DND switched off.
+  private readonly dndClients=new WeakSet<ClientSession>();
+  private roster(viewer:ClientSession) {
+    const supportsDnd=this.dndClients.has(viewer);
     return this.accounts.socialAccounts().map(({account,nickname,avatar_id,avatar_type,frame_id,login})=>{
       const room=this.room(account);
-      const state=room ? (room.state==='IN_BATTLE'||room.state==='LOADING' ? 3 : 2) : this.online(account) ? 1 : 0;
+      const online=this.online(account);
+      const dnd=online && this.peers.get(account)?.socialDnd===true;
+      const state=room ? (room.state==='IN_BATTLE'||room.state==='LOADING' ? 3 : 2) : online ? 1 : 0;
       const cleanAcc = clean(nickname);
       const resolvedNick = (!isPlaceholderNickname(cleanAcc) && cleanAcc !== account)
         ? cleanAcc
@@ -114,8 +119,8 @@ export class SocialHub {
       return {
         account, nickname: resolvedNick,
         avatar_id, avatar_type, frame_id, level: 30,
-        state, last:Math.max(login,this.store.lastSeen(account)),
-        available:this.online(account) && (!room || this.waiting(room)),
+        state:dnd && !supportsDnd ? 1 : state, last:Math.max(login,this.store.lastSeen(account)),
+        ...(supportsDnd ? {dnd} : {}), available:online && !dnd && (!room || this.waiting(room)),
         room:room?.roomCode ?? '', mode:room ? modeName(room) : '',
         count:room ? [...room.slots.values()].filter(p=>!p.isAi && p.connected).length : 0,
         capacity:room?.maxPlayers ?? 0, ...this.store.summary(account),
@@ -139,6 +144,8 @@ export class SocialHub {
       this.store.seenAt(auth.account, this.resolveNickname(auth.account));
       const previous=this.peers.get(auth.account);
       s.socialAccount=auth.account;
+      if (typeof req.dnd==='boolean') this.dndClients.add(s);
+      s.socialDnd=req.dnd===true;
       s.authenticatedToken=auth.token;
       this.peers.set(auth.account,s);
       this.changed();
@@ -151,6 +158,16 @@ export class SocialHub {
     const auth=this.accounts.verifyToken(s.authenticatedToken,'bearer');
     if (this.peers.get(id)!==s || !auth.ok) return s.close('social_expired');
     const send=(body:unknown)=>s.sendJson(MsgType.SOCIAL_EVENT,body);
+
+    if (req.op===SOCIAL_PRESENCE) {
+      if (typeof req.dnd!=='boolean') throw new ProtocolError('INVALID_ARGUMENT','勿扰状态无效');
+      this.dndClients.add(s);
+      if (s.socialDnd!==req.dnd) {
+        s.socialDnd=req.dnd;
+        this.changed();
+      }
+      return;
+    }
 
     if (req.op==='update_profile') {
       const key = id + ':profile';
@@ -178,7 +195,7 @@ export class SocialHub {
         }
       }
       this.changed();
-      const rows = this.roster();
+      const rows = this.roster(s);
       const me = rows.find(v => v.account === id)!;
       send({ op: 'profile', row: me, ...this.store.detail(id) });
       return;
@@ -187,7 +204,7 @@ export class SocialHub {
     if (req.op==='open' || req.op==='sync' || req.op==='list' || req.op==='profile') {
       if ((this.requests.get(s) ?? 0)>now) return send({op:'wait',request:req.op});
       this.requests.set(s,now+200);
-      const rows=this.roster();
+      const rows=this.roster(s);
       const me=rows.find(v=>v.account===id)!;
       if (req.op==='sync' || req.op==='open') {
         for (let i=0;i<rows.length;i+=64)
@@ -241,6 +258,7 @@ export class SocialHub {
     this.ready(room);
     const to=req.account;
     if (typeof to!=='string' || to===id || !this.online(to)) throw new ProtocolError('OFFLINE','对方不在线');
+    if (this.peers.get(to)!.socialDnd) return send({op:'notice',message:'对方已开启勿扰模式'});
     const targetRoom=this.room(to);
     if (targetRoom===room) throw new ProtocolError('BUSY','对方已在本房间');
     if (targetRoom && !this.waiting(targetRoom)) throw new ProtocolError('BUSY','对方已选人或开局');

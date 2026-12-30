@@ -17,6 +17,7 @@ namespace WemobaLan
         private static readonly int[] kinds = { 1, 11, 12, 13, 14, 15 };
         private static readonly Dictionary<ulong, JsonData> byUid = new Dictionary<ulong, JsonData>();
         private static readonly Dictionary<string, JsonData> byAccount = new Dictionary<string, JsonData>(StringComparer.OrdinalIgnoreCase);
+        private static string inviteOwner;
         private static readonly Dictionary<string, float> inviteSentUntil = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
         private static readonly FieldInfo DetailRoleField = typeof(FriendDetailNewCtrl).GetField(
             "m_roleID", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
@@ -68,7 +69,11 @@ namespace WemobaLan
             GodxLeaderboards.bots.Clear();
             byUid.Clear();
             byAccount.Clear();
-            inviteSentUntil.Clear();
+            if (!WemobaAccountAuth.IsLoggedIn || inviteOwner != WemobaSocial.Account)
+            {
+                inviteSentUntil.Clear();
+                inviteOwner = null;
+            }
             SNGFriendDataCache.GetSortedSNGFriendInfoList().Clear();
             GodxLeaderboards.accounts.Clear();
             GodxLeaderboards.boards.Clear();
@@ -105,7 +110,11 @@ namespace WemobaLan
                 string account = LanProtocol.GetString(row, "account", "");
                 if (item != null && item.sendBtn == go)
                 {
-                    inviteSentUntil[account] = Time.realtimeSinceStartup + 30f;
+                    if (!WemobaSocial.CanInvite(row)) return;
+                    float now = Time.realtimeSinceStartup;
+                    if (IsInvitePending(account, now)) return;
+                    inviteOwner = WemobaSocial.Account;
+                    inviteSentUntil[account] = now + 30f;
                     WemobaSocial.Invite(account);
                     try { item.ResetBtn(true); } catch { }
                 }
@@ -149,8 +158,9 @@ namespace WemobaLan
 
             try
             {
-                PVPTeamPanelCtrl panel = WemobaLanNativeRoomUI.ActiveTeamPanel;
-                if (WemobaLanSession.IsOnlineRoom && panel != null && panel.gameObject != null && panel.gameObject.activeInHierarchy)
+                PVPTeamPanelCtrl panel = WemobaOfflineCustomRoom.IsActive
+                    ? WemobaOfflineCustomRoom.ActiveTeamPanel : WemobaLanNativeRoomUI.ActiveTeamPanel;
+                if ((WemobaLanSession.IsOnlineRoom || WemobaOfflineCustomRoom.IsActive) && panel != null && panel.gameObject != null && panel.gameObject.activeInHierarchy)
                 {
                     float now = Time.realtimeSinceStartup;
                     Component[] items = panel.gameObject.GetComponentsInChildren(typeof(PVPTeamFriendItemCtrl), false);
@@ -165,7 +175,6 @@ namespace WemobaLan
                             string account = LanProtocol.GetString(row, "account", "");
                             bool canInvite = WemobaSocial.CanInvite(row);
                             bool recentlySent = canInvite && IsInvitePending(account, now);
-                            if (!canInvite && account.Length > 0) inviteSentUntil.Remove(account);
 
                             if (item.sendBtn != null)
                             {
@@ -323,7 +332,10 @@ namespace WemobaLan
             installed.Clear();
             byUid.Clear();
             byAccount.Clear();
-            inviteSentUntil.Clear();
+            float now = Time.realtimeSinceStartup;
+            List<string> invited = new List<string>(inviteSentUntil.Keys);
+            for (int i = 0; i < invited.Count; ++i)
+                IsInvitePending(invited[i], now);
             GodxLeaderboards.accounts.Clear();
 
             for (int i = 0; i < directory.Count; i++)

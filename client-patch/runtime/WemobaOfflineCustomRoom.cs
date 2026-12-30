@@ -104,6 +104,7 @@ namespace WemobaLan
 
         // Active panel references & UI caches
         private static PVPTeamPanelCtrl _activeTeamPanel = null;
+        internal static PVPTeamPanelCtrl ActiveTeamPanel { get { return _activeTeamPanel; } }
         private static PVPHeroSelectCtrl _activeHeroSelectPanel = null;
         private static GameObject _deckRoot = null;
         private static PVPTeamPanelCtrl _deckOwnerPanel = null;
@@ -210,6 +211,10 @@ namespace WemobaLan
 
         public static void Tick()
         {
+            if (IsActive && !IsPickingHero && !IsInBattle && _activeTeamPanel != null &&
+                _activeTeamPanel.gameObject.activeInHierarchy &&
+                (_deckScreenW != Screen.width || _deckScreenH != Screen.height))
+                RefreshTeamPanel(_activeTeamPanel);
             if (IsPickingHero) WemobaLanAramBenchUI.KeepLayout(_activeHeroSelectPanel);
             if (_pendingHeroSelectExit && IsActive && !IsPickingHero && !IsInBattle)
             {
@@ -789,37 +794,26 @@ namespace WemobaLan
             }
         }
 
+        private static int _deckScreenW, _deckScreenH;
+
         private static void EnsureOfflineCustomDeck(PVPTeamPanelCtrl panel)
         {
             if (panel == null) return;
-            // Real right-hand friend sidebar container is PVPType01/Left_logic/info/myfriend (friendScrollView.parent),
-            // whereas panel.rightObj is Right_logic at (0,0,0) over the 10-slot center area!
-            Transform sidebarParent = (panel.friendScrollView != null && panel.friendScrollView.transform != null && panel.friendScrollView.transform.parent != null)
-                ? panel.friendScrollView.transform.parent
-                : ((panel.rightObj != null) ? panel.rightObj.transform : null);
-            if (sidebarParent == null) return;
-
-            // Snapshot & hide native right sidebar friend-list widgets once
-            if (panel.lineTxt != null) SaveAndHideRightWidget(panel.lineTxt.gameObject);
-            if (panel.myFriendTxt != null) SaveAndHideRightWidget(panel.myFriendTxt.gameObject);
-            if (panel.myFriendTxt2 != null) SaveAndHideRightWidget(panel.myFriendTxt2.gameObject);
+            _deckScreenW = Screen.width;
+            _deckScreenH = Screen.height;
+            Transform sidebar = panel.transform.Find("Left_logic/info/myfriend");
+            if (sidebar == null) return;
+            // The friend roots are toggled as a unit. Leave child visibility to native roster refreshes.
             SaveAndHideRightWidget(panel.acvBtn);
-            SaveAndHideRightWidget(panel.noFriendObj);
-            if (panel.friendScrollView != null) SaveAndHideRightWidget(panel.friendScrollView.gameObject);
-            SaveAndHideRightWidget(panel.invitePlatformFriend);
-            SaveAndHideRightWidget(panel.gildBtn);
-            SaveAndHideRightWidget(panel.PlayerStateBtn);
-            SaveAndHideRightWidget(panel.chatTab);
-            if (panel.tabList != null)
+            if (!WemobaLanNativeRoomUI.FriendsCollapsed)
             {
-                for (int i = 0; i < panel.tabList.Count; i++)
-                {
-                    SaveAndHideRightWidget(panel.tabList[i]);
-                }
+                if (_deckRoot != null) _deckRoot.SetActive(false);
+                return;
             }
 
             if (_deckRoot != null && _deckOwnerPanel == panel)
             {
+                _deckRoot.transform.localPosition = sidebar.localPosition;
                 if (!_deckRoot.activeSelf) _deckRoot.SetActive(true);
                 return;
             }
@@ -832,9 +826,9 @@ namespace WemobaLan
             _deckOwnerPanel = panel;
 
             _deckRoot = new GameObject("__WemobaOfflineCustomDeck__");
-            _deckRoot.layer = sidebarParent.gameObject.layer;
-            _deckRoot.transform.parent = sidebarParent;
-            _deckRoot.transform.localPosition = Vector3.zero;
+            _deckRoot.layer = sidebar.gameObject.layer;
+            _deckRoot.transform.parent = sidebar.parent;
+            _deckRoot.transform.localPosition = sidebar.localPosition;
             _deckRoot.transform.localRotation = Quaternion.identity;
             _deckRoot.transform.localScale = Vector3.one;
 
