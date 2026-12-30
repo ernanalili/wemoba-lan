@@ -98,10 +98,10 @@ namespace WemobaLan
         // Multi-child containers whose root pivot is offset from their visual center in local NGUI space.
         static Vector3 VisualLocalOffset(int i)
         {
+            if (i == 1) return new Vector3(9f, -9f, 0f);
             if (i == BuffBar) return new Vector3(41f, -165f, 0f);
-            if (i == ScoreBar) return new Vector3(95f, 0f, 0f);
+            if (i == ScoreBar) return new Vector3(100f, 0f, 0f);
             if (i == TargetBar) return new Vector3(-30f, 0f, 0f);
-            if (i == VoiceBar) return new Vector3(0f, -141f, 0f);
             return Vector3.zero;
         }
 
@@ -181,7 +181,7 @@ namespace WemobaLan
             }
             Bind(BuffBar, buffRoot);
 
-            // 18/20/21/23: GamePlay Panel widgets (Chat/Switch, ScoreBoard, HeroTargetHead, Voice)
+            // 18/20/21: GamePlay Panel widgets (Chat/Switch, ScoreBoard, HeroTargetHead); VoiceBar (23) disabled
             Transform gpPanel = game != null ? game.transform.Find("Panel") : null;
             if (gpPanel != null)
             {
@@ -191,9 +191,8 @@ namespace WemobaLan
                 Bind(ScoreBar, score != null ? score.gameObject : null);
                 Transform target = gpPanel.Find("HeroTargetHead");
                 Bind(TargetBar, target != null ? target.gameObject : null);
-                Transform voice = gpPanel.Find("Voice");
-                Bind(VoiceBar, (voice != null && voice.gameObject.activeInHierarchy) ? voice.gameObject : null);
             }
+            Bind(VoiceBar, null);
 
             // 19: 快捷语 (active FastChat in 5v5 / 大乱斗)
             GameObject fcGo = null;
@@ -208,13 +207,8 @@ namespace WemobaLan
             }
             Bind(FastChatBtn, fcGo);
 
-            // 22: 地图信号 (MobaMiniMap.signalSel) & fallback Voice under MiniMap
+            // 22: 地图信号 (MobaMiniMap.signalSel)
             Bind(SignalBtn, (map != null && map.signalSel != null && map.signalSel.activeInHierarchy) ? map.signalSel : null);
-            if ((Nodes[VoiceBar] == null || Nodes[VoiceBar].root == null) && map != null)
-            {
-                Transform mv = map.transform.Find("MiniMap/Voice");
-                if (mv != null && mv.gameObject.activeInHierarchy) Bind(VoiceBar, mv.gameObject);
-            }
         }
 
         static void Discover()
@@ -342,7 +336,7 @@ namespace WemobaLan
 
         static void Apply(int i)
         {
-            if (i == 2 || i == 3 || i == 7) return;
+            if (i == 2 || i == 3 || i == 7 || i == VoiceBar) return;
             Binding b = Nodes[i];
             if (b == null || b.root == null) return;
             Setting a = Layouts[plan, i];
