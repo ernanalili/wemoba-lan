@@ -108,7 +108,10 @@ namespace WemobaLan
                     if (nextName != prevName) Messenger.Broadcast("UI_NameSetSuccess");
                     // Pass false so MainMenuCtrl refreshes avatar silently without showing "头像更换成功" popup!
                     if (nextLogo != prevLogo || nextType != prevType)
+                    {
+                        WemobaAvatarPickerHelper.RefreshOwnAvatarVisuals();
                         LanHooks.BroadcastTyped1("UI_RoleHeadChange", false);
+                    }
                     if (nextFrame != prevFrame || nextLogo != prevLogo || nextType != prevType)
                         Messenger.Broadcast("UI_RoleBorderChange");
                 }

@@ -159,7 +159,7 @@ namespace WemobaLan
             if (!Ready) return;
             if (now >= nextProfileCheck)
             {
-                nextProfileCheck = now + 0.6f;
+                nextProfileCheck = now + 0.25f;
                 CheckLocalProfileEdits();
             }
             if (pendingProfileAccount.Length != 0)
@@ -221,12 +221,7 @@ namespace WemobaLan
                 WemobaAccountAuth.UpdateCachedProfile(syncedNick, curLogo, curType, curFrame);
                 try
                 {
-                    if (RoleInfoCache.playerID != 0UL)
-                    {
-                        MOBAProtocol.CSSimRole existing;
-                        OtherPlayersInfoMgr.s_playerRoleInfoDict.TryGetValue(RoleInfoCache.playerID, out existing);
-                        GodxLocalProfile.SelfRole(RoleInfoCache.playerID, existing);
-                    }
+                    WemobaAvatarPickerHelper.RefreshOwnAvatarVisuals();
                     Messenger.Broadcast("UI_RoleBorderChange");
                 }
                 catch { }
