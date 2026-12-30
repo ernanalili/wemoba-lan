@@ -11,11 +11,120 @@ namespace WemobaLan
     public static class WemobaSkillCancelFix
     {
         // ---- 动态取消按钮视觉与命中参数 ----
+        private const string PrefCancelModeKey = "Wemoba_SkillCancelMode_v1";
+        internal const int CancelModeZoneOnly = 0;
+        internal const int CancelModeOuterOnly = 1;
+        internal const int CancelModeBoth = 2;
+
         private const int CancelBtnSizeNgui = 84;
-        private const int CancelBtnPanelDepth = 620;
+        private const int CancelBtnPanelDepth = 4500;
         private const float CancelHitTolerancePx = 21f;
         private const float DragRevealThresholdPx = 12f;
         private const float CancelHoverScale = 1.045f;
+        private const float NativeDefaultOutCoe = 1.5f;
+        private const float DisableOuterOutCoe = 100f;
+        private const int FastSwipeGraceMs = 2800; // 0.28s in BaseConfig 1/10000s units
+
+        private static int _cancelMode = -1;
+
+        internal static int CancelMode
+        {
+            get
+            {
+                if (_cancelMode < 0)
+                {
+                    int raw = PlayerPrefs.GetInt(PrefCancelModeKey, CancelModeBoth);
+                    _cancelMode = (raw >= 0 && raw <= 2) ? raw : CancelModeBoth;
+                }
+                return _cancelMode;
+            }
+        }
+
+        internal static bool ZoneCancelEnabled { get { return CancelMode != CancelModeOuterOnly; } }
+        internal static bool OuterCancelEnabled { get { return CancelMode != CancelModeZoneOnly; } }
+
+        internal static string ModeShortLabel
+        {
+            get
+            {
+                int m = CancelMode;
+                if (m == CancelModeZoneOnly) return "取消:指定区";
+                if (m == CancelModeOuterOnly) return "取消:拖出范围";
+                return "取消:双模式";
+            }
+        }
+
+        internal static string ModeLongLabel
+        {
+            get
+            {
+                int m = CancelMode;
+                if (m == CancelModeZoneOnly) return "取消施法：仅拖至指定取消区（防连招误取消）";
+                if (m == CancelModeOuterOnly) return "取消施法：仅原版拖出施法范围";
+                return "取消施法：双模式（指定取消区 + 拖出范围）";
+            }
+        }
+
+        internal static void CycleCancelMode(GameObject go)
+        {
+            int next = (CancelMode + 1) % 3;
+            _cancelMode = next;
+            PlayerPrefs.SetInt(PrefCancelModeKey, next);
+            PlayerPrefs.Save();
+            ApplyCancelModeToRecognizers();
+            if (!ZoneCancelEnabled && _cancelBtnVisible) HideCancelButton();
+            WemobaSkillMargin.RefreshAllLabels();
+            WemobaHomeBgSettingsUi.RefreshCancelModeLabel();
+            string tip = next == CancelModeZoneOnly
+                ? "取消施法：已切换为「仅拖至指定位置」（连招快滑永不误取消）"
+                : (next == CancelModeOuterOnly
+                    ? "取消施法：已切换为「原版拖出施法范围」（隐藏取消区按钮）"
+                    : "取消施法：已切换为「双模式」（指定位置 + 拖出范围均可用）");
+            try { TipsMgr.ShowTransParentTips(tip, Color.white, new Vector3(0f, 160f, 0f), 1.8f, string.Empty); }
+            catch { }
+        }
+
+        private static float GetNativeOutCoe()
+        {
+            // BaseConfig(242) == 15000 (1.5f) in official table; avoid generic GetGameData<T> MethodSpec.
+            return NativeDefaultOutCoe;
+        }
+
+        internal static bool IsAidDragSupported(AidSkillRecocgnize aid)
+        {
+            if (aid == null) return false;
+            SkillGestureHandle h = aid.GetHandle() as SkillGestureHandle;
+            return h != null && h.IsSuppotAid;
+        }
+
+        internal static void EnforceTapSkillOutCoe(AidSkillRecocgnize aid)
+        {
+            if (aid != null && !IsAidDragSupported(aid))
+            {
+                aid.outCoe = DisableOuterOutCoe;
+            }
+        }
+
+        private static void ApplyCancelModeToRecognizers()
+        {
+            bool outer = OuterCancelEnabled;
+            float targetOutCoe = outer ? GetNativeOutCoe() : DisableOuterOutCoe;
+            for (int i = 0; i < _cachedAids.Length; i++)
+            {
+                AidSkillRecocgnize aid = _cachedAids[i];
+                if (aid == null) continue;
+                // Bug #28: Non-draggable tap skills (TargetType.Enemy / Nothing, e.g. #90 印生花)
+                // still run AidSkillRecocgnize.CalcJoystickTouch on OnFingerUp; keep outCoe=100f so
+                // shifted aidLightRing / thumb jitter never sets isOnSide=true and silently drops the cast.
+                if (!IsAidDragSupported(aid))
+                {
+                    aid.outCoe = DisableOuterOutCoe;
+                    continue;
+                }
+                aid.outCoe = targetOutCoe;
+                if (outer) aid.CancelTime = FastSwipeGraceMs;
+            }
+        }
 
         private static readonly Color ColorRingBlue = new Color(0f, 0.7255f, 1f, 1f);
         private static readonly Color ColorRingRed = new Color(1f, 0.0784f, 0f, 1f);
@@ -33,6 +142,8 @@ namespace WemobaLan
         private static FieldInfo _fiAidCacheChild;
         private static FieldInfo _fiAidIsFingerMoved;
         private static FieldInfo _fiAidCacheJoystickTouch;
+        private static FieldInfo _fiAidCanCancelStartTime;
+        private static FieldInfo _fiAidDynamicOutDist;
 
         private static FieldInfo _fiFingerDownEvent;
         private static FieldInfo _fiFingerUpEvent;
@@ -298,14 +409,39 @@ namespace WemobaLan
                 _cachedDragRecs[i] = rawDrags[i] as SkillRecognize;
             }
 
+            ApplyCancelModeToRecognizers();
+        }
+
+        // Fix native AidSkillRecocgnize fast-swipe bug (#30): OnFingerDown leaves _canCancelStartTime == 0f,
+        // so frame-1 OnFingerStation / quick OnFingerUp computes (realtimeSinceStartup - 0) > CancelTime and
+        // cancels immediately on fast online combo swipes! Stamp _canCancelStartTime before native CalcJoystickTouch.
+        private static void EnsureFastSwipeGraceInitialized(int fingerIdx)
+        {
+            if (_fiAidCanCancelStartTime == null || fingerIdx < 0) return;
+            AidSkillRecocgnize aid = FindActiveAidForFinger(fingerIdx);
+            if (aid == null) return;
+            try
+            {
+                float start = (float)_fiAidCanCancelStartTime.GetValue(aid);
+                if (start <= 0f)
+                {
+                    _fiAidCanCancelStartTime.SetValue(aid, Time.realtimeSinceStartup);
+                    if (_fiAidDynamicOutDist != null) _fiAidDynamicOutDist.SetValue(aid, 0f);
+                }
+            }
+            catch { }
         }
 
         // Undo only our overlay BEFORE native movement. Native code then recomputes
         // its own red cross, line, ring and indicator for the new finger position.
         private static void RestoreBeforeNative(FingerEvent e)
         {
-            if (e != null && e.Finger != null && e.Finger.Index == _activeCancelFinger)
-                RestoreHover();
+            if (e != null && e.Finger != null)
+            {
+                EnsureFastSwipeGraceInitialized(e.Finger.Index);
+                if (e.Finger.Index == _activeCancelFinger)
+                    RestoreHover();
+            }
         }
 
         private static void RestoreHover()
@@ -335,6 +471,13 @@ namespace WemobaLan
             AidSkillRecocgnize activeAid = FindActiveAidForFinger(fingerIdx);
             SkillRecognize activeDrag = (activeAid == null) ? FindActiveDragForFinger(fingerIdx) : null;
             if (activeAid == null && activeDrag == null) return;
+            if (activeAid != null && !IsAidDragSupported(activeAid)) return;
+
+            if (!ZoneCancelEnabled)
+            {
+                if (_cancelBtnVisible) HideCancelButton();
+                return;
+            }
 
             bool shouldReveal = (dragDistPx >= DragRevealThresholdPx) ||
                                 (activeAid != null && activeAid.visible) ||
@@ -389,6 +532,8 @@ namespace WemobaLan
         private static void OnGlobalFingerUp(FingerEvent e)
         {
             _lastCancelledFinger = -1;
+            if (e != null && e.Finger != null)
+                EnsureFastSwipeGraceInitialized(e.Finger.Index);
             WemobaInputBuffer.OnPreFingerUp(e);
             if (e == null || e.Finger == null || !_cancelBtnVisible ||
                 e.Finger.Index != _activeCancelFinger) return;
@@ -1026,6 +1171,8 @@ namespace WemobaLan
             _fiAidCacheChild = aidType.GetField("cacheChild", instanceFields);
             _fiAidIsFingerMoved = aidType.GetField("isFingerMoved", instanceFields);
             _fiAidCacheJoystickTouch = aidType.GetField("cacheJoystickTouch", instanceFields);
+            _fiAidCanCancelStartTime = aidType.GetField("_canCancelStartTime", instanceFields);
+            _fiAidDynamicOutDist = aidType.GetField("_dynamicIncreasedOutCoreDistance", instanceFields);
 
             BindingFlags statNonPub = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
             Type frType = typeof(FingerRecognizer);

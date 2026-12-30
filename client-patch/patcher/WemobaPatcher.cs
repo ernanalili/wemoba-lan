@@ -10437,6 +10437,102 @@ namespace WemobaPatcher
                         });
                     verifiedPkg3.Add(replayEffMd);
                 }
+
+                // v25: Deterministic ArmorCoe / MagicArmorCoe (PVP & PVE pierce floor, negative-res guard,
+                // PVE MagicDef fix), BaseHitValue duplicate GET_DMG_RATE removal, and CAttr armor pierce cap
+                {
+                    TypeDefinition dmgTd = RequireType(mod, "MAMI_Logic.DamageCalculator");
+                    TypeDefinition pveDmgTd = RequireType(mod, "MAMI_Logic.PveDamageCalculator");
+                    MethodReference computeArmorHook = ImportHook(mod, hooksType, "ComputeArmorCoe", 1);
+                    MethodReference computeMagicHook = ImportHook(mod, hooksType, "ComputeMagicArmorCoe", 1);
+
+                    MethodDefinition[] armorMethods = new MethodDefinition[]
+                    {
+                        RequireMethod(dmgTd, "ArmorCoe", 0),
+                        RequireMethod(pveDmgTd, "ArmorCoe", 0)
+                    };
+                    for (int i = 0; i < armorMethods.Length; i++)
+                    {
+                        MethodDefinition m = armorMethods[i];
+                        m.Body.Variables.Clear();
+                        m.Body.ExceptionHandlers.Clear();
+                        m.Body.InitLocals = false;
+                        m.Body.Instructions.Clear();
+                        ILProcessor il = m.Body.GetILProcessor();
+                        il.Append(il.Create(OpCodes.Ldarg_0));
+                        il.Append(il.Create(OpCodes.Call, computeArmorHook));
+                        il.Append(il.Create(OpCodes.Ret));
+                        verifiedPkg3.Add(m);
+                    }
+
+                    MethodDefinition[] magicMethods = new MethodDefinition[]
+                    {
+                        RequireMethod(dmgTd, "MagicArmorCoe", 0),
+                        RequireMethod(pveDmgTd, "MagicArmorCoe", 0)
+                    };
+                    for (int i = 0; i < magicMethods.Length; i++)
+                    {
+                        MethodDefinition m = magicMethods[i];
+                        m.Body.Variables.Clear();
+                        m.Body.ExceptionHandlers.Clear();
+                        m.Body.InitLocals = false;
+                        m.Body.Instructions.Clear();
+                        ILProcessor il = m.Body.GetILProcessor();
+                        il.Append(il.Create(OpCodes.Ldarg_0));
+                        il.Append(il.Create(OpCodes.Call, computeMagicHook));
+                        il.Append(il.Create(OpCodes.Ret));
+                        verifiedPkg3.Add(m);
+                    }
+
+                    // Remove duplicate EN_ATTR_ATK_GET_DMG_RATE (48) & EN_ATTR_AP_GET_DMG_RATE (49) in BaseHitValue()
+                    // (single application remains in CalcHitValue())
+                    MethodDefinition baseHitMd = RequireMethod(dmgTd, "BaseHitValue", 0);
+                    ExpandShortBranches(baseHitMd.Body);
+                    MethodReference filterGetDmgHook = ImportHook(mod, hooksType, "FilterBaseHitGetDmgRate", 2);
+                    var bhIns = baseHitMd.Body.Instructions;
+                    int patchedGetDmgRate = 0;
+                    for (int i = 1; i < bhIns.Count; i++)
+                    {
+                        if (bhIns[i].OpCode == OpCodes.Callvirt || bhIns[i].OpCode == OpCodes.Call)
+                        {
+                            MethodReference mr = bhIns[i].Operand as MethodReference;
+                            if (mr != null && mr.Name == "GetAttr" && mr.Parameters.Count == 1 &&
+                                mr.DeclaringType != null && mr.DeclaringType.FullName == "MAMI_Logic.ActorAttribute")
+                            {
+                                Instruction prev = bhIns[i - 1];
+                                int attrCode = -1;
+                                if (prev.OpCode == OpCodes.Ldc_I4_S)
+                                {
+                                    attrCode = (sbyte)prev.Operand;
+                                }
+                                else if (prev.OpCode == OpCodes.Ldc_I4)
+                                {
+                                    attrCode = (int)prev.Operand;
+                                }
+                                if (attrCode == 48 || attrCode == 49)
+                                {
+                                    bhIns[i].OpCode = OpCodes.Call;
+                                    bhIns[i].Operand = filterGetDmgHook;
+                                    patchedGetDmgRate++;
+                                }
+                            }
+                        }
+                    }
+                    if (patchedGetDmgRate != 2)
+                    {
+                        throw new InvalidOperationException(
+                            "Expected 2 GET_DMG_RATE GetAttr calls in DamageCalculator::BaseHitValue, patched=" + patchedGetDmgRate);
+                    }
+                    verifiedPkg3.Add(baseHitMd);
+
+                    // Clamp EN_ATTR_ARMOR_PIERCE_RATE to [0, 10000] in Attr.CAttr::Init(int)
+                    MethodDefinition cAttrInitMd = RequireMethod(RequireType(mod, "Attr.CAttr"), "Init", 1);
+                    InsertBeforeEveryRet(
+                        cAttrInitMd,
+                        ImportHook(mod, hooksType, "OnPostCAttrInit", 1),
+                        il => new Instruction[] { il.Create(OpCodes.Ldarg_0) });
+                    verifiedPkg3.Add(cAttrInitMd);
+                }
             }
 
             foreach (MethodDefinition vm in verifiedPkg3)

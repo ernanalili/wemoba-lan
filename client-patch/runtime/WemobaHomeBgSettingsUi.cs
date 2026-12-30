@@ -83,6 +83,9 @@ namespace WemobaLan
         private static UILabel _inputBufferLabel;
         private static UISprite _powerSaverAllyVfxSprite;
         private static UILabel _powerSaverAllyVfxLabel;
+        private static UISprite _cancelModeSprite;
+        private static UILabel _cancelModeLabel;
+        private static UILabel _opCancelModeLabel;
 
         private const string WildRiftOpSectionName = "__WemobaWildRiftOpSection__";
         private const string CustomHudOpBtnName = "__WemobaOpCustomHud__";
@@ -319,6 +322,15 @@ namespace WemobaLan
                 out sp, out lb);
             if (sp != null) sp.color = ColorSelectedBg;
             if (lb != null) lb.color = ColorSelectedText;
+
+            UISprite cSp;
+            CloneOptionButton(
+                ctrl.openMyVideoBtn, holder.transform, "BtnOpCancelMode", WemobaSkillCancelFix.ModeShortLabel,
+                110f, 118f, 240, 48, 20,
+                new UIEventListener.VoidDelegate(WemobaSkillCancelFix.CycleCancelMode),
+                out cSp, out _opCancelModeLabel);
+            if (cSp != null) cSp.color = ColorNormalBg;
+            if (_opCancelModeLabel != null) _opCancelModeLabel.color = ColorNormalText;
         }
 
         // ==================== Tab 2: Wild Rift Target-Lock Section inside Operation Tab ====================
@@ -743,12 +755,26 @@ namespace WemobaLan
             UISprite hudSp;
             UILabel hudLb;
             CloneOptionButton(
-                btnTemplate, root.transform, "BtnLobbyCustomHud", "自定义按键布局（拖拽位置 / 大小 / 透明度）",
-                116f, -360f, 808, 50, 20,
+                btnTemplate, root.transform, "BtnLobbyCustomHud", "自定义按键布局（位置 / 大小 / 透明度）",
+                -90f, -360f, 396, 50, 19,
                 new UIEventListener.VoidDelegate(WemobaCustomHudLayout.OpenFromLobby),
                 out hudSp, out hudLb);
             if (hudSp != null) hudSp.color = ColorSelectedBg;
             if (hudLb != null) hudLb.color = ColorSelectedText;
+
+            CloneOptionButton(
+                btnTemplate, root.transform, "BtnLobbyCancelMode", WemobaSkillCancelFix.ModeLongLabel,
+                322f, -360f, 396, 50, 18,
+                new UIEventListener.VoidDelegate(WemobaSkillCancelFix.CycleCancelMode),
+                out _cancelModeSprite, out _cancelModeLabel);
+            if (_cancelModeSprite != null) _cancelModeSprite.color = ColorNormalBg;
+            if (_cancelModeLabel != null) _cancelModeLabel.color = ColorNormalText;
+        }
+
+        internal static void RefreshCancelModeLabel()
+        {
+            if (_cancelModeLabel != null) _cancelModeLabel.text = WemobaSkillCancelFix.ModeLongLabel;
+            if (_opCancelModeLabel != null) _opCancelModeLabel.text = WemobaSkillCancelFix.ModeShortLabel;
         }
 
         // ==================== Event Callbacks ====================

@@ -21,12 +21,16 @@ namespace WemobaLan
         private static float expectedHeroSectionY;
         private static int lastObservedLogoId = -1;
         private static int lastObservedLogoType = -1;
+        private static int lastBoundRenamePanelId;
+        private static string lastObservedName = "";
 
         internal static void Tick()
         {
             EnsureNativeChangeAvatarButton();
+            EnsureRoleNameSetPanelUsable();
             EnsureRoleHeadChangePanelPopulated();
             CheckOwnAvatarVisualSync();
+            CheckOwnNameVisualSync();
         }
 
         private static void OpenNativeAvatarPicker(GameObject go)
@@ -61,9 +65,8 @@ namespace WemobaLan
                 {
                     Vector3 borderPos = info.borderBtn.transform.localPosition;
                     Vector3 namePos = info.NameBtn.transform.localPosition;
-                    float gap = Mathf.Abs(borderPos.y - namePos.y);
-                    if (gap < 36f) gap = 58f;
                     float midY = (borderPos.y + namePos.y) * 0.5f;
+                    float gap = 50f;
 
                     avatarBtn = UnityEngine.Object.Instantiate(info.borderBtn) as GameObject;
                     if (avatarBtn != null)
@@ -97,6 +100,183 @@ namespace WemobaLan
                         if (col != null) col.size = new Vector3(110f, 110f, 2f);
                     }
                     UIEventListener.Get(headGo).onClick = OpenNativeAvatarPicker;
+                }
+            }
+            catch { }
+        }
+
+        // Bug #29: Fix RoleNameSetPanel Android IME input, collider, validation, confirm handler, and home top-left sync.
+        private static void EnsureRoleNameSetPanelUsable()
+        {
+            try
+            {
+                RoleNameSetCtrl panel = UnityEngine.Object.FindObjectOfType(typeof(RoleNameSetCtrl)) as RoleNameSetCtrl;
+                if (panel == null || !panel.gameObject.activeInHierarchy)
+                {
+                    lastBoundRenamePanelId = 0;
+                    return;
+                }
+                int id = panel.GetInstanceID();
+                if (lastBoundRenamePanelId == id) return;
+                lastBoundRenamePanelId = id;
+
+                if (panel.m_nameInput != null)
+                {
+                    UIInput inp = panel.m_nameInput;
+                    inp.validation = UIInput.Validation.None;
+                    inp.keyboardType = UIInput.KeyboardType.Default;
+                    inp.inputType = UIInput.InputType.Standard;
+                    inp.characterLimitType = UIInput.CharacterLimitType.None;
+                    inp.characterLimit = 16;
+                    if (inp.onChange != null) inp.onChange.Clear();
+                    BoxCollider col = inp.gameObject.GetComponent(typeof(BoxCollider)) as BoxCollider;
+                    if (col == null) col = inp.gameObject.AddComponent(typeof(BoxCollider)) as BoxCollider;
+                    if (col != null)
+                    {
+                        col.enabled = true;
+                        if (col.size.x < 40f || col.size.y < 20f)
+                        {
+                            col.size = new Vector3(402f, 54f, 4f);
+                            col.center = new Vector3(204f, 0f, 0f);
+                        }
+                    }
+                    if (RoleInfoCache.playerBase != null && RoleInfoCache.playerBase.szName != null)
+                    {
+                        string cur = (GameDataMgr.GetDBString(RoleInfoCache.playerBase.szName) ?? "").Trim();
+                        if (cur.Length > 0 && string.IsNullOrEmpty(inp.value)) inp.value = cur;
+                    }
+                }
+
+                if (panel.m_confirmBtn != null)
+                {
+                    UIEventListener.Get(panel.m_confirmBtn).onClick = OnSafeConfirmRename;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaAvatar] EnsureRoleNameSetPanelUsable failed: " + ex.Message);
+            }
+        }
+
+        private static void OnSafeConfirmRename(GameObject go)
+        {
+            try
+            {
+                RoleNameSetCtrl panel = UnityEngine.Object.FindObjectOfType(typeof(RoleNameSetCtrl)) as RoleNameSetCtrl;
+                if (panel == null || panel.m_nameInput == null) return;
+                WemobaBattleChatGuard.SyncSelectedInput(panel.m_nameInput);
+                string raw = (panel.m_nameInput.value ?? "").Trim();
+                if (raw.Length == 0)
+                {
+                    WemobaLanNativeRoomUI.ShowToast("昵称不能为空");
+                    return;
+                }
+                if (raw.Length > 16 || System.Text.Encoding.UTF8.GetByteCount(raw) > 30)
+                {
+                    WemobaLanNativeRoomUI.ShowToast("昵称最多 16 个字符（或 10 个汉字）");
+                    return;
+                }
+                for (int i = 0; i < raw.Length; i++)
+                {
+                    char c = raw[i];
+                    if (c < ' ' || c == '[' || c == ']' || c == '<' || c == '>')
+                    {
+                        WemobaLanNativeRoomUI.ShowToast("昵称不能包含特殊括号或控制字符");
+                        return;
+                    }
+                }
+                if (WemobaWordFilter.IsPlaceholderNickname(raw) || WemobaWordFilter.ContainsSensitive(raw))
+                {
+                    WemobaLanNativeRoomUI.ShowToast("昵称包含敏感词或占位名，请更换");
+                    return;
+                }
+                string oldName = (RoleInfoCache.playerBase != null && RoleInfoCache.playerBase.szName != null)
+                    ? (GameDataMgr.GetDBString(RoleInfoCache.playerBase.szName) ?? "").Trim()
+                    : "";
+                if (raw == oldName)
+                {
+                    WemobaLanNativeRoomUI.ShowToast("新昵称与当前昵称相同");
+                    return;
+                }
+
+                GodxLocalProfile.ChangeName(raw, 0u, 0);
+                WemobaAccountAuth.UpdateCachedProfile(raw, WemobaAccountAuth.CurrentAvatarId, WemobaAccountAuth.CurrentAvatarType, WemobaAccountAuth.CurrentFrameId);
+                WemobaLanSession.Nickname = raw;
+                WemobaSocial.NotifyLocalNicknameChanged(raw);
+                RefreshOwnNameVisuals(raw);
+                if (UIManager.Instance != null) UIManager.Instance.DisableInterface("RoleNameSetPanel");
+                WemobaLanNativeRoomUI.ShowToast("昵称已修改为：" + raw);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[WemobaAvatar] OnSafeConfirmRename failed: " + ex.Message);
+            }
+        }
+
+        private static void CheckOwnNameVisualSync()
+        {
+            try
+            {
+                if (RoleInfoCache.playerBase == null || RoleInfoCache.playerBase.szName == null) return;
+                string cur = (GameDataMgr.GetDBString(RoleInfoCache.playerBase.szName) ?? "").Trim();
+                if (cur.Length == 0) return;
+                bool changed = cur != lastObservedName;
+                if (changed) lastObservedName = cur;
+
+                // Ensure top-left MainMenuCtrl displays the current name when returning from FriendDetail.
+                MainMenuCtrl menu = UnityEngine.Object.FindObjectOfType(typeof(MainMenuCtrl)) as MainMenuCtrl;
+                if (menu != null && menu.RoleHead != null && menu.RoleHead.nameTxt != null &&
+                    menu.RoleHead.nameTxt.text != cur)
+                {
+                    menu.RoleHead.UpdateName(cur);
+                    if (menu.RoleHead.nameTxt.text != cur) menu.RoleHead.nameTxt.text = cur;
+                }
+                if (changed) RefreshOwnNameVisuals(cur);
+            }
+            catch { }
+        }
+
+        internal static void RefreshOwnNameVisuals(string newName)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(newName)) return;
+                lastObservedName = newName;
+                if (RoleInfoCache.playerBase != null && RoleInfoCache.playerID != 0UL)
+                {
+                    CSSimRole existing;
+                    OtherPlayersInfoMgr.s_playerRoleInfoDict.TryGetValue(RoleInfoCache.playerID, out existing);
+                    GodxLocalProfile.SelfRole(RoleInfoCache.playerID, existing);
+                }
+                UnityEngine.Object[] menus = UnityEngine.Object.FindObjectsOfType(typeof(MainMenuCtrl));
+                if (menus != null)
+                {
+                    for (int i = 0; i < menus.Length; i++)
+                    {
+                        MainMenuCtrl m = menus[i] as MainMenuCtrl;
+                        if (m != null && m.RoleHead != null)
+                        {
+                            m.RoleHead.UpdateName(newName);
+                            if (m.RoleHead.nameTxt != null) m.RoleHead.nameTxt.text = newName;
+                        }
+                    }
+                }
+                MoneyBarCtrl bar = UnityEngine.Object.FindObjectOfType(typeof(MoneyBarCtrl)) as MoneyBarCtrl;
+                if (bar != null && bar.RoleHeadCtrl != null && bar.RoleHeadCtrl.RoleHead != null)
+                {
+                    bar.RoleHeadCtrl.RoleHead.UpdateName(newName);
+                    if (bar.RoleHeadCtrl.RoleHead.nameTxt != null) bar.RoleHeadCtrl.RoleHead.nameTxt.text = newName;
+                }
+                FriendDetailNewCtrl detail = UnityEngine.Object.FindObjectOfType(typeof(FriendDetailNewCtrl)) as FriendDetailNewCtrl;
+                if (detail != null && detail.m_NameLabel != null && detail.myInfo != null && detail.myInfo.gameObject.activeInHierarchy)
+                {
+                    detail.m_NameLabel.text = newName;
+                }
+                MyInfoCtrl info = UnityEngine.Object.FindObjectOfType(typeof(MyInfoCtrl)) as MyInfoCtrl;
+                if (info != null && info.roleHeadCtrl != null)
+                {
+                    info.roleHeadCtrl.UpdateName(newName);
+                    if (info.roleHeadCtrl.nameTxt != null) info.roleHeadCtrl.nameTxt.text = newName;
                 }
             }
             catch { }

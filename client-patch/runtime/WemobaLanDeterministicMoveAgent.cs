@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using UnityEngine;
 using MAMI_Logic;
 using Moba;
 using Moba.Move;
 using Moba.MeshMap;
+using Moba.PullMove;
 using Moba.Skill;
 
 namespace WemobaLan
@@ -36,6 +38,10 @@ namespace WemobaLan
             new List<WemobaLanDeterministicMoveAgent>(128);
         private static readonly Dictionary<int, WemobaLanDeterministicMoveAgent> sAgentByActorId =
             new Dictionary<int, WemobaLanDeterministicMoveAgent>(128);
+        private static readonly FieldInfo FiNearMoveFinished =
+            typeof(NearMoveNode).GetField("bMoveFinished", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        private static readonly FieldInfo FiNearPullerBeginPos =
+            typeof(NearMoveNode).GetField("mPullerBeginPos", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
         // Largest validated corridor is bounded by 1145 polygons plus endpoints.
         private static readonly int[] pathX = new int[1152], pathZ = new int[1152];
@@ -246,10 +252,22 @@ namespace WemobaLan
                 {
                     LogicTransform lt = actor.actorInfo.Transform;
                     LogicVector3 pos = lt.position;
+                    PullBuffEffect activePull = null;
                     bool flying = (ag._forcedMoveThisTick || actor.mSkillState.bInSkillMove) &&
                                   ag.ResolveSkillMoves();
+                    if (!flying && ag._forcedMoveThisTick)
+                    {
+                        activePull = FindActiveUnobstructedPull(actor);
+                        if (activePull != null) flying = true;
+                    }
                     bool blocked = !ag._chargeThisTick && ag._forcedMoveThisTick && ag._hasPreTickLogicPos &&
                         LanHooks.Nav.ClipBuildingD4(ag._preTickLogicPos.x, ag._preTickLogicPos.z, ref pos.x, ref pos.z);
+                    if (blocked && activePull != null && activePull.mMoveNode != null)
+                    {
+                        // Bug #27: Building collision during unobstructed pull must end pull immediately
+                        // instead of stalling the victim in 5.0s PassiveMove CC against a tower/crystal.
+                        activePull.mMoveNode.OnObstacleBlock();
+                    }
                     if (!ag._chargeThisTick && (blocked || !flying))
                         pos = LanHooks.ProjectHeroD4(pos);
                     if (pos.x != lt.position.x || pos.z != lt.position.z)
@@ -303,6 +321,43 @@ namespace WemobaLan
             }
             if (!timed) mActor.mSkillState.bInSkillMove = false;
             return flying;
+        }
+
+        // Bug #27: Unobstructed PullBuffEffect (e.g. Shark #55 Hook Buff 155010, NearMoveNode mRefObstacle=false)
+        // pulls heroes across terrain walls; exempt active pull frames from per-tick ProjectHeroD4 wall bounce.
+        internal static bool IsNearMoveFinished(NearMoveNode near)
+        {
+            return near != null && FiNearMoveFinished != null && (bool)FiNearMoveFinished.GetValue(near);
+        }
+
+        internal static bool TryGetNearPullerBeginPos(NearMoveNode near, out Vector3 beginPos)
+        {
+            beginPos = Vector3.zero;
+            if (near == null || FiNearPullerBeginPos == null) return false;
+            beginPos = (Vector3)FiNearPullerBeginPos.GetValue(near);
+            return true;
+        }
+
+        private static PullBuffEffect FindActiveUnobstructedPull(BattleActor actor)
+        {
+            if (actor == null || actor.actorInfo == null || actor.actorInfo.behavior == null) return null;
+            List<Buff> buffs = actor.actorInfo.behavior.lstBuff;
+            if (buffs == null || buffs.Count == 0) return null;
+            for (int i = 0; i < buffs.Count; ++i)
+            {
+                Buff b = buffs[i];
+                if (b == null || b.bFinished || b.bIsStoped || b.IsInterrupt || b.lstEffects == null) continue;
+                List<BuffEffect> effs = b.lstEffects;
+                for (int j = 0; j < effs.Count; ++j)
+                {
+                    PullBuffEffect pull = effs[j] as PullBuffEffect;
+                    if (pull == null || pull.mMoveNode == null || pull.mMoveNode.mRefObstacle) continue;
+                    NearMoveNode near = pull.mMoveNode as NearMoveNode;
+                    if (near != null && IsNearMoveFinished(near)) continue;
+                    return pull;
+                }
+            }
+            return null;
         }
 
         internal static bool IsCharge(HeroTrackMove node)

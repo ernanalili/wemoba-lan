@@ -22,6 +22,8 @@ namespace WemobaLan
             internal Transform root;
             internal UIRect anchor;
             internal UIRect.AnchorUpdate update;
+            internal UIAnchor uiAnchor;
+            internal bool uiAnchorEnabled;
             internal Vector3 last, lastScale;
             internal Vector3 position, scale;
             internal Component[] widgets;
@@ -52,12 +54,12 @@ namespace WemobaLan
         static readonly Binding[] Nodes = new Binding[ControlCount];
         static readonly Setting[,] Layouts = new Setting[3, ControlCount];
         static int plan, mode, width, height, retry;
+        static bool prefsLoaded;
         static SkillListCtrl skills;
         static GamePlay game;
         static Camera cam;
         static MobaMiniMap map;
         static EasyJoystick joy;
-        static GameObject extras;
         static float radius, touch, dead, normal;
         static Setting stickLayout;
         static bool resetStick;
@@ -77,7 +79,11 @@ namespace WemobaLan
         static void Preferences(bool save)
         {
             if (save) PlayerPrefs.SetInt(Pref, plan);
-            else plan = Mathf.Clamp(PlayerPrefs.GetInt(Pref, 0), 0, 2);
+            else
+            {
+                plan = Mathf.Clamp(PlayerPrefs.GetInt(Pref, 0), 0, 2);
+                prefsLoaded = true;
+            }
             for (int p = 0; p < 3; ++p)
                 for (int i = 0; i < Names.Length; ++i)
                 {
@@ -86,17 +92,17 @@ namespace WemobaLan
                     if (save)
                     {
                         PlayerPrefs.SetInt(key, a.size);
-                        PlayerPrefs.SetInt(key+"x", a.x);
-                        PlayerPrefs.SetInt(key+"y", a.y);
-                        PlayerPrefs.SetInt(key+"a", a.alpha);
+                        PlayerPrefs.SetInt(key + "x", a.x);
+                        PlayerPrefs.SetInt(key + "y", a.y);
+                        PlayerPrefs.SetInt(key + "a", a.alpha);
                     }
                     else
                     {
                         a.size = PlayerPrefs.GetInt(key, 0);
                         if (a.size != 0) a.size = Mathf.Clamp(a.size, 60, 150);
-                        a.alpha = Mathf.Clamp(PlayerPrefs.GetInt(key+"a", 100), 30, 100);
-                        a.x = Mathf.Clamp(PlayerPrefs.GetInt(key+"x", 5000), 0, 10000);
-                        a.y = Mathf.Clamp(PlayerPrefs.GetInt(key+"y", 5000), 0, 10000);
+                        a.alpha = Mathf.Clamp(PlayerPrefs.GetInt(key + "a", 100), 30, 100);
+                        a.x = Mathf.Clamp(PlayerPrefs.GetInt(key + "x", 5000), 0, 10000);
+                        a.y = Mathf.Clamp(PlayerPrefs.GetInt(key + "y", 5000), 0, 10000);
                         Layouts[p, i] = a;
                     }
                 }
@@ -113,6 +119,8 @@ namespace WemobaLan
             b.root = go.transform;
             b.anchor = go.GetComponent(typeof(UIRect)) as UIRect;
             if (b.anchor != null) b.update = b.anchor.updateAnchors;
+            b.uiAnchor = go.GetComponent(typeof(UIAnchor)) as UIAnchor;
+            if (b.uiAnchor != null) b.uiAnchorEnabled = b.uiAnchor.enabled;
             b.position = b.root.localPosition;
             b.scale = b.root.localScale;
             Nodes[id] = b;
@@ -125,11 +133,8 @@ namespace WemobaLan
             if (game == null || skills == null) return;
             cam = NGUITools.FindCameraForLayer(game.gameObject.layer);
             if (cam == null) return;
-            if (extras == null)
-            {
-                Preferences(false);
-                BuildAttackButtons();
-            }
+            if (!prefsLoaded) Preferences(false);
+
             UpDownLock pad = skills.UpDownLock == null ? null : skills.UpDownLock.GetComponent(typeof(UpDownLock)) as UpDownLock;
             if (pad != null)
             {
@@ -137,12 +142,12 @@ namespace WemobaLan
                 bool alt = pad.BtnSelStyle2 != null && pad.BtnSelStyle2.activeInHierarchy;
                 UIButton a = alt ? pad.selHeroBtn2 : pad.selHeroBtn;
                 UIButton b = alt ? pad.selDogfaceBtn2 : pad.selDogfaceBtn;
-                if (a != null) Bind(15, a.gameObject);
-                if (b != null) Bind(16, b.gameObject);
+                Bind(15, a != null ? a.gameObject : null);
+                Bind(16, b != null ? b.gameObject : null);
             }
             if (skills.MiddleSkillContainer != null)
                 for (int i = 0; i < skills.MiddleSkillContainer.Length && i < 4; i++)
-                    Bind(4+i, skills.MiddleSkillContainer[i]);
+                    Bind(4 + i, skills.MiddleSkillContainer[i]);
             if (skills.downSlots != null)
             {
                 GameObject hp = skills.GetCommonSkillSlot(0), tp = skills.GetCommonSkillSlot(1);
@@ -154,7 +159,7 @@ namespace WemobaLan
                 for (int i = 0; i < 2 && i < skills.downSlots.Length; i++)
                 {
                     GameObject slot = skills.downSlots[i];
-                    Bind(8+i, slot != hp && slot != tp ? slot : null);
+                    Bind(8 + i, slot != hp && slot != tp ? slot : null);
                 }
             }
             Bind(Cancel, WemobaSkillCancelFix.CancelRoot);
@@ -164,7 +169,10 @@ namespace WemobaLan
             if (QuickShopCtrl.inst != null) Bind(14, QuickShopCtrl.inst.shopEntry);
             if (joy == null)
             {
-                EasyJoystick j = skills.GetComponentInChildren(typeof(EasyJoystick)) as EasyJoystick;
+                // EasyJoystick lives under HUDContainer/FingerGesture/EasyJoystic (sibling of SkillListCtrl).
+                EasyJoystick j = (HudInput.inst != null && HudInput.inst.easyJoystick != null)
+                    ? HudInput.inst.easyJoystick
+                    : (Object.FindObjectOfType(typeof(EasyJoystick)) as EasyJoystick);
                 if (j == null || j.areaSprite == null) return;
                 joy = j;
                 resetStick = true;
@@ -185,7 +193,7 @@ namespace WemobaLan
 
         static void PositionStick(Setting a)
         {
-            if (joy == null) return;
+            if (joy == null || AnchorField == null) return;
             if (joy.GestureIndex >= 0) { resetStick = true; return; }
             if (!resetStick && a.Active && stickLayout.x == a.x && stickLayout.y == a.y &&
                 stickLayout.size == a.size && joy.PositionOffset == customOffset) return;
@@ -198,8 +206,9 @@ namespace WemobaLan
             joy.TouchSize = touch * k;
             joy.restrictResponseArea = response * k;
             joy.maxViewArea = view * k;
+            joy.ComputeAnchor(joy.Anchor);
             if (!a.Active) { joy.PositionOffset = offset; return; }
-            Vector2 center = new Vector2(VirtualScreen.width * a.x * .0001f, VirtualScreen.height * (10000-a.y) * .0001f);
+            Vector2 center = new Vector2(VirtualScreen.width * a.x * .0001f, VirtualScreen.height * (10000 - a.y) * .0001f);
             customOffset = center - (Vector2)AnchorField.GetValue(joy);
             joy.PositionOffset = customOffset;
             AnchorField.SetValue(joy, center);
@@ -211,6 +220,7 @@ namespace WemobaLan
             if (b == null || b.root == null || !b.applied) return;
             if (id == Stick) PositionStick(new Setting());
             else { b.root.localPosition = b.position; b.root.localScale = b.scale; }
+            if (b.uiAnchor != null) b.uiAnchor.enabled = b.uiAnchorEnabled;
             if (b.anchor != null)
             {
                 b.anchor.updateAnchors = b.update;
@@ -222,7 +232,7 @@ namespace WemobaLan
 
         internal static bool PlaceCancel(Transform t)
         {
-            if (cam == null || Nodes[Cancel] == null || Nodes[Cancel].root != t || !Layouts[plan,Cancel].Active) return false;
+            if (cam == null || Nodes[Cancel] == null || Nodes[Cancel].root != t || !Layouts[plan, Cancel].Active) return false;
             Apply(Cancel);
             return true;
         }
@@ -231,17 +241,18 @@ namespace WemobaLan
         {
             Binding b = Nodes[i];
             if (b == null || b.root == null) return;
-            Setting a = Layouts[plan,i];
+            Setting a = Layouts[plan, i];
             if (!a.Active || (i == Map && map != null && map.GetScaleMapType() != 0)) { Restore(i); return; }
             if (i == Stick) PositionStick(a);
             else
             {
                 if (!b.applied || b.root.localPosition != b.last) b.position = b.root.localPosition;
                 if (!b.applied || b.root.localScale != b.lastScale) b.scale = b.root.localScale;
+                if (b.uiAnchor != null && b.uiAnchor.enabled) b.uiAnchor.enabled = false;
                 if (b.anchor != null) b.anchor.updateAnchors = UIRect.AnchorUpdate.OnEnable;
                 Vector3 pt = cam.WorldToScreenPoint(b.root.position);
                 Vector3 target = new Vector3(width * a.x * .0001f, height * a.y * .0001f, pt.z);
-                if ((pt-target).sqrMagnitude > .01f) b.root.position = cam.ScreenToWorldPoint(target);
+                if ((pt - target).sqrMagnitude > .01f) b.root.position = cam.ScreenToWorldPoint(target);
                 Vector3 scale = b.scale * (a.size * .01f);
                 if (b.root.localScale != scale) b.root.localScale = scale;
                 b.last = b.root.localPosition;
@@ -261,18 +272,27 @@ namespace WemobaLan
                 EasyJoystick.On_JoystickMoveStart -= StartStick;
                 joy = null;
                 mode = m; width = Screen.width; height = Screen.height;
-                if (extras != null) PositionAttackButtons();
                 retry = 0;
             }
             if (--retry <= 0)
             {
                 Discover();
-                retry = extras == null ? 15 : 60;
+                retry = (game == null || skills == null || cam == null) ? 15 : 60;
             }
-            if (cam == null || game == null || extras == null) return;
+            if (cam == null || game == null || skills == null) return;
             for (int i = 0; i < Nodes.Length; i++) Apply(i);
             if (retry == 60) WemobaWildRiftTargeting.RefreshSkillOverlapGuard();
-            if (Editing) RefreshEditor();
+            if (Editing)
+            {
+                if (ShouldAutoCloseBattleEditor())
+                {
+                    CloseEditor(false);
+                    for (int i = 0; i < Nodes.Length; i++) Apply(i);
+                    WemobaWildRiftTargeting.RefreshSkillOverlapGuard();
+                    return;
+                }
+                RefreshEditor();
+            }
         }
 
         internal static void Reset()
@@ -284,9 +304,13 @@ namespace WemobaLan
             for (int i = 0; i < Tabs.Length; ++i) Tabs[i] = null;
             title = null; bar = null; outline = alphaKnob = sizeKnob = null;
             font = null; bitmap = null;
-            if (extras != null) Object.Destroy(extras);
-            editor = extras = null;
+            editor = null;
+            editorHost = null;
+            editorCam = null;
+            lobbyPreview = false;
+            finger = int.MinValue;
             joy = null; game = null; skills = null; map = null; cam = null;
+            prefsLoaded = false;
             retry = 0;
         }
     }

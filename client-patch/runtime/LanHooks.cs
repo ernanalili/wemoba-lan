@@ -2866,6 +2866,103 @@ namespace WemobaLan
             return mgr != null && mgr.isSwitchByDist;
         }
 
+        private static BattleActor FindBestInRangeEnemyForTargetedSkill(BattleActor owner, Moba.Skill.MobaSkill skill)
+        {
+            if (owner == null || owner.IsInvalid || owner.Team == null || owner.OwnerBattle == null ||
+                owner.actorInfo == null || owner.actorInfo.Transform == null ||
+                skill == null || skill.skillData == null)
+            {
+                return null;
+            }
+            Battle battle = owner.OwnerBattle;
+            BattleTeam enemyTeam = (owner.Team.m_TeamType == BattleTeamType.TeamType_Blue) ? battle.RedTeam : battle.BlueTeam;
+            bool canHitTower = skill.CanAttackTower();
+            Moba.Skill.MobaSkillData.TargetSubType subType = skill.skillData.tartgetSubType;
+            bool preferLowestHp = !GetEffectiveIsSwitchByDist(SkillHandlerMgr.Instance);
+
+            BattleActor best = null;
+            int bestMetric = int.MaxValue;
+            int bestDist = int.MaxValue;
+
+            if (subType != Moba.Skill.MobaSkillData.TargetSubType.BatMan &&
+                subType != Moba.Skill.MobaSkillData.TargetSubType.Boss &&
+                enemyTeam != null && enemyTeam.Members != null)
+            {
+                best = ScanBestInSkillRange(owner, skill, enemyTeam.Members, true, false, canHitTower, subType, preferLowestHp,
+                    best, ref bestMetric, ref bestDist);
+            }
+            if (best == null && subType != Moba.Skill.MobaSkillData.TargetSubType.Hero)
+            {
+                bestMetric = int.MaxValue;
+                bestDist = int.MaxValue;
+                if (enemyTeam != null && enemyTeam.Members != null)
+                {
+                    best = ScanBestInSkillRange(owner, skill, enemyTeam.Members, false, true, canHitTower, subType, preferLowestHp,
+                        best, ref bestMetric, ref bestDist);
+                }
+                if (battle.WhiteTeam != null && battle.WhiteTeam.Members != null)
+                {
+                    best = ScanBestInSkillRange(owner, skill, battle.WhiteTeam.Members, false, true, canHitTower, subType, preferLowestHp,
+                        best, ref bestMetric, ref bestDist);
+                }
+            }
+            return best;
+        }
+
+        private static BattleActor ScanBestInSkillRange(
+            BattleActor owner,
+            Moba.Skill.MobaSkill skill,
+            List<BattleActor> candidates,
+            bool heroesOnly,
+            bool nonHeroOnly,
+            bool canHitTower,
+            Moba.Skill.MobaSkillData.TargetSubType subType,
+            bool preferLowestHp,
+            BattleActor curBest,
+            ref int curBestMetric,
+            ref int curBestDist)
+        {
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                BattleActor a = candidates[i];
+                if (!WemobaLanLockstepDriver.IsValidEnemyAimTarget(owner, a)) continue;
+                if (heroesOnly && !a.IsHero()) continue;
+                if (nonHeroOnly && a.IsHero()) continue;
+                if (!a.IsBiology() && !canHitTower) continue;
+                if (IsTowerOrBaseType(a.ActorType) && !canHitTower) continue;
+                if (subType == Moba.Skill.MobaSkillData.TargetSubType.BatMan && !a.IsDogface()) continue;
+                if (subType == Moba.Skill.MobaSkillData.TargetSubType.Boss && !a.IsBoss()) continue;
+                if (a.actorInfo == null || a.actorInfo.Transform == null) continue;
+                int range = skill.GetAttackDistance(a);
+                if (range <= 0) continue;
+                int distD4 = GetCenterDistanceD4(owner, a);
+                if (distD4 > range) continue;
+                int metric = preferLowestHp ? GetActorCurrentHp(a) : distD4;
+                if (curBest == null || metric < curBestMetric ||
+                    (metric == curBestMetric && (distD4 < curBestDist || (distD4 == curBestDist && a.ActorId < curBest.ActorId))))
+                {
+                    curBest = a;
+                    curBestMetric = metric;
+                    curBestDist = distD4;
+                }
+            }
+            return curBest;
+        }
+
+        private static bool IsValidInRangeForTargetedSkill(BattleActor owner, Moba.Skill.MobaSkill skill, BattleActor aim)
+        {
+            if (owner == null || aim == null || aim.IsInvalid || skill == null || skill.skillData == null) return false;
+            if (!WemobaLanLockstepDriver.IsValidEnemyAimTarget(owner, aim)) return false;
+            if (!aim.IsBiology() && !skill.CanAttackTower()) return false;
+            if (IsTowerOrBaseType(aim.ActorType) && !skill.CanAttackTower()) return false;
+            Moba.Skill.MobaSkillData.TargetSubType subType = skill.skillData.tartgetSubType;
+            if (subType == Moba.Skill.MobaSkillData.TargetSubType.Hero && !aim.IsHero()) return false;
+            if (subType == Moba.Skill.MobaSkillData.TargetSubType.BatMan && !aim.IsDogface()) return false;
+            if (subType == Moba.Skill.MobaSkillData.TargetSubType.Boss && !aim.IsBoss()) return false;
+            int range = skill.GetAttackDistance(aim);
+            return range > 0 && GetCenterDistanceD4(owner, aim) <= range;
+        }
+
         public static void NormalizeOnlinePlayerOperation(PlayerOperation op)
         {
             if (op == null) return;
@@ -2880,6 +2977,33 @@ namespace WemobaLan
                 {
                     op.canSeekTarget = true;
                     op.isAutoCast = false;
+                }
+                else if (op.owner != null && op.skill != null && op.skill.skillData != null &&
+                    !op.skill.IsNormalSkill() &&
+                    op.skill.skillData.targetType == Moba.Skill.MobaSkillData.TargetType.Enemy &&
+                    op.owner.OwnerBattle != null && IsHumanControlledOperationActor(op.owner) &&
+                    !op.owner.OwnerBattle.IsAutoBattle() && !BattleUitls.IsArenaMode())
+                {
+                    // Bug #28: For short-range TargetType.Enemy skills (e.g. #90 印生花 4.0m vs 8.5m AA),
+                    // never stay stuck on a tower/out-of-range curAim or pick a farther lower-HP unit when
+                    // an eligible enemy is strictly within cast range.
+                    if (IsValidInRangeForTargetedSkill(op.owner, op.skill, op.owner.curAim))
+                    {
+                        op.isAutoCast = false;
+                    }
+                    else
+                    {
+                        BattleActor bestInRange = FindBestInRangeEnemyForTargetedSkill(op.owner, op.skill);
+                        if (bestInRange != null)
+                        {
+                            op.owner.curAim = bestInRange;
+                            op.isAutoCast = false;
+                        }
+                        else if (op.owner.curAim != null && !op.owner.curAim.IsBiology() && !op.skill.CanAttackTower())
+                        {
+                            op.isAutoCast = true;
+                        }
+                    }
                 }
                 return;
             }
@@ -2902,25 +3026,22 @@ namespace WemobaLan
                 }
                 else if (op.skill.skillData != null)
                 {
-                    BattleActor aim = op.owner.curAim;
-                    bool typeOk = true;
-                    if (IsTowerOrBaseType(aim.ActorType) && !op.skill.CanAttackTower())
-                    {
-                        typeOk = false;
-                    }
-                    Moba.Skill.MobaSkillData.TargetSubType subType = op.skill.skillData.tartgetSubType;
-                    if (subType == Moba.Skill.MobaSkillData.TargetSubType.Hero && !aim.IsHero())
-                    {
-                        typeOk = false;
-                    }
-                    else if (subType == Moba.Skill.MobaSkillData.TargetSubType.BatMan && !aim.IsDogface())
-                    {
-                        typeOk = false;
-                    }
-                    if (subType == Moba.Skill.MobaSkillData.TargetSubType.Boss && !aim.IsBoss())
-                        typeOk = false;
-                    int range = op.skill.GetAttackDistance(aim);
-                    keepLockedCurAim = typeOk && range > 0 && GetCenterDistanceD4(op.owner, aim) <= range;
+                    keepLockedCurAim = IsValidInRangeForTargetedSkill(op.owner, op.skill, op.owner.curAim);
+                }
+            }
+            // Bug #28 (online symmetric): If a non-normal TargetType.Enemy skill has no valid in-range curAim,
+            // deterministically prefer a valid target strictly inside GetAttackDistance over an out-of-range
+            // lower-HP enemy in AutoSelectAim (+RangedParam), preventing silent Distance rejection while moving.
+            if (!keepLockedCurAim && op.owner != null && op.skill != null && op.skill.skillData != null &&
+                !op.skill.IsNormalSkill() &&
+                op.skill.skillData.targetType == Moba.Skill.MobaSkillData.TargetType.Enemy &&
+                WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)
+            {
+                BattleActor bestInRange = FindBestInRangeEnemyForTargetedSkill(op.owner, op.skill);
+                if (bestInRange != null)
+                {
+                    op.owner.curAim = bestInRange;
+                    keepLockedCurAim = true;
                 }
             }
             op.canSeekTarget = true;
@@ -3496,8 +3617,95 @@ namespace WemobaLan
             }
         }
 
+        // Bug #25/#26 + Full Equipment Audit: BuffEffectOneShot.cs:254 filters BOTH bTrigger=24
+        // (BETT_MagicHurtToEnemy_Hit: 死神的折磨 1141 / 烈阳圣冠 9025, Buff 11410002 -> 11410003) AND
+        // bTrigger=31 (BETT_AtkHurt_ONCE: 冰雪法杖 1146 Buff 11460001 -> 11460002 / 寒冰短杖 1126 Buff 11260001 -> 11260002)
+        // strictly to iCapIndex in [10,40), silently skipping all summon/zone/buff active child skills (iCapIndex >= 100)
+        // across 18 heroes (机械姬 S1, 极光女神 R, 海鲨 S2, 电磁机皇 R, 瘟疫术士 S1/R, 圣战神 S1/S2, 风暴天使 S2, etc.).
+        private static bool IsActiveHeroChildDamageSkill(int sid)
+        {
+            if ((sid >= 1221001 && sid <= 1221003) || // 22 极光女神 R 冰封领域
+                (sid >= 1340500 && sid <= 1340504) || // 34 兽人之神 S2 旋转反击
+                (sid >= 1381020 && sid <= 1381022) || // 38 斗战神 R 棍影千叠
+                (sid >= 1391000 && sid <= 1391004) || // 39 风暴天使 S2 风之赞歌
+                (sid >= 1411000 && sid <= 1411004) || // 41 圣战神 S1 圣盾打击
+                (sid >= 1411010 && sid <= 1411014) || // 41 圣战神 S2 旋风斩
+                (sid >= 1421100 && sid <= 1421106) || // 42 小爱神 S2 心似狂潮
+                (sid >= 1551000 && sid <= 1551004) || // 55 海鲨之王 S2 腐蚀之浪
+                (sid >= 1551010 && sid <= 1551014) || // 55 海鲨之王 S2 腐蚀之浪
+                sid == 1591002 ||                     // 59 海皇 R 海皇之怒
+                (sid >= 1601020 && sid <= 1601022) || // 60 七海之王 R 吞噬漩涡
+                (sid >= 1631200 && sid <= 1631204) || // 63 光芒狮王 S2 白金光盾
+                (sid >= 1641010 && sid <= 1641014) || // 64 机械姬 S1 能量爆炸
+                (sid >= 1741000 && sid <= 1741001) || // 74 炼金皇后 S2 兴奋药剂
+                (sid >= 1784000 && sid <= 1784004) || // 78 维京龙骑 烈焰冲刺
+                (sid >= 1787000 && sid <= 1787001) || // 78 维京龙骑 神龙吐息
+                (sid >= 1813000 && sid <= 1813002) || // 81 电磁机皇 R 恒温灼烧
+                (sid >= 1820400 && sid <= 1820404) || // 82 永夜灯神 S2 荆棘
+                sid == 1841000 ||                     // 84 圣殿骑士 R 圣光护体
+                (sid >= 1940110 && sid <= 1940119) || // 94 瘟疫术士 S1 毒潭 / R 瘟疫病毒
+                (sid >= 1960310 && sid <= 1960312) || // 96 神隐之界 R 奥义勾元术
+                (sid >= 1990500 && sid <= 1990504))   // 99 兽人之神 S2 旋转反击
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool HasActiveOwnerBuff(ActorBehavior behavior, int buffId)
+        {
+            Buff b = behavior.GetBuff(buffId);
+            return b != null && !b.bFinished && !b.bIsStoped;
+        }
+
+        private static void TryTriggerEquipmentBurnForSummonChildSkill(Moba.Skill.DoHurtEffect effect)
+        {
+            if (effect == null || effect.effectType == SkillEffectType.SET_CURESKILL ||
+                (effect.dmg <= 0L && effect.absorbHurt <= 0) ||
+                effect.carrier == null || effect.carrier.mobaSkill == null ||
+                effect.carrier.mobaSkill.skillData == null ||
+                !effect.attacker.IsVaild() || !effect.behit.IsVaild())
+            {
+                return;
+            }
+            int sid = effect.carrier.mobaSkill.skillData.iSkillId;
+            if (!IsActiveHeroChildDamageSkill(sid)) return;
+
+            BattleActor attacker = effect.attacker.battleActor;
+            BattleActor target = effect.behit.battleActor;
+            BattleActor owner = attacker.GetOntology();
+            if (owner == null) owner = attacker;
+            if (owner == null || owner.IsInvalid || owner.actorInfo == null || owner.actorInfo.behavior == null ||
+                target == null || target.IsInvalid || target.actorInfo == null || target.actorInfo.behavior == null ||
+                target.actorInfo.IsDead() || owner.Team == null || target.Team == null || owner.Team == target.Team)
+            {
+                return;
+            }
+            if (!target.IsBiology() || target.noMagicHurt > 0) return;
+
+            ActorBehavior ownerBeh = owner.actorInfo.behavior;
+            ActorBehavior targetBeh = target.actorInfo.behavior;
+
+            // 1. 死神的折磨 (1141) / 烈阳圣冠 (9025): 对野怪无效 (matches Skill 7160010 iEffectTargetType=3)
+            if (!target.IsCreeps() && HasActiveOwnerBuff(ownerBeh, 11410002))
+            {
+                targetBeh.Addbuff(11410003, owner.actorInfo, 1);
+            }
+
+            // 2. 冰雪法杖 (1146, -35% slow) / 寒冰短杖 (1126, -25% slow): matches unique passive group iID=23
+            if (HasActiveOwnerBuff(ownerBeh, 11460001))
+            {
+                targetBeh.Addbuff(11460002, owner.actorInfo, 1);
+            }
+            else if (HasActiveOwnerBuff(ownerBeh, 11260001))
+            {
+                targetBeh.Addbuff(11260002, owner.actorInfo, 1);
+            }
+        }
+
         public static void OnDoHurtAfterTriggerActorBehit(Moba.Skill.DoHurtEffect effect)
         {
+            TryTriggerEquipmentBurnForSummonChildSkill(effect);
             if (effect.dmg != 0L || effect.absorbHurt <= 0 || effect.effectType == SkillEffectType.SET_CURESKILL ||
                 !effect.behit.IsVaild() || !effect.attacker.IsVaild()) return;
             BattleHero victim = effect.behit.battleActor as BattleHero;
@@ -9125,7 +9333,26 @@ namespace WemobaLan
             float dt = (float)iFrame / (float)fps;
             if (dt > 0f)
             {
+                Moba.PullMove.NearMoveNode near = effect.mMoveNode as Moba.PullMove.NearMoveNode;
+                bool wasFinished = near != null && WemobaLanDeterministicMoveAgent.IsNearMoveFinished(near);
                 effect.mMoveNode.Update(dt);
+                // Bug #27: When an unobstructed pull finishes (e.g. Shark Hook ending at mMinDistance=2.0m
+                // while Shark stands flush against a wall), snap landing from Shark's side so target never
+                // bounces back across the wall on final ProjectHeroD4.
+                if (near != null && !wasFinished && !near.mRefObstacle &&
+                    WemobaLanDeterministicMoveAgent.IsNearMoveFinished(near) &&
+                    ShouldUseAuthoritativeNav() &&
+                    effect.owner != null && effect.owner.battleActor != null &&
+                    effect.owner.battleActor.ActorType == 0 && effect.owner.Transform != null)
+                {
+                    Vector3 pullerBegin;
+                    if (WemobaLanDeterministicMoveAgent.TryGetNearPullerBeginPos(near, out pullerBegin))
+                    {
+                        LogicVector3 anchor = LogicVector3.FromFloat(pullerBegin);
+                        LogicVector3 landing = SkillLandingD4(anchor, effect.owner.Transform.position, 0, false);
+                        effect.owner.battleActor.SetActorPosition(landing);
+                    }
+                }
             }
         }
 
@@ -13152,6 +13379,28 @@ namespace WemobaLan
         public static void OnPostMobaGamePlayDataHeroChange(MAMI.MobaGamePlayData data, Moba.BattlePlayer player)
         {
             WemobaPveSandbox.OnPostMobaGamePlayDataHeroChange(data, player);
+        }
+
+        // ==================== v25: DamageCalculator Pierce, GET_DMG_RATE & CAttr Limit Fixes ====================
+
+        public static long ComputeArmorCoe(MAMI_Logic.DamageCalculator dc)
+        {
+            return WemobaHeroFixes.ComputeArmorCoe(dc);
+        }
+
+        public static long ComputeMagicArmorCoe(MAMI_Logic.DamageCalculator dc)
+        {
+            return WemobaHeroFixes.ComputeMagicArmorCoe(dc);
+        }
+
+        public static int FilterBaseHitGetDmgRate(MAMI_Logic.ActorAttribute attrib, MobaResDBMeta.AttrType attrType)
+        {
+            return WemobaHeroFixes.FilterBaseHitGetDmgRate(attrib, attrType);
+        }
+
+        public static void OnPostCAttrInit(Attr.CAttr attr)
+        {
+            WemobaHeroFixes.OnPostCAttrInit(attr);
         }
     }
 }

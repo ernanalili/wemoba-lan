@@ -499,8 +499,25 @@ namespace WemobaLan
                 int avId = LanProtocol.GetInt(row, "avatar_id", 15);
                 int avType = LanProtocol.GetInt(row, "avatar_type", 0);
                 int frameId = LanProtocol.GetInt(row, "frame_id", 1);
-                WemobaAccountAuth.HydrateLocalProfile(nick, avId, avType, frameId);
-                WemobaSocial.MarkProfileSynced(nick, avId, avType, frameId);
+                if (WemobaSocial.HasPendingLocalNickname)
+                {
+                    string pending = PlayerPrefs.GetString("Wemoba_PendingNickSync_v1", "").Trim();
+                    if (pending.Length > 0 && pending != nick)
+                    {
+                        WemobaAccountAuth.HydrateLocalProfile(pending, avId, avType, frameId);
+                        WemobaSocial.MarkProfileSynced("", avId, avType, frameId);
+                    }
+                    else
+                    {
+                        WemobaAccountAuth.HydrateLocalProfile(nick, avId, avType, frameId);
+                        WemobaSocial.MarkProfileSynced(nick, avId, avType, frameId);
+                    }
+                }
+                else
+                {
+                    WemobaAccountAuth.HydrateLocalProfile(nick, avId, avType, frameId);
+                    WemobaSocial.MarkProfileSynced(nick, avId, avType, frameId);
+                }
             }
             Achievement(RoleInfoCache.PvpAchievementInfo);
             if (RoleInfoCache.PlayerBattleInfo != null && RoleInfoCache.PlayerBattleInfo.stPeraonalRankInfo != null)

@@ -592,7 +592,7 @@ namespace WemobaLan
                 }
 
                 const int panelW = DrawerWidth;
-                const int panelH = 412;
+                const int panelH = 456;
 
                 CreateSolidRect(_drawerRoot, "OuterBorder", 0f, 0f, panelW + 4, panelH + 4, borderGold, 1, uiLayer);
                 UITexture bg = CreateSolidRect(_drawerRoot, "Backdrop", 0f, 0f, panelW, panelH, new Color(0.05f, 0.08f, 0.13f, 0.92f), 2, uiLayer);
@@ -606,49 +606,54 @@ namespace WemobaLan
                 }
 
                 // Header bar + dynamic level display + explicit [×] close button
-                CreateSolidRect(_drawerRoot, "HeaderBar", 0f, 187f, panelW, 38, new Color(0.10f, 0.15f, 0.23f, 0.96f), 4, uiLayer);
+                CreateSolidRect(_drawerRoot, "HeaderBar", 0f, 209f, panelW, 38, new Color(0.10f, 0.15f, 0.23f, 0.96f), 4, uiLayer);
                 _drawerTitleLabel = CreateHudLabel(
-                    _drawerRoot, "LblTitle", -20f, 187f, 380, 30, 19,
+                    _drawerRoot, "LblTitle", -20f, 209f, 380, 30, 19,
                     "[fbc932]沙盒控制台 · Lv.1[-]", Color.white, 6, uiLayer, hudTtf, hudBitmap, NGUIText.Alignment.Center);
                 CreateFlatButton(
-                    _drawerRoot, "BtnCloseDrawer", 206f, 187f, 36, 28,
+                    _drawerRoot, "BtnCloseDrawer", 206f, 209f, 36, 28,
                     new Color(0.45f, 0.14f, 0.16f, 0.95f), borderGold,
                     "×", 20, 8, uiLayer, hudTtf, hudBitmap,
                     new UIEventListener.VoidDelegate(OnCloseDrawerClicked));
 
                 // Row 0: Full hero level up & down controls (4 compact buttons)
-                CreateFlatButton(_drawerRoot, "BtnLevelDown", -165f, 140f, 100, 36, btnLevelDown, borderSlate, "-1级", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnLevelDownClicked));
-                CreateFlatButton(_drawerRoot, "BtnLevelUp", -55f, 140f, 100, 36, btnLevelUp, borderSlate, "+1级", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnLevelUpClicked));
-                CreateFlatButton(_drawerRoot, "BtnMaxLevel", 55f, 140f, 100, 36, btnLevelUp, borderGold, "满15级", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnMaxLevelClicked));
-                CreateFlatButton(_drawerRoot, "BtnResetLevel", 165f, 140f, 100, 36, btnLevelDown, borderSlate, "重置1级", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnResetLevelClicked));
+                CreateFlatButton(_drawerRoot, "BtnLevelDown", -165f, 162f, 100, 36, btnLevelDown, borderSlate, "-1级", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnLevelDownClicked));
+                CreateFlatButton(_drawerRoot, "BtnLevelUp", -55f, 162f, 100, 36, btnLevelUp, borderSlate, "+1级", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnLevelUpClicked));
+                CreateFlatButton(_drawerRoot, "BtnMaxLevel", 55f, 162f, 100, 36, btnLevelUp, borderGold, "满15级", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnMaxLevelClicked));
+                CreateFlatButton(_drawerRoot, "BtnResetLevel", 165f, 162f, 100, 36, btnLevelDown, borderSlate, "重置1级", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnResetLevelClicked));
 
                 // Row 1: Economy & Sustain
-                CreateFlatButton(_drawerRoot, "BtnAddGold", -110f, 96f, 208, 36, btnSlate, borderSlate, "金币 +10000", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnAddGoldClicked));
-                CreateFlatButton(_drawerRoot, "BtnFullRestore", 110f, 96f, 208, 36, btnSlate, borderSlate, "满血蓝 / 秒复活", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnFullRestoreClicked));
+                CreateFlatButton(_drawerRoot, "BtnAddGold", -110f, 118f, 208, 36, btnSlate, borderSlate, "金币 +10000", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnAddGoldClicked));
+                CreateFlatButton(_drawerRoot, "BtnFullRestore", 110f, 118f, 208, 36, btnSlate, borderSlate, "满血蓝 / 秒复活", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnFullRestoreClicked));
 
-                // Row 2: Combat Cheats
-                _btnNoCdLabel = CreateFlatButton(_drawerRoot, "BtnNoCd", -110f, 52f, 208, 36, btnSlate, borderSlate, "无CD无限蓝: 关", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnNoCdClicked));
-                _btnGodLabel = CreateFlatButton(_drawerRoot, "BtnGodMode", 110f, 52f, 208, 36, btnSlate, borderSlate, "无敌锁血: 关", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnGodModeClicked));
+                // Row 2: Bot Hero Level & Gold Controls (#24)
+                CreateFlatButton(_drawerRoot, "BtnBotLevelUp", -144f, 74f, 136, 36, btnLevelUp, borderSlate, "人机 +1级", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnBotLevelUpClicked));
+                CreateFlatButton(_drawerRoot, "BtnBotMaxLevel", 0f, 74f, 136, 36, btnLevelUp, borderGold, "人机满15级", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnBotMaxLevelClicked));
+                CreateFlatButton(_drawerRoot, "BtnBotAddGold", 144f, 74f, 136, 36, btnAccent, borderGold, "人机 +10000金", 15, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnBotAddGoldClicked));
 
-                // Row 3: Time Controls
-                _btnPauseLabel = CreateFlatButton(_drawerRoot, "BtnPause", -110f, 8f, 208, 36, btnSlate, borderSlate, "暂停", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnPauseClicked));
-                _btnSpeedLabel = CreateFlatButton(_drawerRoot, "BtnSpeed", 110f, 8f, 208, 36, btnSlate, borderSlate, "倍速: 1x", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnSpeedClicked));
+                // Row 3: Combat Cheats
+                _btnNoCdLabel = CreateFlatButton(_drawerRoot, "BtnNoCd", -110f, 30f, 208, 36, btnSlate, borderSlate, "无CD无限蓝: 关", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnNoCdClicked));
+                _btnGodLabel = CreateFlatButton(_drawerRoot, "BtnGodMode", 110f, 30f, 208, 36, btnSlate, borderSlate, "无敌锁血: 关", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnGodModeClicked));
 
-                // Row 4: Dummies
-                CreateFlatButton(_drawerRoot, "BtnSpawnDummy", -110f, -36f, 208, 36, btnSlate, borderSlate, "生成敌方木桩", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnSpawnDummyClicked));
-                CreateFlatButton(_drawerRoot, "BtnClearDummy", 110f, -36f, 208, 36, btnSlate, borderSlate, "清除木桩", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnClearDummyClicked));
+                // Row 4: Time Controls
+                _btnPauseLabel = CreateFlatButton(_drawerRoot, "BtnPause", -110f, -14f, 208, 36, btnSlate, borderSlate, "暂停", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnPauseClicked));
+                _btnSpeedLabel = CreateFlatButton(_drawerRoot, "BtnSpeed", 110f, -14f, 208, 36, btnSlate, borderSlate, "倍速: 1x", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnSpeedClicked));
 
-                // Row 5: Minions & Towers
-                _btnMinionLabel = CreateFlatButton(_drawerRoot, "BtnMinions", -110f, -80f, 208, 36, btnSlate, borderSlate, "兵线: 开/清兵", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnToggleMinionsClicked));
-                _btnTowerLabel = CreateFlatButton(_drawerRoot, "BtnTowers", 110f, -80f, 208, 36, btnSlate, borderSlate, "禁塔攻击: 关", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnToggleTowersClicked));
+                // Row 5: Dummies
+                CreateFlatButton(_drawerRoot, "BtnSpawnDummy", -110f, -58f, 208, 36, btnSlate, borderSlate, "生成敌方木桩", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnSpawnDummyClicked));
+                CreateFlatButton(_drawerRoot, "BtnClearDummy", 110f, -58f, 208, 36, btnSlate, borderSlate, "清除木桩", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnClearDummyClicked));
 
-                // Row 6: Hero Switch (Ability A: Takeover on-map hero | Ability B: Pick any of 73 heroes & seamless reload)
-                _btnSwitchHeroLabel = CreateFlatButton(_drawerRoot, "BtnSwitchHero", -110f, -124f, 208, 34, btnAccent, borderSlate, "接管场上英雄", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnSwitchHeroClicked));
-                CreateFlatButton(_drawerRoot, "BtnPickAnyHero", 110f, -124f, 208, 34, btnAccent, borderGold, "更换任意英雄", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnOpenHeroPickerClicked));
+                // Row 6: Minions & Towers
+                _btnMinionLabel = CreateFlatButton(_drawerRoot, "BtnMinions", -110f, -102f, 208, 36, btnSlate, borderSlate, "兵线: 开/清兵", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnToggleMinionsClicked));
+                _btnTowerLabel = CreateFlatButton(_drawerRoot, "BtnTowers", 110f, -102f, 208, 36, btnSlate, borderSlate, "禁塔攻击: 关", 17, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnToggleTowersClicked));
+
+                // Row 7: Hero Switch (Ability A: Takeover on-map hero | Ability B: Pick any of 73 heroes & seamless reload)
+                _btnSwitchHeroLabel = CreateFlatButton(_drawerRoot, "BtnSwitchHero", -110f, -146f, 208, 34, btnAccent, borderSlate, "接管场上英雄", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnSwitchHeroClicked));
+                CreateFlatButton(_drawerRoot, "BtnPickAnyHero", 110f, -146f, 208, 34, btnAccent, borderGold, "更换任意英雄", 16, 10, uiLayer, hudTtf, hudBitmap, new UIEventListener.VoidDelegate(OnBtnOpenHeroPickerClicked));
 
                 // Footer stats
-                _dummyStatsLabel = CreateHudLabel(_drawerRoot, "LblDummyStats", 0f, -160f, 432, 24, 15, "[9ee8ff]木桩统计: 未生成[-]", Color.white, 12, uiLayer, hudTtf, hudBitmap, NGUIText.Alignment.Center);
-                _telemetryLabel = CreateHudLabel(_drawerRoot, "LblTelemetry", 0f, -186f, 432, 22, 14, FormatTelemetrySummary(), new Color(0.82f, 0.88f, 0.95f, 1f), 12, uiLayer, hudTtf, hudBitmap, NGUIText.Alignment.Center);
+                _dummyStatsLabel = CreateHudLabel(_drawerRoot, "LblDummyStats", 0f, -182f, 432, 24, 15, "[9ee8ff]木桩统计: 未生成[-]", Color.white, 12, uiLayer, hudTtf, hudBitmap, NGUIText.Alignment.Center);
+                _telemetryLabel = CreateHudLabel(_drawerRoot, "LblTelemetry", 0f, -208f, 432, 22, 14, FormatTelemetrySummary(), new Color(0.82f, 0.88f, 0.95f, 1f), 12, uiLayer, hudTtf, hudBitmap, NGUIText.Alignment.Center);
             }
         }
 
@@ -986,6 +991,102 @@ namespace WemobaLan
 
             actor.actorInfo.TestMoney = actor.actorInfo.TestMoney + 10000;
             actor.actorInfo.SyncMoney();
+        }
+
+        private static bool IsPracticeDummy(BattleActor actor)
+        {
+            if (actor == null) return false;
+            for (int i = 0; i < _dummies.Count; i++)
+            {
+                if (object.ReferenceEquals(_dummies[i].Actor, actor)) return true;
+            }
+            return false;
+        }
+
+        private static void CollectAllBotHeroes(Battle battle, BattleActor controlled, List<BattleActor> dst)
+        {
+            if (battle == null || dst == null) return;
+            CollectTeamBotHeroes(battle.mBlueTeam, controlled, dst);
+            CollectTeamBotHeroes(battle.mRedTeam, controlled, dst);
+        }
+
+        private static void CollectTeamBotHeroes(BattleTeam team, BattleActor controlled, List<BattleActor> dst)
+        {
+            if (team == null || team.Members == null) return;
+            for (int i = 0; i < team.Members.Count; i++)
+            {
+                BattleActor a = team.Members[i];
+                if (a == null || a.IsInvalid || a.ActorType != 0 || a.actorInfo == null || a.actorInfo.RoleData == null) continue;
+                if (object.ReferenceEquals(a, controlled) || IsPracticeDummy(a)) continue;
+                dst.Add(a);
+            }
+        }
+
+        private static void OnBtnBotLevelUpClicked(GameObject go)
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            HasUsedCheatThisMatch = true;
+            Battle battle = GetActiveBattle();
+            BattleActor ctrl = GetControlledActor(battle);
+            List<BattleActor> bots = new List<BattleActor>(10);
+            CollectAllBotHeroes(battle, ctrl, bots);
+            int count = 0;
+            for (int i = 0; i < bots.Count; i++)
+            {
+                ActorInfo info = bots[i].actorInfo;
+                int curLv = (int)info.RoleData.Level;
+                if (curLv < 1) curLv = 1;
+                if (curLv >= 15) continue;
+                info.LevelUp(1);
+                if (info.headInfo != null) info.headInfo.UpdateLevelExp();
+                count++;
+            }
+            try { TipsMgr.ShowTransParentTips(count > 0 ? ("全体人机已升级 +1（" + count + "名）") : "所有人机已满级", Color.white, new Vector3(0f, 160f, 0f), 1.4f, string.Empty); }
+            catch { }
+        }
+
+        private static void OnBtnBotMaxLevelClicked(GameObject go)
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            HasUsedCheatThisMatch = true;
+            Battle battle = GetActiveBattle();
+            BattleActor ctrl = GetControlledActor(battle);
+            List<BattleActor> bots = new List<BattleActor>(10);
+            CollectAllBotHeroes(battle, ctrl, bots);
+            int count = 0;
+            for (int i = 0; i < bots.Count; i++)
+            {
+                ActorInfo info = bots[i].actorInfo;
+                int curLv = (int)info.RoleData.Level;
+                if (curLv < 1) curLv = 1;
+                if (curLv < 15)
+                {
+                    info.LevelUp((ushort)(15 - curLv));
+                    count++;
+                }
+                FillActorHpAndMp(info);
+                if (info.headInfo != null) info.headInfo.UpdateLevelExp();
+            }
+            try { TipsMgr.ShowTransParentTips(count > 0 ? ("全体人机已升至满级15级（" + count + "名）") : "所有人机已满级", Color.white, new Vector3(0f, 160f, 0f), 1.4f, string.Empty); }
+            catch { }
+        }
+
+        private static void OnBtnBotAddGoldClicked(GameObject go)
+        {
+            if (WemobaLanSession.IsOnlineGame) return;
+            HasUsedCheatThisMatch = true;
+            Battle battle = GetActiveBattle();
+            BattleActor ctrl = GetControlledActor(battle);
+            List<BattleActor> bots = new List<BattleActor>(10);
+            CollectAllBotHeroes(battle, ctrl, bots);
+            for (int i = 0; i < bots.Count; i++)
+            {
+                ActorInfo info = bots[i].actorInfo;
+                info.TestMoney = info.TestMoney + 10000;
+                info.SyncMoney();
+            }
+            try { TipsMgr.ShowTransParentTips(bots.Count > 0 ? ("全体人机已加钱 +10000（" + bots.Count + "名）") : "当前场上没有其他人机英雄", Color.white, new Vector3(0f, 160f, 0f), 1.4f, string.Empty); }
+            catch { }
         }
 
         private static void OnBtnNoCdClicked(GameObject go)

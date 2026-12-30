@@ -638,6 +638,47 @@ namespace WemobaLan
                             ai.m_BevTreeInputData.seekCastSkillPosParam.targetPos = cast.targetPos;
                     }
                 }
+                else if (skill.skillData != null &&
+                    skill.skillData.targetType == MobaSkillData.TargetType.Dir &&
+                    ai.m_Owner.actorInfo != null && ai.m_Owner.actorInfo.Transform != null)
+                {
+                    // Bug #31 (e.g. #59 海皇波塞冬 S1 1590101/1591101 & all TargetType.Dir skills):
+                    // DirOperation.GetTargetPos() leaves targetPos unclamped when tapping an out-of-range curAim
+                    // or when 1-frame online lockstep walk drifts past GetAttackDistance(). MobaSkill.IsSkillAvaliable_()
+                    // then returns Distance and BevActionMoving.DoMovingSkillCmd deletes the delayed cast!
+                    // Clamp cast.targetPos along the exact aim direction inside GetAttackDistance - 500 D4.
+                    CmdCastSkillParam cast = ai.GetBevCmdCastSkillParam();
+                    if (cast != null && cast.mobaSkill == skill && cast.findTarget == SkillFindTarget.FindPosition)
+                    {
+                        int maxDist = skill.GetAttackDistance();
+                        if (maxDist > 500)
+                        {
+                            LogicVector3 origin = ai.m_Owner.actorInfo.Transform.position;
+                            LogicVector3 delta = cast.targetPos - origin;
+                            delta.y = 0;
+                            int safeDist = maxDist - 500;
+                            if (delta.x == 0 && delta.z == 0)
+                            {
+                                LogicVector3 dir = (args.dir.x != 0 || args.dir.z != 0)
+                                    ? args.dir
+                                    : ai.m_Owner.actorInfo.Transform.faceToD4;
+                                dir.y = 0;
+                                if (dir.x != 0 || dir.z != 0)
+                                {
+                                    dir.NormalizeD4();
+                                    cast.targetPos = origin + dir.ProductD4(safeDist);
+                                }
+                            }
+                            else if (delta.magnitudeD4 > safeDist)
+                            {
+                                delta.NormalizeD4();
+                                cast.targetPos = origin + delta.ProductD4(safeDist);
+                            }
+                            if (ai.m_AICmdSystem.HasCurFrameCmd(Bev_Command.BEVCMD_SEEKCASTSKILLPOS))
+                                ai.m_BevTreeInputData.seekCastSkillPosParam.targetPos = cast.targetPos;
+                        }
+                    }
+                }
                 if (!args.bManual && args.skillID >= 1480200 && args.skillID <= 1480204)
                     AimGeminiTap(ai, skill);
                 ai.m_AICmdSystem.RemoveCurCmd(Bev_Command.BEVCMD_MOVEPOS);
@@ -719,9 +760,99 @@ namespace WemobaLan
             }
         }
 
-        // ==================== Batch H3: Deterministic Formula Resistance & Pierce Fixes ====================
+        // ==================== Batch H3 + v25: Deterministic Resistance, Pierce & Attr Fixes ====================
 
-        private static long CalcDeterministicMagicArmorCoe(DamageCalculator dc)
+        private static long GetConstantCoeValue(int id)
+        {
+            if (MAMI.CoreEntry.dataMgr != null && MAMI.CoreEntry.dataMgr.gameTables != null)
+            {
+                object obj;
+                if (MAMI.CoreEntry.dataMgr.gameTables.TryGetValue(typeof(ConstantCoeDesc).GetHashCode(), out obj))
+                {
+                    GameData<DataKey1, ConstantCoeDesc> tbl = obj as GameData<DataKey1, ConstantCoeDesc>;
+                    if (tbl != null)
+                    {
+                        ConstantCoeDesc row = tbl.Find(DataKey1.Key(id));
+                        if (row != null)
+                        {
+                            return (long)row.iValue;
+                        }
+                    }
+                }
+            }
+            return 10000L;
+        }
+
+        private static long ComputeEffectiveResistance(DamageCalculator dc, long res, long pierceRate, long flatPierce)
+        {
+            // Target resistance already reduced <= 0 by true resistance-shred debuffs:
+            // penetration (% or flat) only ignores positive resistance and must neither shrink
+            // existing negative resistance (which reduced damage when buying % pierce!) nor
+            // push positive resistance below 0 into damage amplification.
+            if (res <= 0L)
+            {
+                return res;
+            }
+            long clampedRate = dc.Clamp(pierceRate, 0L, 10000L);
+            if (flatPierce < 0L)
+            {
+                flatPierce = 0L;
+            }
+            long eff = dc.Product(res, 10000L - clampedRate) - flatPierce;
+            return eff < 0L ? 0L : eff;
+        }
+
+        public static long ComputeArmorCoe(DamageCalculator dc)
+        {
+            if (dc == null || dc.input.attacker == null || dc.input.behit == null ||
+                dc.input.attacker.attrib == null || dc.input.behit.attrib == null)
+            {
+                return 0L;
+            }
+            long pierceRate = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_ARMOR_PIERCE_RATE);
+            long flatPierce = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_ARMOR_PIERCE);
+            long armor = dc.input.behit.attrib.GetAttr(AttrType.EN_ATTR_ARMOR);
+            long effArmor = ComputeEffectiveResistance(dc, armor, pierceRate, flatPierce);
+
+            if (dc is PveDamageCalculator)
+            {
+                long a2 = GetConstantCoeValue(1);
+                long a3 = GetConstantCoeValue(2);
+                int atkLv = (dc.input.attacker.RoleData != null && dc.input.attacker.RoleData.Level > 0)
+                    ? (int)dc.input.attacker.RoleData.Level : 1;
+                int defLv = (dc.input.behit.RoleData != null && dc.input.behit.RoleData.Level > 0)
+                    ? (int)dc.input.behit.RoleData.Level : 1;
+                RoleLevelCoeDesc atkCoe = ActorDataBase.GetRoleLevelCoeDesc(atkLv);
+                RoleLevelCoeDesc defCoe = ActorDataBase.GetRoleLevelCoeDesc(defLv);
+                long attenAtk = (atkCoe != null && atkCoe.iArmorAttenuation > 0) ? (long)atkCoe.iArmorAttenuation : 100L;
+                long attenDef = (defCoe != null && defCoe.iArmorAttenuation > 0) ? (long)defCoe.iArmorAttenuation : 100L;
+
+                long pveCoe;
+                if (effArmor < 0L)
+                {
+                    pveCoe = 10000L - dc.Divid(dc.Product(a3, effArmor), attenDef);
+                }
+                else
+                {
+                    long denom = attenAtk + dc.Product(a2, effArmor);
+                    pveCoe = denom > 0L ? dc.Divid(attenAtk, denom) : 10000L;
+                }
+                return dc.Clamp(pveCoe, 0L, 13000L);
+            }
+
+            long coe;
+            if (effArmor < 0L)
+            {
+                coe = 10000L - dc.Divid(dc.Product(10000L, effArmor), 100L);
+            }
+            else
+            {
+                coe = dc.Divid(100L, 100L + dc.Product(10000L, effArmor));
+            }
+            return dc.Clamp(coe, 0L, 13000L);
+        }
+
+        public static long ComputeMagicArmorCoe(DamageCalculator dc)
         {
             if (dc == null || dc.input.attacker == null || dc.input.behit == null ||
                 dc.input.attacker.attrib == null || dc.input.behit.attrib == null)
@@ -731,12 +862,14 @@ namespace WemobaLan
             long mdPierceRate = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_MD_PIERCE_RATE);
             long mdPierce = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_MD_PIERCE);
             long md = dc.input.behit.attrib.GetAttr(AttrType.EN_ATTR_MAGIC_DEF);
-            long effMd = dc.Product(md, 10000L - mdPierceRate) - mdPierce;
+            long effMd = ComputeEffectiveResistance(dc, md, mdPierceRate, mdPierce);
 
-            // PVE / Challenge uses RoleLevelCoeDesc.iMagicDefAttenuation (ConstantCoeDesc(3)/(4) == 10000)
-            // instead of PVP's fixed 100 denominator. Zero impact on online PVP (DamageCalculator != PveDamageCalculator).
+            // PVE / Challenge uses RoleLevelCoeDesc.iMagicDefAttenuation and ConstantCoeDesc(3)/(4)
+            // (also fixes vanilla PveDamageCalculator.MagicArmorCoe reading EN_ATTR_ARMOR instead of EN_ATTR_MAGIC_DEF).
             if (dc is PveDamageCalculator)
             {
+                long a2 = GetConstantCoeValue(3);
+                long a3 = GetConstantCoeValue(4);
                 int atkLv = (dc.input.attacker.RoleData != null && dc.input.attacker.RoleData.Level > 0)
                     ? (int)dc.input.attacker.RoleData.Level : 1;
                 int defLv = (dc.input.behit.RoleData != null && dc.input.behit.RoleData.Level > 0)
@@ -749,11 +882,12 @@ namespace WemobaLan
                 long pveCoe;
                 if (effMd < 0L)
                 {
-                    pveCoe = 10000L - dc.Divid(dc.Product(10000L, effMd), attenDef);
+                    pveCoe = 10000L - dc.Divid(dc.Product(a3, effMd), attenDef);
                 }
                 else
                 {
-                    pveCoe = dc.Divid(attenAtk, attenAtk + dc.Product(10000L, effMd));
+                    long denom = attenAtk + dc.Product(a2, effMd);
+                    pveCoe = denom > 0L ? dc.Divid(attenAtk, denom) : 10000L;
                 }
                 return dc.Clamp(pveCoe, 0L, 13000L);
             }
@@ -768,6 +902,35 @@ namespace WemobaLan
                 coe = dc.Divid(100L, 100L + dc.Product(10000L, effMd));
             }
             return dc.Clamp(coe, 0L, 13000L);
+        }
+
+        private static long CalcDeterministicMagicArmorCoe(DamageCalculator dc)
+        {
+            return ComputeMagicArmorCoe(dc);
+        }
+
+        /// <summary>
+        /// v25: DamageCalculator::BaseHitValue() originally multiplied by EN_ATTR_ATK_GET_DMG_RATE /
+        /// EN_ATTR_AP_GET_DMG_RATE and then DamageCalculator::CalcHitValue() multiplied by the exact
+        /// same attribute a second time (turning -10% into -19% and +10% into +21%). Returning 0 here
+        /// removes the duplicate first multiplication while keeping single application in CalcHitValue().
+        /// </summary>
+        public static int FilterBaseHitGetDmgRate(ActorAttribute attrib, AttrType attrType)
+        {
+            return 0;
+        }
+
+        /// <summary>
+        /// v25: Attr.CAttr::AttrLimit capped EN_ATTR_MD_PIERCE_RATE at [0, 10000] but omitted
+        /// EN_ATTR_ARMOR_PIERCE_RATE. Clamp armor pierce rate to [0, 10000] symmetrically.
+        /// </summary>
+        public static void OnPostCAttrInit(Attr.CAttr attr)
+        {
+            if (attr != null && attr.mKey == AttrType.EN_ATTR_ARMOR_PIERCE_RATE)
+            {
+                attr.mLimitMin = 0;
+                attr.mLimitMax = 10000;
+            }
         }
 
         private static bool IsMagicImmune(DamageCalculator dc)
@@ -949,24 +1112,60 @@ namespace WemobaLan
                 return true;
             }
 
-            // W6 Plan B — Jungle Spellblade (追猎者法刃 SID=7160022) vs buildings: apply deterministic MagicArmorCoe.
-            if (sid == 7160022 && attacker != null && target != null && !target.IsBiology())
+            // Equipment audit (v24-hf8) + W6 Plan B — Magic-damage item hidden skills:
+            // 7160003 (魔能之剑), 7160004 (巫毒法杖), 7160008 (反伤甲), 7160011 (死神的折磨/烈阳圣冠灼烧)
+            // hardcoded *100/(tar.EN_ATTR_MAGIC_DEF+100) bypassing magic pierce & magic immunity;
+            // 7160020 (追猎者巨刃灼烧) & 7160022 (追猎者法刃咒刃) omitted MR entirely (dealt pure true damage to heroes!).
+            bool isItemMagicFormula =
+                sid == 7160003 || sid == 7160004 || sid == 7160008 ||
+                sid == 7160011 || sid == 7160020 || sid == 7160022;
+            if (isItemMagicFormula && attacker != null && target != null &&
+                attacker.actorInfo != null && attacker.actorInfo.attrib != null &&
+                target.actorInfo != null && target.actorInfo.attrib != null)
             {
                 if (IsMagicImmune(dc))
                 {
                     finalDmg = 0L;
                     return true;
                 }
-                long baseBlade = dc.CalcHitValue();
-                MobaHitVars bVars = new MobaHitVars();
-                bVars.varHelper.SetVar("dmg", (int)baseBlade);
-                RPN bRpn = BattleDriver.Instance.rpnCache.GetRpn(effect.skillEffect.szFormula);
-                MobaVarHelper.ApplyRPNBaseVar(bRpn, attacker, target, effect.carrier, bVars);
-                long bVal = (bRpn != null) ? bRpn.Evaluate() : baseBlade;
-                if (bVal < 0L) bVal = 0L;
-                long bDmg = bVal * CalcDeterministicMagicArmorCoe(dc) / 10000L;
-                dc.DoPVCDamageMultiplier(ref bDmg);
-                finalDmg = bDmg;
+                long rawMagic = 0L;
+                if (sid == 7160003) // 魔能之剑: 30% AP
+                {
+                    rawMagic = (long)attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MAGIC) * 30L / 100L;
+                }
+                else if (sid == 7160004) // 巫毒法杖: 50 + 50% AP
+                {
+                    rawMagic = 50L + (long)attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MAGIC) / 2L;
+                }
+                else if (sid == 7160011) // 死神的折磨 / 烈阳圣冠灼烧: 目标当前生命 3%
+                {
+                    rawMagic = (long)target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_HP) * 3L / 100L;
+                }
+                else if (sid == 7160008) // 反伤甲: 攻击者普攻伤害(含暴击)*20% + 自身护甲*30%
+                {
+                    long tarAtk = target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_ATK);
+                    long criFlag = (target.dmgcri != 0) ? 1L : 0L;
+                    long criDamRate = target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_CRI_DAM_RATE);
+                    long reflectAtk = (tarAtk * 20L / 100L) * (10000L + criFlag * criDamRate + 10000L * criFlag) / 10000L;
+                    long attArmor = attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_ARMOR);
+                    rawMagic = reflectAtk + attArmor * 3L / 10L;
+                }
+                else if (sid == 7160020) // 追猎者巨刃灼烧: 25 + 英雄等级
+                {
+                    long lv = (attacker.actorInfo.RoleData != null && attacker.actorInfo.RoleData.Level > 0)
+                        ? (long)attacker.actorInfo.RoleData.Level : 1L;
+                    rawMagic = 25L + lv;
+                }
+                else // 7160022 追猎者法刃咒刃: 100% ATK + 30% AP (applies to heroes, monsters AND buildings)
+                {
+                    long atk = attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_ATK);
+                    long ap = attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MAGIC);
+                    rawMagic = atk + ap * 3L / 10L;
+                }
+                if (rawMagic < 0L) rawMagic = 0L;
+                long mDmg = rawMagic * CalcDeterministicMagicArmorCoe(dc) / 10000L;
+                dc.DoPVCDamageMultiplier(ref mDmg);
+                finalDmg = mDmg;
                 return true;
             }
 
@@ -976,8 +1175,16 @@ namespace WemobaLan
                 effect.skillEffect.szFormula.StartsWith("hit.dmg+");
             bool isHero37Passive = (sid == 1371001);
             bool isHero44Passive = (sid == 1441000 || sid == 1441001);
+            // Bug #32 (Problem A): Physical formula skills/items that hardcoded *100/(tar.EN_ATTR_ARMOR+100),
+            // completely bypassing DamageCalculator.ArmorCoe() (causing 破甲战斧 35% ignore armor + 25 flat pierce
+            // to have zero effect on 众神之力/雷霆闪电戟/恶鬼双刃斧/吕布/霜狼/巨石击/光刃斩).
+            bool isPierceBypassPhyFormula =
+                sid == 7160005 || sid == 7160009 || sid == 7160024 ||
+                sid == 1671001 || sid == 1951001 ||
+                (sid >= 1880200 && sid <= 1880204) ||
+                sid == 1690601 || sid == 1690602;
 
-            if (towerRate == 0L && !isHero33Q && !isHero33Poison && !isHero35Passive && !isHero37Passive && !isHero44Passive)
+            if (towerRate == 0L && !isHero33Q && !isHero33Poison && !isHero35Passive && !isHero37Passive && !isHero44Passive && !isPierceBypassPhyFormula)
             {
                 return false;
             }
@@ -985,6 +1192,59 @@ namespace WemobaLan
             if (attacker == null || target == null || attacker.actorInfo == null || target.actorInfo == null)
             {
                 return false;
+            }
+
+            if (isPierceBypassPhyFormula)
+            {
+                if (IsPhysicalImmune(dc))
+                {
+                    finalDmg = 0L;
+                    return true;
+                }
+                long raw = 0L;
+                if (sid == 7160005) // 众神之力: att.EN_ATTR_ATK
+                {
+                    raw = attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_ATK);
+                }
+                else if (sid == 7160009) // 雷霆闪电戟: tar.EN_ATTR_HP * 8 / 100
+                {
+                    raw = (long)target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_HP) * 8L / 100L;
+                }
+                else if (sid == 7160024) // 恶鬼双刃斧: att.EN_ATTR_ATK / 2
+                {
+                    raw = attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_ATK) / 2L;
+                }
+                else if (sid == 1671001 || sid == 1951001) // 方天画戟 / 困兽印记: tar.EN_ATTR_HP / 10
+                {
+                    raw = target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_HP) / 10L;
+                }
+                else if (sid >= 1880200 && sid <= 1880204) // 巨石击: baseAdd + att.EN_ATTR_HP * 8 / 100
+                {
+                    int lv = sid - 1880200;
+                    long baseAdd = (lv == 0) ? 0L : (long)(50 + lv * 50); // Lv0..4: 0, 100, 150, 200, 250
+                    raw = baseAdd + (long)attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_HP) * 8L / 100L;
+                }
+                else // 1690601 / 1690602 光刃斩
+                {
+                    long atk = attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_ATK);
+                    long tarHp = target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_HP);
+                    long tarMaxHp = target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MAX_HP);
+                    bool lv2 = (sid == 1690602);
+                    if (tarMaxHp <= 0L || tarHp < tarMaxHp / 2L)
+                    {
+                        raw = (lv2 ? 420L : 240L) + atk * 135L / 100L;
+                    }
+                    else
+                    {
+                        long basePart = (lv2 ? 140L : 80L) + atk * 45L / 100L;
+                        raw = basePart * (tarMaxHp + (tarMaxHp - tarHp) * 4L) / tarMaxHp;
+                    }
+                }
+                if (raw < 0L) raw = 0L;
+                long dmg = raw * dc.ArmorCoe() / 10000L;
+                dc.DoPVCDamageMultiplier(ref dmg);
+                finalDmg = dmg;
+                return true;
             }
 
             // 1. #33 暗影舞者 1技能 窒息之刃 (1330100..1330104):

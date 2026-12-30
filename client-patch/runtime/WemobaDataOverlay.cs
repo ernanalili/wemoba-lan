@@ -764,12 +764,53 @@ namespace WemobaLan
                             b20020010.astEffects[0].iTriggerParam1 = 7;
                             Debug.Log("[WemobaDataOverlay] W6 Plan B applied: legacy building MR/Armor + Buff 20020010 anti-cheese (7)");
                         }
+                        // 4. Equipment audit (v24-hf8): 众神之力 (1245) self move-speed buffs 12450002/12450004
+                        //    had bCategory=2 (DEBUFF) so Purify/Magic Immunity could block or cleanse own speed boost.
+                        BuffDescCompress b1245a;
+                        if (buffTbl.dataTable.TryGetValue(DataKey1.Key(12450002), out b1245a) && b1245a != null)
+                            b1245a.bCategory = 0;
+                        BuffDescCompress b1245b;
+                        if (buffTbl.dataTable.TryGetValue(DataKey1.Key(12450004), out b1245b) && b1245b != null)
+                            b1245b.bCategory = 0;
+                    }
+                }
+
+                // 5. Equipment audit (v24-hf8): Fix 3 PVPArmDesc unique-passive group iID collisions
+                //    - 1327 狂暴铠甲 / 1347 亚瑟王之铠 (腐蚀减甲光环) collided on iID=25 with 1127 能量护手 / 1147 巫师护臂 (护盾)
+                //    - 1408 抗魔长靴-灵巧 (+20移速) collided on iID=32 with jungle knives 1501/1521/1522/1523 (狩猎经验)
+                //    - 1409 神速长靴-统帅 / 1411 重甲战靴-统帅 (+8%友军移速光环) collided on iID=33 with jungle knives (野怪真伤)
+                object rawArm;
+                if (dm.gameTables.TryGetValue(typeof(PVPArmDesc).GetHashCode(), out rawArm))
+                {
+                    GameData<DataKey1, PVPArmDesc> armTbl = rawArm as GameData<DataKey1, PVPArmDesc>;
+                    if (armTbl != null && armTbl.dataTable != null)
+                    {
+                        ReassignArmPassiveGroup(armTbl.dataTable, 1327, 13270003, 25, 125);
+                        ReassignArmPassiveGroup(armTbl.dataTable, 1347, 13470003, 25, 125);
+                        ReassignArmPassiveGroup(armTbl.dataTable, 1408, 14080002, 32, 132);
+                        ReassignArmPassiveGroup(armTbl.dataTable, 1409, 14090002, 33, 133);
+                        ReassignArmPassiveGroup(armTbl.dataTable, 1411, 14090002, 33, 133);
                     }
                 }
             }
             catch (Exception ex)
             {
                 Debug.LogWarning("[WemobaDataOverlay] ApplyBuildingMagicResistancePlanB failed: " + ex.Message);
+            }
+        }
+
+        private static void ReassignArmPassiveGroup(
+            Dictionary<DataKey1, PVPArmDesc> table, int armId, int buffId, int oldGroupId, int newGroupId)
+        {
+            PVPArmDesc arm;
+            if (!table.TryGetValue(DataKey1.Key(armId), out arm) || arm == null || arm.astBuffList == null) return;
+            for (int i = 0; i < arm.astBuffList.Length; i++)
+            {
+                PVPArmBuff b = arm.astBuffList[i];
+                if (b != null && b.iID == oldGroupId && b.iBuffID == buffId)
+                {
+                    b.iID = newGroupId;
+                }
             }
         }
     }

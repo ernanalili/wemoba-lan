@@ -32,6 +32,7 @@ namespace WemobaLan
 
         private static UILabel _pvpValueLabel;
         private static UILabel _targetLabel;
+        private static UILabel _pvpCancelModeLabel;
         private static UILabel _pvpSyncLabel;
         private static UILabel _sysMarginLabel;
         private static UILabel _sysSyncLabel;
@@ -363,12 +364,15 @@ namespace WemobaLan
                     // Centered cleanly on left side of "设置" title (absolute X = 310 - 610 = -300, Y = +223; no FPS button in battle).
                     _targetLabel = CreateButton(root, "BtnTargetStyle", WemobaWildRiftTargeting.Label, -610f, 0f, 176, 34, btnBg, borderGold, 10, uiLayer,
                         new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle));
+                    _pvpCancelModeLabel = null;
                 }
                 else
                 {
                     _targetLabel = null;
-                    CreateButton(root, "BtnCustomHud", "自定义键位", -610f, 0f, 176, 34, btnBg, borderGold, 10, uiLayer,
+                    CreateButton(root, "BtnCustomHud", "自定义键位", -740f, 0f, 128, 34, btnBg, borderGold, 10, uiLayer,
                         new UIEventListener.VoidDelegate(WemobaCustomHudLayout.Open));
+                    _pvpCancelModeLabel = CreateButton(root, "BtnCancelMode", WemobaSkillCancelFix.ModeShortLabel, -592f, 0f, 152, 34, btnBg, borderGold, 10, uiLayer,
+                        new UIEventListener.VoidDelegate(WemobaSkillCancelFix.CycleCancelMode));
                 }
                 // Absolute X [-200,-92], to the left of title (starts -77).
                 CreateButton(root, "BtnRepairRender", "修复黑屏", -456f, 0f, 108, 34, btnBg, borderGold, 10, uiLayer,
@@ -466,6 +470,7 @@ namespace WemobaLan
             string sText = FormatSyncShort();
             if (_pvpValueLabel != null) _pvpValueLabel.text = mText;
             if (_targetLabel != null) _targetLabel.text = WemobaWildRiftTargeting.Label;
+            if (_pvpCancelModeLabel != null) _pvpCancelModeLabel.text = WemobaSkillCancelFix.ModeShortLabel;
             if (_pvpSyncLabel != null) _pvpSyncLabel.text = sText;
             if (_sysMarginLabel != null) _sysMarginLabel.text = mText;
             if (_sysSyncLabel != null) _sysSyncLabel.text = _syncLeft ? "左右对称:开" : "左右对称:关";

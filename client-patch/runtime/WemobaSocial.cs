@@ -15,8 +15,10 @@ namespace WemobaLan
         private static string ticket = "";
         private static bool opened, denied, paused, suspended, profileInitialized;
         private static float retry, nextDirectory, nextProfileCheck;
+        private const string PendingNickKey = "Wemoba_PendingNickSync_v1";
         private static string syncedNick = "";
         private static int syncedAvatarId = 15, syncedAvatarType = 0, syncedFrameId = 1;
+        private static float localNickProtectUntil;
         private static string pendingProfileAccount = "";
         private static JsonData pending;
         private static string pendingMatch;
@@ -36,9 +38,35 @@ namespace WemobaLan
             nextDirectory = 0f;
         }
 
+        internal static bool HasPendingLocalNickname { get { return Time.realtimeSinceStartup < localNickProtectUntil || PlayerPrefs.GetString(PendingNickKey, "").Length > 0; } }
+
+        internal static void NotifyLocalNicknameChanged(string newNick)
+        {
+            if (string.IsNullOrEmpty(newNick)) return;
+            syncedNick = newNick;
+            localNickProtectUntil = Time.realtimeSinceStartup + 8f;
+            PlayerPrefs.SetString(PendingNickKey, newNick);
+            PlayerPrefs.Save();
+            if (Ready && wire.IsConnected)
+            {
+                JsonData req = Request("update_profile");
+                req["nickname"] = newNick;
+                wire.SendJson(MsgType.SOCIAL_REQ, req);
+            }
+        }
+
         internal static void MarkProfileSynced(string nick, int avatarId, int avatarType, int frameId)
         {
-            if (!string.IsNullOrEmpty(nick)) syncedNick = nick;
+            if (!string.IsNullOrEmpty(nick))
+            {
+                syncedNick = nick;
+                if (PlayerPrefs.GetString(PendingNickKey, "") == nick)
+                {
+                    PlayerPrefs.DeleteKey(PendingNickKey);
+                    PlayerPrefs.Save();
+                    localNickProtectUntil = 0f;
+                }
+            }
             if (avatarId > 0) syncedAvatarId = avatarId;
             syncedAvatarType = avatarType;
             if (frameId > 0) syncedFrameId = frameId;
@@ -183,24 +211,32 @@ namespace WemobaLan
         private static void CheckLocalProfileEdits()
         {
             if (!profileInitialized || RoleInfoCache.playerBase == null) return;
-            string curName = PlayerPrefs.GetString("godx.local.profile.name", "").Trim();
+            string pendingNick = PlayerPrefs.GetString(PendingNickKey, "").Trim();
+            string curName = pendingNick.Length > 0 ? pendingNick : PlayerPrefs.GetString("godx.local.profile.name", "").Trim();
             int curLogo = PlayerPrefs.HasKey("godx.local.profile.logo") ? PlayerPrefs.GetInt("godx.local.profile.logo", 15) : syncedAvatarId;
             int curType = PlayerPrefs.HasKey("godx.local.profile.logo.type") ? PlayerPrefs.GetInt("godx.local.profile.logo.type", 0) : syncedAvatarType;
             int curFrame = PlayerPrefs.HasKey("godx.local.profile.frame") ? PlayerPrefs.GetInt("godx.local.profile.frame", 1) : syncedFrameId;
 
-            bool nameChanged = curName.Length > 0 && curName != syncedNick;
+            bool nameChanged = curName.Length > 0 && (curName != syncedNick || pendingNick.Length > 0);
             bool avatarChanged = curLogo != syncedAvatarId || curType != syncedAvatarType || curFrame != syncedFrameId;
             if (!nameChanged && !avatarChanged) return;
 
             if (nameChanged && (WemobaWordFilter.IsPlaceholderNickname(curName) || WemobaWordFilter.ContainsSensitive(curName)))
             {
+                PlayerPrefs.DeleteKey(PendingNickKey);
+                PlayerPrefs.Save();
+                localNickProtectUntil = 0f;
                 WemobaAccountAuth.HydrateLocalProfile(syncedNick, syncedAvatarId, syncedAvatarType, syncedFrameId);
                 WemobaLanNativeRoomUI.ShowToast("昵称包含敏感词或无效，已恢复原昵称");
                 return;
             }
 
             JsonData req = Request("update_profile");
-            if (nameChanged) req["nickname"] = curName;
+            if (nameChanged)
+            {
+                req["nickname"] = curName;
+                localNickProtectUntil = Time.realtimeSinceStartup + 8f;
+            }
             if (avatarChanged)
             {
                 req["avatar_id"] = curLogo > 0 ? curLogo : 15;
@@ -288,6 +324,9 @@ namespace WemobaLan
             }
             if (op == "profile_rejected")
             {
+                PlayerPrefs.DeleteKey(PendingNickKey);
+                PlayerPrefs.Save();
+                localNickProtectUntil = 0f;
                 string nick = LanProtocol.GetString(d, "nickname", syncedNick);
                 int avId = LanProtocol.GetInt(d, "avatar_id", syncedAvatarId);
                 int avType = LanProtocol.GetInt(d, "avatar_type", syncedAvatarType);

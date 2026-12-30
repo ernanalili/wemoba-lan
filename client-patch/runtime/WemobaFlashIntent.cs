@@ -161,10 +161,14 @@ namespace WemobaLan
 
         public static void OnAidLift(AidSkillRecocgnize rec, FingerEvent e)
         {
-            if (rec.GestureIndex == e.Finger.Index && rec.SkillID == FlashId)
+            if (rec != null && e != null && e.Finger != null && rec.GestureIndex == e.Finger.Index)
             {
-                rec.visible = WemobaFlashIntent.Drag(e, rec.dirValidRange);
-                if (rec.visible) WemobaFlashIntent.ReadWheel(rec, e);
+                WemobaSkillCancelFix.EnforceTapSkillOutCoe(rec);
+                if (rec.SkillID == FlashId)
+                {
+                    rec.visible = WemobaFlashIntent.Drag(e, rec.dirValidRange);
+                    if (rec.visible) WemobaFlashIntent.ReadWheel(rec, e);
+                }
             }
         }
 
