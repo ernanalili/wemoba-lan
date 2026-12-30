@@ -64,7 +64,8 @@ namespace WemobaLan
         static readonly Binding[] Nodes = new Binding[ControlCount];
         static readonly Setting[,] Layouts = new Setting[3, ControlCount];
         static int plan, mode, width, height, retry;
-        static bool prefsLoaded, nativeVoice;
+        static bool prefsLoaded;
+        static Vector3 voiceCenter;
         static SkillListCtrl skills;
         static GamePlay game;
         static Camera cam;
@@ -102,7 +103,7 @@ namespace WemobaLan
             if (i == BuffBar) return new Vector3(41f, -165f, 0f);
             if (i == ScoreBar) return new Vector3(100f, 0f, 0f);
             if (i == TargetBar) return new Vector3(-30f, 0f, 0f);
-            if (i == VoiceBar && nativeVoice) return new Vector3(0.5f, -141f, 0f);
+            if (i == VoiceBar) return voiceCenter;
             return Vector3.zero;
         }
 
@@ -164,7 +165,13 @@ namespace WemobaLan
 
         internal static void BindVoiceBar(GameObject bar)
         {
-            nativeVoice = bar != null && bar.name == "Voice";
+            if (bar != null)
+            {
+                Transform mic = bar.transform.Find("YUYIN_Voice");
+                Transform speaker = bar.transform.Find("YUYIN_Voice_Toggle");
+                voiceCenter = mic != null && speaker != null
+                    ? (mic.localPosition + speaker.localPosition) * .5f : Vector3.zero;
+            }
             Bind(VoiceBar, bar);
         }
 
@@ -199,7 +206,6 @@ namespace WemobaLan
                 Transform target = gpPanel.Find("HeroTargetHead");
                 Bind(TargetBar, target != null ? target.gameObject : null);
             }
-            BindVoiceBar(WemobaVoiceUi.BindHud(gpPanel, map));
 
             // 19: 快捷语 (active FastChat in 5v5 / 大乱斗)
             GameObject fcGo = null;
@@ -222,6 +228,8 @@ namespace WemobaLan
         {
             if (game == null) game = Object.FindObjectOfType(typeof(GamePlay)) as GamePlay;
             if (skills == null) skills = Object.FindObjectOfType(typeof(SkillListCtrl)) as SkillListCtrl;
+            if (map == null) map = Object.FindObjectOfType(typeof(MobaMiniMap)) as MobaMiniMap;
+            BindVoiceBar(WemobaVoiceUi.BindHud(game != null ? game.transform.Find("Panel") : null, map));
             if (game == null || skills == null) return;
             cam = NGUITools.FindCameraForLayer(game.gameObject.layer);
             if (cam == null) return;
@@ -255,7 +263,6 @@ namespace WemobaLan
                 }
             }
             Bind(Cancel, WemobaSkillCancelFix.CancelRoot);
-            if (map == null) map = Object.FindObjectOfType(typeof(MobaMiniMap)) as MobaMiniMap;
             Transform t = map == null ? null : map.transform.Find("MiniMap");
             if (t != null) Bind(Map, t.gameObject);
             if (QuickShopCtrl.inst != null) Bind(Shop, QuickShopCtrl.inst.shopEntry);

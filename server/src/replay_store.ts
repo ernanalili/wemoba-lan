@@ -29,6 +29,7 @@ export interface WmrRecordedHashEntry {
 export interface WmrReplayHeader {
   wmr_version: 1;
   client_build: number;
+  hotfix_version?: string;
   dataHash?: string;
   created_at_ms: number;
   battle_started_at_ms: number | null;
@@ -58,6 +59,7 @@ export interface PersistReplayInput {
   readonly matchId: string;
   readonly roomCode: string;
   readonly clientBuild: number;
+  readonly hotfixVersion: string;
   readonly dataHash?: string;
   readonly createdAtMs: number;
   readonly battleStartedAtMs: number | null;
@@ -386,6 +388,7 @@ export class ReplayStore {
     const header: WmrReplayHeader = {
       wmr_version: 1,
       client_build: input.clientBuild,
+      hotfix_version: input.hotfixVersion,
       ...(input.dataHash ? { dataHash: input.dataHash } : {}),
       created_at_ms: input.createdAtMs,
       battle_started_at_ms: input.battleStartedAtMs,

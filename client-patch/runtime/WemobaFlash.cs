@@ -191,6 +191,7 @@ namespace WemobaLan
             actor.SetActorPosition(landing);
             if (ShouldUseAuthoritativeNav())
                 WemobaLanDeterministicMoveAgent.CommitComboFlash(actor, landing);
+            CommitCastMovement(actor, args.bManual);
             WemobaInputBuffer.Accept(actor.ActorId, FlashId);
             WemobaCastContinuation.Accepted(actor.ActorId, FlashId);
             flash.DoSkillCD();

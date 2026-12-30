@@ -10,7 +10,7 @@ namespace WemobaLan
         const string SpeakerPref = "Wemoba.Voice.Speaker";
         internal sealed class Session
         {
-            internal readonly WemobaVoiceCodec.Mixer Mixer = new WemobaVoiceCodec.Mixer(prefMutedMask);
+            internal readonly WemobaVoiceCodec.Mixer Mixer = new WemobaVoiceCodec.Mixer(mutedSlots);
             internal readonly object SendLock = new object();
             internal volatile WemobaVoiceAndroidAudio.Device Recorder, Player;
             internal volatile int TeamMask;
@@ -19,8 +19,8 @@ namespace WemobaLan
             internal int Port, Sequence;
             internal volatile Socket Transport;
             internal volatile bool Running, Capture, Play, CaptureFailed, PlayFailed, Acked;
-            internal volatile int Slot, Channel, LastAck, LastLocal;
-            internal bool Lobby, PreferAll = true, Warned;
+            internal volatile int Slot, LastAck, LastLocal;
+            internal bool Warned;
             internal int WaitSince;
         }
 
@@ -28,14 +28,12 @@ namespace WemobaLan
         static bool paused, unfocused, waiting;
         static int remainingMs, checkedAt;
         static string prefRoom;
-        static bool prefMic, prefAll = true;
-        static int prefMutedMask;
+        static bool prefMic;
+        static int mutedSlots;
         internal static bool SpeakerEnabled = true;
         internal static bool MicEnabled { get; private set; }
-        internal static bool RoomAllChannel { get { return current != null && current.Channel == 1; } }
         internal static bool UdpAcked { get { return current != null && current.Acked; } }
         internal static bool Available { get { return current != null; } }
-        internal static bool Pending { get { return waiting; } }
 
         internal static void ConfigureSession(string host, int udpPort, string tokenHex, string roomCode)
         {
@@ -61,49 +59,42 @@ namespace WemobaLan
             s.Audio[2] = 2;
             s.Audio[15] = 0x81;
             prefRoom = roomCode;
-            s.PreferAll = prefAll;
             current = s;
             SpeakerEnabled = PlayerPrefs.GetInt(SpeakerPref, 1) != 0;
             if (prefMic) EnableMic(false);
         }
 
-        internal static void UpdatePhase(bool inLobby, bool inBattle, int mySlot)
+        internal static void UpdatePhase(bool inBattle, int mySlot)
         {
             Session s = current;
             if (s == null) return;
-            s.Lobby = inLobby && !inBattle;
             int mask = WemobaLanSession.VoiceTeamMask(inBattle);
-            bool changed = s.Slot != mySlot || s.TeamMask != mask;
-            s.Slot = mySlot;
-            s.TeamMask = mask;
-            if (changed) s.Mixer.Clear();
-            RefreshChannel(s);
+            // Serialize membership changes with the receive check and enqueue.
+            lock (s.Mixer)
+            {
+                if (s.Slot == mySlot && s.TeamMask == mask) return;
+                s.Mixer.Clear();
+                s.Slot = mySlot;
+                s.TeamMask = mask;
+            }
         }
 
-        static void RefreshChannel(Session s)
+        internal static bool CanMute(int slot)
         {
-            int channel = s.Lobby && s.PreferAll && !WemobaLanSession.PickingHeroViaNativeUI &&
-                WemobaLanSession.RoomHeroSelectSignal == 0 ? 1 : 0;
-            if (s.Channel == channel) return;
-            s.Channel = channel;
-            s.Mixer.Clear();
+            return current != null && slot >= 0 && slot < 10 && slot != current.Slot &&
+                (current.TeamMask & (1 << slot)) != 0 && !WemobaLanSession.IsOnlineSlotAi(slot);
         }
 
-        internal static void ToggleChannel()
+        internal static bool IsMuted(int slot)
         {
-            if (current == null || !current.Lobby) return;
-            prefAll = current.PreferAll = !current.PreferAll;
-            RefreshChannel(current);
+            return CanMute(slot) && current.Mixer.IsMuted(slot);
         }
 
-        internal static bool IsMuted(int slot) { return current != null && current.Mixer.IsMuted(slot); }
-
-        internal static void ToggleSlotMute(int slot)
+        internal static void ToggleMute(int slot)
         {
-            if (current == null || slot < 0 || slot >= 10 || slot == current.Slot) return;
-            bool muted = current.Mixer.Toggle(slot);
-            prefMutedMask ^= 1 << slot;
-            WemobaLanNativeRoomUI.ShowToast((muted ? "已静音 " : "已取消静音 ") + (slot + 1) + " 号位");
+            if (!CanMute(slot)) return;
+            if (current.Mixer.Toggle(slot)) mutedSlots |= 1 << slot;
+            else mutedSlots &= ~(1 << slot);
         }
 
         internal static void ToggleSpeaker()
@@ -158,7 +149,7 @@ namespace WemobaLan
 
         internal static bool IsSlotSpeaking(int slot)
         {
-            if (current == null || slot < 0 || slot >= 10) return false;
+            if (current == null || slot < 0 || slot >= 10 || (current.TeamMask & (1 << slot)) == 0) return false;
             return slot == current.Slot ? IsLocalSpeaking() : current.Play && current.Mixer.Speaking(slot);
         }
 
@@ -203,10 +194,9 @@ namespace WemobaLan
             }
             MicEnabled = waiting = false;
             if (!clearPreferences) return;
+            mutedSlots = 0;
             prefRoom = null;
             prefMic = false;
-            prefAll = true;
-            prefMutedMask = 0;
         }
 
         internal static void Shutdown()
@@ -231,7 +221,6 @@ namespace WemobaLan
 
         static void Drive(Session s, int now)
         {
-            RefreshChannel(s);
             if (waiting && unchecked(now - checkedAt) >= 300) CheckPermission(now);
             if (s.CaptureFailed || s.PlayFailed)
             {

@@ -202,10 +202,19 @@ export interface PongPayload {
   recorded_rtt_ms?: number;
 }
 
-export interface ErrorPayload {
+export interface ActiveRoomInfo {
+  active_room_code: string;
+  active_room_state: RoomPhase;
+  active_match_id?: string;
+  active_player_id: string;
+}
+
+export interface ErrorPayload extends Partial<ActiveRoomInfo> {
   code: string;
   message: string;
   req_msg_type?: number;
+  match_id?: string;
+  room_code?: string;
 }
 
 export interface PlayerPublicView {
@@ -284,7 +293,7 @@ export interface ClientIdentity {
 export interface AuthLoginReq extends ClientIdentity { account: string; password: string }
 export interface AuthActivateReq extends AuthLoginReq { claim_code?: string; nickname?: string }
 export interface AuthVerifyReq extends ClientIdentity { token: string }
-export interface AuthSuccess {
+export interface AuthSuccess extends Partial<ActiveRoomInfo> {
   ok: true;
   account: string;
   token: string;
@@ -464,7 +473,7 @@ export interface BattleStartPayload {
   forced_by_timeout: boolean;
 }
 
-export interface ReconnectReq extends GeometryHandshake, ClientIdentity {
+export interface ReconnectReq extends HelloReq, GeometryHandshake, ClientIdentity {
   auth_token?: string;
   room_code: string;
   player_id: string;

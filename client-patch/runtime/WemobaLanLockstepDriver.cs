@@ -160,8 +160,6 @@ namespace WemobaLan
         private float _pendingExplicitPickSentTime = -10f;
 
         private float _lastMoveForwardSendTime = 0f;
-        private float _lastLocalNonNormalSkillSendTime = -10f;
-        private long _lastLocalNonNormalSkillFrame = -1L;
         private int _lastMoveForwardDirX = 0;
         private int _lastMoveForwardDirZ = 0;
         private bool _hasPendingMoveForward = false;
@@ -239,8 +237,6 @@ namespace WemobaLan
             _lastPollRenderFrame = -1;
 
             _lastMoveForwardSendTime = 0f;
-            _lastLocalNonNormalSkillSendTime = -10f;
-            _lastLocalNonNormalSkillFrame = -1L;
             _lastMoveForwardDirX = 0;
             _lastMoveForwardDirZ = 0;
             _lastSentHintFrame = 0u;
@@ -298,8 +294,6 @@ namespace WemobaLan
             _nextStepDeadline = 0.0;
             _lastPollRenderFrame = -1;
             _lastMoveForwardSendTime = 0f;
-            _lastLocalNonNormalSkillSendTime = -10f;
-            _lastLocalNonNormalSkillFrame = -1L;
             _lastMoveForwardDirX = 0;
             _lastMoveForwardDirZ = 0;
             _lastSentHintFrame = 0u;
@@ -542,6 +536,7 @@ namespace WemobaLan
                 }
 
                 LanHooks.BroadcastTyped1("PlayerPostInit", myControlledActor.actorInfo);
+                LanHooks.RepairAllyPortraits(myControlledActor);
 
                 // Ensure local hero displays green HP bar and same-team allies display blue HP bars
                 BattleTeam myAllyTeam = (myTeamType == BattleTeamType.TeamType_Blue) ? mBattle.BlueTeam : mBattle.RedTeam;
@@ -949,37 +944,9 @@ namespace WemobaLan
                 target.m_HideController.GetHideStateWithOutGrassDelay(self) != HiddinState.Hiddin;
         }
 
-        private bool IsActorInRunAttackState(BattleActor actor)
-        {
-            return actor != null && actor.behavior != null && actor.behavior.logicMovement != null &&
-                actor.behavior.logicMovement.state != null &&
-                actor.behavior.logicMovement.state.stateId == ActorStateId.RunAttack;
-        }
-
-        private bool ShouldDeferPendingMoveForwardForSkillDebounce(float now, BattleActor myActor)
-        {
-            if (!_hasPendingMoveForward)
-            {
-                return false;
-            }
-            // Keep the cast frame free of movement, then steer RunAttack immediately.
-            if (_currFrame == _lastLocalNonNormalSkillFrame) return true;
-            if (IsActorInRunAttackState(myActor))
-            {
-                return false;
-            }
-            float sinceSkill = now - _lastLocalNonNormalSkillSendTime;
-            if (sinceSkill >= 0f && sinceSkill < 0.095f)
-            {
-                return !HasSignificantMoveForwardTurn(_pendingMoveForward.t5, _pendingMoveForward.t6);
-            }
-            return false;
-        }
-
-        private void FlushPendingMoveForwardToBatch(float now, BattleActor myActor)
+        private void FlushPendingMoveForwardToBatch(float now)
         {
             if (!_hasPendingMoveForward) return;
-            if (ShouldDeferPendingMoveForwardForSkillDebounce(now, myActor)) return;
             _pendingMoveForward.frame_cnt = (int)_currFrame;
             _outgoingBatch.Add(_pendingMoveForward);
             _lastMoveForwardDirX = _pendingMoveForward.t5;
@@ -990,23 +957,15 @@ namespace WemobaLan
 
         private bool HasSignificantMoveForwardTurn(int dirX, int dirZ)
         {
-            long prevX = (long)_lastMoveForwardDirX;
-            long prevZ = (long)_lastMoveForwardDirZ;
-            long curX = (long)dirX;
-            long curZ = (long)dirZ;
-            long prevSq = prevX * prevX + prevZ * prevZ;
-            long curSq = curX * curX + curZ * curZ;
-            if (prevSq <= 0L || curSq <= 0L)
-            {
-                return curSq > 0L;
-            }
+            return IsSignificantTurn(_lastMoveForwardDirX, _lastMoveForwardDirZ, dirX, dirZ);
+        }
+
+        internal static bool IsSignificantTurn(long prevX, long prevZ, long curX, long curZ)
+        {
+            if (curX == 0 && curZ == 0) return false;
             long dot = prevX * curX + prevZ * curZ;
-            if (dot <= 0L)
-            {
-                return true;
-            }
-            double denom = Math.Sqrt((double)prevSq * (double)curSq);
-            return (denom <= 1.0) || ((double)dot < 0.82 * denom);
+            // tan(acos(0.82)) ~= 0.698. Compare D4 joystick vectors without floating point.
+            return dot <= 0 || Math.Abs(prevX * curZ - prevZ * curX) * 1000L > dot * 698L;
         }
 
         private void TryAppendUnsyncedLocalAimPick(BattleActor myActor, int myPid, float now, bool forceSendEvenIfSame)
@@ -1058,7 +1017,7 @@ namespace WemobaLan
                 }
             }
 
-            FlushPendingMoveForwardToBatch(now, myActor);
+            FlushPendingMoveForwardToBatch(now);
             comm_sync_struct pickSync = new comm_sync_struct();
             pickSync.cmd_id = 7;
             pickSync.player_id = myPid;
@@ -1146,6 +1105,8 @@ namespace WemobaLan
                                     ? bi.mExtFriendActor.ActorId
                                     : 0;
                                 encoded.t2 = (friendActorId << 1) | (psOut.bManual ? 1 : 0);
+                                if (psOut.bManual && psOut.dir.y == LanProtocol.WheelDrag)
+                                    encoded.t2 |= LanProtocol.WheelDrag;
                                 if (isConnected && bi.cmdId == 4) WemobaInputBuffer.ObserveOutgoingPlaySkill(psOut, bi.mExtFriendActor);
                             }
                         }
@@ -1156,8 +1117,6 @@ namespace WemobaLan
                         {
                             if (isConnected)
                             {
-                                // Always record the latest joystick vector even inside the 95ms post-skill debounce window;
-                                // defer emission until the 95ms window expires (unless a sharp turn occurs or MoveEnd clears it).
                                 _pendingMoveForward = encoded;
                                 _hasPendingMoveForward = true;
                             }
@@ -1172,7 +1131,7 @@ namespace WemobaLan
                             {
                                 if (encoded.cmd_id == 7)
                                 {
-                                    FlushPendingMoveForwardToBatch(now, myActor);
+                                    FlushPendingMoveForwardToBatch(now);
                                     BattleActor picked = (encoded.t1 > 0 && CurrentBattle != null && CurrentBattle.ActorManager != null)
                                         ? CurrentBattle.ActorManager.GetActorById(encoded.t1)
                                         : null;
@@ -1191,28 +1150,8 @@ namespace WemobaLan
                                         : 0;
                                     bool isNonNormalSkill = (encoded.t1 > 0 && encoded.t1 != normalSkillId);
                                     if (!isNonNormalSkill && rejectedPick) continue;
-                                    if (isNonNormalSkill)
-                                    {
-                                        // v9.3: NEVER flush _pendingMoveForward into the same lockstep frame as a non-normal PlaySkill!
-                                        // Putting [MoveForward(2), PlaySkill(4)] in the same frame sets BEVCMD_MOVEPOS on the cast tick,
-                                        // causing BevActionSkill::_DoExecute (invoked in the same BevNodeTerminal::_DoTick right after _DoEnter)
-                                        // to immediately abort and cancel HeroTimeMove dash skills (e.g. #54 灵狐公主 Skill 2) before they move.
-                                        // W3 [P0]: Discard stale pre-cast _pendingMoveForward instead of flushing it 95ms later
-                                        // right into SNSpell's 0~0.3s ActorStateNode lock window (Longnv R / Fengbao / Panshen).
-                                        // If the player keeps holding the joystick after casting, subsequent frames emit fresh MoveForward.
-                                        if (_hasPendingMoveForward)
-                                        {
-                                            _lastMoveForwardDirX = _pendingMoveForward.t5;
-                                            _lastMoveForwardDirZ = _pendingMoveForward.t6;
-                                            _hasPendingMoveForward = false;
-                                        }
-                                        _lastLocalNonNormalSkillSendTime = now;
-                                        _lastLocalNonNormalSkillFrame = _currFrame;
-                                    }
-                                    else
-                                    {
-                                        FlushPendingMoveForwardToBatch(now, myActor);
-                                    }
+                                    // The native acceptance hook arbitrates movement after CD, control and cost checks.
+                                    FlushPendingMoveForwardToBatch(now);
                                     // Only prepend unsynced myActor.curAim Pick when curAim actually differs from
                                     // _lastSyncedAimActorId, this batch carries no explicit Pick(7), and none is in flight.
                                     if (!batchHasExplicitPick && !hasLaterPick && !rejectedPick)
@@ -1228,7 +1167,7 @@ namespace WemobaLan
                                 }
                                 else
                                 {
-                                    FlushPendingMoveForwardToBatch(now, myActor);
+                                    FlushPendingMoveForwardToBatch(now);
                                 }
                                 _outgoingBatch.Add(encoded);
                                 if (encoded.cmd_id == 7)
@@ -1274,13 +1213,12 @@ namespace WemobaLan
 
             if (_hasPendingMoveForward &&
                 _currFrame > 0L &&
-                !ShouldDeferPendingMoveForwardForSkillDebounce(now, myActor) &&
                 ((_lastMoveForwardDirX == 0 && _lastMoveForwardDirZ == 0) ||
                  now - _lastMoveForwardSendTime >= 0.025f ||
                  (now - _lastMoveForwardSendTime >= 0.015f &&
                   HasSignificantMoveForwardTurn(_pendingMoveForward.t5, _pendingMoveForward.t6))))
             {
-                FlushPendingMoveForwardToBatch(now, myActor);
+                FlushPendingMoveForwardToBatch(now);
             }
 
             int extStartIdx = _outgoingBatch.Count;
@@ -1927,6 +1865,7 @@ namespace WemobaLan
         private void ExecuteSingleAuthoritativeFrame(ServerFrameBroadcast fb, bool isCatchingUp)
         {
             long prevFrame = _currFrame;
+            if (prevFrame == 0) LanHooks.RepairAllyPortraits(BattleUitls.GetOwnerControlledActor());
             _currFrame = (long)fb.FrameNo;
             ExecutedAuthoritativeFrames = (int)_currFrame;
             WemobaLanSession.LastExecutedFrame = fb.FrameNo;
@@ -2032,13 +1971,6 @@ namespace WemobaLan
                         // All clients arbitrate exclusively from the ordered authoritative batch.
                         if (isNormalSkillCmd &&
                             (_lastSkillIdxBySlot[slotIdx] >= 0 || i != _lastNormalIdxBySlot[slotIdx])) continue;
-                        // Drop only trailing MoveForward(2) after a non-normal skill in the same frame;
-                        // NEVER drop MoveEnd(3) or MoveTo(1) (fixes walk-attack / joystick-release tower-slide bug).
-                        if (cs.cmd_id == 2 && _lastSkillIdxBySlot[slotIdx] >= 0 && i > _lastSkillIdxBySlot[slotIdx])
-                        {
-                            continue;
-                        }
-
                         cs.player_id = slotIdx + 1;
                         cs.frame_cnt = (int)fb.FrameNo;
 
@@ -2086,7 +2018,9 @@ namespace WemobaLan
                                     {
                                         psIn.dir.z = cs.t7;
                                         psIn.bManual = ((cs.t2 & 1) != 0);
-                                        int friendActorId = (int)((uint)cs.t2 >> 1);
+                                        if (psIn.bManual && (cs.t2 & LanProtocol.WheelDrag) != 0)
+                                            psIn.dir.y = LanProtocol.WheelDrag;
+                                        int friendActorId = (cs.t2 & LanProtocol.FriendMask) >> 1;
                                         if (friendActorId > 0)
                                         {
                                             bi.mExtFriendActor = FindHeroActorById(friendActorId);

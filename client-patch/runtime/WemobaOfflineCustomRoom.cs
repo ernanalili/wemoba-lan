@@ -164,6 +164,7 @@ namespace WemobaLan
             {
                 BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
                 BattleServerLogicCtrl.iMapID = 0;
+                CacheMatchType(0);
                 if (CoreEntry.gameContext != null)
                 {
                     CoreEntry.gameContext.blueHeroSeekPath = null;
@@ -193,6 +194,7 @@ namespace WemobaLan
                 {
                     BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
                     BattleServerLogicCtrl.iMapID = 0;
+                    CacheMatchType(0);
                     if (CoreEntry.gameContext != null)
                     {
                         CoreEntry.gameContext.blueHeroSeekPath = null;
@@ -379,6 +381,12 @@ namespace WemobaLan
             return 5;
         }
 
+        internal static void CacheMatchType(int mapId)
+        {
+            if (RoleInfoCache.PlayerBattleInfo != null && RoleInfoCache.PlayerBattleInfo.stPVPInfo != null)
+                RoleInfoCache.PlayerBattleInfo.stPVPInfo.iMatchType = ResolveMatchTypeIntForMap(mapId);
+        }
+
         private static int ResolveMatchTypeIntForMap(int mapId)
         {
             if (WemobaSurrenderAndModeRules.IsAramMap(mapId)) return 7;
@@ -403,6 +411,7 @@ namespace WemobaLan
             BattleServerLogicCtrl.Default = true;
             BattleServerLogicCtrl.iMapID = realMapId;
             BattleServerLogicCtrl.matchType = (MATCH_TYPE)matchTypeInt;
+            CacheMatchType(_mapId);
             ChapterDataCache.CurEnterMainlandID = WemobaSurrenderAndModeRules.StageId(_mapId);
 
             // Populate safe teamInfoData so PVPTeamPanelCtrl.InitPanel() initializes mapIcon/curTeam without null guards failing
@@ -1500,6 +1509,7 @@ namespace WemobaLan
                 // P0 FIX: must reset Default=false before battle so BattlePvcMobaResultEvaluator never indexes empty defaultPlayers or mutates GameType.PVP
                 BattleServerLogicCtrl.Default = false;
                 GodxRankedLocal.ranked = false;
+                CacheMatchType(_mapId);
                 GodxRankedLocal.StartBattle();
 
                 // Transition state: Active -> InBattle

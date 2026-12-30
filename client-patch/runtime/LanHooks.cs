@@ -608,6 +608,7 @@ namespace WemobaLan
                 BattleServerLogicCtrl.Default = false;
                 BattleServerLogicCtrl.PVPResult = null;
                 BattleServerLogicCtrl.matchType = (MATCH_TYPE)0;
+                WemobaOfflineCustomRoom.CacheMatchType(0);
                 BattleServerLogicCtrl.iMapID = 0;
             }
             catch
@@ -681,6 +682,7 @@ namespace WemobaLan
                     {
                         return;
                     }
+                    if (gp.voiceButtonCtrl != null) gp.voiceButtonCtrl.SetActive(false);
                     try
                     {
                         if (gp.chatBtn != null && gp.chatBtn.gameObject != null)
@@ -1319,7 +1321,8 @@ namespace WemobaLan
                                 roomBInfo.text = WemobaBattleChatGuard.SelectChatText(senderName, filteredRoomText);
                                 bcc.addChatInfo(roomBInfo, false);
                                 PVPHeroSelectCtrl panel = WemobaLanNativeRoomUI.ActiveHeroSelectPanel;
-                                if (panel != null) WemobaBattleChatGuard.HideSelectChatHeads(panel.chatView);
+                                if (panel != null) WemobaBattleChatGuard.HideSelectChatHeads(
+                                    WemobaLanNativeRoomUI.SelectionChatView(panel));
                             }
                             if (chat.QuickId >= 101 && chat.QuickId <= 109 && FmodMgr.Instance != null)
                             {
@@ -1360,6 +1363,8 @@ namespace WemobaLan
 
         public static void OnTeamPanelRefresh(PVPTeamPanelCtrl ctrl)
         {
+            if (ctrl != null && (!WemobaLanSession.IsOnlineRoom || !WemobaVoiceClient.Available))
+                WemobaVoiceUi.HideButtons(ctrl.transform.Find("Left_logic/info/chatroom/Sender/GameObject"));
             WemobaLanNativeRoomUI.ApplyTeamPanelLayoutAndTypography(ctrl);
             if (WemobaOfflineCustomRoom.IsActive)
             {
@@ -1405,6 +1410,7 @@ namespace WemobaLan
 
         public static bool InterceptSendTeamQuit()
         {
+            if (WemobaLanNativeRoomUI.HandleHeroSelectBackOut()) return true;
             if (WemobaOfflineCustomRoom.IsActive)
             {
                 return WemobaOfflineCustomRoom.InterceptSendTeamQuit();
@@ -1447,6 +1453,14 @@ namespace WemobaLan
 
         public static void OnHeroSelectShow(PVPHeroSelectCtrl ctrl)
         {
+            if (ctrl != null && (!WemobaLanSession.IsOnlineRoom || !WemobaVoiceClient.Available))
+            {
+                if (ctrl.UI_Select != null) WemobaVoiceUi.HideButtons(ctrl.UI_Select.transform);
+                if (ctrl.UI_Ban != null) WemobaVoiceUi.HideButtons(ctrl.UI_Ban.transform);
+            }
+            Transform edge = ctrl != null ? ctrl.transform.Find("UI_N/UI_Select/UI_R/detail/bg/Sprite") : null;
+            _heroDetailEdge = edge != null ? edge.GetComponent(typeof(UISprite)) as UISprite : null;
+            FitHeroDetailEdge();
             WemobaHiddenSkinsAndAudio.BindSelectionVoice(ctrl);
             if (WemobaOfflineCustomRoom.IsActive && WemobaOfflineCustomRoom.IsPickingHero)
             {
@@ -3884,6 +3898,15 @@ namespace WemobaLan
         {
             if (cast != null && cast.mobaSkill != null)
             {
+                // This setter only queues the command. BEV still checks the target, RPN and windup.
+                if (cast.mobaSkill == _requestedSkill && _requestedFrame == BattleDriver.Instance.GetCurrentFrame())
+                {
+                    _queuedCommand = cast;
+                    PendingCasts[ai.m_Owner.ActorId] = new PendingCast {
+                        Command = cast, Sequence = cast.seqID, Skill = cast.mobaSkill, Manual = _requestedManual
+                    };
+                    _requestedSkill = null;
+                }
                 WemobaLanLockstepDriver.NoteAcceptedInput(ai.m_Owner, false);
                 WemobaCastContinuation.Accepted(ai.m_Owner.ActorId, cast.mobaSkill.skillData.iSkillId);
             }
@@ -5058,10 +5081,45 @@ namespace WemobaLan
                     CoreEntry.gameContext.battleTeamType = (teamTypeInt == (int)BattleTeamType.TeamType_Blue)
                         ? BattleTeamType.TeamType_Blue
                         : BattleTeamType.TeamType_Red;
+                    RepairAllyPortraits(hero);
                 }
                 return 1;
             }
             return 0;
+        }
+
+        // AddActor can fill the four slots before PlayerPostInit knows the local owner.
+        internal static void RepairAllyPortraits(BattleActor owner)
+        {
+            if (owner == null || owner.actorInfo == null || owner.OwnerBattle == null ||
+                owner.OwnerBattle.GetActorTeam(owner.actorInfo) == null || CoreEntry.gameContext == null ||
+                CoreEntry.gameContext.OwnerPlayerObjID != owner.ActorId || !BattleUitls.IsPlayer(owner)) return;
+            MobaMiniMap map = UnityEngine.Object.FindObjectOfType(typeof(MobaMiniMap)) as MobaMiniMap;
+            if (map == null || map.allyHeroItems == null) return;
+            bool rebuild = map.allyHeroInfoDict.ContainsKey(owner.actorInfo);
+            for (int i = 0; !rebuild && i < owner.Team.Members.Count; i++)
+            {
+                BattleActor ally = owner.Team.Members[i];
+                if (ally != null && ally != owner && ally.ActorType == 0 && ally.actorInfo != null &&
+                    !map.allyHeroInfoDict.ContainsKey(ally.actorInfo)) rebuild = true;
+            }
+            if (!rebuild) return;
+            map.allyHeroInfoDict.Clear();
+            map.allyPlayerCount = 0;
+            for (int i = 0; i < map.allyHeroItems.Length; i++)
+            {
+                GameObject item = map.allyHeroItems[i];
+                if (item == null) continue;
+                AllyHeroInfo info = item.GetComponent(typeof(AllyHeroInfo)) as AllyHeroInfo;
+                if (info != null)
+                {
+                    if (info.actorInfoRef != null) info.Uninit();
+                    info.mobaSkillRef = null;
+                    if (info.icon != null) info.icon.mainTexture = null;
+                }
+                item.SetActive(false);
+            }
+            map.PlayerPostInit(owner.actorInfo);
         }
 
         // ---------------- Defense Tower AI Safeguard & Anti-Spam Tower Tip Filter ----------------
@@ -5578,6 +5636,8 @@ namespace WemobaLan
 
         public static void OnPvcLoadingInit(PVCLoadingCtrl ctrl)
         {
+            if (!WemobaLanSession.IsOnlineGame)
+                WemobaOfflineCustomRoom.CacheMatchType(BattleServerLogicCtrl.iMapID);
             if (WemobaOfflineCustomRoom.IsInBattle)
             {
                 WemobaOfflineCustomRoom.OnPvcLoadingInit(ctrl);
@@ -7249,30 +7309,70 @@ namespace WemobaLan
             }
         }
 
-        // OnStart runs once. Cached panels re-enter without it, and the 0.3s
-        // entrance tweens can put a bar outside the viewport during OnStart.
-        private static void RefreshNonBattleArtwork(float now)
+        private static UISprite _heroDetailEdge;
+
+        private static void FitHeroDetailEdge()
         {
-            UIEntryMgr mgr = UIEntryMgr.Instance;
-            if (mgr == null) return;
-            UIEntryLogic entry = mgr.CurrentEntryLogic;
-            if (entry != _lastArtworkEntry)
+            UISprite edge = _heroDetailEdge;
+            if (edge == null || Screen.height <= 0) return;
+            UIRoot root = FindParentUIRoot(edge.transform);
+            if (root == null) return;
+            // UI_R is safe-area anchored. Extend only the outer side of the
+            // 90-degree gradient, leaving the inner edge and skill grid fixed.
+            float span = root.activeHeight * (float)Screen.width / Screen.height;
+            int extra = Mathf.CeilToInt(span * WidescreenSafe55.GetSafeInsetRatio());
+            Vector3 pos = edge.transform.localPosition;
+            pos.x = -121f + extra * .5f;
+            edge.transform.localPosition = pos;
+            SetArtworkSize(edge, 657, 244 + extra);
+        }
+
+        private static float _nextPanelCheck;
+        private static int _panelSignature;
+
+        // Cached panels skip OnStart. Check membership at 4 Hz and refit once
+        // after entrance tweens settle, even if the UI entry did not change.
+        private static void RefreshPanelArtwork(float now)
+        {
+            if (now < _nextPanelCheck) return;
+            _nextPanelCheck = now + .25f;
+            bool battle = BattleUitls.CurrentBattle != null;
+            UIEntryMgr mgr = battle ? null : UIEntryMgr.Instance;
+            UIEntryLogic entry = mgr != null ? mgr.CurrentEntryLogic : null;
+            int signature = unchecked(Screen.width * 397 ^ Screen.height);
+            for (int i = 0; i < UIPanel.list.size; ++i)
             {
+                UIPanel panel = UIPanel.list.buffer[i];
+                if (panel != null)
+                    signature = unchecked((signature * 31 + panel.GetInstanceID()) * 31 + panel.widgets.size);
+            }
+            bool changed = signature != _panelSignature || entry != _lastArtworkEntry;
+            if (changed)
+            {
+                _panelSignature = signature;
                 _lastArtworkEntry = entry;
                 _refreshArtworkAt = now + .45f;
             }
-            if (_refreshArtworkAt <= 0f || now < _refreshArtworkAt) return;
-            _refreshArtworkAt = 0f;
-            if (_pvpSystem != null && _pvpSystem.gameObject.activeInHierarchy)
+            else
+            {
+                if (_refreshArtworkAt <= 0f || now < _refreshArtworkAt) return;
+                _refreshArtworkAt = 0f;
+            }
+            if (!battle) FitHeroDetailEdge();
+            if (!battle && _pvpSystem != null && _pvpSystem.gameObject.activeInHierarchy)
                 FitPvpSystemArtwork(_pvpSystem);
-            if (_moneyBackground != null && _moneyBackground.gameObject.activeInHierarchy)
+            if (!battle && _moneyBackground != null && _moneyBackground.gameObject.activeInHierarchy)
                 AdaptMoneyBar21x9(_moneyBar);
             for (int i = 0; i < UIPanel.list.size; ++i)
             {
                 UIPanel panel = UIPanel.list.buffer[i];
                 if (panel == null || !panel.gameObject.activeInHierarchy) continue;
                 for (int k = 0; k < panel.widgets.size; ++k)
-                    AdaptNonBattleFullScreenWidget(panel.widgets.buffer[k]);
+                {
+                    UIWidget widget = panel.widgets.buffer[k];
+                    if (widget != null && (widget.width >= 1000 || (!battle && widget.height >= 1120)))
+                        AdaptNonBattleFullScreenWidget(widget);
+                }
             }
         }
 
@@ -7286,30 +7386,62 @@ namespace WemobaLan
             finally { widget.autoResizeBoxCollider = auto; }
         }
 
+        private static bool IsModalShade(UIWidget widget)
+        {
+            Color c = widget.color;
+            UISprite sprite = widget as UISprite;
+            string art = sprite != null ? sprite.spriteName : null;
+            if (!(c.r <= .25f && c.g <= .25f && c.b <= .25f) &&
+                art != "blackBG" && art != "items_empty" &&
+                !(sprite != null && IsFullScreenBgOrMaskName(widget.name) && c.a < 1f)) return false;
+            for (Transform t = widget.transform; t != null; t = t.parent)
+            {
+                string name = t.name;
+                // BattleChat manages its own transparent hit surfaces.
+                if (name == "BattleChat" || name == "GamePlay" || name == "MiniMap" ||
+                    name == "SkillPanel" || name == "HeroHead" || name == "AllyHeroGrid" ||
+                    name == "HUD" || t.GetComponent(typeof(AllyHeroInfo)) != null ||
+                    t.GetComponent(typeof(SkillListCtrl)) != null || t.GetComponent(typeof(MobaMiniMap)) != null) return false;
+            }
+            return true;
+        }
+
+        private static void SetScreenSize(UIWidget widget, int width, int height)
+        {
+            SetArtworkSize(widget, width, height);
+            BoxCollider box = widget.collider as BoxCollider;
+            if (box != null && box.size.x >= 960f && box.size.y >= 560f)
+                NGUITools.UpdateWidgetCollider(widget.gameObject);
+        }
+
         public static void AdaptNonBattleFullScreenWidget(UIWidget widget)
         {
             if (!(widget is UITexture || widget is UISprite) || widget == null ||
-                BattleUitls.CurrentBattle != null || Screen.height <= 0 || Screen.width <= 0) return;
+                Screen.height <= 0 || Screen.width <= 0) return;
+            if (widget.width < 1000 && widget.height < 1120) return;
             int id = widget.GetInstanceID();
             Vector2 original;
             bool known = _originalArtworkSize.TryGetValue(id, out original);
             int w = known ? (int)original.x : widget.width;
             int h = known ? (int)original.y : widget.height;
             bool texture = widget is UITexture;
-            bool full = texture ? w >= 1000 && w <= 1600 && h >= 576 && h <= 1300
-                                : w >= 1120 && w <= 1600 && h >= 620 && h <= 1100;
+            bool battle = BattleUitls.CurrentBattle != null;
+            bool mask = w >= 1000 && h >= 580 && IsModalShade(widget);
+            if (battle && !mask) return;
+            bool full = mask || (texture ? w >= 1000 && w <= 1600 && h >= 576 && h <= 1300
+                                         : w >= 1120 && w <= 1600 && h >= 620 && h <= 1100);
             bool rotated = h >= 1120 && h <= 1366 && w >= 16 && w <= 128;
             bool strip = rotated || (w >= 1120 && w <= 1366 && h >= 16 && h <= 256);
             if (!full && !strip) return;
             float aspect = (float)Screen.width / Screen.height;
             if (aspect <= 1.85f)
             {
-                if (known) SetArtworkSize(widget, w, h);
+                if (known) SetScreenSize(widget, w, h);
                 return;
             }
 
             Transform tr = widget.transform;
-            if ((_pvpSystem != null && tr.IsChildOf(_pvpSystem.transform)) || widget == _moneyBackground ||
+            if ((!mask && _pvpSystem != null && tr.IsChildOf(_pvpSystem.transform)) || widget == _moneyBackground ||
                 IsInsideHomeActivityBg(tr) || IsInsideScrollOrLayoutContainer(tr) || HasLightspeedLogoAncestor(tr)) return;
             UIStretch stretch = tr.GetComponent(typeof(UIStretch)) as UIStretch;
             if (stretch != null && stretch.style != UIStretch.Style.None &&
@@ -7337,7 +7469,7 @@ namespace WemobaLan
                 }
             }
             else if (Mathf.Abs(center.y) > 120f ||
-                (!texture && widget.depth > 2 && !IsFullScreenBgOrMaskName(tr.name))) return;
+                (!mask && !texture && widget.depth > 2 && !IsFullScreenBgOrMaskName(tr.name))) return;
 
             if (!known) _originalArtworkSize[id] = new Vector2(w, h);
             int span = Mathf.CeilToInt((activeH * aspect + 2f * Mathf.Abs(center.x) + 8f) / scale);
@@ -7353,7 +7485,7 @@ namespace WemobaLan
                 }
                 else newH = Mathf.Max(h, coverH);
             }
-            SetArtworkSize(widget, newW, newH);
+            SetScreenSize(widget, newW, newH);
         }
 
         public static void AdaptNonBattleUIStretch(UIStretch stretch)
@@ -7888,12 +8020,80 @@ namespace WemobaLan
             return false;
         }
 
+        private static void ApplyLoadingTitle(Component ctrl)
+        {
+            PVP5V5LoadingUICtrl pvp = ctrl as PVP5V5LoadingUICtrl;
+            PVCLoadingCtrl pvc = ctrl as PVCLoadingCtrl;
+            if (pvp == null && pvc == null) return;
+
+            // OfflineCustomRoom restores the real map ID after InitMap, including 1915.
+            int id = BattleServerLogicCtrl.iMapID;
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                id = WemobaLanSession.SelectedMapId;
+                if (id <= 0 && WemobaLanSession.CurrentRoom != null) id = WemobaLanSession.CurrentRoom.MapId;
+            }
+            Transform prior = ctrl.transform.Find("WemobaModeTitle");
+            if (prior != null) prior.gameObject.SetActive(false);
+            string caption;
+            switch (id)
+            {
+                case 1901: caption = "5v5 超神峡谷(小)"; break;
+                case 1902: caption = "5v5 超神峡谷(大)"; break;
+                case 1908: caption = "5v5 大乱斗"; break;
+                case 1913: caption = "5v5 无限火力"; break;
+                case 1914: caption = "5v5 克隆模式"; break;
+                case 1915: caption = "5v5 无限乱斗"; break;
+                default: return;
+            }
+
+            GameObject anchor;
+            UILabel tips;
+            if (pvp != null)
+            {
+                pvp.Sprite5V5.SetActive(id == 1901);
+                pvp.bigmap.SetActive(id == 1902);
+                pvp.dld.SetActive(id == 1908);
+                pvp.wxhl.SetActive(id == 1913);
+                pvp.kl.SetActive(id == 1914);
+                pvp.SingleWcg.SetActive(false);
+                pvp.wcgTeamObj.SetActive(false);
+                pvp.paiwei.SetActive(false);
+                pvp.gild.SetActive(false);
+                if (id != 1915) return;
+                anchor = pvp.dld;
+                tips = pvp.m_LoadingTipsLabel;
+            }
+            else
+            {
+                if (pvc.pvc1 != null) pvc.pvc1.SetActive(false);
+                if (pvc.pvc3 != null) pvc.pvc3.SetActive(false);
+                if (pvc.myzz != null) pvc.myzz.SetActive(id == 1901);
+                if (pvc.bigmap != null) pvc.bigmap.SetActive(id == 1902);
+                if ((id == 1901 && pvc.myzz != null) || (id == 1902 && pvc.bigmap != null)) return;
+                // The shipped PVC prefab leaves both 5v5 textures unassigned.
+                anchor = pvc.myzz != null ? pvc.myzz : pvc.pvc3;
+                tips = pvc.m_LoadingTipsLabel;
+            }
+            Vector3 pos = ctrl.transform.InverseTransformPoint(anchor.transform.position);
+            if (pvp != null) pos.y = ctrl.transform.InverseTransformPoint(tips.transform.position).y;
+            UILabel title = prior != null ? (UILabel)prior.GetComponent(typeof(UILabel)) :
+                WemobaPracticeSandbox.CreateHudLabel(ctrl.gameObject, "WemobaModeTitle", pos.x, pos.y,
+                    342, 56, 34, caption, new Color(1f, .91f, .64f), tips.depth + 3, tips.gameObject.layer,
+                    tips.trueTypeFont, tips.bitmapFont, NGUIText.Alignment.Center);
+            title.transform.localPosition = pos;
+            title.effectDistance = new Vector2(2f, 2f);
+            title.text = caption;
+            title.gameObject.SetActive(true);
+        }
+
         public static void EnsureFullBleedLoadingChildren(Component ctrl)
         {
             if (ctrl == null || ctrl.transform == null)
             {
                 return;
             }
+            ApplyLoadingTitle(ctrl);
             try
             {
                 UIRoot root = FindParentUIRoot(ctrl.transform);
@@ -8625,10 +8825,11 @@ namespace WemobaLan
                 public static void TickPendingColdStartNotice()
                 {
                     float now = Time.realtimeSinceStartup;
+                    WemobaSkillMargin.RefreshSettingsVisibility();
+                    RefreshPanelArtwork(now);
                     if (BattleUitls.CurrentBattle == null)
                     {
                         RefreshNonBattleFullscreenOnResize();
-                        RefreshNonBattleArtwork(now);
                         if (now >= _nextLobbyChatGuardCheckTime)
                         {
                             _nextLobbyChatGuardCheckTime = now + 5.0f;
@@ -9293,10 +9494,8 @@ namespace WemobaLan
         public static bool ShouldAbortSkillAfterCastingTriggerV2(Moba.Skill.MobaSkill skill, SkillInfoCarrier carrier, bool wasDisabledBefore)
         {
             bool abort = WemobaHeroFixes.ShouldAbortSkillAfterCastingTriggerV2(skill, carrier, wasDisabledBefore);
-            // Direct and any-time casts bypass the BEV command queue.
-            if (!abort && skill != null && skill.owner != null && skill.skillData != null &&
-                (skill.IsDirectCast() || skill.IsHpSkill() || skill.CanCastAnyTime()))
-                WemobaLanLockstepDriver.NoteAcceptedInput(skill.owner.battleActor, false);
+            if (!abort && skill != null && carrier != null && skill.owner != null && skill.skillData != null)
+                TrackCastExecution(skill, carrier.iInstId);
             return abort;
         }
 
@@ -12327,14 +12526,161 @@ namespace WemobaLan
             return skill != null && IsRecall(skill.realSkillID);
         }
 
+        // LogicVector3.magnitudeD4 internally uses float. Keep the entire projection in D4.
+        private static void ProjectWheelCast(BattleActor actor, BattleInputArgs_PlaySkill args, Moba.Skill.MobaSkill skill)
+        {
+            Moba.Skill.MobaSkillData.TargetType type = skill.skillData.targetType;
+            bool direction = type == Moba.Skill.MobaSkillData.TargetType.Dir;
+            if (!direction && type != Moba.Skill.MobaSkillData.TargetType.Area) return;
+            int range = skill.GetAttackDistance();
+            if (range <= 0) return;
+            LogicVector3 pos = actor.actorInfo.Transform.position;
+            bool useDir = direction && (args.dir.x != 0 || args.dir.z != 0);
+            long dx = useDir ? args.dir.x : (long)args.dst.x - pos.x;
+            long dz = useDir ? args.dir.z : (long)args.dst.z - pos.z;
+            long square = dx * dx + dz * dz;
+            if (!useDir && square <= (long)range * range) return;
+            long dist = ISqrt64Hooks(square);
+            if (dist * dist < square) ++dist;
+            int edge = range > 500 ? range - 500 : range;
+            args.dst = new LogicVector3(pos.x + (int)(dx * edge / dist), pos.y,
+                pos.z + (int)(dz * edge / dist));
+        }
+
+        // CmdPre and the native command setter run synchronously inside AISystem.AddCmd.
+        private static Moba.Skill.MobaSkill _requestedSkill;
+        private static bool _requestedManual;
+        private static int _requestedFrame;
+        private static CmdCastSkillParam _queuedCommand;
+        private struct CastStamp { internal int Frame; internal bool Manual; }
+        private static readonly Dictionary<int, CastStamp> CastFrames = new Dictionary<int, CastStamp>();
+
+        internal static bool QueuedCommand(CmdCastSkillParam cast)
+        {
+            return cast != null && object.ReferenceEquals(cast, _queuedCommand);
+        }
+
+        private struct PendingCast
+        {
+            internal CmdCastSkillParam Command;
+            internal uint Sequence;
+            internal Moba.Skill.MobaSkill Skill;
+            internal bool Manual;
+            internal int Instance;
+        }
+
+        private static readonly Dictionary<int, PendingCast> PendingCasts = new Dictionary<int, PendingCast>();
+        private static FieldInfo _finishedHandlers;
+        private static Delegate _castFinished;
+
+        private static void TrackCastExecution(Moba.Skill.MobaSkill skill, int instance)
+        {
+            BattleActor actor = skill.owner.battleActor;
+            if (actor == null || actor.ActorType != 0) return;
+            PendingCast pending;
+            if (skill == _requestedSkill && _requestedFrame == BattleDriver.Instance.GetCurrentFrame() &&
+                (skill.IsDirectCast() || skill.IsHpSkill() || skill.CanCastAnyTime()))
+            {
+                pending = new PendingCast { Skill = skill, Manual = _requestedManual };
+                _requestedSkill = null;
+            }
+            else if (!PendingCasts.TryGetValue(actor.ActorId, out pending) || pending.Skill != skill ||
+                pending.Command == null || pending.Command.seqID != pending.Sequence ||
+                !object.ReferenceEquals(pending.Command, actor.m_AISystem.GetBevCmdCastSkillParam()) ||
+                (!actor.m_AISystem.GetAICmdSystem().HasDelayFrameCmd(Bev_Command.BEVCMD_CASTSKILL) &&
+                 !actor.m_AISystem.GetAICmdSystem().HasCurFrameCmd(Bev_Command.BEVCMD_CASTSKILL))) return;
+
+            // Unity 4's Action<T1,T2> lives in System.Core. Bind the native handler type without importing it.
+            object finished = skill.owner.behavior.OnSkillCastFinished;
+            if (_finishedHandlers == null)
+            {
+                _finishedHandlers = finished.GetType().GetField("m_Handlers");
+                _castFinished = Delegate.CreateDelegate(_finishedHandlers.FieldType.GetGenericArguments()[0],
+                    null, new Callback<ActorInfo, ActorEventArgs>(OnCastExecuted).Method);
+            }
+            System.Collections.IList handlers = (System.Collections.IList)_finishedHandlers.GetValue(finished);
+            if (!handlers.Contains(_castFinished)) handlers.Add(_castFinished);
+            pending.Instance = instance;
+            pending.Command = null;
+            PendingCasts[actor.ActorId] = pending;
+        }
+
+        // Native PlaySkill emits this only for a valid flow, before BevActionSkill checks MOVEPOS.
+        private static void OnCastExecuted(ActorInfo owner, ActorEventArgs args)
+        {
+            BattleActor actor = owner.battleActor;
+            PendingCast pending;
+            if (!PendingCasts.TryGetValue(actor.ActorId, out pending) || pending.Command != null ||
+                pending.Skill != args.mobaSkill || pending.Instance != args.skillTriggerParam.iInstId) return;
+            PendingCasts.Remove(actor.ActorId);
+            CommitCastMovement(actor, pending.Manual);
+            WemobaLanLockstepDriver.NoteAcceptedInput(actor, false);
+        }
+
+        internal static void CommitCastMovement(BattleActor actor, bool manual)
+        {
+            AISystem ai = actor.m_AISystem;
+            CmdMoveForwardParam move = ai.m_BevTreeInputData.moveForwardParam;
+            if (move != null && move.opmode == 1)
+                ai.GetAICmdSystem().RemoveCurCmd(Bev_Command.BEVCMD_MOVEPOS);
+            CastFrames[actor.ActorId] = new CastStamp { Frame = BattleDriver.Instance.GetCurrentFrame(), Manual = manual };
+        }
+
+        internal static bool IsHeldJoystickJitter(AISystem ai, int x, int z)
+        {
+            if (ai == null || ai.m_BevTreeInputData == null) return false;
+            CmdMoveForwardParam move = ai.m_BevTreeInputData.moveForwardParam;
+            return move != null && move.opmode == 1 && move.capture &&
+                !WemobaLanLockstepDriver.IsSignificantTurn(move.dir.x, move.dir.z, x, z);
+        }
+
         public static bool TryConsumeRunAttackSummonerCmd(Moba.AISystem ai, Moba.BattleInput input)
         {
-            if (!WemobaLanSession.IsOnlineGame && WemobaInputBuffer.InFingerEvent && input != null && input.cmdId == 4 && ai != null && ai.m_Owner == BattleUitls.GetOwnerControlledActor()) WemobaInputBuffer.ObserveOutgoingPlaySkill((BattleInputArgs_PlaySkill)input.args, input.mExtFriendActor);
             BattleInputArgs_PlaySkill args = input != null && input.cmdId == 4 ? input.args as BattleInputArgs_PlaySkill : null;
+            _requestedSkill = null;
+            _queuedCommand = null;
+            BattleActor caster = ai != null ? ai.m_Owner : null;
+            if (caster != null && caster.ActorType == 0 && input != null &&
+                (WemobaLanSession.IsOnlineGame ? WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame :
+                    caster == BattleUitls.GetOwnerControlledActor()))
+            {
+                if (args != null)
+                {
+                    if (!WemobaLanSession.IsOnlineGame && WemobaInputBuffer.InFingerEvent)
+                        WemobaInputBuffer.ObserveOutgoingPlaySkill(args, input.mExtFriendActor);
+                    Moba.Skill.MobaSkill requested = caster.behavior == null ? null : caster.behavior.FindSkillById(args.skillID);
+                    if (requested != null && requested.skillData != null && !requested.IsNormalSkill())
+                    {
+                        _requestedSkill = requested;
+                        _requestedManual = args.bManual;
+                        _requestedFrame = BattleDriver.Instance.GetCurrentFrame();
+                    }
+                }
+                else if (input.cmdId == 3 || input.cmdId == 1)
+                    CastFrames.Remove(caster.ActorId);
+                else if (input.cmdId == 2)
+                {
+                    CastStamp accepted;
+                    if (CastFrames.TryGetValue(caster.ActorId, out accepted))
+                    {
+                        int age = BattleDriver.Instance.GetCurrentFrame() - accepted.Frame;
+                        BattleInputArgs_MoveForward move = input.args as BattleInputArgs_MoveForward;
+                        if (move != null && move.mode == 1 && (age == 0 || (accepted.Manual && age == 1 &&
+                            IsHeldJoystickJitter(ai, move.screenDir.x, move.screenDir.z)))) return true;
+                        CastFrames.Remove(caster.ActorId);
+                    }
+                }
+            }
             if (args != null && IsRecall(args.skillID) && WemobaSurrenderAndModeRules.IsAramMode()) return true;
             if (args != null && args.skillID == FlashId) return ConsumeFlash(ai, args);
             if (args != null && args.skillID != WemobaHeroFixes.SmiteId && ai != null && ai.m_Owner != null &&
                 !ai.m_Owner.IsInvalid && WemobaCastContinuation.Direct(ai, args)) return true;
+            // A continuation queues the original wheel intent and re-enters CmdPre at dispatch.
+            if (args != null && args.dir.y == LanProtocol.WheelDrag)
+            {
+                args.dir.y = 0;
+                if (args.bManual && _requestedSkill != null) ProjectWheelCast(caster, args, _requestedSkill);
+            }
             if (WemobaHeroFixes.TryConsumeRunAttackSummonerCmd(ai, input))
             {
                 return true;
@@ -12643,6 +12989,11 @@ namespace WemobaLan
 
         public static void OnAfterBattleStageTeamsCreated(Moba.BattleCreator creator)
         {
+            CastFrames.Clear();
+            PendingCasts.Clear();
+            _requestedSkill = null;
+            _queuedCommand = null;
+            _checkOfflinePortraits = !WemobaLanSession.IsOnlineGame;
             if (CoreEntry.gameContext != null && CoreEntry.gameContext.battleInfo != null)
             {
                 CoreEntry.gameContext.battleInfo.showPlayerName = true;
@@ -12653,10 +13004,17 @@ namespace WemobaLan
             }
         }
 
+        private static bool _checkOfflinePortraits;
+
         public static void OnOfflineBattleFrameTick()
         {
             if (!WemobaLanSession.IsOnlineGame)
             {
+                if (_checkOfflinePortraits && CoreEntry.gameContext != null && CoreEntry.gameContext.OwnerPlayerObjID > 0)
+                {
+                    _checkOfflinePortraits = false;
+                    RepairAllyPortraits(BattleUitls.GetOwnerControlledActor());
+                }
                 WemobaSuperCreepSystem.RetryWaves(BattleUitls.CurrentBattle);
                 WemobaSurrenderAndModeRules.TickOfflineFrame();
             }

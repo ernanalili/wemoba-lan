@@ -234,9 +234,11 @@ namespace WemobaLan
                 _clippedGrid = panel;
                 _originalGridClip = panel.baseClipRegion;
                 Vector4 clip = _originalGridClip;
-                float trim = Mathf.Max(0f, clip.y + clip.w * 0.5f - 84f);
-                clip.y -= trim * 0.5f;
-                clip.w -= trim;
+                // Keep the grid below BanInfo and above the native voice/chat controls at y=-263.
+                float top = Mathf.Min(84f, clip.y + clip.w * 0.5f);
+                float bottom = Mathf.Max(-218f, clip.y - clip.w * 0.5f);
+                clip.y = (top + bottom) * 0.5f;
+                clip.w = top - bottom;
                 panel.baseClipRegion = clip;
                 scroll.ResetPosition();
             }
@@ -270,9 +272,9 @@ namespace WemobaLan
             RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
             if (ctrl == null || !IsActiveBpRoom(snap)) return;
             float now = Time.realtimeSinceStartup;
+            FitExpandedGrid(ctrl, ctrl.heroListisShow);
             if (now < _nextCountdownTick) return;
             _nextCountdownTick = now + 0.25f;
-            FitExpandedGrid(ctrl, ctrl.heroListisShow);
             UpdateCountdownLabel(ctrl, snap.Bp);
         }
 
@@ -746,6 +748,8 @@ namespace WemobaLan
                 {
                     return true;
                 }
+                if (WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(clickedHeroId))
+                    WemobaLanSession.RequestSelectHero(clickedHeroId, (int)ctrl.heroModel.heroSkin, false, 1);
             }
             _localBpHoverHeroId = clickedHeroId;
             WemobaLanSession.RequestBpHover(clickedHeroId);

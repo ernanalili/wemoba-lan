@@ -600,10 +600,8 @@ namespace WemobaLan
         }
 
         /// <summary>
-        /// Post-hook on Moba.AISystem::CmdSkill(BattleInput):
-        /// When [MoveForward(2), PlaySkill(4)] arrive in the same logic frame for a non-normal skill,
-        /// clear the stale same-frame BEVCMD_MOVEPOS so BevActionSkill::_DoExecute does not
-        /// self-abort on the cast frame and re-enter BevActionMoving prematurely.
+        /// Apply Flash and Gemini targeting only to this input's queued command.
+        /// Movement arbitration runs after successful skill execution.
         /// </summary>
         public static void OnPostAISystemCmdSkillClearMovePos(AISystem ai, BattleInput input)
         {
@@ -616,11 +614,7 @@ namespace WemobaLan
             {
                 return;
             }
-            if (!ai.m_AICmdSystem.HasCurFrameCmd(Bev_Command.BEVCMD_CASTSKILL) &&
-                !ai.m_AICmdSystem.HasDelayFrameCmd(Bev_Command.BEVCMD_CASTSKILL))
-            {
-                return;
-            }
+            if (!LanHooks.QueuedCommand(ai.GetBevCmdCastSkillParam())) return;
             MobaSkill skill = null;
             if (ai.m_Owner.actorInfo != null && ai.m_Owner.actorInfo.behavior != null)
             {
@@ -639,50 +633,8 @@ namespace WemobaLan
                             ai.m_BevTreeInputData.seekCastSkillPosParam.targetPos = cast.targetPos;
                     }
                 }
-                else if (skill.skillData != null &&
-                    skill.skillData.targetType == MobaSkillData.TargetType.Dir &&
-                    ai.m_Owner.actorInfo != null && ai.m_Owner.actorInfo.Transform != null)
-                {
-                    // Bug #31 (e.g. #59 海皇波塞冬 S1 1590101/1591101 & all TargetType.Dir skills):
-                    // DirOperation.GetTargetPos() leaves targetPos unclamped when tapping an out-of-range curAim
-                    // or when 1-frame online lockstep walk drifts past GetAttackDistance(). MobaSkill.IsSkillAvaliable_()
-                    // then returns Distance and BevActionMoving.DoMovingSkillCmd deletes the delayed cast!
-                    // Clamp cast.targetPos along the exact aim direction inside GetAttackDistance - 500 D4.
-                    CmdCastSkillParam cast = ai.GetBevCmdCastSkillParam();
-                    if (cast != null && cast.mobaSkill == skill && cast.findTarget == SkillFindTarget.FindPosition)
-                    {
-                        int maxDist = skill.GetAttackDistance();
-                        if (maxDist > 500)
-                        {
-                            LogicVector3 origin = ai.m_Owner.actorInfo.Transform.position;
-                            LogicVector3 delta = cast.targetPos - origin;
-                            delta.y = 0;
-                            int safeDist = maxDist - 500;
-                            if (delta.x == 0 && delta.z == 0)
-                            {
-                                LogicVector3 dir = (args.dir.x != 0 || args.dir.z != 0)
-                                    ? args.dir
-                                    : ai.m_Owner.actorInfo.Transform.faceToD4;
-                                dir.y = 0;
-                                if (dir.x != 0 || dir.z != 0)
-                                {
-                                    dir.NormalizeD4();
-                                    cast.targetPos = origin + dir.ProductD4(safeDist);
-                                }
-                            }
-                            else if (delta.magnitudeD4 > safeDist)
-                            {
-                                delta.NormalizeD4();
-                                cast.targetPos = origin + delta.ProductD4(safeDist);
-                            }
-                            if (ai.m_AICmdSystem.HasCurFrameCmd(Bev_Command.BEVCMD_SEEKCASTSKILLPOS))
-                                ai.m_BevTreeInputData.seekCastSkillPosParam.targetPos = cast.targetPos;
-                        }
-                    }
-                }
                 if (!args.bManual && args.skillID >= 1480200 && args.skillID <= 1480204)
                     AimGeminiTap(ai, skill);
-                ai.m_AICmdSystem.RemoveCurCmd(Bev_Command.BEVCMD_MOVEPOS);
             }
         }
 

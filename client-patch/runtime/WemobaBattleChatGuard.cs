@@ -36,6 +36,52 @@ namespace WemobaLan
 
         internal static bool IsInputActive { get { return _trackingKeyboard; } }
 
+        private static int _screenWidth, _screenHeight;
+        private static bool _menuVisible;
+
+        private static void FitChatLayers(BattleChatPanel panel)
+        {
+            UIRoot root = LanHooks.FindParentUIRoot(panel.transform);
+            if (root == null || Screen.height <= 0) return;
+            _screenWidth = Screen.width;
+            _screenHeight = Screen.height;
+            _menuVisible = panel.inputChnMenu != null && panel.inputChnMenu.gameObject.activeSelf;
+            int height = root.activeHeight;
+            int width = Mathf.CeilToInt(height * (float)_screenWidth / _screenHeight);
+            FitLayer(panel.transform.Find("Chat/ChatInput/Sender/bg"), root, width, height);
+            FitLayer(panel.transform.Find("MaskPanel/bg/Sprite"), root, width, height);
+            Transform bg = panel.transform.Find("Chat/ChnMenu/bg/fullBg");
+            if (bg == null) return;
+            UIWidget sprite = FitLayer(bg, root, width, height);
+            sprite.alpha = 0f;
+            // UICamera skips zero-alpha sprites. A plain sibling UIWidget has
+            // no geometry and keeps the native close handler at the menu depth.
+            Transform hit = bg.parent.Find("ChannelDismiss");
+            if (hit == null)
+            {
+                GameObject go = NGUITools.AddChild(bg.parent.gameObject);
+                go.name = "ChannelDismiss";
+                go.AddComponent(typeof(UIWidget));
+                go.AddComponent(typeof(BoxCollider));
+                go.AddComponent(typeof(BattleChatInputBG));
+                hit = go.transform;
+            }
+            FitLayer(hit, root, width, height).depth = sprite.depth;
+        }
+
+        private static UIWidget FitLayer(Transform tr, UIRoot root, int width, int height)
+        {
+            if (tr == null) return null;
+            UIWidget layer = (UIWidget)tr.GetComponent(typeof(UIWidget));
+            layer.rawPivot = UIWidget.Pivot.Center;
+            Vector3 center = tr.parent.InverseTransformPoint(root.transform.position);
+            center.z = tr.localPosition.z;
+            tr.localPosition = center;
+            layer.SetDimensions(width + 4, height + 4);
+            if (tr.collider is BoxCollider) NGUITools.UpdateWidgetCollider(tr.gameObject);
+            return layer;
+        }
+
         internal static void Attach(BattleChatPanel panel)
         {
             if (panel == null) return;
@@ -45,6 +91,8 @@ namespace WemobaLan
                 if (_panel != null) _panel.DetachEvent();
                 _panel = panel;
             }
+
+            FitChatLayers(panel);
 
             // Messenger.Cleanup can discard the whole chain between scenes.
             // Preserve the native listeners' order when the panel is already bound.
@@ -193,6 +241,10 @@ namespace WemobaLan
             if (!Messenger.eventTable.TryGetValue(SelectChannel, out listeners) ||
                 !object.ReferenceEquals(listeners, _boundListeners))
                 Attach(_panel);
+
+            if (_screenWidth != Screen.width || _screenHeight != Screen.height ||
+                _menuVisible != (_panel.inputChnMenu != null && _panel.inputChnMenu.gameObject.activeSelf))
+                FitChatLayers(_panel);
 
             if (!_trackingKeyboard) return;
             if (_sessionSender == null || !object.ReferenceEquals(UIInput.selection, _sessionSender) ||

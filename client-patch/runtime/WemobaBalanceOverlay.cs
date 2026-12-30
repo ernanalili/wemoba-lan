@@ -146,8 +146,17 @@ namespace WemobaLan
             catch (IOException ex) { Debug.LogError("[Balance] cache write " + ex.Message); }
         }
 
+        private static float loginDeadline;
+        internal static bool WaitingForLoginFetch
+        {
+            get { return loginDeadline > Time.realtimeSinceStartup; }
+        }
+
         public static void Login()
         {
+            if (request != null) request.Dispose();
+            request = null;
+            loginDeadline = Time.realtimeSinceStartup + 4f;
             idle = false;
             Tick();
         }
@@ -182,6 +191,7 @@ namespace WemobaLan
                 {
                     if (now < deadline) return;
                     Debug.LogWarning("[Balance] request timeout");
+                    request.Dispose();
                     request = null;
                     return;
                 }
@@ -199,7 +209,11 @@ namespace WemobaLan
                     byte[] bytes = finished.bytes;
                     if (bytes != null && bytes.Length > 0) Accept(Encoding.UTF8.GetString(bytes), true);
                 }
-                finally { finished.Dispose(); }
+                finally
+                {
+                    if (scope == requesting) loginDeadline = 0f;
+                    finished.Dispose();
+                }
                 return;
             }
             if (now < next) return;

@@ -53,8 +53,11 @@ namespace WemobaLan
             releasing = pressedFinger == finger;
         }
 
+        internal static AidSkillRecocgnize ReleasingWheel;
+
         internal static void EndLift()
         {
+            ReleasingWheel = null;
             wheel = LogicVector3.Zero();
             if (releasing) pressedFinger = -1;
             releasing = false;
@@ -82,6 +85,7 @@ namespace WemobaLan
 
         internal static void Reset()
         {
+            ReleasingWheel = null;
             pressedFinger = -1;
             releasing = false;
             wheel = LogicVector3.Zero();
@@ -148,9 +152,16 @@ namespace WemobaLan
 
     public static partial class LanHooks
     {
+
         public static void FreezeFlashInput(BattleInput input)
         {
             BattleInputArgs_PlaySkill args = (BattleInputArgs_PlaySkill)input.args;
+            // The aid recognizer calls CreateSkillInput synchronously before clearing GestureIndex.
+            // Carry intent in the unused local Y component until encoding or offline CmdPre.
+            AidSkillRecocgnize wheel = WemobaFlashIntent.ReleasingWheel;
+            if (args.bManual && args.skillID != FlashId && wheel != null &&
+                wheel.GestureIndex >= 0 && wheel.SkillID == args.skillID)
+                args.dir.y = LanProtocol.WheelDrag;
             if (args.skillID != FlashId || WemobaFlashIntent.Replaying) return;
             BattleActor actor = BattleUitls.GetOwnerControlledActor();
             if (actor == null || actor.IsInvalid) return;
@@ -163,6 +174,7 @@ namespace WemobaLan
         {
             if (rec != null && e != null && e.Finger != null && rec.GestureIndex == e.Finger.Index)
             {
+                WemobaFlashIntent.ReleasingWheel = rec;
                 if (rec.SkillID == WemobaHeroFixes.SmiteId)
                 {
                     rec.visible = WemobaFlashIntent.Drag(e, rec.swipeTolerance);

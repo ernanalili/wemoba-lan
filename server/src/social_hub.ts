@@ -77,7 +77,7 @@ export class SocialHub {
     for (const [key,until] of this.cooldown) if (until<=now) this.cooldown.delete(key);
   }
   private waiting(room:Room) {
-    return room.state==='LOBBY' && ![...room.slots.values()].some(p=>p.playerId===room.hostPlayerId && p.summonerSkill2===1);
+    return room.state==='LOBBY' && !room.heroSelectLocked;
   }
   private ready(room:Room) {
     if (!this.waiting(room))

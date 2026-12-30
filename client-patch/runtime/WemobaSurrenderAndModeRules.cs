@@ -29,7 +29,7 @@ namespace WemobaLan
         private sealed class TeamSurrenderState
         {
             public bool Active;
-            public bool UiSynced;
+            public bool UiSynced, NewRoundUi;
             public uint StartFrame, ExpireFrame, CooldownUntilFrame;
             public int StarterSlot, StarterActorId, EligibleCount;
             public readonly int[] EligibleSlots = new int[5];
@@ -39,6 +39,7 @@ namespace WemobaLan
             public void Reset()
             {
                 Active = false;
+                NewRoundUi = false;
                 UiSynced = true;
                 StartFrame = 0u; ExpireFrame = 0u; CooldownUntilFrame = 0u;
                 StarterSlot = -1; StarterActorId = 0; EligibleCount = 0;
@@ -218,6 +219,7 @@ namespace WemobaLan
             {
                 if (op != 1 || frame < st.CooldownUntilFrame) return;
                 st.Active = true;
+                st.NewRoundUi = true;
                 st.StartFrame = frame;
                 st.ExpireFrame = frame + SURRENDER_TIMEOUT_FRAMES;
                 st.StarterSlot = normalizedSlot;
@@ -315,53 +317,48 @@ namespace WemobaLan
         {
             st.UiSynced = true;
             SurrenderOne[] arr = new SurrenderOne[5];
-            for (int i = 0; i < 5; i++)
+            int index = 0;
+            // Keep the vote ledger in slot order. Only the UI projects it into colour groups.
+            for (int group = 0; group <= 3; group++)
             {
-                SurrenderOne one = new SurrenderOne();
-                if (i < st.EligibleCount)
+                for (int i = 0; i < st.EligibleCount; i++)
                 {
-                    one.iPlayerID = st.EligibleActorIds[i];
-                    int v = st.Votes[i];
-                    one.iOp = (v == 0) ? 4 : v;
+                    int vote = st.Votes[i];
+                    int order = st.EligibleSlots[i] == st.StarterSlot ? 0 : (vote == 0 ? 3 : vote);
+                    if (order != group) continue;
+                    arr[index++] = new SurrenderOne { iPlayerID = st.EligibleActorIds[i], iOp = vote == 0 ? 4 : vote };
                 }
-                else
-                {
-                    one.iPlayerID = 0;
-                    one.iOp = 3;
-                }
-                arr[i] = one;
             }
+            while (index < arr.Length) arr[index++] = new SurrenderOne { iOp = 3 };
             uint remFrames = (st.ExpireFrame > frame) ? (st.ExpireFrame - frame) : 0u;
             uint remSec = (remFrames * 66u + 999u) / 1000u;
             uint now = LanHooks.GetOnlineDeterministicServerTimeUInt();
 
             CSSurrenderStatusNotify notify = new CSSurrenderStatusNotify();
-            notify.iStartBy = st.StarterActorId; notify.iSurrenderListNum = 5; notify.astSurrenderList = arr;
+            notify.iStartBy = st.StarterActorId; notify.iSurrenderListNum = st.EligibleCount; notify.astSurrenderList = arr;
             notify.dwConfirmDispearTime = now + remSec; notify.dwNextSurrenderTime = now + remSec + 120u;
+            if (st.NewRoundUi)
+            {
+                // A reused panel can be inactive. A newly created panel starts uncollapsed.
+                GameObject panel = UIManager.Instance.GetInterface("Surrender");
+                Moba.Surrender existing = panel != null ? panel.GetComponent(typeof(Moba.Surrender)) as Moba.Surrender : null;
+                if (existing != null) existing.m_bCollapse = false;
+            }
             DispatchMessenger("ResponseSurrenderStatusNotify", notify);
-
-            try
+            st.NewRoundUi = false;
+            Moba.Surrender surrenderUi = UnityEngine.Object.FindObjectOfType(typeof(Moba.Surrender)) as Moba.Surrender;
+            if (surrenderUi == null) return;
+            // Native width calculation uses the count and skips all trailing sprites.
+            for (int i = st.EligibleCount; i < surrenderUi.actors.Length; i++)
+                surrenderUi.SetSurrenderStatus(i, 3);
+            bool canVoteNow = false;
+            for (int i = 0; i < st.EligibleCount; i++)
             {
-                Moba.Surrender surrenderUi = UnityEngine.Object.FindObjectOfType(typeof(Moba.Surrender)) as Moba.Surrender;
-                if (surrenderUi != null)
-                {
-                    surrenderUi.m_bCollapse = false;
-                    bool canVoteNow = false;
-                    int mySlot = WemobaLanSession.MySlot;
-                    for (int i = 0; i < st.EligibleCount; i++)
-                    {
-                        if (st.EligibleSlots[i] == mySlot)
-                        {
-                            canVoteNow = (st.Votes[i] == 0);
-                            break;
-                        }
-                    }
-                    surrenderUi.ShowChioceBtn(canVoteNow);
-                }
+                if (st.EligibleSlots[i] != WemobaLanSession.MySlot) continue;
+                canVoteNow = st.Votes[i] == 0;
+                break;
             }
-            catch
-            {
-            }
+            surrenderUi.ShowChioceBtn(canVoteNow);
         }
 
         private static int ResolveSlotTeam(int slot)

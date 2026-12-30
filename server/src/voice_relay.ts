@@ -224,8 +224,7 @@ export class VoiceRelay {
     peer.lastSeenMs = now;
 
     // Sanitize once before either send path. Never mutate the buffer after queuing it.
-    const channel = peer.phase === 'LOBBY' && msg[3] === 1 ? 1 : 0;
-    msg[3] = channel;
+    msg[3] = 0;
     msg.fill(0, 4, 12);
     msg[14] = peer.slot;
     if (heartbeat) {
@@ -243,7 +242,7 @@ export class VoiceRelay {
     for (const other of this.byRoom.get(peer.roomCode)!) {
       const dest = other.rinfo;
       if (other === peer || !dest || now - other.lastSeenMs > ACTIVE_MS) continue;
-      if (channel === 0 && other.team !== peer.team) continue;
+      if (other.team !== peer.team) continue;
       socket.send(msg, dest.port, dest.address, this.onSent);
     }
   };

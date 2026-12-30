@@ -229,6 +229,8 @@ namespace WemobaLan
                 PlayerPrefs.Save();
                 HydrateLocalProfile(nickname, avatarId, avatarType, frameId);
                 WemobaBalanceOverlay.Login();
+                if (response == MsgType.AUTH_LOGIN_RESP || response == MsgType.AUTH_VERIFY_RESP)
+                    WemobaLanSession.QueueActiveRoom(data);
                 activating = false;
                 fields[0].value = account;
                 ClearSecrets();

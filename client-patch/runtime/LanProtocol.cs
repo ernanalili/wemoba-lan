@@ -267,6 +267,9 @@ namespace WemobaLan
 
     public static class LanProtocol
     {
+        // PlaySkill t2: bit 0 manual, bits 1..30 friend actor, bit 31 wheel drag.
+        internal const int WheelDrag = int.MinValue;
+        internal const int FriendMask = 0x7ffffffe;
         public const int MAX_PACKET_LENGTH = 1024 * 1024;
         public const int COMM_SYNC_BYTES = 40;
 
@@ -553,6 +556,27 @@ namespace WemobaLan
             {
                 return empty;
             }
+        }
+
+        internal static JsonData ReconnectRequest(string roomCode, uint frame, string hotfixVersion)
+        {
+            JsonData req = new JsonData();
+            req["room_code"] = roomCode;
+            req["last_synced_frame"] = (int)frame;
+            req["hotfix_version"] = hotfixVersion;
+            return req;
+        }
+
+        // Optional on successful login/verify and IN_ACTIVE_MATCH. Older servers omit the hint.
+        internal static bool TryReadActiveRoom(JsonData data, out string code, out string state, out string playerId)
+        {
+            code = GetString(data, "active_room_code", "");
+            state = GetString(data, "active_room_state", "");
+            playerId = GetString(data, "active_player_id", "");
+            if (code.Length != 6) return false;
+            for (int i = 0; i < code.Length; i++)
+                if (code[i] < '0' || code[i] > '9') return false;
+            return true;
         }
 
         public static bool HasKey(JsonData obj, string key)

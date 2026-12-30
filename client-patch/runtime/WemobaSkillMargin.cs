@@ -26,15 +26,12 @@ namespace WemobaLan
         private static int _rightInsetPermille = DefaultRightInsetPermille;
         private static bool _syncLeft = false;
 
-        private static Texture2D _whiteTex;
-        private static Font _cachedTtfFont;
-        private static UIFont _cachedUiFont;
-
+        private static UIScrollView _settingsScroll;
+        private static bool _settingsVisible;
         private static UILabel _pvpValueLabel;
         private static UILabel _targetLabel;
-        private static UITexture[] _pvpCancelBgs;
-        private static UILabel[] _pvpCancelLabels;
-        private static UILabel _pvpSyncLabel;
+        private static UIToggle _syncToggle;
+        private static readonly GameObject[] CancelChecks = new GameObject[3];
         private static UILabel _sysMarginLabel;
         private static UILabel _sysSyncLabel;
 
@@ -319,104 +316,138 @@ namespace WemobaLan
 
         public static void AttachToPvpSettings(PVPSetingsCtrl ctrl)
         {
-            if (ctrl == null || ctrl.gameObject == null) return;
-            EnsureLoaded();
-            try
+            Transform content = ctrl.transform.Find("Scroll View/GameObject");
+            UIScrollView scroll = (UIScrollView)content.parent.GetComponent(typeof(UIScrollView));
+            if (_settingsScroll == scroll) return;
+            _settingsScroll = scroll;
+            _settingsVisible = false;
+
+            Transform title = content.Find("biaoti2");
+            Transform choice = content.Find("0/05");
+            Transform volume = content.Find("MusicToggle/BGMusicVolume");
+            float bottom = NGUIMath.CalculateRelativeWidgetBounds(content, content, false).min.y;
+            UIPanel clip = (UIPanel)content.parent.GetComponent(typeof(UIPanel));
+            GameObject group = NGUITools.AddChild(content.gameObject);
+            group.name = "WemobaSettings";
+            group.transform.localPosition = new Vector3(clip.baseClipRegion.x - content.localPosition.x, bottom - 54f, 0f);
+            GameObject heading = Clone(group, title, "Title", 0, 0);
+            ((UILabel)heading.transform.Find("Label").GetComponent(typeof(UILabel))).text = "拓展设置";
+
+            Transform label = choice.Find("Label");
+            string[] names = { "指定区取消", "拖出范围", "双模式" };
+            for (int i = 0; i < names.Length; ++i)
             {
-                Transform existing = ctrl.transform.Find("__WemobaSkillMarginBar__");
-                if (existing != null)
-                {
-                    existing.gameObject.SetActive(true);
-                    RefreshAllLabels();
-                    return;
-                }
+                GameObject option = NGUITools.AddChild(group);
+                option.name = "Cancel" + i;
+                option.transform.localPosition = new Vector3((i - 1) * 168, -61, 0);
+                GameObject radio = Clone(option, choice.Find("Sprite"), "Radio", -54, 0);
+                CancelChecks[i] = radio.transform.Find("Sprite").gameObject;
+                Caption(option, label, names[i], 24, 0, 108);
+                Click(option, 160, 54, OnPvpCancelModeClicked);
+            }
 
-                EnsureWhiteTex();
-                HarvestFont(ctrl.gameObject);
+            _pvpValueLabel = Caption(group, label, "", -122, -131, 210);
+            Click(_pvpValueLabel.gameObject, 210, 48, OnCyclePresetClicked);
+            // The child icons identify the signs. The outer sprite names are reversed.
+            Click(Clone(group, volume.Find("sub"), "Minus", 86, -131), 54, 54, OnStepMinusClicked);
+            Click(Clone(group, volume.Find("add"), "Plus", 188, -131), 54, 54, OnStepPlusClicked);
 
-                int uiLayer = ctrl.gameObject.layer;
-                int basePanelDepth = 0;
-                UIPanel parentPanel = ctrl.gameObject.GetComponent(typeof(UIPanel)) as UIPanel;
-                if (parentPanel != null)
-                {
-                    basePanelDepth = parentPanel.depth;
-                }
+            Caption(group, label, "左右对称", -122, -201, 210);
+            GameObject toggle = Clone(group, ctrl.m_IsPickPointMoveToggle.transform, "Symmetric", 137, -201);
+            toggle.transform.Find("04").gameObject.SetActive(false);
+            toggle.transform.Find("norm").localPosition = Vector3.zero;
+            toggle.transform.Find("check").localPosition = Vector3.zero;
+            _syncToggle = (UIToggle)toggle.GetComponent(typeof(UIToggle));
+            // One click handler owns the preference. UIToggle.value drives its native check artwork.
+            _syncToggle.enabled = false;
+            _syncToggle.onChange.Clear();
+            Click(toggle, 144, 56, OnToggleSyncClicked);
 
-                // Clean top-right bar right beside centered "设置" title (shezi X:[-77..+77], Y:+223)
-                GameObject root = new GameObject("__WemobaSkillMarginBar__");
-                root.layer = uiLayer;
-                root.transform.parent = ctrl.transform;
-                root.transform.localPosition = new Vector3(310f, 223f, 0f);
-                root.transform.localRotation = Quaternion.identity;
-                root.transform.localScale = Vector3.one;
+            Transform button = ctrl.m_SurrenderBtn.transform;
+            ActionButton(group, button, "自定义键位", -116, -276, WemobaCustomHudLayout.Open);
+            ActionButton(group, button, "修复黑屏", 116, -276, OnRepairRender);
+            _targetLabel = WemobaWildRiftTargeting.FeatureHidden ? null :
+                ActionButton(group, button, WemobaWildRiftTargeting.Label, 0, -350, WemobaWildRiftTargeting.Cycle);
 
-                UIPanel barPanel = root.AddComponent(typeof(UIPanel)) as UIPanel;
-                if (barPanel != null)
-                {
-                    barPanel.depth = basePanelDepth + 60;
-                }
+            Component[] nodes = group.GetComponentsInChildren(typeof(Transform), true);
+            for (int i = 0; i < nodes.Length; ++i)
+            {
+                GameObject go = nodes[i].gameObject;
+                UIDragScrollView drag = go.GetComponent(typeof(UIDragScrollView)) as UIDragScrollView;
+                if (drag == null) drag = (UIDragScrollView)go.AddComponent(typeof(UIDragScrollView));
+                drag.scrollView = scroll;
+            }
+            RefreshAllLabels();
+        }
 
-                Color borderGold = new Color(0.84f, 0.67f, 0.28f, 0.90f);
-                Color btnBg = new Color(0.12f, 0.18f, 0.28f, 0.94f);
-                Color pillBg = new Color(0.08f, 0.12f, 0.20f, 0.94f);
-
-                if (!WemobaWildRiftTargeting.FeatureHidden)
-                {
-                    // Centered cleanly on left side of "设置" title (absolute X = 310 - 610 = -300, Y = +223; no FPS button in battle).
-                    _targetLabel = CreateButton(root, "BtnTargetStyle", WemobaWildRiftTargeting.Label, -610f, 0f, 176, 34, btnBg, borderGold, 10, uiLayer,
-                        new UIEventListener.VoidDelegate(WemobaWildRiftTargeting.Cycle));
-                    _pvpCancelBgs = null;
-                    _pvpCancelLabels = null;
-                }
-                else
-                {
-                    _targetLabel = null;
-                    // Top-left bar cleanly spaced: [自定义键位] + [修复黑屏]
-                    CreateButton(root, "BtnCustomHud", "自定义键位", -606f, 0f, 146, 34, btnBg, borderGold, 10, uiLayer,
-                        new UIEventListener.VoidDelegate(WemobaCustomHudLayout.Open));
-
-                    // Bottom-right free strip (Y = -259 -> local Y = -482, right of "确定" button at X=+137):
-                    // All 3 cancel modes split out side-by-side for direct 1-tap selection
-                    GameObject cancelRow = new GameObject("PvpCancelModeRow");
-                    cancelRow.layer = uiLayer;
-                    cancelRow.transform.parent = root.transform;
-                    cancelRow.transform.localPosition = new Vector3(108f, -482f, 0f);
-                    cancelRow.transform.localRotation = Quaternion.identity;
-                    cancelRow.transform.localScale = Vector3.one;
-
-                    _pvpCancelBgs = new UITexture[3];
-                    _pvpCancelLabels = new UILabel[3];
-                    string[] cNames = new string[] { "指定区取消", "拖出范围", "双模式" };
-                    int[] cWidths = new int[] { 102, 88, 76 };
-                    float[] cXs = new float[] { -98f, 3f, 91f };
-                    UIEventListener.VoidDelegate cDel = new UIEventListener.VoidDelegate(OnPvpCancelModeClicked);
-                    for (int i = 0; i < 3; i++)
-                    {
-                        UITexture bgTex;
-                        _pvpCancelLabels[i] = CreateSelectableButton(
-                            cancelRow, "PvpCancel_" + i, cNames[i], cXs[i], 0f, cWidths[i], 36,
-                            btnBg, borderGold, 10, uiLayer, cDel, out bgTex);
-                        _pvpCancelBgs[i] = bgTex;
-                    }
-                }
-                // Absolute X [-200,-92], to the left of title (starts -77).
-                CreateButton(root, "BtnRepairRender", "修复黑屏", -456f, 0f, 108, 34, btnBg, borderGold, 10, uiLayer,
-                    new UIEventListener.VoidDelegate(OnRepairRender));
-                CreateButton(root, "BtnMarginMinus", "-", -160f, 0f, 38, 34, btnBg, borderGold, 10, uiLayer,
-                    new UIEventListener.VoidDelegate(OnStepMinusClicked));
-                _pvpValueLabel = CreateButton(root, "BtnMarginPreset", FormatMarginShort(), -52f, 0f, 168, 34, pillBg, borderGold, 10, uiLayer,
-                    new UIEventListener.VoidDelegate(OnCyclePresetClicked));
-                CreateButton(root, "BtnMarginPlus", "+", 56f, 0f, 38, 34, btnBg, borderGold, 10, uiLayer,
-                    new UIEventListener.VoidDelegate(OnStepPlusClicked));
-                _pvpSyncLabel = CreateButton(root, "BtnMarginSync", FormatSyncShort(), 134f, 0f, 106, 34, btnBg, borderGold, 10, uiLayer,
-                    new UIEventListener.VoidDelegate(OnToggleSyncClicked));
-
+        // Init runs inside Awake, before the child scroll view is necessarily awake.
+        // Reused panels also need to return to the first native option on each open.
+        internal static void RefreshSettingsVisibility()
+        {
+            if (_settingsScroll == null) return;
+            bool open = _settingsScroll.gameObject.activeInHierarchy;
+            if (open && !_settingsVisible && _settingsScroll.panel != null)
+            {
+                _settingsScroll.currentMomentum = Vector3.zero;
+                _settingsScroll.ResetPosition();
                 RefreshAllLabels();
             }
-            catch (Exception ex)
+            _settingsVisible = open && _settingsScroll.panel != null;
+        }
+
+        private static GameObject Clone(GameObject parent, Transform source, string name, float x, float y)
+        {
+            GameObject go = NGUITools.AddChild(parent, source.gameObject);
+            go.name = name;
+            go.transform.localPosition = new Vector3(x, y, 0);
+            go.SetActive(true);
+            Component[] colliders = go.GetComponentsInChildren(typeof(BoxCollider), true);
+            for (int i = 0; i < colliders.Length; ++i) ((BoxCollider)colliders[i]).enabled = false;
+            return go;
+        }
+
+        private static void Click(GameObject go, int width, int height, UIEventListener.VoidDelegate callback)
+        {
+            BoxCollider box = go.GetComponent(typeof(BoxCollider)) as BoxCollider;
+            if (box == null) box = (BoxCollider)go.AddComponent(typeof(BoxCollider));
+            box.center = Vector3.zero;
+            box.size = new Vector3(width, height, 2);
+            box.enabled = true;
+            UIButton button = go.GetComponent(typeof(UIButton)) as UIButton;
+            if (button != null)
             {
-                Debug.LogWarning("[WemobaSkillMargin] AttachToPvpSettings failed: " + ex.Message);
+                button.onClick.Clear();
+                button.enabled = true;
             }
+            UIEventListener.Get(go).onClick = callback;
+        }
+
+        private static UILabel Caption(GameObject parent, Transform source, string text, int x, int y, int width)
+        {
+            GameObject go = Clone(parent, source, "Caption", x, y);
+            UILabel label = (UILabel)go.GetComponent(typeof(UILabel));
+            label.rawPivot = UIWidget.Pivot.Center;
+            label.alignment = NGUIText.Alignment.Center;
+            label.SetDimensions(width, 32);
+            label.fontSize = 21;
+            label.overflowMethod = UILabel.Overflow.ShrinkContent;
+            label.text = text;
+            return label;
+        }
+
+        private static UILabel ActionButton(GameObject parent, Transform source, string text, int x, int y,
+            UIEventListener.VoidDelegate callback)
+        {
+            GameObject go = Clone(parent, source, "Action", x, y);
+            Click(go, 176, 60, callback);
+            ((UISprite)go.GetComponent(typeof(UISprite))).SetDimensions(176, 60);
+            PauseEffect.MakeGray(go, false);
+            UILabel label = (UILabel)go.transform.Find("Label").GetComponent(typeof(UILabel));
+            label.SetDimensions(158, 36);
+            label.fontSize = 22;
+            label.overflowMethod = UILabel.Overflow.ShrinkContent;
+            label.text = text;
+            return label;
         }
 
         private static void OnRepairRender(GameObject go)
@@ -483,157 +514,32 @@ namespace WemobaLan
             return "技能边距:" + pctStr;
         }
 
-        private static string FormatSyncShort()
-        {
-            EnsureLoaded();
-            return _syncLeft ? "对称:开" : "对称:关";
-        }
-
         private static void OnPvpCancelModeClicked(GameObject go)
         {
-            if (go == null || string.IsNullOrEmpty(go.name)) return;
-            const string prefix = "PvpCancel_";
-            if (!go.name.StartsWith(prefix, StringComparison.Ordinal)) return;
-            int mode;
-            if (int.TryParse(go.name.Substring(prefix.Length), out mode))
-            {
-                WemobaSkillCancelFix.SetCancelMode(mode);
-            }
+            for (int i = 0; i < CancelChecks.Length; ++i)
+                if (CancelChecks[i].transform.IsChildOf(go.transform))
+                {
+                    WemobaSkillCancelFix.SetCancelMode(i);
+                    return;
+                }
         }
 
         internal static void RefreshAllLabels()
         {
-            string mText = FormatMarginShort();
-            string sText = FormatSyncShort();
-            if (_pvpValueLabel != null) _pvpValueLabel.text = mText;
+            string text = FormatMarginShort();
+            if (_pvpValueLabel != null) _pvpValueLabel.text = text;
             if (_targetLabel != null) _targetLabel.text = WemobaWildRiftTargeting.Label;
-            if (_pvpCancelBgs != null && _pvpCancelLabels != null)
+            if (_syncToggle != null) _syncToggle.value = _syncLeft;
+            for (int i = 0; i < CancelChecks.Length; ++i)
             {
-                int cur = WemobaSkillCancelFix.CancelMode;
-                Color selBg = new Color(0.56f, 0.40f, 0.10f, 0.96f);
-                Color normBg = new Color(0.12f, 0.18f, 0.28f, 0.94f);
-                Color selText = new Color(1.0f, 0.96f, 0.72f, 1.0f);
-                for (int i = 0; i < _pvpCancelBgs.Length && i < _pvpCancelLabels.Length; i++)
-                {
-                    bool active = (i == cur);
-                    if (_pvpCancelBgs[i] != null) _pvpCancelBgs[i].color = active ? selBg : normBg;
-                    if (_pvpCancelLabels[i] != null) _pvpCancelLabels[i].color = active ? selText : Color.white;
-                }
+                if (CancelChecks[i] == null) continue;
+                bool selected = i == WemobaSkillCancelFix.CancelMode;
+                CancelChecks[i].SetActive(selected);
+                if (selected) ((UISprite)CancelChecks[i].GetComponent(typeof(UISprite))).alpha = 1f;
             }
-            if (_pvpSyncLabel != null) _pvpSyncLabel.text = sText;
-            if (_sysMarginLabel != null) _sysMarginLabel.text = mText;
+            if (_settingsScroll != null) _settingsScroll.UpdateScrollbars(true);
+            if (_sysMarginLabel != null) _sysMarginLabel.text = text;
             if (_sysSyncLabel != null) _sysSyncLabel.text = _syncLeft ? "左右对称:开" : "左右对称:关";
-        }
-
-        private static UILabel CreateButton(
-            GameObject parent, string name, string text, float x, float y,
-            int w, int h, Color bgColor, Color borderColor, int depth, int layer,
-            UIEventListener.VoidDelegate onClick)
-        {
-            UITexture unusedBg;
-            return CreateSelectableButton(parent, name, text, x, y, w, h, bgColor, borderColor, depth, layer, onClick, out unusedBg);
-        }
-
-        private static UILabel CreateSelectableButton(
-            GameObject parent, string name, string text, float x, float y,
-            int w, int h, Color bgColor, Color borderColor, int depth, int layer,
-            UIEventListener.VoidDelegate onClick, out UITexture bgTex)
-        {
-            GameObject btn = new GameObject(name);
-            btn.layer = layer;
-            btn.transform.parent = parent.transform;
-            btn.transform.localPosition = new Vector3(x, y, 0f);
-            btn.transform.localRotation = Quaternion.identity;
-            btn.transform.localScale = Vector3.one;
-
-            CreateSolidRect(btn, "Border", w + 2, h + 2, borderColor, depth, layer);
-            bgTex = CreateSolidRect(btn, "Bg", w, h, bgColor, depth + 1, layer);
-
-            BoxCollider col = btn.AddComponent(typeof(BoxCollider)) as BoxCollider;
-            if (col != null)
-            {
-                col.size = new Vector3((float)w, (float)h, 2f);
-                col.center = Vector3.zero;
-            }
-
-            UIEventListener ev = UIEventListener.Get(btn);
-            if (ev != null) ev.onClick = onClick;
-
-            GameObject lblObj = new GameObject("Label");
-            lblObj.layer = layer;
-            lblObj.transform.parent = btn.transform;
-            lblObj.transform.localPosition = Vector3.zero;
-            lblObj.transform.localRotation = Quaternion.identity;
-            lblObj.transform.localScale = Vector3.one;
-
-            UILabel lbl = lblObj.AddComponent(typeof(UILabel)) as UILabel;
-            if (lbl != null)
-            {
-                if (_cachedTtfFont != null) lbl.trueTypeFont = _cachedTtfFont;
-                else if (_cachedUiFont != null) lbl.bitmapFont = _cachedUiFont;
-                lbl.fontSize = 17;
-                lbl.width = w - 6;
-                lbl.height = h - 4;
-                lbl.color = Color.white;
-                lbl.text = text;
-                lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
-                lbl.alignment = NGUIText.Alignment.Center;
-                lbl.depth = depth + 2;
-            }
-            return lbl;
-        }
-
-        private static UITexture CreateSolidRect(GameObject parent, string name, int w, int h, Color c, int depth, int layer)
-        {
-            GameObject go = new GameObject(name);
-            go.layer = layer;
-            go.transform.parent = parent.transform;
-            go.transform.localPosition = Vector3.zero;
-            go.transform.localRotation = Quaternion.identity;
-            go.transform.localScale = Vector3.one;
-
-            UITexture tex = go.AddComponent(typeof(UITexture)) as UITexture;
-            if (tex != null)
-            {
-                tex.mainTexture = _whiteTex;
-                tex.shader = Shader.Find("Unlit/Transparent Colored");
-                tex.width = w;
-                tex.height = h;
-                tex.color = c;
-                tex.depth = depth;
-            }
-            return tex;
-        }
-
-        private static void EnsureWhiteTex()
-        {
-            if (_whiteTex != null) return;
-            _whiteTex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
-            _whiteTex.SetPixels(new Color[] { Color.white, Color.white, Color.white, Color.white });
-            _whiteTex.Apply(false, false);
-            _whiteTex.hideFlags = HideFlags.HideAndDontSave;
-        }
-
-        private static void HarvestFont(GameObject root)
-        {
-            if (_cachedTtfFont != null || _cachedUiFont != null || root == null) return;
-            try
-            {
-                Component[] comps = root.GetComponentsInChildren(typeof(UILabel), true);
-                if (comps != null)
-                {
-                    for (int i = 0; i < comps.Length; i++)
-                    {
-                        UILabel l = comps[i] as UILabel;
-                        if (l == null) continue;
-                        if (l.trueTypeFont != null) { _cachedTtfFont = l.trueTypeFont; return; }
-                        if (l.bitmapFont != null && _cachedUiFont == null) _cachedUiFont = l.bitmapFont;
-                    }
-                }
-            }
-            catch
-            {
-            }
         }
 
         private static void ShowToast(string msg)

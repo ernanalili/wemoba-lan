@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import type { ServerConfig } from './config.ts';
+import { type ServerConfig, validHotfixVersion } from './config.ts';
 import { REAL_BOT_HERO_ROSTER } from './hero_roster.ts';
 import { type LogFields, logger, sanitizeLogString } from './logger.ts';
 import {
@@ -388,6 +388,7 @@ export function logFrameDesyncDiagPayload(
 
 interface AutotestSuiteSpec {
   readonly suiteId: string;
+  readonly hotfixVersion: string;
   readonly baseSeed: number;
   readonly mapId: number;
   readonly totalRounds: number;
@@ -415,6 +416,7 @@ interface VirtualReplayRoom {
   readonly targetSlot: number;
   readonly targetTeam: TeamId;
   readonly clientBuild: number;
+  readonly hotfixVersion: string;
   readonly dataHash: string;
   readonly baseRoster: MatchRosterEntry[];
   readonly matchId: string;
@@ -452,6 +454,8 @@ interface VirtualReplayRoom {
 }
 
 export interface ReplayRunnerHostBridge {
+  requiredHotfixVersion(): string;
+  originHotfixVersion(roomCode: string): string | undefined;
   isRoomCodeInUse(roomCode: string): boolean;
   canLaunchVirtualFromOriginLobby(
     roomCode: string,
@@ -659,6 +663,15 @@ export class ReplayRunner {
       return;
     }
 
+    // Old recordings have no version field. Pin them to the source room, never to a later ping.
+    const hotfixVersion = this.bridge.originHotfixVersion(originRoomCode);
+    if (hotfixVersion === undefined) return;
+    const required = this.bridge.requiredHotfixVersion();
+    if ((loaded.header.hotfix_version !== undefined && loaded.header.hotfix_version !== hotfixVersion) ||
+        (required && required !== hotfixVersion)) {
+      this.sendSystemChatNotice(session, originRoomCode, '录像与当前热更新版本不一致，无法启动回放');
+      return;
+    }
     const init = loaded.header.match_init;
     const jobId = `rp_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const vroomCode = this.allocateVirtualRoomCode();
@@ -687,6 +700,7 @@ export class ReplayRunner {
         clientBuild > 0
           ? clientBuild
           : loaded.header.client_build || this.config.minClientBuild,
+      hotfixVersion,
       dataHash: replayDataHash || clientDataHash,
       baseRoster: init.roster,
       matchId: `rp1_${init.match_id.slice(0, 40)}_${crypto.randomBytes(2).toString('hex')}`,
@@ -774,8 +788,11 @@ export class ReplayRunner {
       1,
       Math.ceil(REAL_BOT_HERO_ROSTER.length / 10),
     );
+    const hotfixVersion = this.bridge.originHotfixVersion(originRoomCode);
+    if (hotfixVersion === undefined) return;
     const suite: AutotestSuiteSpec = {
       suiteId: `at_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      hotfixVersion,
       baseSeed: baseSeed >>> 0 || DEFAULT_SUITE_BASE_SEED,
       mapId,
       totalRounds,
@@ -850,6 +867,7 @@ export class ReplayRunner {
       targetTeam: 1,
       clientBuild,
       dataHash,
+      hotfixVersion: suite.hotfixVersion,
       baseRoster: roster,
       matchId,
       recordedFrames: null,
@@ -964,6 +982,7 @@ export class ReplayRunner {
     targetSlot: number;
     targetTeam: TeamId;
     clientBuild: number;
+    hotfixVersion: string;
     dataHash: string;
     baseRoster: MatchRosterEntry[];
     matchId: string;
@@ -991,6 +1010,7 @@ export class ReplayRunner {
       targetSlot: params.targetSlot,
       targetTeam: params.targetTeam,
       clientBuild: params.clientBuild,
+      hotfixVersion: params.hotfixVersion,
       dataHash: params.dataHash,
       baseRoster: params.baseRoster.map((r) => ({
         ...r,
@@ -1045,6 +1065,18 @@ export class ReplayRunner {
 
   // ---------------- Virtual Room Packet Handlers ----------------
 
+  private checkVirtualHotfix(session: ClientSession, vroom: VirtualReplayRoom, version: unknown, opcode: number): boolean {
+    const client = validHotfixVersion(version);
+    const required = this.bridge.requiredHotfixVersion();
+    if (client === vroom.hotfixVersion && (!required || client === required)) {
+      session.hotfixVersion = client;
+      return true;
+    }
+    session.sendError('HOTFIX_MISMATCH', '回放热更新版本不一致，无法加入或恢复回放', opcode,
+      { room_code: vroom.roomCode, match_id: vroom.matchId });
+    return false;
+  }
+
   handleJoinVirtualRoom(
     session: ClientSession,
     req: JoinRoomReq,
@@ -1062,6 +1094,7 @@ export class ReplayRunner {
       return;
     }
 
+    if (!this.checkVirtualHotfix(session, vroom, req.hotfix_version, MsgType.JOIN_ROOM_REQ)) return;
     const clientBuild =
       typeof req.client_build === 'number' && Number.isFinite(req.client_build)
         ? Math.trunc(req.client_build)
@@ -1128,6 +1161,7 @@ export class ReplayRunner {
       return;
     }
 
+    if (!this.checkVirtualHotfix(session, vroom, req.hotfix_version, MsgType.RECONNECT_REQ)) return;
     const clientBuild =
       typeof req.client_build === 'number' && Number.isFinite(req.client_build)
         ? Math.trunc(req.client_build)
@@ -1787,6 +1821,7 @@ export class ReplayRunner {
         targetSlot: pass2Slot,
         targetTeam: 2,
         clientBuild: vroom.clientBuild,
+        hotfixVersion: vroom.hotfixVersion,
         dataHash: vroom.dataHash,
         baseRoster: vroom.baseRoster,
         matchId: pass2MatchId,
@@ -1830,6 +1865,7 @@ export class ReplayRunner {
               matchId: vroom.jobId,
               roomCode: vroom.roomCode,
               clientBuild: vroom.clientBuild,
+              hotfixVersion: vroom.hotfixVersion,
               dataHash: vroom.dataHash || undefined,
               createdAtMs: vroom.createdAtMs,
               battleStartedAtMs: vroom.battleStartedAtMs,
@@ -1883,6 +1919,7 @@ export class ReplayRunner {
               matchId: vroom.jobId,
               roomCode: vroom.roomCode,
               clientBuild: vroom.clientBuild,
+              hotfixVersion: vroom.hotfixVersion,
               dataHash: vroom.dataHash || undefined,
               createdAtMs: vroom.createdAtMs,
               battleStartedAtMs: vroom.battleStartedAtMs,

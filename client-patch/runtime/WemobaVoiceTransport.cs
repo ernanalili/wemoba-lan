@@ -59,7 +59,7 @@ namespace WemobaLan
                         if (unchecked(now - s.LastAck) > 12000) { refresh = true; break; }
                         if (unchecked(now - last) >= 3000)
                         {
-                            s.Heartbeat[3] = (byte)s.Channel;
+                            s.Heartbeat[3] = 0;
                             s.Heartbeat[14] = (byte)s.Slot;
                             lock (s.SendLock) socket.Send(s.Heartbeat, 0, 16, SocketFlags.None);
                             last = now;
@@ -89,16 +89,21 @@ namespace WemobaLan
 
         static void Receive(Session s, byte[] p, int length)
         {
-            if (length < 16 || p[0] != 0x57 || p[1] != 0x56 || p[3] > 1 || p[14] >= 10) return;
+            if (length < 16 || p[0] != 0x57 || p[1] != 0x56 || p[3] != 0 || p[14] >= 10) return;
             for (int i = 4; i < 12; ++i) if (p[i] != 0) return;
             if (p[2] == 3 && length == 16)
             {
                 s.LastAck = Environment.TickCount;
                 s.Acked = true;
             }
-            else if (s.Play && p[2] == 2 && length == 180 && (p[15] & 0x8f) == 0x81 &&
-                p[14] != s.Slot && (p[3] == 0 || s.Channel == 1 || (s.TeamMask & (1 << p[14])) != 0))
-                s.Mixer.Receive(p[14], p);
+            else if (s.Play && p[2] == 2 && length == 180 && (p[15] & 0x8f) == 0x81)
+            {
+                lock (s.Mixer)
+                {
+                    if (p[14] != s.Slot && (s.TeamMask & (1 << p[14])) != 0)
+                        s.Mixer.Receive(p[14], p);
+                }
+            }
         }
 
         internal static void SendAudio(Session s, WemobaVoiceAndroidAudio.Device recorder, short[] pcm)
@@ -107,7 +112,7 @@ namespace WemobaLan
             if (!s.Capture || socket == null) return;
             byte[] p = s.Audio;
             WemobaVoiceCodec.Encode(pcm, p);
-            p[3] = (byte)s.Channel;
+            p[3] = 0;
             p[12] = (byte)s.Sequence;
             p[13] = (byte)(s.Sequence++ >> 8);
             p[14] = (byte)s.Slot;

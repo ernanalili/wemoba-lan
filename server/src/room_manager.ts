@@ -28,6 +28,7 @@ import {
 } from './logger.ts';
 import { OpsMetrics, rttStats } from './ops_metrics.ts';
 import {
+  type ActiveRoomInfo,
   type AramActionReq,
   type AramBenchHero,
   type AramStateView,
@@ -161,6 +162,7 @@ const MAX_CHAT_UTF8_BYTES = 360;
 const CHAT_RATE_WINDOW_MS = 5000;
 const CHAT_RATE_LIMIT = 5;
 
+const HERO_SELECT_TTL_MS = 10 * 60 * 1000;
 const LOBBY_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes max idle for zombie LOBBY rooms
 const DETACHED_IDLE_TTL_MS = 10 * 60 * 1000; // 10 minutes max idle for detached keep-alive sessions
 const FRAME_INPUT_LOG_THROTTLE_MS = 5000;
@@ -491,6 +493,7 @@ interface RoomPlayer {
   slot: number;
   team: TeamId;
   playerId: string;
+  account: string | null;
   nickname: string;
   isAi: boolean;
   aiDifficulty: number;
@@ -503,6 +506,7 @@ interface RoomPlayer {
   loaded: boolean;
   connected: boolean;
   leftExplicitly: boolean;
+  resumeBlocked?: boolean;
   joinedOrder: number;
   disconnectedAtMs: number | null;
   disconnectGraceDeadlineMs: number | null;
@@ -584,6 +588,8 @@ export interface Room {
 
   lastActivityAtMs: number;
   state: RoomPhase;
+  heroSelectLocked: boolean;
+  heroSelectLockedAtMs: number | null;
   hostPlayerId: string;
   clientBuild: number;
   logicEngineVer: number;
@@ -686,13 +692,15 @@ export class RoomManager {
     this.config = config;
     this.replayStore = new ReplayStore(config);
     this.replayRunner = new ReplayRunner(config, this.replayStore, {
+      requiredHotfixVersion: this.requiredHotfixVersion,
+      originHotfixVersion: (roomCode: string) => this.rooms.get(roomCode)?.hotfixVersion,
       isRoomCodeInUse: (roomCode: string): boolean => this.rooms.has(roomCode),
       canLaunchVirtualFromOriginLobby: (
         originRoomCode: string,
         hostSession: ClientSession,
       ): boolean => {
         const originRoom = this.rooms.get(originRoomCode);
-        if (!originRoom || originRoom.state !== 'LOBBY') {
+        if (!originRoom || originRoom.state !== 'LOBBY' || originRoom.heroSelectLocked) {
           return false;
         }
         for (const p of originRoom.slots.values()) {
@@ -855,22 +863,10 @@ export class RoomManager {
     // Reclaim zombie LOBBY rooms that have had zero room interaction for > 30 minutes
     // (e.g. post-match clients sitting on offline home menu while socket keeps sending PING).
     for (const room of Array.from(this.rooms.values())) {
-      if (
-        room.state === 'LOBBY' &&
-        nowMs - room.lastActivityAtMs > LOBBY_IDLE_TTL_MS
-      ) {
-        for (const p of room.slots.values()) {
-          if (!p.isAi && p.session) {
-            const s = p.session;
-            s.roomCode = null;
-            s.playerId = null;
-            const leaveNotice: LeaveRoomResp = {
-              ok: true,
-              room_code: room.roomCode,
-            };
-            s.sendJson(MsgType.LEAVE_ROOM_RESP, leaveNotice);
-          }
-        }
+      if (room.state !== 'LOBBY') continue;
+      if (room.heroSelectLockedAtMs !== null && nowMs - room.heroSelectLockedAtMs >= HERO_SELECT_TTL_MS) {
+        this.destroyRoom(room, 'hero_select_ttl_expired');
+      } else if (nowMs - room.lastActivityAtMs > LOBBY_IDLE_TTL_MS) {
         this.destroyRoom(room, 'idle_lobby_ttl_expired');
       }
     }
@@ -936,20 +932,46 @@ export class RoomManager {
     const result = roomEntry ? this.accounts.verifyToken(input.token, input, ip) : this.accounts.authenticate(action, input, ip);
     if (!result.ok) {
       for (const key of keys) this.recordFailureInBucket(this.accountFailures, key);
-    } else if (session && !roomEntry) {
-      if (bound && bound !== result.account) return mismatch;
-      this.bindAccount(session, result.account, result.token);
+    } else if (!roomEntry) {
+      if (session) {
+        if (bound && bound !== result.account) return mismatch;
+        this.bindAccount(session, result.account, result.token);
+      }
+      if (action === 'login' || action === 'verify') {
+        const active = this.findActiveRoomForAccount(result.account);
+        if (active) return { ...result, ...active };
+      }
     }
     return result;
   }
 
-  private authorizeRoom(session: ClientSession, req: CreateRoomReq | JoinRoomReq | ReconnectReq): void {
+  private findActiveRoomForAccount(account: string): ActiveRoomInfo | undefined {
+    for (const room of this.rooms.values()) {
+      if (!room.heroSelectLocked && room.state === 'LOBBY') continue;
+      for (const player of room.slots.values()) {
+        if (!player.isAi && !player.resumeBlocked && player.account === account) {
+          return { active_room_code: room.roomCode, active_room_state: room.state, active_player_id: player.playerId,
+            ...(room.matchId ? { active_match_id: room.matchId } : {}) };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private authorizeRoom(session: ClientSession, req: CreateRoomReq | JoinRoomReq | ReconnectReq,
+                        opcode: number, payloadBytes: number): boolean {
+    const current = session.roomCode && this.rooms.get(session.roomCode);
+    if (current && (current.heroSelectLocked || current.state === 'BP_DRAFT') &&
+        (!('room_code' in req) || req.room_code !== current.roomCode) &&
+        !session.authenticatedAccount) {
+      throw new ProtocolError('HERO_SELECT_LOCKED', '选人阶段不可切换房间');
+    }
     const token = req.auth_token === undefined ? session.authenticatedToken : req.auth_token;
     if (token === null && req.auth_token === undefined) {
       if (!this.config.requireAccountAuth) {
         const client = this.accounts.validateClient({ ...req }, session.clientIp);
         if (!client.ok) throw new ProtocolError(client.code, client.message);
-        return;
+        return true;
       }
       throw new ProtocolError('AUTH_REQUIRED', '请先登录');
     }
@@ -958,12 +980,26 @@ export class RoomManager {
     }, session, true);
     if (!result.ok) throw new ProtocolError(result.code, result.message);
     const bound = session.authenticatedAccount ?? session.playerId;
-    if ((bound && bound !== result.account) ||
-        (req.player_id !== undefined && req.player_id !== result.account)) {
+    if (bound && bound !== result.account) {
       throw new ProtocolError('AUTH_INVALID_TOKEN', '玩家身份与账号不符');
     }
+    const active = this.findActiveRoomForAccount(result.account);
+    const requested = 'room_code' in req && typeof req.room_code === 'string' ? req.room_code.trim() : '';
+    if (active && (opcode === MsgType.CREATE_ROOM_REQ || requested !== active.active_room_code)) {
+      this.rejectWithLog(session, opcode, payloadBytes, 'IN_ACTIVE_MATCH',
+        `你当前有未结束的对局（房间 ${active.active_room_code}），正在自动重连回原房间`,
+        undefined, { ...active });
+      return false;
+    }
+    // A restarted client may supply a new id. Only a slot owned by the verified account can be resumed.
+    if (!active && req.player_id !== undefined && req.player_id !== result.account) {
+      const room = this.rooms.get(requested);
+      if (opcode === MsgType.CREATE_ROOM_REQ || !room || !this.findReturningPlayer(room, req.player_id, result.account))
+        throw new ProtocolError('AUTH_INVALID_TOKEN', '玩家身份与账号不符');
+    }
     this.bindAccount(session, result.account, result.token);
-    req.player_id = result.account;
+    if (typeof req.player_id !== 'string' || !req.player_id.trim()) req.player_id = result.account;
+    return true;
   }
 
   handlePacket(session: ClientSession, msgType: number, payload: Buffer): void {
@@ -1121,7 +1157,7 @@ export class RoomManager {
     }
     this.voiceRelay.removePlayer(player.playerId, roomCode);
 
-    if (room.state === 'LOBBY') {
+    if (room.state === 'LOBBY' && !room.heroSelectLocked) {
       const nowMs = Date.now();
       const graceMs = this.config.lobbyDisconnectGraceMs;
       this.clearPlayerLobbyGraceTimer(player);
@@ -1161,7 +1197,7 @@ export class RoomManager {
       return;
     }
 
-    // Active LOADING or IN_BATTLE: preserve slot for reconnect, replay & auto-AI takeover
+    // Selection and battle retain disconnected slots through host migration.
     player.connected = false;
     player.session = null;
     player.disconnectedAtMs = Date.now();
@@ -1221,7 +1257,7 @@ export class RoomManager {
       return;
     }
     const room = this.rooms.get(roomCode);
-    if (!room || room.state !== 'LOBBY') {
+    if (!room || room.state !== 'LOBBY' || room.heroSelectLocked) {
       return;
     }
     const player = this.findHumanById(room, playerId);
@@ -1253,7 +1289,7 @@ export class RoomManager {
       return;
     }
     if (room.hostPlayerId === player.playerId) {
-      this.electNewHost(room, 'host_lobby_grace_expired', prevStageSignal);
+      this.electNewHost(room, 'host_lobby_grace_expired');
     }
     this.broadcastRoomState(room);
   }
@@ -1391,12 +1427,13 @@ export class RoomManager {
     excludeRoomCode?: string,
   ): void {
     for (const otherRoom of Array.from(this.rooms.values())) {
-      if (otherRoom.roomCode === excludeRoomCode || otherRoom.state !== 'LOBBY') {
+      if (otherRoom.roomCode === excludeRoomCode || otherRoom.state !== 'LOBBY' || otherRoom.heroSelectLocked) {
         continue;
       }
       const stale = this.findHumanById(otherRoom, playerId);
       if (
         !stale ||
+        stale.account !== currentSession.authenticatedAccount ||
         stale.playerId !== playerId ||
         stale.session === currentSession
       ) {
@@ -1408,7 +1445,6 @@ export class RoomManager {
         continue;
       }
 
-      const prevStageSignal = stale.summonerSkill2;
       this.clearPlayerLobbyGraceTimer(stale);
       if (stale.session) {
         const ghostSession = stale.session;
@@ -1433,21 +1469,29 @@ export class RoomManager {
         this.destroyRoom(otherRoom, 'ghost_player_moved_to_new_room');
       } else {
         if (otherRoom.hostPlayerId === stale.playerId) {
-          this.electNewHost(
-            otherRoom,
-            'ghost_host_moved_to_new_room',
-            prevStageSignal,
-          );
+          this.electNewHost(otherRoom, 'ghost_host_moved_to_new_room');
         }
         this.broadcastRoomState(otherRoom);
       }
     }
   }
 
+  private checkRoomHotfix(session: ClientSession, room: Room, req: JoinRoomReq | ReconnectReq,
+                           opcode: number, bytes: number): boolean {
+    const version = validHotfixVersion(req.hotfix_version);
+    if (version === room.hotfixVersion && (version !== '' || !this.requiredHotfixVersion())) return true;
+    const player = this.findReturningPlayer(room, req.player_id, session.authenticatedAccount);
+    if (player && session.authenticatedAccount) player.resumeBlocked = true;
+    this.rejectWithLog(session, opcode, bytes, 'HOTFIX_MISMATCH',
+      '与房间热更新版本不一致，无法加入或恢复该房间', undefined,
+      { room_code: room.roomCode, match_id: room.matchId });
+    return false;
+  }
+
   private checkHotfix(
     session: ClientSession, msgType: number, payloadBytes: number, version: unknown,
   ): boolean {
-    if (version !== undefined) session.hotfixVersion = validHotfixVersion(version);
+    session.hotfixVersion = validHotfixVersion(version);
     const required = this.requiredHotfixVersion();
     if (!required || session.hotfixVersion === required) return true;
     this.rejectWithLog(
@@ -1506,7 +1550,7 @@ export class RoomManager {
     }
 
     const req = parseJsonPayload<CreateRoomReq>(payload);
-    this.authorizeRoom(session, req);
+    if (!this.authorizeRoom(session, req, MsgType.CREATE_ROOM_REQ, payload.length)) return;
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
     session.clientBuild = clientBuild;
     if (!this.checkHotfix(session, MsgType.CREATE_ROOM_REQ, payload.length, req.hotfix_version)) return;
@@ -1634,6 +1678,7 @@ export class RoomManager {
       slot: 0,
       team: 1,
       playerId,
+      account: session.authenticatedAccount,
       nickname,
       isAi: false,
       aiDifficulty: 0,
@@ -1667,6 +1712,8 @@ export class RoomManager {
       createdAtMs: nowMs,
       lastActivityAtMs: nowMs,
       state: 'LOBBY',
+      heroSelectLocked: hostPlayer.summonerSkill2 === 1,
+      heroSelectLockedAtMs: hostPlayer.summonerSkill2 === 1 ? nowMs : null,
       hostPlayerId: playerId,
       clientBuild,
       logicEngineVer: req.logic_engine_ver ?? 1,
@@ -1765,10 +1812,9 @@ export class RoomManager {
 
     // Never check create_secret here: friends join zero-friction with 6-digit room_code only
     const req = parseJsonPayload<JoinRoomReq>(payload);
-    this.authorizeRoom(session, req);
+    if (!this.authorizeRoom(session, req, MsgType.JOIN_ROOM_REQ, payload.length)) return;
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
     session.clientBuild = clientBuild;
-    if (!this.checkHotfix(session, MsgType.JOIN_ROOM_REQ, payload.length, req.hotfix_version)) return;
     if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
       this.rejectWithLog(
         session,
@@ -1794,6 +1840,9 @@ export class RoomManager {
       return;
     }
 
+    const room = this.rooms.get(roomCode);
+    if (room && !this.checkRoomHotfix(session, room, req, MsgType.JOIN_ROOM_REQ, payload.length)) return;
+    if (!this.checkHotfix(session, MsgType.JOIN_ROOM_REQ, payload.length, req.hotfix_version)) return;
     if (req.invite_token !== undefined) this.social.consume(session, roomCode, req.invite_token);
 
     if (this.replayRunner.hasVirtualRoom(roomCode)) {
@@ -1804,7 +1853,6 @@ export class RoomManager {
       return;
     }
 
-    const room = this.rooms.get(roomCode);
     if (!room) {
       const missCount = this.recordFailureInBucket(
         this.joinLookupFailuresByIp,
@@ -1827,16 +1875,6 @@ export class RoomManager {
     }
 
     if (!this.checkGeometry(session, MsgType.JOIN_ROOM_REQ, req, clientBuild, room)) return;
-
-    // A lobby may predate the latest metadata refresh.
-    if (room.hotfixVersion !== session.hotfixVersion && this.requiredHotfixVersion()) {
-      this.rejectWithLog(
-        session, MsgType.JOIN_ROOM_REQ, payload.length, 'ROOM_HOTFIX_MISMATCH',
-        '房间热更新版本已过期，请房主完全退出并重启游戏自动更新后重新建房',
-        { targetRoom: roomCode, roomHotfixVersion: room.hotfixVersion },
-      );
-      return;
-    }
 
     if (room.clientBuild > 0 && clientBuild !== room.clientBuild) {
       this.rejectWithLog(
@@ -1874,14 +1912,12 @@ export class RoomManager {
       return;
     }
 
-    // Allow existing player_id idempotent JOIN_ROOM_RESP re-entry while in LOBBY or BP_DRAFT;
-    // in LOADING / IN_BATTLE fall through to MATCH_ALREADY_STARTED so clients never strand in lobby UI receiving battle frames.
-    if (
-      (room.state === 'LOBBY' || room.state === 'BP_DRAFT') &&
-      typeof req.player_id === 'string' &&
-      req.player_id.trim().length > 0
-    ) {
-      const existing = this.findHumanById(room, req.player_id.trim());
+    const existing = this.findReturningPlayer(room, req.player_id, session.authenticatedAccount);
+    if (!existing && session.authenticatedAccount && this.findHumanById(room, session.authenticatedAccount)) {
+      this.rejectWithLog(session, MsgType.JOIN_ROOM_REQ, payload.length, 'PLAYER_ID_IN_USE', '该房间内玩家标识已被占用');
+      return;
+    }
+    if (room.state === 'LOBBY' || room.state === 'BP_DRAFT') {
       if (existing) {
         if (session.roomCode && session.roomCode !== roomCode) {
           this.detachSessionExplicitly(session, 'switch_to_rejoin_room');
@@ -1921,7 +1957,7 @@ export class RoomManager {
       }
     }
 
-    if (room.draftMode && !this.hasClientCapability(req.capabilities, 'bp_v1')) {
+    if (!existing && room.draftMode && !this.hasClientCapability(req.capabilities, 'bp_v1')) {
       this.rejectWithLog(
         session,
         MsgType.JOIN_ROOM_REQ,
@@ -1934,11 +1970,11 @@ export class RoomManager {
     }
 
     if (room.state !== 'LOBBY') {
-      const reqPlayerId =
-        typeof req.player_id === 'string' ? req.player_id.trim() : '';
-      const canReconnect = Boolean(
-        reqPlayerId.length > 0 && this.findHumanById(room, reqPlayerId),
-      );
+      if (existing && session.authenticatedAccount) {
+        this.resumePlayer(session, room, existing, 0, MsgType.JOIN_ROOM_REQ, payload.length);
+        return;
+      }
+      const canReconnect = Boolean(existing);
       this.rejectWithLog(
         session,
         MsgType.JOIN_ROOM_REQ,
@@ -1952,8 +1988,7 @@ export class RoomManager {
     }
 
     // Lock new joiners as soon as the host enters Hero Select (existing members already handled above)
-    const hostPlayer = this.findHumanById(room, room.hostPlayerId);
-    if (hostPlayer && hostPlayer.summonerSkill2 === 1) {
+    if (room.heroSelectLocked) {
       this.rejectWithLog(
         session,
         MsgType.JOIN_ROOM_REQ,
@@ -2009,6 +2044,7 @@ export class RoomManager {
       slot: freeSlot,
       team,
       playerId,
+      account: session.authenticatedAccount,
       nickname,
       isAi: false,
       aiDifficulty: 0,
@@ -2084,6 +2120,11 @@ export class RoomManager {
       this.replayRunner.handleVirtualLeave(session);
       return;
     }
+    const room = this.rooms.get(prevRoomCode);
+    if (room && (room.state === 'BP_DRAFT' || (room.state === 'LOBBY' && room.heroSelectLocked))) {
+      session.sendError('HERO_SELECT_LOCKED', '选人阶段不可退出', MsgType.LEAVE_ROOM_REQ);
+      return;
+    }
     this.detachSessionExplicitly(session, 'explicit_leave');
     const resp: LeaveRoomResp = { ok: true, room_code: prevRoomCode };
     session.sendJson(MsgType.LEAVE_ROOM_RESP, resp);
@@ -2099,7 +2140,7 @@ export class RoomManager {
       return;
     }
     const { room, player } = ctx;
-    if (room.state !== 'LOBBY') {
+    if (room.state !== 'LOBBY' || room.heroSelectLocked) {
       this.rejectWithLog(
         session,
         MsgType.SWITCH_TEAM_REQ,
@@ -2329,7 +2370,7 @@ export class RoomManager {
       targetPlayer.session = null;
       kickedSession.roomCode = null;
       kickedSession.playerId = null;
-      kickedSession.sendError('KICKED_BY_HOST', '您已被房主移出房间');
+      kickedSession.sendError('KICKED_BY_HOST', '您已被房主移出房间', undefined, { room_code: room.roomCode });
       const leaveNotice: LeaveRoomResp = {
         ok: true,
         room_code: room.roomCode,
@@ -2515,6 +2556,11 @@ export class RoomManager {
     const prevReady = player.ready;
 
     const req = parseJsonPayload<SelectHeroReq>(payload);
+    const isHost = player.playerId === room.hostPlayerId;
+    if (isHost && room.heroSelectLocked && req.summoner_skill_2 !== undefined && req.summoner_skill_2 !== 1) {
+      session.sendError('HERO_SELECT_LOCKED', '选人阶段不可退回等待房间', MsgType.SELECT_HERO_REQ);
+      return;
+    }
     let candidateHeroId = player.heroId;
     if (!room.aram && req.hero_id !== undefined) {
       candidateHeroId = sanitizeNonNegInt(req.hero_id, player.heroId);
@@ -2576,6 +2622,11 @@ export class RoomManager {
         req.summoner_skill_2,
         player.summonerSkill2,
       );
+      if (isHost && player.summonerSkill2 === 1 && !room.heroSelectLocked) {
+        room.heroSelectLocked = true;
+        room.heroSelectLockedAtMs = Date.now();
+        for (const slot of room.slots.values()) this.clearPlayerLobbyGraceTimer(slot);
+      }
     }
     if (req.stone_ids !== undefined) {
       player.stoneIds = normalizeStoneIds(req.stone_ids, player.stoneIds);
@@ -2707,7 +2758,7 @@ export class RoomManager {
 
     if (
       room.state === 'LOBBY' &&
-      scope === 'room' &&
+      !room.heroSelectLocked && scope === 'room' &&
       text.startsWith('!') &&
       this.replayRunner.tryHandleLobbyChatCommand(
         session,
@@ -2886,10 +2937,10 @@ export class RoomManager {
     room.lastActivityAtMs = nowMs;
 
     // Clear all lobby disconnect grace timers before transitioning to LOADING;
-    // evict any disconnected lobby slot whose grace deadline already elapsed.
+    // Disconnected participants already in selection keep their slot into loading.
     for (const [slot, p] of Array.from(room.slots.entries())) {
       this.clearPlayerLobbyGraceTimer(p);
-      if (!p.isAi && !p.connected) {
+      if (!room.heroSelectLocked && !p.isAi && !p.connected) {
         room.slots.delete(slot);
       }
     }
@@ -2974,6 +3025,7 @@ export class RoomManager {
         slot,
         team,
         playerId: `ai_slot_${slot}`,
+        account: null,
         nickname: `超神人机${slot + 1}号`,
         isAi: true,
         aiDifficulty: 2,
@@ -3345,7 +3397,7 @@ export class RoomManager {
 
   private handleReconnect(session: ClientSession, payload: Buffer): void {
     const req = parseJsonPayload<ReconnectReq>(payload);
-    this.authorizeRoom(session, req);
+    if (!this.authorizeRoom(session, req, MsgType.RECONNECT_REQ, payload.length)) return;
     const clientBuild = sanitizeNonNegInt(req.client_build, 0);
     session.clientBuild = clientBuild;
     if (this.config.minClientBuild > 0 && clientBuild < this.config.minClientBuild) {
@@ -3411,6 +3463,8 @@ export class RoomManager {
       return;
     }
 
+    if (!this.checkRoomHotfix(session, room, req, MsgType.RECONNECT_REQ, payload.length)) return;
+    session.hotfixVersion = validHotfixVersion(req.hotfix_version);
     if (!this.checkGeometry(session, MsgType.RECONNECT_REQ, req, clientBuild, room)) return;
 
     if (room.clientBuild > 0 && clientBuild !== room.clientBuild) {
@@ -3449,7 +3503,7 @@ export class RoomManager {
       return;
     }
 
-    const player = this.findHumanById(room, playerId);
+    const player = this.findReturningPlayer(room, playerId, session.authenticatedAccount);
     if (!player) {
       this.rejectWithLog(
         session,
@@ -3462,7 +3516,19 @@ export class RoomManager {
       return;
     }
 
-    if (session.roomCode && session.roomCode !== roomCode) {
+    this.resumePlayer(session, room, player, sanitizeNonNegInt(req.last_synced_frame, 0), MsgType.RECONNECT_REQ, payload.length);
+  }
+
+  private resumePlayer(session: ClientSession, room: Room, player: RoomPlayer,
+                       clientLastFrame: number, opcode: number, bytes: number): void {
+    if (room.state === 'IN_BATTLE' && clientLastFrame + 1 < room.earliestBufferedFrame) {
+      player.resumeBlocked = true;
+      this.rejectWithLog(session, opcode, bytes, 'RECONNECT_HISTORY_EXPIRED',
+        '离线过久，历史帧已裁剪，无法恢复本局', undefined,
+        { room_code: room.roomCode, match_id: room.matchId });
+      return;
+    }
+    if (session.roomCode && session.roomCode !== room.roomCode) {
       this.detachSessionExplicitly(session, 'switch_to_reconnect_room');
     }
 
@@ -3471,7 +3537,6 @@ export class RoomManager {
       player.disconnectedAtMs !== null
         ? Date.now() - player.disconnectedAtMs
         : 0;
-    const clientLastFrame = sanitizeNonNegInt(req.last_synced_frame, 0);
 
     this.bindSessionToExistingPlayer(room, player, session, clientLastFrame);
     room.lastActivityAtMs = Date.now();
@@ -3659,6 +3724,7 @@ export class RoomManager {
     const historyClipped = effectiveReqFrom < earliest;
 
     if (historyClipped) {
+      player.resumeBlocked = true;
       const emptyEncoded = encodeReplayRespPayload(
         0,
         latest,
@@ -4244,6 +4310,7 @@ export class RoomManager {
         p.ready = p.playerId === room.hostPlayerId;
         p.loaded = false;
         p.summonerSkill2 = 0;
+        p.resumeBlocked = false;
         if (room.aram || room.draftMode) {
           p.heroId = 0;
           p.skinId = 0;
@@ -4287,6 +4354,8 @@ export class RoomManager {
       firstDesyncFrame: room.firstDesyncFrame,
     });
 
+    room.heroSelectLocked = false;
+    room.heroSelectLockedAtMs = null;
     room.state = 'LOBBY';
     this.syncVoiceRoom(room);
     if (room.aram) {
@@ -4352,10 +4421,10 @@ export class RoomManager {
   }
 
   private voiceCredentials(room: Room, player: RoomPlayer) {
+    const token = this.voiceRelay.rotatePeer(room.roomCode, player.playerId, player.slot, player.team, room.state);
+    this.syncVoiceRoom(room);
     return {
-      voice_token: this.voiceRelay.rotatePeer(
-        room.roomCode, player.playerId, player.slot, player.team, room.state,
-      ),
+      voice_token: token,
       voice_udp_port: this.voiceRelay.port,
     };
   }
@@ -4383,6 +4452,7 @@ export class RoomManager {
     const wasAutoAiHosted = player.autoAiHosted;
     const wasVoteExcluded = player.voteExcluded;
     this.clearPlayerLobbyGraceTimer(player);
+    player.resumeBlocked = false;
     player.session = newSession;
     player.lastClientIp = newSession.clientIp;
     player.clientVersion = {
@@ -4445,8 +4515,9 @@ export class RoomManager {
     if ((!currentHost || !currentHost.connected) && !hostInActiveLobbyGrace) {
       const oldHostId = room.hostPlayerId;
       room.hostPlayerId = player.playerId;
-      if (room.state === 'LOBBY' && player.summonerSkill2 !== 1) {
-        player.ready = true;
+      if (room.state === 'LOBBY') {
+        player.summonerSkill2 = room.heroSelectLocked ? 1 : 0;
+        if (!room.heroSelectLocked) player.ready = true;
       }
       if (oldHostId !== player.playerId) {
         logger.info('ROOM', 'host_transferred', {
@@ -4489,12 +4560,11 @@ export class RoomManager {
       return;
     }
 
-    const prevStageSignal = player.summonerSkill2;
     this.clearPlayerLobbyGraceTimer(player);
     this.voiceRelay.removePlayer(playerId, roomCode);
     room.lastActivityAtMs = Date.now();
 
-    if (room.state === 'LOBBY') {
+    if (room.state === 'LOBBY' && !room.heroSelectLocked) {
       room.slots.delete(player.slot);
       const remainingHumans = this.countHumans(room);
       logger.info('ROOM', 'room_left', {
@@ -4512,7 +4582,7 @@ export class RoomManager {
         return;
       }
       if (room.hostPlayerId === player.playerId) {
-        this.electNewHost(room, 'host_left_lobby', prevStageSignal);
+        this.electNewHost(room, 'host_left_lobby');
       }
       this.broadcastRoomState(room);
       return;
@@ -4685,6 +4755,17 @@ export class RoomManager {
     return activeHumans > 0;
   }
 
+  private findReturningPlayer(room: Room, playerId: unknown, account: string | null): RoomPlayer | undefined {
+    const byId = typeof playerId === 'string' ? this.findHumanById(room, playerId.trim()) : undefined;
+    if (byId && byId.account === account) return byId;
+    if (account) {
+      for (const p of room.slots.values()) {
+        if (!p.isAi && p.account === account) return p;
+      }
+    }
+    return undefined;
+  }
+
   private findHumanById(room: Room, playerId: string): RoomPlayer | undefined {
     for (const p of room.slots.values()) {
       if (!p.isAi && p.playerId === playerId) {
@@ -4724,11 +4805,7 @@ export class RoomManager {
     return count;
   }
 
-  private electNewHost(
-    room: Room,
-    reason: string,
-    prevHostStageSignal = 0,
-  ): void {
+  private electNewHost(room: Room, reason: string): void {
     const candidates: RoomPlayer[] = [];
     for (const p of room.slots.values()) {
       if (!p.isAi && !p.leftExplicitly) {
@@ -4742,7 +4819,7 @@ export class RoomManager {
       if (a.connected !== b.connected) {
         return a.connected ? -1 : 1;
       }
-      if (room.state === 'LOBBY' && prevHostStageSignal === 1) {
+      if (room.state === 'LOBBY' && room.heroSelectLocked) {
         const aInHeroSelect = a.summonerSkill2 === 1;
         const bInHeroSelect = b.summonerSkill2 === 1;
         if (aInHeroSelect !== bInHeroSelect) {
@@ -4758,11 +4835,8 @@ export class RoomManager {
     const oldHostId = room.hostPlayerId;
     room.hostPlayerId = nextHost.playerId;
     if (room.state === 'LOBBY') {
-      if (prevHostStageSignal === 1 && nextHost.summonerSkill2 === 1) {
-        nextHost.summonerSkill2 = 1;
-      } else {
-        nextHost.ready = true;
-      }
+      nextHost.summonerSkill2 = room.heroSelectLocked ? 1 : 0;
+      if (!room.heroSelectLocked) nextHost.ready = true;
     }
     if (oldHostId !== nextHost.playerId) {
       logger.info('ROOM', 'host_transferred', {
@@ -5116,7 +5190,7 @@ export class RoomManager {
     const action = typeof req.action === 'string' ? req.action : '';
 
     if (action === 'toggle_draft') {
-      if (room.state !== 'LOBBY') {
+      if (room.state !== 'LOBBY' || room.heroSelectLocked) {
         this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payload.length, 'INVALID_ROOM_STATE', '仅在房间大厅可切换征召BP模式');
         return;
       }
@@ -5272,7 +5346,7 @@ export class RoomManager {
     req: BpActionReq,
     payloadLen: number,
   ): void {
-    if (room.state !== 'LOBBY') {
+    if (room.state !== 'LOBBY' || room.heroSelectLocked) {
       this.rejectWithLog(session, MsgType.BP_ACTION_REQ, payloadLen, 'INVALID_ROOM_STATE', '房间已开始');
       return;
     }
@@ -5325,6 +5399,7 @@ export class RoomManager {
       slot,
       team,
       playerId: `ai_slot_${slot}`,
+      account: null,
       nickname: `超神人机${slot + 1}号`,
       isAi: true,
       aiDifficulty: 2,
@@ -6120,6 +6195,7 @@ export class RoomManager {
       roomCode: room.roomCode,
       clientBuild:
         room.clientBuild > 0 ? room.clientBuild : this.config.minClientBuild,
+      hotfixVersion: room.hotfixVersion,
       dataHash: room.dataHash || undefined,
       createdAtMs: room.createdAtMs,
       battleStartedAtMs: room.battleStartedAtMs,
@@ -6145,6 +6221,11 @@ export class RoomManager {
     this.clearRoomTimers(room);
     this.persistRoomReplayBeforeClear(room, 0, reason, nowMs);
     for (const p of room.slots.values()) {
+      if (p.session?.roomCode === room.roomCode) {
+        p.session.sendJson(MsgType.LEAVE_ROOM_RESP, { ok: true, room_code: room.roomCode });
+        p.session.roomCode = null;
+        p.session.playerId = null;
+      }
       this.clearPlayerLobbyGraceTimer(p);
     }
     room.frameHistory = [];

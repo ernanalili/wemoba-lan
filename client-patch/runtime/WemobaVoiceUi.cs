@@ -9,23 +9,14 @@ namespace WemobaLan
 {
     internal static class WemobaVoiceUi
     {
-        static readonly Color Green = new Color(.40f, 1f, .66f);
-        static readonly Color Gold = new Color(1f, .83f, .38f);
-        static readonly Color Grey = new Color(.65f, .70f, .76f);
-        static readonly Color Glass = new Color(.045f, .13f, .21f, .94f);
-        static GameObject header, hud, effect, menu;
-        static UILabel speaker, mic, channel, status, hudSpeaker, hudMic;
-        static VoiceButton nativeMic;
-        static VoiceToggleButton nativeSpeaker;
+        static Transform bound, hud;
+        static GameObject effect;
+        static VoiceButton mic;
+        static VoiceToggleButton speaker;
         static MobaMiniMap miniMap;
-        static Transform lastPanel;
-        static int headerWidth, headerHeight;
-        static bool needsBind;
-        static Font font;
-        static UIFont bitmap;
-        static float nextRefresh, pressTime;
-        static bool picking;
-        static readonly GameObject[] seats = new GameObject[10];
+        static PVPHeroSelectCtrl select;
+        static int speakingMask;
+        static float nextRefresh;
 
         static bool Online { get { return Lan.IsOnlineGame && !Lan.IsReplayMode && Voice.Available; } }
 
@@ -34,185 +25,166 @@ namespace WemobaLan
             if (go != null && go.activeSelf != active) go.SetActive(active);
         }
 
-        static void Remove(ref GameObject go)
+        internal static void HideButtons(Transform parent)
         {
-            Set(go, false);
-            if (go != null) Object.Destroy(go);
-            go = null;
-        }
-
-        static void MicClick(GameObject go) { Voice.ToggleMic(); }
-        static void ChannelClick(GameObject go) { Voice.ToggleChannel(); }
-        static void SpeakerPress(GameObject go, bool down)
-        {
-            if (down) pressTime = Time.realtimeSinceStartup;
-        }
-
-        static void SpeakerClick(GameObject go)
-        {
-            if (Time.realtimeSinceStartup - pressTime < .55f) { Voice.ToggleSpeaker(); return; }
-            if (menu != null) { Remove(ref menu); return; }
-            GameObject parent = Online ? hud : header;
             if (parent == null) return;
-            Camera cam = NGUITools.FindCameraForLayer(parent.layer);
-            if (cam == null) return;
-            menu = NGUITools.AddChild(parent);
-            menu.name = "VoiceMute";
-            // Expand towards the centre even when the player has dragged VoiceBar.
-            Vector3 pt = cam.WorldToScreenPoint(go.transform.position);
-            menu.transform.localPosition = parent.transform.InverseTransformPoint(go.transform.position) +
-                new Vector3(pt.x < Screen.width / 2 ? 107 : -107,
-                pt.y < Screen.height / 2 ? 76 : -76, 0);
-            for (int i = 0; i < seats.Length; ++i)
+            Transform m = parent.Find("YUYIN_Voice");
+            Transform s = parent.Find("YUYIN_Voice_Toggle");
+            if (m != null) Set(m.gameObject, false);
+            if (s != null) Set(s.gameObject, false);
+        }
+
+        static void MicClick(GameObject go) { Voice.ToggleMic(); RefreshNative(); }
+        static void SpeakerClick(GameObject go) { Voice.ToggleSpeaker(); RefreshNative(); }
+
+        // Remove only the native button targets. Other HUD listeners share these event names.
+        static void Unsubscribe(string key, MonoBehaviour button)
+        {
+            System.Delegate chain;
+            if (!Messenger.eventTable.TryGetValue(key, out chain) || chain == null) return;
+            System.Delegate[] handlers = chain.GetInvocationList();
+            for (int i = 0; i < handlers.Length; ++i)
+                if (object.ReferenceEquals(handlers[i].Target, button))
+                    chain = System.Delegate.Remove(chain, handlers[i]);
+            if (chain == null) Messenger.eventTable.Remove(key);
+            else Messenger.eventTable[key] = chain;
+        }
+
+        static void Isolate(MonoBehaviour button)
+        {
+            button.enabled = false;
+            Unsubscribe("UI_Voice_SpakerChange", button);
+            Unsubscribe("UI_Voice_JoinRoomFinish", button);
+            if (button is VoiceButton)
             {
-                UILabel label = Button(menu, (i % 5 - 2) * 51, 48, (i + 1).ToString(), SeatClick);
-                GameObject seat = label.transform.parent.gameObject;
-                seats[i] = seat;
-                seat.transform.localPosition += Vector3.up * (i < 5 ? 21 : -21);
-                label.color = Voice.IsMuted(i) ? Grey : Green;
-                if (i == Lan.MySlot) Set(seat, false);
-            }
-            WemobaLanNativeRoomUI.ShowToast("点选号位静音或取消静音");
-        }
-
-        static void SeatClick(GameObject go)
-        {
-            for (int i = 0; i < seats.Length; ++i)
-                if (seats[i] == go) Voice.ToggleSlotMute(i);
-            Remove(ref menu);
-        }
-
-        static UILabel Label(GameObject parent, int width, string text)
-        {
-            UILabel label = WemobaPracticeSandbox.CreateHudLabel(parent, "Caption", 0, 0, width, 32, 18, text,
-                Color.white, 192, parent.layer, font, bitmap, NGUIText.Alignment.Center);
-            label.supportEncoding = false;
-            return label;
-        }
-
-        static UILabel Button(GameObject parent, int x, int w, string text, UIEventListener.VoidDelegate click)
-        {
-            UITexture bg = WemobaPracticeSandbox.CreateSolidRect(parent, "Voice" + text, x, 0, w, 38,
-                Glass, 190, parent.layer);
-            bg.mainTexture = WemobaCustomHudArt.BtnFill;
-            ((BoxCollider)bg.gameObject.AddComponent(typeof(BoxCollider))).size = new Vector3(w, 38, 2);
-            UIEventListener ev = UIEventListener.Get(bg.gameObject);
-            ev.onClick = click;
-            if (text == "听筒") ev.onPress = SpeakerPress;
-            return Label(bg.gameObject, w - 4, text);
-        }
-
-        static void GetFont(Transform parent)
-        {
-            UILabel source = parent.GetComponentInChildren(typeof(UILabel)) as UILabel;
-            font = source == null ? null : source.trueTypeFont;
-            bitmap = source == null ? null : source.bitmapFont;
-        }
-
-        static void Header(Transform parent, bool select)
-        {
-            if (header != null && (header.transform.parent != parent || picking != select ||
-                headerWidth != Screen.width || headerHeight != Screen.height))
-            {
-                Remove(ref menu);
-                Remove(ref header);
-            }
-            if (parent == null || header != null) return;
-            picking = select;
-            headerWidth = Screen.width;
-            headerHeight = Screen.height;
-            GetFont(parent);
-            header = NGUITools.AddChild(parent.gameObject);
-            header.name = "WemobaVoice";
-            UIRoot root = WemobaLanNativeRoomUI.FindParentUIRoot(parent);
-            float height = root != null ? root.activeHeight : 640;
-            float half = height * Screen.width / (2f * Screen.height);
-            float safe = half * (1f - 2f * WidescreenSafe55.GetSafeInsetRatio());
-            // Reserve 100 units for Back and the central 460 for the room title.
-            float scale = Mathf.Clamp((safe - 340f) / 190f, .5f, 1f);
-            float x = 236f + (select ? 58 : 90) * scale;
-            header.transform.localPosition = new Vector3(-x, height * .5f - 34f, 0);
-            header.transform.localScale = Vector3.one * scale;
-            speaker = Button(header, select ? -26 : -59, 60, "听筒", SpeakerClick);
-            mic = Button(header, select ? 30 : -3, 44, "麦", MicClick);
-            channel = select ? null : Button(header, 56, 64, "全房", ChannelClick);
-            status = null;
-            if (!select)
-            {
-                status = Label(header, 174, "");
-                status.transform.localPosition = new Vector3(0, -30, 0);
-                status.color = Green;
+                Unsubscribe("UI_Voice_StateChange", button);
+                Unsubscribe("UI_Voice_FakeSpeakerClose", button);
+                button.CancelInvoke("CloseVoiceTips");
             }
         }
 
-        // Called from existing HUD discovery. Resolve inactive components before their Apollo Start.
-        internal static GameObject BindHud(Transform panel, MobaMiniMap map)
+        static void IsolateDuplicates(Transform other)
         {
-            if (panel == null) return null;
-            miniMap = map;
-            lastPanel = panel;
-            needsBind = !Online;
-            Transform original = panel.Find("Voice");
-            if (!Online)
+            if (other == null) return;
+            Component[] buttons = other.gameObject.GetComponentsInChildren(typeof(VoiceButton), true);
+            for (int i = 0; i < buttons.Length; ++i) Isolate((VoiceButton)buttons[i]);
+            buttons = other.gameObject.GetComponentsInChildren(typeof(VoiceToggleButton), true);
+            for (int i = 0; i < buttons.Length; ++i) Isolate((VoiceToggleButton)buttons[i]);
+        }
+
+        static void TakeOver(MonoBehaviour button, UIEventListener.VoidDelegate click)
+        {
+            // Activating an unused prefab runs Awake and installs its native delegates synchronously.
+            Set(button.gameObject, true);
+            Isolate(button);
+            UIEventListener.Get(button.gameObject).onClick = click;
+        }
+
+        static void Bind(Transform parent)
+        {
+            if (parent != bound || (parent != null && (mic == null || speaker == null)))
             {
-                if (original != null) Set(original.gameObject, false);
-                Set(hud, false);
-                return null;
-            }
-            if (hud != null && hud.transform.parent == panel)
-            {
-                Set(hud, true);
-                return hud;
-            }
-            GetFont(panel);
-            nativeMic = null;
-            nativeSpeaker = null;
-            effect = null;
-            hudSpeaker = hudMic = null;
-            if (original != null)
-            {
-                Component[] mics = original.gameObject.GetComponentsInChildren(typeof(VoiceButton), true);
-                Component[] speakers = original.gameObject.GetComponentsInChildren(typeof(VoiceToggleButton), true);
-                if (mics.Length > 0 && speakers.Length > 0)
+                if (mic != null) Set(mic.gameObject, false);
+                if (speaker != null) Set(speaker.gameObject, false);
+                if (effect != null) Object.Destroy(effect);
+                effect = null;
+                bound = parent;
+                mic = null;
+                speaker = null;
+                if (parent == null) return;
+                Component[] mics = parent.gameObject.GetComponentsInChildren(typeof(VoiceButton), true);
+                Component[] speakers = parent.gameObject.GetComponentsInChildren(typeof(VoiceToggleButton), true);
+                if (mics.Length > 0) mic = (VoiceButton)mics[0];
+                if (speakers.Length > 0) speaker = (VoiceToggleButton)speakers[0];
+                if (mic == null || speaker == null) return;
+                TakeOver(mic, MicClick);
+                TakeOver(speaker, SpeakerClick);
+                if (parent.name == "UI_Select")
                 {
-                    nativeMic = (VoiceButton)mics[0];
-                    nativeSpeaker = (VoiceToggleButton)speakers[0];
-                    nativeMic.enabled = nativeSpeaker.enabled = false;
-                    hud = original.gameObject;
-                    Set(hud, true);
-                    Set(nativeMic.gameObject, true);
-                    Set(nativeSpeaker.gameObject, true);
-                    UIEventListener.Get(nativeMic.gameObject).onClick = MicClick;
-                    UIEventListener ev = UIEventListener.Get(nativeSpeaker.gameObject);
-                    ev.onClick = SpeakerClick;
-                    ev.onPress = SpeakerPress;
-                    if (nativeMic.SpriteToggleCD != null) nativeMic.SpriteToggleCD.fillAmount = 0;
-                    if (nativeMic.LabelCooldown != null) nativeMic.LabelCooldown.text = "";
-                    RefreshNative();
-                    return hud;
+                    // Native solo setup moves the mic into the fast chat slot.
+                    speaker.transform.localPosition = new Vector3(54f, -263.39f, 0f);
+                    mic.transform.localPosition = new Vector3(130f, -263.39f, 0f);
                 }
-                Set(original.gameObject, false);
+                Set(mic.goVoiceTips, false);
+                if (mic.SpriteToggleCD != null) mic.SpriteToggleCD.fillAmount = 0;
+                if (mic.LabelCooldown != null) mic.LabelCooldown.text = "";
             }
-            hud = NGUITools.AddChild(panel.gameObject);
-            hud.name = "WemobaVoice";
-            hud.transform.localPosition = new Vector3(-300, 184, 0);
-            hudSpeaker = Button(hud, -26, 60, "听筒", SpeakerClick);
-            hudMic = Button(hud, 30, 44, "麦", MicClick);
-            return hud;
+            RefreshNative();
         }
 
         static void RefreshNative()
         {
-            Set(nativeSpeaker.gameObject, true);
-            Set(nativeMic.gameObject, true);
-            if (nativeSpeaker.SpriteDisable != null) nativeSpeaker.SpriteDisable.alpha = Voice.SpeakerEnabled ? 0f : 1f;
-            if (nativeMic.SpriteDisable != null) nativeMic.SpriteDisable.alpha = Voice.MicEnabled ? 0f : 1f;
-            if (nativeMic.SpriteIcon != null && nativeMic.IsSpriteMutual)
-                nativeMic.SpriteIcon.alpha = Voice.MicEnabled ? 1f : 0f;
+            if (mic == null || speaker == null) return;
+            Set(speaker.gameObject, true);
+            Set(mic.gameObject, true);
+            if (speaker.SpriteDisable != null) speaker.SpriteDisable.alpha = Voice.SpeakerEnabled ? 0f : 1f;
+            if (speaker.SpriteIcon != null) speaker.SpriteIcon.alpha = 1f;
+            if (mic.SpriteDisable != null) mic.SpriteDisable.alpha = Voice.MicEnabled ? 0f : 1f;
+            if (mic.SpriteIcon != null) mic.SpriteIcon.alpha = !mic.IsSpriteMutual || Voice.MicEnabled ? 1f : 0f;
             bool talking = Voice.IsLocalSpeaking();
-            if (talking && effect == null && nativeMic.EffectCallingPrefab != null)
-                effect = NGUITools.AddChild(nativeMic.gameObject, nativeMic.EffectCallingPrefab);
+            if (talking && effect == null && mic.EffectCallingPrefab != null)
+                effect = NGUITools.AddChild(mic.gameObject, mic.EffectCallingPrefab);
             Set(effect, talking);
+        }
+
+        static Transform MapVoice(MobaMiniMap map)
+        {
+            if (map == null) return null;
+            Transform bar = map.transform.Find("MiniMap/Voice");
+            if (bar != null) return bar;
+            Component[] buttons = map.gameObject.GetComponentsInChildren(typeof(VoiceButton), true);
+            for (int i = 0; i < buttons.Length; ++i)
+            {
+                bar = buttons[i].transform.parent;
+                if (bar != null && bar != map.transform &&
+                    bar.gameObject.GetComponentsInChildren(typeof(VoiceToggleButton), true).Length > 0) return bar;
+            }
+            return null;
+        }
+
+        internal static GameObject BindHud(Transform panel, MobaMiniMap map)
+        {
+            miniMap = map;
+            Transform gameplay = panel != null ? panel.Find("Voice") : null;
+            // GamePlay.Start leaves a disabled duplicate in the 5v5 prefab.
+            Transform mapped = MapVoice(map);
+            bool useMap = BattleUitls.Is5v5Mode() || WemobaSurrenderAndModeRules.IsAramMap(BattleServerLogicCtrl.iMapID);
+            hud = gameplay == null || (mapped != null && useMap) ? mapped : gameplay;
+            if (gameplay != null) Set(gameplay.gameObject, Online && hud == gameplay);
+            if (mapped != null) Set(mapped.gameObject, Online && hud == mapped);
+            if (!Online || hud == null) return null;
+            IsolateDuplicates(hud == gameplay ? mapped : gameplay);
+            Bind(hud);
+            return hud.gameObject;
+        }
+
+        static void RefreshStatus(PVPHeroSelectCtrl ctrl, int size)
+        {
+            if (select != ctrl)
+            {
+                if (select != null) RefreshBubbles(0);
+                speakingMask = 0;
+                select = ctrl;
+            }
+            if (ctrl == null) return;
+            int mask = 0;
+            int first = Lan.MyTeam == 1 ? 0 : size;
+            for (int i = 0; i < size; ++i)
+                if (Voice.IsSlotSpeaking(first + i)) mask |= 1 << i;
+            RefreshBubbles(mask);
+        }
+
+        static void RefreshBubbles(int mask)
+        {
+            RoomChatStatusCtrl[] bubbles = select.myTeamChatStatus;
+            for (int i = 0; bubbles != null && i < bubbles.Length; ++i)
+            {
+                RoomChatStatusCtrl bubble = bubbles[i];
+                if (bubble == null || ((speakingMask | mask) & (1 << i)) == 0) continue;
+                // Show() queues a delayed Hide on every call. Own only speaking slots.
+                Set(bubble.gameObject, (mask & (1 << i)) != 0);
+            }
+            speakingMask = mask;
         }
 
         static void RefreshMap()
@@ -231,25 +203,87 @@ namespace WemobaLan
             }
         }
 
-        static void RefreshLabels(UILabel sp, UILabel mc)
+        // CombatInterface.PopulateHeroInfo puts the local hero first, then Team.Members in order.
+        static readonly GameObject[] muteButtons = new GameObject[5];
+        static readonly int[] muteSlots = new int[5];
+
+        static void MuteClick(GameObject go)
         {
-            bool flash = ((int)(Time.realtimeSinceStartup * 5) & 1) != 0;
-            bool remote = false;
-            string names = "";
-            for (int i = 0; i < 10; ++i)
+            if (!Online) return;
+            for (int i = 1; i < muteButtons.Length; ++i)
+                if (muteButtons[i] == go)
+                {
+                    Voice.ToggleMute(muteSlots[i]);
+                    Set(go.transform.Find("Disable").gameObject, Voice.IsMuted(muteSlots[i]));
+                    return;
+                }
+        }
+
+        static GameObject CreateMuteButton(UITexture head)
+        {
+            // Clone only the two native sprites. Cloning VoiceToggleButton would run Apollo Awake.
+            GameObject go = NGUITools.AddChild(head.gameObject);
+            go.name = "TeammateSpeaker";
+            go.transform.localPosition = new Vector3(-56f, 0f, 0f);
+            UIWidget hit = (UIWidget)go.AddComponent(typeof(UIWidget));
+            hit.width = hit.height = 44;
+            hit.depth = head.depth + 24;
+            BoxCollider box = (BoxCollider)go.AddComponent(typeof(BoxCollider));
+            box.size = new Vector3(44f, 44f, 1f);
+            for (int i = 0; i < 2; ++i)
             {
-                if (!Voice.IsSlotSpeaking(i)) continue;
-                if (i != Lan.MySlot) remote = true;
-                if (status != null) names += (names.Length == 0 ? "" : "、") + (i + 1);
+                UISprite source = i == 0 ? speaker.SpriteIcon : speaker.SpriteDisable;
+                GameObject icon = NGUITools.AddChild(go, source.gameObject);
+                icon.name = i == 0 ? "Speaker" : "Disable";
+                icon.transform.localPosition = Vector3.zero;
+                UISprite sprite = (UISprite)icon.GetComponent(typeof(UISprite));
+                sprite.width = sprite.height = 36;
+                sprite.depth = hit.depth + i + 1;
+                sprite.alpha = 1f;
+                Set(icon, true);
             }
-            if (status != null) status.text = names.Length == 0 ? "" : names + " 号位正在说话";
-            sp.color = !Voice.SpeakerEnabled ? Grey : (remote && flash ? Gold : Green);
-            mc.color = Voice.Pending ? Gold : (!Voice.MicEnabled ? Grey : (Voice.IsLocalSpeaking() && flash ? Gold : Green));
-            if (channel != null)
+            UIEventListener.Get(go).onClick = MuteClick;
+            return go;
+        }
+
+        static void RefreshMuteButtons()
+        {
+            CombatInterface board = null;
+            if (Online && speaker != null && speaker.SpriteIcon != null && speaker.SpriteDisable != null &&
+                UIManager.Instance != null)
             {
-                channel.text = Voice.RoomAllChannel ? "全房" : "同队";
-                channel.color = Voice.RoomAllChannel ? Gold : Green;
+                GameObject panel = UIManager.Instance.GetInterface(BattleUitls.Is5v5Mode() ? "CombatInterface5v5" : "CombatInterface");
+                if (panel != null && panel.activeInHierarchy)
+                    board = panel.GetComponent(typeof(CombatInterface)) as CombatInterface;
             }
+            int row = 1;
+            BattleActor self = board != null ? BattleUitls.GetOwnerControlledActor() : null;
+            if (self != null && self.Team != null && board.infos != null)
+            {
+                for (int i = 0; i < self.Team.Members.Count && row < muteButtons.Length && row < board.infos.Length; ++i)
+                {
+                    BattleActor ally = self.Team.Members[i];
+                    if (ally == null || ally == self || ally.ActorType != 0) continue;
+                    AgainstHeroInfo item = board.infos[row];
+                    int slot;
+                    if (item != null && item.headIcon != null && Lan.TryResolveOnlineActorSlot(ally.actorInfo, out slot) &&
+                        Voice.CanMute(slot))
+                    {
+                        GameObject go = muteButtons[row];
+                        if (go == null || go.transform.parent != item.headIcon.transform)
+                        {
+                            if (go != null) Object.Destroy(go);
+                            muteButtons[row] = go = CreateMuteButton(item.headIcon);
+                        }
+                        muteSlots[row] = slot;
+                        Set(go, true);
+                        Set(go.transform.Find("Disable").gameObject, Voice.IsMuted(slot));
+                    }
+                    else Set(muteButtons[row], false);
+                    ++row;
+                }
+            }
+            for (; row < muteButtons.Length; ++row) Set(muteButtons[row], false);
         }
 
         internal static void Tick()
@@ -257,38 +291,56 @@ namespace WemobaLan
             if (Time.realtimeSinceStartup < nextRefresh) return;
             nextRefresh = Time.realtimeSinceStartup + .1f;
             Transform parent = null;
-            bool select = Lan.PickingHeroViaNativeUI;
-            if (Voice.Available && Lan.IsOnlineRoom && !Lan.IsOnlineGame)
+            PVPHeroSelectCtrl picking = null;
+            if (hud != null && hud.gameObject.activeSelf != Online)
             {
-                if (select && WemobaLanNativeRoomUI.ActiveHeroSelectPanel != null)
-                    parent = WemobaLanNativeRoomUI.ActiveHeroSelectPanel.transform;
-                if (!select && WemobaLanNativeRoomUI.ActiveTeamPanel != null)
-                    parent = WemobaLanNativeRoomUI.ActiveTeamPanel.transform;
+                Set(hud.gameObject, Online);
+                WemobaCustomHudLayout.BindVoiceBar(Online ? hud.gameObject : null);
+                if (!Online) RefreshMap();
             }
-            Header(parent, select);
-            if (header != null) RefreshLabels(speaker, mic);
-            if (!Online)
+            if (Online)
             {
-                if (hud != null && hud.activeSelf) { Set(hud, false); RefreshMap(); }
-                return;
+                parent = hud;
+                RefreshMap();
             }
-            if ((hud == null || needsBind) && lastPanel != null)
-                WemobaCustomHudLayout.BindVoiceBar(BindHud(lastPanel, miniMap));
-            if (hud == null) return;
-            Set(hud, true);
-            if (nativeMic != null && nativeSpeaker != null) RefreshNative();
-            else if (hudSpeaker != null && hudMic != null) RefreshLabels(hudSpeaker, hudMic);
-            RefreshMap();
+            else if (Voice.Available && Lan.IsOnlineRoom && !Lan.IsOnlineGame && !Lan.IsReplayMode)
+            {
+                PVPTeamPanelCtrl room = WemobaLanNativeRoomUI.ActiveTeamPanel;
+                if (Lan.PickingHeroViaNativeUI)
+                {
+                    picking = WemobaLanNativeRoomUI.ActiveHeroSelectPanel;
+                    if (picking != null)
+                    {
+                        GameObject branch = WemobaLanNativeRoomUI.SelectionContainer(picking);
+                        if (branch != null && branch.activeInHierarchy)
+                        {
+                            parent = branch.transform;
+                            GameObject other = branch == picking.UI_Select ? picking.UI_Ban : picking.UI_Select;
+                            if (parent != bound && other != null) IsolateDuplicates(other.transform);
+                        }
+                    }
+                }
+                else if (room != null && room.gameObject.activeInHierarchy)
+                {
+                    Transform sender = room.transform.Find("Left_logic/info/chatroom/Sender/GameObject");
+                    if (sender != null && sender.gameObject.activeInHierarchy) parent = sender;
+                }
+            }
+            Bind(parent);
+            RefreshMuteButtons();
+            RoomSnapshotData snap = Lan.CurrentRoom;
+            RefreshStatus(picking, snap == null ? 0 : snap.TeamSize);
         }
 
         internal static void Shutdown()
         {
-            Remove(ref menu);
-            Remove(ref header);
-            Set(hud, false);
+            Bind(null);
+            RefreshMuteButtons();
+            RefreshStatus(null, 0);
+            if (hud != null) Set(hud.gameObject, false);
             RefreshMap();
             miniMap = null;
-            lastPanel = null;
+            hud = null;
         }
     }
 }

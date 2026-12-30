@@ -402,6 +402,8 @@ namespace WemobaLan
                         _slot.Dir = LogicVector3.FromFloat(dir.normalized);
                     }
                     _slot.IsManual = true;
+                    if (_slot.WheelRadius > 0f && _slot.SkillId != LanHooks.FlashId)
+                        _slot.Dir.y = LanProtocol.WheelDrag;
                     if (_slot.SkillId == LanHooks.FlashId)
                         _slot.Frozen = WemobaFlashIntent.Capture(actor, true, _slot.Dir);
                 }

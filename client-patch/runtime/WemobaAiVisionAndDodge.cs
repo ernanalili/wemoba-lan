@@ -235,6 +235,23 @@ namespace WemobaLan
                 info.behavior.logicMovement.state.stateId != ActorStateId.Dead);
         }
 
+        private static bool HasTrueSight(BattleTeam team, BattleActor enemy)
+        {
+            if (team == enemy.Team || team.Members == null) return false;
+            LogicVector3 target = GetActorPos(enemy);
+            for (int i = 0; i < team.Members.Count; ++i)
+            {
+                BattleActor source = team.Members[i];
+                if (!(source is BattleTower || source is BattleBase || source is BattleSpring) ||
+                    !IsActorAliveValid(source) || source.Team != team || source.actorInfo.behavior == null) continue;
+                List<MobaSkill> skills = source.actorInfo.behavior.mobaSkills;
+                if (skills == null || skills.Count == 0 || skills[0] == null) continue;
+                long range = skills[0].GetAttackDistance(enemy);
+                if (range > 0 && DistSqXZ(GetActorPos(source), target) <= range * range) return true;
+            }
+            return false;
+        }
+
         // HideController's logic flags, without the client-only grass fade or watcher.IsInvalid.
         private static bool Revealed(BattleTeam team, BattleActor enemy)
         {
@@ -242,7 +259,7 @@ namespace WemobaLan
             if (hide == null || enemy.IsInXSpace()) return false;
             if (hide.skillShowFlag || enemy.actorInfo.attrib.GetState(ActorStateType.EPSI_FORCE_SHOW)) return true;
             return (hide.delayGrass <= 0 || team.GetGrassMark(hide.delayGrass) || hide.grassCastSkillTime > 0) &&
-                (hide.antistealth || !enemy.actorInfo.attrib.GetState(ActorStateType.EPSI_HIDDEN));
+                (!enemy.actorInfo.attrib.GetState(ActorStateType.EPSI_HIDDEN) || HasTrueSight(team, enemy));
         }
 
         internal static bool CanTarget(BattleActor watcher, BattleActor target)
@@ -909,11 +926,8 @@ namespace WemobaLan
                         MagicFieldActor mfa = a as MagicFieldActor;
                         if (mfa == null || mfa.bMFIsFinished || mfa.behavior == null) continue;
 
+                        if (!IsEnemyFairlyVisibleToTeam(owner.Team, mfa)) continue;
                         LogicVector3 mfaPos = GetActorPos(mfa);
-                        if (!IsEnemyFairlyVisibleToTeam(owner.Team, mfa) && !IsPointVisibleToTeam(owner.Team, mfaPos))
-                        {
-                            continue;
-                        }
 
                         Buff buff = mfa.behavior.GetBuff(mfa.mBuffID);
                         if (buff == null || buff.lstEffects == null) continue;
