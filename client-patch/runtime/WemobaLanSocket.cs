@@ -69,7 +69,7 @@ namespace WemobaLan
         private readonly Queue<RawWirePacket> _inbox = new Queue<RawWirePacket>();
         private readonly Queue<byte[]> _outbox = new Queue<byte[]>();
 
-        private string _host = "moba.920xingke.com";
+        private string _host = "42.194.211.103";
         private int _port = 19100;
         private string _lastError = "";
         private volatile int _rttMs;
@@ -155,7 +155,7 @@ namespace WemobaLan
         {
             Disconnect();
 
-            string resolvedHost = string.IsNullOrEmpty(host) ? "moba.920xingke.com" : host.Trim();
+            string resolvedHost = string.IsNullOrEmpty(host) ? "42.194.211.103" : host.Trim();
             int resolvedPort = (port > 0 && port <= 65535) ? port : 19100;
 
             int myGen = Interlocked.Increment(ref _connectGen);

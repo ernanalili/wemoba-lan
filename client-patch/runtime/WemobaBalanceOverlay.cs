@@ -85,6 +85,7 @@ namespace WemobaLan
             rev = 0;
             activeSha = "";
             WemobaDataOverlay.SetBalanceHash(0, "");
+            WemobaLanSession.LoadPrefsIfNeeded();
             scope = PlayerPrefs.GetString("Wemoba_Auth_Server_v1", "") + "/" + PlayerPrefs.GetString("Wemoba_Auth_Account_v1", "");
             if (PlayerPrefs.GetString("Wemoba_Auth_Token_v1", "").Length == 0 || !File.Exists(Cache)) return;
             string raw;

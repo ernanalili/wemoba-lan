@@ -14,10 +14,10 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v26";
-        public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
+        public const string CLIENT_HOTFIX_VERSION = "v26-hf1";
+        public const string DEFAULT_SERVER_HOST = "42.194.211.103";
         public const int DEFAULT_SERVER_PORT = 19100;
-        private const string LEGACY_SERVER_IP = "42.194.211.103";
+        private const string LEGACY_SERVER_HOST = "moba.920xingke.com";
         private const int MAX_FRAME_BUFFER_AHEAD = 2700;
         private const int REPLAY_BATCH_FRAMES = 900;
         private const int REPLAY_PREFETCH_LOW_WATERMARK = 450;
@@ -228,6 +228,7 @@ namespace WemobaLan
 
             try
             {
+                bool migrated = false;
                 string savedHost = PlayerPrefs.GetString("wemoba_lan_host", DEFAULT_SERVER_HOST);
                 if (string.IsNullOrEmpty(savedHost))
                 {
@@ -236,17 +237,25 @@ namespace WemobaLan
                 else
                 {
                     string trimmedHost = savedHost.Trim();
-                    if (trimmedHost == LEGACY_SERVER_IP)
+                    if (string.Equals(trimmedHost, LEGACY_SERVER_HOST, StringComparison.OrdinalIgnoreCase))
                     {
                         ServerHost = DEFAULT_SERVER_HOST;
                         PlayerPrefs.SetString("wemoba_lan_host", DEFAULT_SERVER_HOST);
-                        PlayerPrefs.Save();
+                        migrated = true;
                     }
                     else
                     {
                         ServerHost = trimmedHost;
                     }
                 }
+
+                string saved = PlayerPrefs.GetString("Wemoba_Auth_Server_v1", "");
+                if (saved.StartsWith(LEGACY_SERVER_HOST + ":", StringComparison.OrdinalIgnoreCase))
+                {
+                    PlayerPrefs.SetString("Wemoba_Auth_Server_v1", DEFAULT_SERVER_HOST + saved.Substring(LEGACY_SERVER_HOST.Length));
+                    migrated = true;
+                }
+                if (migrated) PlayerPrefs.Save();
 
                 int savedPort = PlayerPrefs.GetInt("wemoba_lan_port", DEFAULT_SERVER_PORT);
                 if (savedPort > 0 && savedPort <= 65535) ServerPort = savedPort;
@@ -2552,7 +2561,7 @@ namespace WemobaLan
                             break;
                         }
 
-                        string safeMsg = (msg ?? "").Replace(LEGACY_SERVER_IP, "").Replace(DEFAULT_SERVER_HOST, "");
+                        string safeMsg = (msg ?? "").Replace(LEGACY_SERVER_HOST, "").Replace(DEFAULT_SERVER_HOST, "");
                         if (!string.IsNullOrEmpty(ServerHost)) safeMsg = safeMsg.Replace(ServerHost, "");
                         if (!string.IsNullOrEmpty(CreateRoomSecret)) safeMsg = safeMsg.Replace(CreateRoomSecret, "***");
                         safeMsg = safeMsg.Trim();

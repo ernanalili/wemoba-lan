@@ -98,16 +98,21 @@ export class WeMobaLanServer {
       if (req.url?.startsWith('/admin/') || req.url?.startsWith('/hotfix/')) this.handleAccountHttp(req, res, false);
       else this.handleHttpRequest(req, res);
     });
-    this.httpServer.on('error', (err: Error) => {
+    this.attachHttpErrorHandlers(this.httpServer, 'http_server_runtime_error');
+    this.attachHttpErrorHandlers(this.authHttpServer, 'auth_http_server_runtime_error');
+  }
+
+  private attachHttpErrorHandlers(server: http.Server, event: string): void {
+    server.on('error', (err: Error) => {
       if (this.boundHttp !== null && !this.stopping) {
         const errno = err as NodeJS.ErrnoException;
-        logger.error('SERVER', 'http_server_runtime_error', {
+        logger.error('SERVER', event, {
           code: errno.code ?? 'HTTP_SERVER_ERROR',
           reason: errno.message,
         });
       }
     });
-    this.httpServer.on('clientError', (_err: Error, socket) => {
+    server.on('clientError', (_err: Error, socket) => {
       try {
         if (socket.writable && !socket.destroyed) {
           socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
@@ -610,6 +615,7 @@ export class WeMobaLanServer {
   private handleAccountHttp(req: http.IncomingMessage, res: http.ServerResponse, publicAuth: boolean): void {
     const ip = normalizeClientIp(req.socket.remoteAddress);
     const pathname = req.url?.split('?')[0] ?? '';
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     const reply = (status: number, body: unknown): void => {
       res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(body));
