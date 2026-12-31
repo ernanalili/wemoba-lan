@@ -58,8 +58,33 @@ namespace WemobaLan
             }
         }
 
+        internal static bool IsJungleKnifeArm(uint id)
+        {
+            return id == 1501u || id == 1521u || id == 1522u || id == 1523u ||
+                id == 9001u || id == 9002u || id == 9003u ||
+                id == 5501u || id == 5521u || id == 5522u || id == 5523u ||
+                id == 6501u || id == 6521u || id == 6522u || id == 6523u;
+        }
+
+        internal static bool HasSmiteSkill(ActorInfo actor)
+        {
+            if (actor == null || actor.behavior == null || actor.behavior.mobaSkills == null) return false;
+            List<Moba.Skill.MobaSkill> skills = actor.behavior.mobaSkills;
+            for (int i = 0; i < skills.Count; i++)
+            {
+                Moba.Skill.MobaSkill sk = skills[i];
+                if (sk != null && sk.skillData != null &&
+                    (sk.skillData.iRole == 24000007 || sk.skillData.iSkillId == 9000009))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         internal static bool BuyArm(BattleInfo battle, uint id, ActorInfo actor, uint money, ref int cost)
         {
+            if (IsJungleKnifeArm(id) && !HasSmiteSkill(actor)) return false;
             PurchaseHealth health = new PurchaseHealth(actor, id);
             if (!battle.BuyArm(id, actor, money, ref cost)) return false;
             health.Finish(actor);

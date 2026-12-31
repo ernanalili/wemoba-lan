@@ -7033,6 +7033,12 @@ namespace WemobaLan
                             ShowShopCenterBlockedTip("1612", "离开泉水后阵亡才可购买装备");
                             return true;
                         }
+                        BattleActor localOwner = BattleUitls.GetOwnerControlledActor();
+                        if (WemobaShopAndGems.IsJungleKnifeArm(armId) && localOwner != null && !WemobaShopAndGems.HasSmiteSkill(localOwner.actorInfo))
+                        {
+                            ShowShopCenterBlockedTip("1612", "需携带【惩戒】才可购买打野刀");
+                            return true;
+                        }
                         return WemobaShopAndGems.BuyLocalHealthArm(null, armId);
                     }
                     if (WemobaLanSession.IsExecutingFrameCmd)
@@ -7049,6 +7055,11 @@ namespace WemobaLan
                     BattleInfo bInfo = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
                     if (owner == null || owner.actorInfo == null || bInfo == null)
                     {
+                        return true;
+                    }
+                    if (WemobaShopAndGems.IsJungleKnifeArm(armId) && !WemobaShopAndGems.HasSmiteSkill(owner.actorInfo))
+                    {
+                        ShowShopCenterBlockedTip("1612", "需携带【惩戒】才可购买打野刀");
                         return true;
                     }
                     int objId = (owner.actorInfo.behavior != null) ? owner.actorInfo.behavior.objID : owner.ActorId;
@@ -7081,7 +7092,14 @@ namespace WemobaLan
                             ShowShopCenterBlockedTip("1612", "离开泉水后阵亡才可购买装备");
                             return true;
                         }
-                        return WemobaShopAndGems.BuyLocalHealthArm(shop, shop.selHandler.GetSelShopItemId());
+                        uint localArmId = (shop != null && shop.selHandler != null) ? shop.selHandler.GetSelShopItemId() : 0u;
+                        BattleActor localOwner = BattleUitls.GetOwnerControlledActor();
+                        if (WemobaShopAndGems.IsJungleKnifeArm(localArmId) && localOwner != null && !WemobaShopAndGems.HasSmiteSkill(localOwner.actorInfo))
+                        {
+                            ShowShopCenterBlockedTip("1612", "需携带【惩戒】才可购买打野刀");
+                            return true;
+                        }
+                        return WemobaShopAndGems.BuyLocalHealthArm(shop, localArmId);
                     }
                     if (WemobaLanSession.IsExecutingFrameCmd)
                     {
@@ -7099,6 +7117,12 @@ namespace WemobaLan
                     }
                     uint armId = shop.selHandler.GetSelShopItemId();
                     if (armId == 0u) return true;
+                    BattleActor shopOwner = BattleUitls.GetOwnerControlledActor();
+                    if (WemobaShopAndGems.IsJungleKnifeArm(armId) && shopOwner != null && !WemobaShopAndGems.HasSmiteSkill(shopOwner.actorInfo))
+                    {
+                        ShowShopCenterBlockedTip("1612", "需携带【惩戒】才可购买打野刀");
+                        return true;
+                    }
 
                     int playerObjId = shop.getPlayerObjID();
                     BattleInfo bInfo = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.battleInfo : null;
