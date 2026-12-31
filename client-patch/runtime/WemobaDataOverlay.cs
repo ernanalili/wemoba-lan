@@ -681,6 +681,7 @@ namespace WemobaLan
                 dm.gameTables[typeof(SummonerSkillDesc).GetHashCode()]).dataTable[DataKey1.Key(24000005)];
             tipRow.szSkillDesc = new byte[SummonerSkillDesc.LENGTH_szSkillDesc];
             GameDataMgr.StringToDBBytes(tipRow.szSkillDesc, CleanseDescription);
+            ReapplyJungleHuntAndArmGroups(dm);
             if (_backportedTdrInjected) return;
             _backportedTdrInjected = true;
             // #90: keep the native AttackCount target, icon and 190001 lifetime.
@@ -889,6 +890,47 @@ namespace WemobaLan
             catch (Exception ex)
             {
                 Debug.LogWarning("[WemobaDataOverlay] ApplyBuildingMagicResistancePlanB failed: " + ex.Message);
+            }
+        }
+
+        private static void ReapplyJungleHuntAndArmGroups(GameDataMgr dm)
+        {
+            object rawBuff;
+            if (dm.gameTables.TryGetValue(typeof(BuffDescCompress).GetHashCode(), out rawBuff))
+            {
+                GameData<DataKey1, BuffDescCompress> buffTbl = rawBuff as GameData<DataKey1, BuffDescCompress>;
+                if (buffTbl != null && buffTbl.dataTable != null)
+                {
+                    int[] huntBuffs = new int[] { 15010004, 15210004, 15220004, 15230004 };
+                    for (int i = 0; i < huntBuffs.Length; i++)
+                    {
+                        BuffDescCompress hb;
+                        if (buffTbl.dataTable.TryGetValue(DataKey1.Key(huntBuffs[i]), out hb) && hb != null && hb.astEffects != null)
+                        {
+                            for (int e = 0; e < hb.astEffects.Length; e++)
+                            {
+                                BuffEffectDescCompress ef = hb.astEffects[e];
+                                if (ef != null && ef.bType == 36) ef.iIntParam2 = 7160019;
+                            }
+                        }
+                    }
+                }
+            }
+            object rawArm;
+            if (dm.gameTables.TryGetValue(typeof(PVPArmDesc).GetHashCode(), out rawArm))
+            {
+                GameData<DataKey1, PVPArmDesc> armTbl = rawArm as GameData<DataKey1, PVPArmDesc>;
+                if (armTbl != null && armTbl.dataTable != null)
+                {
+                    ReassignArmPassiveGroup(armTbl.dataTable, 1327, 13270003, 25, 125);
+                    ReassignArmPassiveGroup(armTbl.dataTable, 1347, 13470003, 25, 125);
+                    foreach (int series in new int[] { 1400, 5400, 6400 })
+                    {
+                        ReassignArmPassiveGroup(armTbl.dataTable, series + 8, 14080002, 32, 132);
+                        ReassignArmPassiveGroup(armTbl.dataTable, series + 9, 14090002, 33, 133);
+                        ReassignArmPassiveGroup(armTbl.dataTable, series + 11, 14090002, 33, 133);
+                    }
+                }
             }
         }
 

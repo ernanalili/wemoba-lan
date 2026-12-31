@@ -7036,7 +7036,7 @@ namespace WemobaLan
                         BattleActor localOwner = BattleUitls.GetOwnerControlledActor();
                         if (WemobaShopAndGems.IsJungleKnifeArm(armId) && localOwner != null && !WemobaShopAndGems.HasSmiteSkill(localOwner.actorInfo))
                         {
-                            ShowShopCenterBlockedTip("1612", "需携带【惩戒】才可购买打野刀");
+                            TipsMgr.ShowSysTips("需携带【惩戒】才可购买打野刀", null, string.Empty, 1.8f);
                             return true;
                         }
                         return WemobaShopAndGems.BuyLocalHealthArm(null, armId);
@@ -7059,7 +7059,7 @@ namespace WemobaLan
                     }
                     if (WemobaShopAndGems.IsJungleKnifeArm(armId) && !WemobaShopAndGems.HasSmiteSkill(owner.actorInfo))
                     {
-                        ShowShopCenterBlockedTip("1612", "需携带【惩戒】才可购买打野刀");
+                        TipsMgr.ShowSysTips("需携带【惩戒】才可购买打野刀", null, string.Empty, 1.8f);
                         return true;
                     }
                     int objId = (owner.actorInfo.behavior != null) ? owner.actorInfo.behavior.objID : owner.ActorId;
@@ -7096,7 +7096,7 @@ namespace WemobaLan
                         BattleActor localOwner = BattleUitls.GetOwnerControlledActor();
                         if (WemobaShopAndGems.IsJungleKnifeArm(localArmId) && localOwner != null && !WemobaShopAndGems.HasSmiteSkill(localOwner.actorInfo))
                         {
-                            ShowShopCenterBlockedTip("1612", "需携带【惩戒】才可购买打野刀");
+                            TipsMgr.ShowSysTips("需携带【惩戒】才可购买打野刀", null, string.Empty, 1.8f);
                             return true;
                         }
                         return WemobaShopAndGems.BuyLocalHealthArm(shop, localArmId);
@@ -7120,7 +7120,7 @@ namespace WemobaLan
                     BattleActor shopOwner = BattleUitls.GetOwnerControlledActor();
                     if (WemobaShopAndGems.IsJungleKnifeArm(armId) && shopOwner != null && !WemobaShopAndGems.HasSmiteSkill(shopOwner.actorInfo))
                     {
-                        ShowShopCenterBlockedTip("1612", "需携带【惩戒】才可购买打野刀");
+                        TipsMgr.ShowSysTips("需携带【惩戒】才可购买打野刀", null, string.Empty, 1.8f);
                         return true;
                     }
 

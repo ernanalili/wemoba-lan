@@ -27,16 +27,15 @@ namespace WemobaLan
         private static bool _cachedCharOutline = true;
         private static bool _outlineDirty = false;
         private static int _nextOutlineFrame = 0;
-        private static Shader _noOutlineOpaque;
-        private static Shader _noOutlineTransparent;
         private static readonly Dictionary<int, OutlineBackup> _outlineBackups = new Dictionary<int, OutlineBackup>(64);
 
         private struct OutlineBackup
         {
             internal Material Mat;
-            internal Shader OrigShader;
             internal bool HasSize;
             internal float OrigSize;
+            internal bool HasColor;
+            internal Color OrigColor;
         }
 
         public static bool IsCharOutlineEnabled()
@@ -72,10 +71,10 @@ namespace WemobaLan
             {
                 OutlineBackup b = kv.Value;
                 if (b.Mat == null) continue;
-                if (b.OrigShader != null && b.Mat.shader != b.OrigShader)
-                    b.Mat.shader = b.OrigShader;
                 if (b.HasSize && b.Mat.HasProperty("_OutLightSize"))
                     b.Mat.SetFloat("_OutLightSize", b.OrigSize);
+                if (b.HasColor && b.Mat.HasProperty("_OutLightColor"))
+                    b.Mat.SetColor("_OutLightColor", b.OrigColor);
             }
             _outlineBackups.Clear();
         }
@@ -89,33 +88,23 @@ namespace WemobaLan
             {
                 Material m = mats[i];
                 if (m == null || m.shader == null) continue;
-                string sn = m.shader.name;
-                Shader target = null;
-                if (sn == "Moba/Charater-Low Quality")
-                {
-                    if (_noOutlineOpaque == null) _noOutlineOpaque = Shader.Find("Moba/Charater-Low Quality-NoOutLine");
-                    target = _noOutlineOpaque;
-                }
-                else if (sn == "Moba/Charater-Low Quality-Transparent")
-                {
-                    if (_noOutlineTransparent == null) _noOutlineTransparent = Shader.Find("Moba/Charater-Low Quality-Transparent-NoOutLine");
-                    target = _noOutlineTransparent;
-                }
                 bool hasSize = m.HasProperty("_OutLightSize");
-                if (target == null && !hasSize) continue;
+                bool hasColor = m.HasProperty("_OutLightColor");
+                if (!hasSize && !hasColor) continue;
                 int id = m.GetInstanceID();
                 if (!_outlineBackups.ContainsKey(id))
                 {
                     _outlineBackups[id] = new OutlineBackup
                     {
                         Mat = m,
-                        OrigShader = m.shader,
                         HasSize = hasSize,
-                        OrigSize = hasSize ? m.GetFloat("_OutLightSize") : 0f
+                        OrigSize = hasSize ? m.GetFloat("_OutLightSize") : 0f,
+                        HasColor = hasColor,
+                        OrigColor = hasColor ? m.GetColor("_OutLightColor") : Color.black
                     };
                 }
-                if (target != null && m.shader != target) m.shader = target;
-                else if (hasSize && m.GetFloat("_OutLightSize") != 0f) m.SetFloat("_OutLightSize", 0f);
+                if (hasSize && m.GetFloat("_OutLightSize") != 0f) m.SetFloat("_OutLightSize", 0f);
+                if (hasColor && m.GetColor("_OutLightColor").a != 0f) m.SetColor("_OutLightColor", Color.clear);
             }
         }
 

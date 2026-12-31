@@ -82,12 +82,66 @@ namespace WemobaLan
             return false;
         }
 
+        private static readonly Dictionary<int, bool> _huntSkillInjectedActors = new Dictionary<int, bool>();
+        private static Battle _huntSkillBattle;
+
+        private static bool HasActiveHuntBuff(ActorBehavior beh)
+        {
+            if (beh == null) return false;
+            return IsActiveBuff(beh, 15010004) || IsActiveBuff(beh, 15210004) ||
+                IsActiveBuff(beh, 15220004) || IsActiveBuff(beh, 15230004);
+        }
+
+        private static bool IsActiveBuff(ActorBehavior beh, int buffId)
+        {
+            Buff b = beh.GetBuff(buffId);
+            return b != null && !b.bFinished && !b.bIsStoped;
+        }
+
+        private static bool HasLoadedSkill(ActorBehavior beh, int skillId)
+        {
+            if (beh == null || beh.mobaSkills == null) return false;
+            List<Moba.Skill.MobaSkill> skills = beh.mobaSkills;
+            for (int i = 0; i < skills.Count; i++)
+            {
+                Moba.Skill.MobaSkill sk = skills[i];
+                if (sk != null && sk.skillData != null && sk.skillData.iSkillId == skillId) return true;
+            }
+            return false;
+        }
+
+        internal static void SyncJungleHuntSkill(ActorInfo actor)
+        {
+            if (actor == null || actor.behavior == null) return;
+            Battle curBattle = BattleUitls.CurrentBattle;
+            if (!object.ReferenceEquals(_huntSkillBattle, curBattle))
+            {
+                _huntSkillBattle = curBattle;
+                _huntSkillInjectedActors.Clear();
+            }
+            ActorBehavior beh = actor.behavior;
+            int objId = beh.objID;
+            bool wantsHunt = HasActiveHuntBuff(beh);
+            bool hasHuntSkill = HasLoadedSkill(beh, 7160019);
+            if (wantsHunt && !hasHuntSkill)
+            {
+                beh.DynamicLoadSkill(21000019);
+                _huntSkillInjectedActors[objId] = true;
+            }
+            else if (!wantsHunt && _huntSkillInjectedActors.ContainsKey(objId))
+            {
+                _huntSkillInjectedActors.Remove(objId);
+                beh.DynamicUnLoadSkill(21000019);
+            }
+        }
+
         internal static bool BuyArm(BattleInfo battle, uint id, ActorInfo actor, uint money, ref int cost)
         {
             if (IsJungleKnifeArm(id) && !HasSmiteSkill(actor)) return false;
             PurchaseHealth health = new PurchaseHealth(actor, id);
             if (!battle.BuyArm(id, actor, money, ref cost)) return false;
             health.Finish(actor);
+            SyncJungleHuntSkill(actor);
             return true;
         }
 
@@ -520,6 +574,12 @@ namespace WemobaLan
                         : owner.ActorId;
                     if (CompletePreOrderIfReady(objId))
                     {
+                        return list;
+                    }
+                    if (IsJungleKnifeArm(_inBattlePreOrderArmId) && !HasSmiteSkill(owner.actorInfo))
+                    {
+                        _inBattlePreOrderArmId = 0u;
+                        _inBattlePreOrderTargetCount = 0u;
                         return list;
                     }
                 }
@@ -1080,6 +1140,11 @@ namespace WemobaLan
                 if (CoreEntry.gameContext == null || CoreEntry.gameContext.battleInfo == null) return;
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
                 if (owner == null || owner.IsInvalid) return;
+                if (IsJungleKnifeArm(targetId) && !HasSmiteSkill(owner.actorInfo))
+                {
+                    TipsMgr.ShowSysTips("需携带【惩戒】才可预购打野刀", null, string.Empty, 1.8f);
+                    return;
+                }
                 int objId = (owner.actorInfo != null && owner.actorInfo.behavior != null)
                     ? owner.actorInfo.behavior.objID : owner.ActorId;
                 BattleInfo bi = CoreEntry.gameContext.battleInfo;
