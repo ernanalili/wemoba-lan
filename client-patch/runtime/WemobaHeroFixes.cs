@@ -1983,18 +1983,18 @@ namespace WemobaLan
                 return;
             }
 
-            // P1 #56 路西法 R: shrink range 7.0m -> 5.5m, reduce CD 45s -> 35s (duration nerfed in WemobaDataOverlay).
+            // P1 #56 路西法 R: shrink range 7.0m -> 6.0m, reduce CD 45s -> 35s (duration nerfed in WemobaDataOverlay).
             if (sid >= 1560300 && sid <= 1560302)
             {
                 data.iCoolDown = 350000;
                 data.fCoolDown = 35.0f;
-                data.iDist = 55000;
-                data.fDist = 5.5f;
+                data.iDist = 60000;
+                data.fDist = 6.0f;
                 if (data.skillPhase.Count > 0)
                 {
                     MobaSkillData.SkillPhase p0 = data.skillPhase[0];
-                    p0.iRange = 55000;
-                    p0.fRange = 5.5f;
+                    p0.iRange = 60000;
+                    p0.fRange = 6.0f;
                     data.skillPhase[0] = p0;
                 }
                 return;
