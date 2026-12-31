@@ -1347,6 +1347,22 @@ namespace WemobaLan
                 TryRefreshDwarfUlt(attacker, target);
             }
 
+            // P2 #41 凯文 大招 神圣斩杀 (1410301/1410302): Garen-style true damage execute (slightly lowered).
+            // Lv1: 150 + 18% missing HP; Lv2: 260 + 25% missing HP (bypasses armor/MR).
+            if ((sid == 1410301 || sid == 1410302) && target != null &&
+                target.actorInfo != null && target.actorInfo.attrib != null)
+            {
+                long maxHp41 = target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MAX_HP);
+                long curHp41 = target.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_HP);
+                long missing41 = (maxHp41 > curHp41) ? (maxHp41 - curHp41) : 0L;
+                long base41 = (sid == 1410302) ? 260L : 150L;
+                long pct41 = (sid == 1410302) ? 2500L : 1800L;
+                long trueDmg41 = base41 + missing41 * pct41 / 10000L;
+                dc.DoPVCDamageMultiplier(ref trueDmg41);
+                finalDmg = trueDmg41;
+                return true;
+            }
+
             // P3 #97 叶晓晓 被动强化普攻 (1972002/1972003): add flat base damage (60 + 8*lv) for early jungle clear.
             if ((sid == 1972002 || sid == 1972003) && attacker != null && target != null &&
                 attacker.actorInfo != null && attacker.actorInfo.attrib != null)
@@ -1784,39 +1800,32 @@ namespace WemobaLan
         /// abort ONLY when the caster was NOT disabled before TriggerSkillCasting and just became
         /// stunned (VERTIGO=5) or silenced (DISABLE_ALL_SKILL=4) reactively on cast start.
         /// </summary>
-        private static bool IsGarenSpinning(ActorInfo owner)
+        private static void CancelGarenSpin(ActorInfo owner)
         {
-            if (owner == null || owner.behavior == null) return false;
+            if (owner == null || owner.behavior == null) return;
             for (int bid = 141040; bid <= 141044; bid++)
             {
                 Buff b = owner.behavior.GetBuff(bid);
-                if (b != null && !b.bFinished) return true;
+                if (b != null && !b.bFinished) b.bFinished = true;
             }
-            if (owner.behavior.containerArray == null) return false;
+            if (owner.behavior.containerArray == null) return;
             SkillContainer common = owner.behavior.containerArray.GetCommon();
-            if (common == null || common.skillGroups == null) return false;
+            if (common == null || common.skillGroups == null) return;
             List<SkillGroup> groups = common.skillGroups;
             for (int i = 0; i < groups.Count; i++)
             {
                 SkillGroup g = groups[i];
                 if (g == null || g.currSkill == null || g.currSkill.skillData == null) continue;
                 int gsid = g.currSkill.skillData.iSkillId;
-                if (gsid >= 1410200 && gsid <= 1410204 && g.currSkill.IsPlaying()) return true;
+                if (gsid >= 1410200 && gsid <= 1410204 && g.currSkill.IsPlaying())
+                {
+                    g.currSkill.StopSkill();
+                }
             }
-            return false;
         }
 
         public static bool ShouldAbortSkillAfterCastingTriggerV2(MobaSkill skill, SkillInfoCarrier carrier, bool wasDisabledBefore)
         {
-            // P2 #41 凯文: disallow casting ult while S2 spin is active (matches Garen rule).
-            if (skill != null && skill.skillData != null && skill.owner != null &&
-                skill.skillData.iSkillId >= 1410300 && skill.skillData.iSkillId <= 1410302 &&
-                IsGarenSpinning(skill.owner))
-            {
-                if (carrier != null) carrier.DeleteThis();
-                skill.ClearCoolDown();
-                return true;
-            }
             if (wasDisabledBefore)
             {
                 return false;
@@ -2207,6 +2216,14 @@ namespace WemobaLan
                 return;
             }
 
+            // P2 #41 凯文 R (1410300..1410302): Garen-style true damage execute header.
+            if (sid >= 1410300 && sid <= 1410302)
+            {
+                data.damageType = MobaSkillData.DamageType.Real;
+                SetAllHurtDamageType(data, (byte)MobaSkillData.DamageType.Real);
+                return;
+            }
+
             // 6. #41 圣战神 (凯文) 圣盾打击伤害子技能 (1411001..1411004):
             // All 4 levels were stuck at base damage 10 + 50% AD; restore smooth Lv1..Lv4 base scaling (40/80/120/160).
             if (sid >= 1411001 && sid <= 1411004)
@@ -2379,6 +2396,11 @@ namespace WemobaLan
                 return;
             }
             int id = skill.skillData.iSkillId;
+            // P2 #41 凯文 R (1410300..1410302): cancel S2 spin immediately on cast (modern Garen feel).
+            if (id >= 1410300 && id <= 1410302)
+            {
+                CancelGarenSpin(skill.owner);
+            }
             // P3 #47 矮人之神 R (1470300..1470302): lock exact cast frame so the 10.0s hard cap never drifts.
             if (id >= 1470300 && id <= 1470302)
             {
@@ -2499,12 +2521,16 @@ namespace WemobaLan
             }
         }
 
-        // Bugfix #6A: Allow summoner skills (Ignite/Exhaust/Smite/Golden) during SelfCantCastNode (e.g. Garen Spin)
+        // Bugfix #6A: Allow summoner skills (Ignite/Exhaust/Smite/Golden) and #41 Kevin ult during SelfCantCastNode (Garen Spin).
         public static bool ShouldAllowSelfCantCastSkill(MobaSkillData data)
         {
             if (data == null)
             {
                 return false;
+            }
+            if (data.iSkillId >= 1410300 && data.iSkillId <= 1410302)
+            {
+                return true;
             }
             return CapIndexCheck.IsSummonerSkill(data.iCapIndex);
         }
