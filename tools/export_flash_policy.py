@@ -16,8 +16,9 @@ GROUPS = {
     "A3": (12802, 12803, 14401, 15301, 15303, 15803, 16402, 16601, 16603, 17201, 17501, 18102, 19302, 19601),
     "B": (12102, 13803, 14102, 15203, 18601, 18603, 19101, 19102, 20202),
     "C": (12301, 12902, 13501, 13802, 14002, 15202, 15402, 16803, 16905, 18201, 18502, 19001, 19201),
+    "Hook": (15501,),
 }
-REQUIRED = {"A1": "RangeHit", "A2": "RangeHit", "B": "MoveAttack", "C": "HeroTimeMove"}
+REQUIRED = {"A1": "RangeHit", "A2": "RangeHit", "B": "MoveAttack", "C": "HeroTimeMove", "Hook": "AllocSerialArrow"}
 
 
 def read_graphs():
@@ -65,6 +66,14 @@ def validate(root, tier, path):
             break
         reached.update(new)
     tags = {nodes[i] for i in reached}
+    if tier == "Hook":
+        block = root.find("Nodes/ActorStateNode[@ID='35']")
+        if block is None or "35" not in reached or "CreateFlyArrow" not in tags:
+            raise ValueError((path, "missing hook lock or projectile"))
+        values = {v.get("name"): v.get("val") for v in block.findall("var")}
+        if (values["mActorName"] != "Attacker" or values["VarName"] != "IsCanMove" or
+                any(values[k] != "True" for k in ("bDefaultBlock", "bCanNotNormalAttack", "bCanNotSkill"))):
+            raise ValueError((path, "unexpected hook lock"))
     if tier == "C":
         moves = [n for n in root.find("Nodes") if n.tag == "HeroTimeMove" and n.attrib["ID"] in reached]
         if len(moves) != 1:
@@ -126,7 +135,7 @@ namespace WemobaLan
 {
     internal static class WemobaFlashPolicy
     {
-        internal const int A1 = 1, A2 = 2, A3 = 3, B = 4, C = 5;
+        internal const int A1 = 1, A2 = 2, A3 = 3, B = 4, C = 5, Hook = 6;
 
         internal static int Tier(int skillId)
         {

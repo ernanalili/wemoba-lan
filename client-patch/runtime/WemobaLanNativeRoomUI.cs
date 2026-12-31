@@ -200,41 +200,40 @@ namespace WemobaLan
                 BroadcastRegBackImp(null);
                 return;
             }
-            if (WemobaLanSession.PickingHeroViaNativeUI)
-            {
-                HandleHeroSelectBackOut();
-                return;
-            }
+            if (HandleHeroSelectBackOut()) return;
             WemobaLanSession.RequestLeaveRoom();
             ExitRoomToOriginLobby();
         }
 
         private static void OnNativeHeroSelectBackClicked()
         {
-            HandleHeroSelectBackOut();
+            if (HandleHeroSelectBackOut()) return;
+            BroadcastRegBackImp(null);
+            BackCtrl.Back();
+        }
+
+        private static bool SelectionLocked
+        {
+            get
+            {
+                return WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame &&
+                    WemobaLanSession.PickingHeroViaNativeUI && !WemobaOfflineCustomRoom.IsActive;
+            }
         }
 
         internal static bool HandleHeroSelectBackOut()
         {
-            if (!WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI) return false;
+            if (!SelectionLocked) return false;
             ShowToast("联机选人阶段不可退出");
             return true;
         }
 
-        private static GameObject _hiddenMoneyBar, _hiddenSelectBack;
+        private static GameObject _hiddenSelectBack;
         private static bool _reopenHeroSelect;
 
         private static void HideSelectionExitControls(PVPHeroSelectCtrl ctrl)
         {
-            if (UIManager.Instance != null)
-            {
-                GameObject money = UIManager.Instance.GetInterface("Money");
-                if (money != null && money.activeSelf)
-                {
-                    _hiddenMoneyBar = money;
-                    money.SetActive(false);
-                }
-            }
+            if (!SelectionLocked) return;
             if (ctrl != null && ctrl.backBtn != null && ctrl.backBtn.activeSelf)
             {
                 _hiddenSelectBack = ctrl.backBtn;
@@ -247,8 +246,6 @@ namespace WemobaLan
             Messenger.RemoveListener("Event_NotifyRefreshTalentSkillFromData", OnTalentSkillConfirmed);
             if (_hiddenSelectBack != null) _hiddenSelectBack.SetActive(true);
             _hiddenSelectBack = null;
-            if (_hiddenMoneyBar != null) _hiddenMoneyBar.SetActive(true);
-            _hiddenMoneyBar = null;
             _reopenHeroSelect = false;
         }
 
@@ -562,7 +559,6 @@ namespace WemobaLan
                         _hasCapturedOriginForSession = true;
                         BattleServerLogicCtrl.pvpModeTypeForJumpEntry = (PVPSystemCtrl.PVPMODE_TYPE)_originPvpModeInt;
                     }
-                    _hiddenMoneyBar = null;
                     RestoreSelectionBar();
                     _postExitVerifyDeadline = 0f;
                     _localHeroExplicitlyLocked = false;
@@ -760,6 +756,7 @@ namespace WemobaLan
             try
             {
                 bool exitedPvpLobbyViaMgr = false;
+                bool hidMainEntry = false;
                 if (UIEntryMgr.Instance != null)
                 {
                     UIEntryLogic cur = UIEntryMgr.Instance.CurrentEntryLogic;
@@ -775,6 +772,7 @@ namespace WemobaLan
                         if (curFun == 0)
                         {
                             UIEntryMgr.Instance.Hide();
+                            hidMainEntry = true;
                         }
                         else if (curFun != 0x1d)
                         {
@@ -795,8 +793,12 @@ namespace WemobaLan
                 }
                 HideInterfaceIfActiveOnly("MainMenu");
                 HideInterfaceIfActiveOnly("ConsoleMenu");
-                HideInterfaceIfActiveOnly("RankUI");
-                HideInterfaceIfActiveOnly("MainUI");
+                // MainEntryLogic.Hide already queued Money, RankUI and MainUI together.
+                if (!hidMainEntry)
+                {
+                    HideInterfaceIfActiveOnly("RankUI");
+                    HideInterfaceIfActiveOnly("MainUI");
+                }
 
                 EnsureUiBgBackdropHostAlive();
             }
@@ -1037,16 +1039,21 @@ namespace WemobaLan
             {
                 int first, second;
                 WemobaLanSession.UnpackSummonerSkills(me.SummonerSkillId, out first, out second);
-                TalentSkillMgr mgr = CoreEntry.gameContext.TalentSkillMgr;
+                GameContext context = CoreEntry.gameContext;
+                TalentSkillMgr mgr = context != null ? context.TalentSkillMgr : null;
                 List<uint> skills = new List<uint>(2);
                 skills.Add((uint)first);
                 skills.Add((uint)second);
-                mgr.SaveHeroLastChooseSkillToFile(me.HeroId, skills);
-                // A first read populates the native dictionary. An existing entry may still hold local preferences.
-                List<uint> cached = mgr.GetHeroLastChooseSkill(me.HeroId);
-                cached.Clear();
-                cached.Add((uint)first);
-                cached.Add((uint)second);
+                if (mgr != null) mgr.SaveHeroLastChooseSkillToFile(me.HeroId, skills);
+                // Keep the server selection even when the native preferences cannot be read.
+                List<uint> cached = mgr != null ? mgr.GetHeroLastChooseSkill(me.HeroId) : null;
+                if (cached == null)
+                    Debug.LogError("[WemobaLan] RestoreSelection: " + (mgr == null ? "missing TalentSkillMgr" : "invalid skill cache") + " hero=" + me.HeroId);
+                else
+                {
+                    cached.Clear();
+                    cached.AddRange(skills);
+                }
                 PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
                 if (ctrl != null && ctrl.TalentSkillChooseCtrl != null)
                     ctrl.TalentSkillChooseCtrl.ShowTalentSkills(me.HeroId, skills);
@@ -1059,7 +1066,7 @@ namespace WemobaLan
         private static void OnTalentSkillConfirmed()
         {
             PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
-            if (!WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI ||
+            if (!SelectionLocked ||
                 ctrl == null || ctrl.heroModel == null || !ctrl.gameObject.activeInHierarchy) return;
             int hero = ctrl.heroModel.heroId;
             if (hero <= 0 || !WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(hero)) return;
@@ -2586,10 +2593,7 @@ namespace WemobaLan
                 ctrl = FindParentHeroSelectCtrl(go.transform);
             }
 
-            if (WemobaLanSession.IsOnlineRoom &&
-                WemobaLanSession.PickingHeroViaNativeUI &&
-                !WemobaLanSession.IsOnlineGame &&
-                WemobaLanSession.CurrentRoom != null)
+            if (SelectionLocked && WemobaLanSession.CurrentRoom != null)
             {
                 int clickedHeroId = 0;
                 PVPHeroIconCtrl iconCtrl = go.GetComponent(typeof(PVPHeroIconCtrl)) as PVPHeroIconCtrl;
@@ -2776,7 +2780,7 @@ namespace WemobaLan
 
         private static void EnsureOnlineHeroSelectChatControls(PVPHeroSelectCtrl ctrl, int teamSize, int roomMapId)
         {
-            if (ctrl == null || !WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            if (ctrl == null || !SelectionLocked)
             {
                 return;
             }
@@ -3025,6 +3029,15 @@ namespace WemobaLan
             {
                 return;
             }
+            UIEntryMgr entries = UIEntryMgr.Instance;
+            if (entries == null || entries.GetEntryLogic(UIEntryFun.PVT_HEROSELECT) == null ||
+                entries.GetEntryLogic(UIEntryFun.PVPTEAM_ENTRY) == null)
+            {
+                ShowToast("选人界面尚未就绪");
+                return;
+            }
+            bool switching = false;
+            bool synchronousSelect = false;
             try
             {
                 RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
@@ -3052,30 +3065,67 @@ namespace WemobaLan
                 _lastObserved3DSkinId = -1;
                 _nextHeroForbidRefreshTime = 0f;
 
-                if (UIEntryMgr.Instance != null)
+                switching = true;
+                // Explicitly hide PVPTEAM_ENTRY (0x1d) and UI_PVPTeamPanel even if CurrentEntryLogic changed
+                // (e.g. after viewing FriendDetailNewCtrl inside the room), preventing room/hero-select overlap.
+                UIEntryLogic team = entries.GetEntryLogic(UIEntryFun.PVPTEAM_ENTRY);
+                UIEntryLogic current = entries.CurrentEntryLogic;
+                if (team != null && team != current && team.IsEntryed) team.Hide();
+                if (current != null && current.IsEntryed) current.Hide();
+                HideInterfaceIfActiveOnly("UI_PVPTeamPanel");
+                HideInterfaceIfActiveOnly("FriendDetailNew");
+                HideInterfaceIfActiveOnly("FriendDetail");
+                if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeSelf)
                 {
-                    // Explicitly hide PVPTEAM_ENTRY (0x1d) and UI_PVPTeamPanel even if CurrentEntryLogic changed
-                    // (e.g. after viewing FriendDetailNewCtrl inside the room), preventing room/hero-select overlap.
-                    UIEntryMgr.Instance.Hide((UIEntryFun)0x1d);
-                    UIEntryMgr.Instance.Hide();
-                    HideInterfaceIfActiveOnly("UI_PVPTeamPanel");
-                    HideInterfaceIfActiveOnly("FriendDetailNew");
-                    HideInterfaceIfActiveOnly("FriendDetail");
-                    if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeSelf)
-                    {
-                        ActiveTeamPanel.gameObject.SetActive(false);
-                    }
-                    UIEntryMgr.Instance.Entry((UIEntryFun)0x29, null);
-                    EnsureNonNullCurrentEntryLogic((UIEntryFun)0x29);
-                    BroadcastRegBackImp(_heroSelectBackCallback);
-                    HideSelectionExitControls(ActiveHeroSelectPanel);
+                    ActiveTeamPanel.gameObject.SetActive(false);
                 }
+                // Only an empty queue executes the new MultyShow synchronously inside Entry.
+                synchronousSelect = WemobaLanSession.PendingUiTransitions.Count == 0;
+                entries.Entry(UIEntryFun.PVT_HEROSELECT, null);
+                synchronousSelect = false;
+                EnsureNonNullCurrentEntryLogic(UIEntryFun.PVT_HEROSELECT);
+                BroadcastRegBackImp(_heroSelectBackCallback);
+                HideSelectionExitControls(ActiveHeroSelectPanel);
             }
             catch (Exception ex)
             {
+                WemobaLanSession.PickingHeroViaNativeUI = false;
+                BroadcastRegBackImp(null);
+                RestoreSelectionBar();
                 Debug.LogWarning("[WemobaLan] EnterNative3DHeroSelect error: " + ex);
+                if (switching && WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame &&
+                    !WemobaOfflineCustomRoom.IsActive && entries == UIEntryMgr.Instance)
+                {
+                    if (synchronousSelect) FinishFailedSelectionShow();
+                    // Entry sets CurrentEntryLogic before calling the panel and only pushes it afterwards.
+                    if (entries.CurrentEntryLogic == entries.GetEntryLogic(UIEntryFun.PVT_HEROSELECT) ||
+                        entries.IsStackContainLogic(UIEntryFun.PVT_HEROSELECT))
+                        entries.Exit(UIEntryFun.PVT_HEROSELECT);
+                    // Pop can expose the hidden team entry. Entry would skip it if still current.
+                    entries.CurrentEntryLogic = null;
+                    entries.Entry(UIEntryFun.PVPTEAM_ENTRY, null);
+                    BroadcastRegBackImp(_roomBackCallback);
+                }
                 ShowToast("打开选人界面失败");
             }
+        }
+
+        private static void FinishFailedSelectionShow()
+        {
+            object head = null;
+            foreach (object item in WemobaLanSession.PendingUiTransitions) { head = item; break; }
+            if (head == null) return;
+            // Only MultyUIShowInfo enters queueInfo. Match PVTHeroSelectEntryLogic.Entry,
+            // never a pending hide or a different panel. Keep live LoadNotify flags intact.
+            Type type = head.GetType();
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            if (type.GetField("Status", fields).GetValue(head) != null) return;
+            System.Collections.IList panels = (System.Collections.IList)type.GetField("UIs", fields).GetValue(head);
+            if (panels.Count != 2 || panels[0] != UIManager.Instance._interface["Money"] ||
+                panels[1] != UIManager.Instance._interface["UI_PVPHeroSelect"]) return;
+            // A late Money tween must not dequeue the recovery transition a second time.
+            type.GetField("ShowFinishCallBack").SetValue(head, null);
+            UIShowMgr.Instance.GotoNext();
         }
 
         private static RoomPlayerView FindLocalPlayerInSnapshot(RoomSnapshotData snap)
@@ -3100,7 +3150,7 @@ namespace WemobaLan
             }
             try
             {
-                if (WemobaLanSession.IsOnlineRoom && WemobaLanSession.PickingHeroViaNativeUI)
+                if (SelectionLocked)
                 {
                     HideSelectionExitControls(ctrl);
                 }
@@ -3192,7 +3242,7 @@ namespace WemobaLan
             {
                 return;
             }
-            if (!WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            if (!SelectionLocked)
             {
                 // Stage A-5 [BUG-P1-05]: Clean up cached online chat controls and refresh 2nd summoner skill slot
                 // when UI_PVPHeroSelect is reused in offline single-player mode after leaving an online room.
@@ -3404,7 +3454,7 @@ namespace WemobaLan
                 Messenger.RemoveListener("Event_NotifyRefreshTalentSkillFromData", OnTalentSkillConfirmed);
                 ActiveHeroSelectPanel = null;
             }
-            if (WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame && WemobaLanSession.PickingHeroViaNativeUI)
+            if (SelectionLocked)
             {
                 // Native Exit can hide the panel synchronously. Restore it after the stack unwinds.
                 _reopenHeroSelect = true;
@@ -3417,7 +3467,7 @@ namespace WemobaLan
             PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
             RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
             if (WemobaLanBpDraft.IsActiveBpRoom(snap)) return;
-            if (ctrl == null || snap == null || !WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            if (ctrl == null || snap == null || !SelectionLocked)
             {
                 return;
             }
@@ -3871,7 +3921,7 @@ namespace WemobaLan
 
         public static bool HandleHeroSelectConfirm(PVPHeroSelectCtrl ctrl)
         {
-            if (!WemobaLanSession.IsOnlineRoom || !WemobaLanSession.PickingHeroViaNativeUI)
+            if (!SelectionLocked)
             {
                 return false;
             }
@@ -4057,9 +4107,16 @@ namespace WemobaLan
 
         // ---------------- Per-Frame Lightweight UI Sync & Post-Exit Recovery Watchdog ----------------
 
+        internal static void CancelPostExitVerification()
+        {
+            // Offline rooms and PVC reuse both panels targeted by the 0.85 s exit watchdog.
+            _postExitVerifyDeadline = 0f;
+        }
+
         public static void Tick()
         {
             WemobaBattleChatGuard.Tick();
+            if (WemobaOfflineCustomRoom.IsActive) return;
             float now = Time.realtimeSinceStartup;
 
             if (!WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame && _postExitVerifyDeadline > 0f)
@@ -4108,7 +4165,7 @@ namespace WemobaLan
             }
 
             // Mutual-exclusion watchdog: UI_PVPTeamPanel and UI_PVPHeroSelect must never overlap.
-            if (WemobaLanSession.PickingHeroViaNativeUI)
+            if (SelectionLocked)
             {
                 if (Input.GetKeyDown(KeyCode.Escape)) HandleHeroSelectBackOut();
                 if (_reopenHeroSelect)
@@ -4164,7 +4221,7 @@ namespace WemobaLan
                 }
             }
 
-            if (WemobaLanSession.PickingHeroViaNativeUI &&
+            if (SelectionLocked &&
                 ActiveHeroSelectPanel != null &&
                 ActiveHeroSelectPanel.gameObject != null &&
                 ActiveHeroSelectPanel.gameObject.activeInHierarchy)

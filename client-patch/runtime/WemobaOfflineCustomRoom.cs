@@ -1383,6 +1383,7 @@ namespace WemobaLan
         {
             if (!IsActive || !IsPickingHero || ctrl == null) return;
             _activeHeroSelectPanel = ctrl;
+            if (ctrl.backBtn != null) ctrl.backBtn.SetActive(true);
             if (WemobaSurrenderAndModeRules.IsAramMap(_mapId)) ShowAram();
             WemobaLanNativeRoomUI.BroadcastDisableBack(false);
             WemobaLanNativeRoomUI.BroadcastRegBackImpPublic(_heroSelectBackCallback);
@@ -1414,6 +1415,13 @@ namespace WemobaLan
                 UIEntryLogic current = UIEntryMgr.Instance.CurrentEntryLogic;
                 if (current != null && current.EntryFun == UIEntryFun.PVT_HEROSELECT)
                     OnHeroSelectBackClicked();
+                else
+                {
+                    IsPickingHero = false;
+                    _pendingHeroSelectExit = false;
+                    WemobaLanNativeRoomUI.BroadcastRegBackImpPublic(
+                        current != null && current.EntryFun == UIEntryFun.PVPTEAM_ENTRY ? _roomBackCallback : null);
+                }
             }
         }
 

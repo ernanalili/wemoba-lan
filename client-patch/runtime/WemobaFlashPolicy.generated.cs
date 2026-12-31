@@ -3,7 +3,7 @@ namespace WemobaLan
 {
     internal static class WemobaFlashPolicy
     {
-        internal const int A1 = 1, A2 = 2, A3 = 3, B = 4, C = 5;
+        internal const int A1 = 1, A2 = 2, A3 = 3, B = 4, C = 5, Hook = 6;
 
         internal static int Tier(int skillId)
         {
@@ -73,6 +73,8 @@ namespace WemobaLan
                 case 1900100: case 1900101: case 1900102: case 1900103: case 1900104:
                 case 1920100: case 1920101: case 1920102: case 1920103: case 1920104:
                     return C;
+                case 1550100: case 1550101: case 1550102: case 1550103: case 1550104:
+                    return Hook;
                 default: return 0;
             }
         }

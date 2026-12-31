@@ -26,6 +26,7 @@ namespace WemobaLan
         private static int _rightInsetPermille = DefaultRightInsetPermille;
         private static bool _syncLeft = false;
 
+        private static UIButton _surrender;
         private static UIScrollView _settingsScroll;
         private static bool _settingsVisible;
         private static UILabel _pvpValueLabel;
@@ -320,6 +321,7 @@ namespace WemobaLan
             UIScrollView scroll = (UIScrollView)content.parent.GetComponent(typeof(UIScrollView));
             if (_settingsScroll == scroll) return;
             _settingsScroll = scroll;
+            _surrender = ctrl.m_SurrenderBtn;
             _settingsVisible = false;
 
             Transform title = content.Find("biaoti2");
@@ -364,10 +366,10 @@ namespace WemobaLan
             Click(toggle, 144, 56, OnToggleSyncClicked);
 
             Transform button = ctrl.m_SurrenderBtn.transform;
-            ActionButton(group, button, "自定义键位", -116, -276, WemobaCustomHudLayout.Open);
-            ActionButton(group, button, "修复黑屏", 116, -276, OnRepairRender);
+            ActionButton(group, button, "自定义键位", -116, -390, WemobaCustomHudLayout.Open);
+            ActionButton(group, button, "修复黑屏", 116, -390, OnRepairRender);
             _targetLabel = WemobaWildRiftTargeting.FeatureHidden ? null :
-                ActionButton(group, button, WemobaWildRiftTargeting.Label, 0, -350, WemobaWildRiftTargeting.Cycle);
+                ActionButton(group, button, WemobaWildRiftTargeting.Label, 0, -464, WemobaWildRiftTargeting.Cycle);
 
             Component[] nodes = group.GetComponentsInChildren(typeof(Transform), true);
             for (int i = 0; i < nodes.Length; ++i)
@@ -377,6 +379,8 @@ namespace WemobaLan
                 if (drag == null) drag = (UIDragScrollView)go.AddComponent(typeof(UIDragScrollView));
                 drag.scrollView = scroll;
             }
+            // Attach after vertical drag binding so the slider owns horizontal drags.
+            WemobaCameraSwipe.Attach(group, ctrl.m_BGMusicVolumeProgress, 0f, -308f, false);
             RefreshAllLabels();
         }
 
@@ -388,6 +392,9 @@ namespace WemobaLan
             bool open = _settingsScroll.gameObject.activeInHierarchy;
             if (open && !_settingsVisible && _settingsScroll.panel != null)
             {
+                if (_surrender != null && !WemobaLanSession.IsOnlineGame && !BattleUitls.IsLeagueMode() &&
+                    !(BattleUitls.CurrentBattle != null && BattleUitls.CurrentBattle.IsGuideMode()))
+                    _surrender.gameObject.SetActive(true);
                 _settingsScroll.currentMomentum = Vector3.zero;
                 _settingsScroll.ResetPosition();
                 RefreshAllLabels();

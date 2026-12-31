@@ -166,12 +166,17 @@ namespace WemobaLan
                 (skill.IsNormalSkill() && actor.m_BuffCtrlEffect.IsNoNormalAttInDebuff());
         }
 
-        private static bool Blocked(BattleActor actor, MobaSkill skill)
+        private static bool Blocked(BattleActor actor, MobaSkill skill, out bool hookFlash)
         {
+            hookFlash = false;
             if (skill.skillData.iSkillId == LanHooks.FlashId)
             {
                 LogicState current = actor.behavior.logicMovement.state;
-                SkillFlow source = WemobaCastContinuation.Source(current);
+                SkillFlow source;
+                LanHooks.HookFlash phase = LanHooks.HookWindow(actor,out source);
+                if (phase == LanHooks.HookFlash.Denied) return true;
+                hookFlash = phase != LanHooks.HookFlash.None;
+                if (hookFlash) return false;
                 if (source != null && WemobaFlashPolicy.Tier(source.skillData.iSkillId) == WemobaFlashPolicy.C)
                     return skill.iRestCoolDownFrames > 0;
                 if (actor.mSkillState.bInSkillMove) return true;
@@ -201,7 +206,8 @@ namespace WemobaLan
             int id = skill.skillData.iSkillId;
             if (id == _lastDispatchedSkillId && frame - _lastDispatchedFrame < 2) return;
             bool controlled = Controlled(actor, skill);
-            if (!controlled && !Blocked(actor, skill)) return;
+            bool hookFlash;
+            if (!controlled && !Blocked(actor, skill, out hookFlash)) return;
 
             _slot.ActorId = actor.ActorId;
             _slot.SkillId = id;
@@ -478,13 +484,14 @@ namespace WemobaLan
             }
             _slot.WasControlled = false;
             int frame = actor.OwnerBattle.FrameCount;
+            bool hookFlash;
             if (pending || frame <= _slot.EnqueueFrame ||
-                (_slot.Source == BufferSource.LogicBlockedSkill && age < 0.050f) || Blocked(actor, skill)) return;
+                (_slot.Source == BufferSource.LogicBlockedSkill && age < 0.050f) || Blocked(actor, skill, out hookFlash)) return;
             string failure = string.Empty;
-            if (WemobaHeroFixes.SmiteWindow(skill) ? !WemobaHeroFixes.CanSmite(skill)
+            if (!hookFlash && (WemobaHeroFixes.SmiteWindow(skill) ? !WemobaHeroFixes.CanSmite(skill)
                 : skill.IsNormalSkill() ? !actor.m_BuffCtrlEffect.IsCanCastNormalSkill(ref failure)
                 : !skill.IsDirectCast() && !actor.m_BuffCtrlEffect.IsCanCastSkill(ref failure,
-                    _slot.SkillId == LanHooks.FlashId && LanHooks.FlashComboWindow(actor.behavior.logicMovement.state))) return;
+                    _slot.SkillId == LanHooks.FlashId && LanHooks.FlashComboWindow(actor.behavior.logicMovement.state)))) return;
 
             BattleDriver driver = BattleDriver.Instance;
             BattleInput input;

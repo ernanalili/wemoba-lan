@@ -1,4 +1,5 @@
 using System;
+using LandingRegion = WemobaLan.WemobaAuthNavEngine.LandingRegion;
 using MAMI_Logic;
 using Moba;
 using Moba.MeshMap;
@@ -22,6 +23,28 @@ namespace WemobaLan
             if (geometry == data) return;
             engine = new WemobaAuthNavEngine(data);
             geometry = data;
+        }
+
+        // OnBattleInit clears both geometry and engine, even when consecutive
+        // matches use the same WMAP. Never use a previous PvP ID for a PvE stage.
+        private static bool TryEnsurePullNav()
+        {
+            if (ShouldUseAuthoritativeNav())
+            {
+                if (engine == null) BindGeometry(WemobaLanSession.CurrentMatchInit.MapId.ToString());
+                return true;
+            }
+            Battle battle = BattleUitls.CurrentBattle;
+            int id = battle.CreationParams.stageParams.stageID;
+            if (id <= 0) id = BattleServerLogicCtrl.iMapID;
+            string map = WemobaAuthNavData.Resolve(id.ToString());
+            if (map == null) return false;
+            if (geometry == null || geometry.Name != map) BindGeometry(map);
+            // Snapshot live buildings and walls without touching native carving.
+            _offlinePullObstructs.Clear();
+            CollectTeamActiveBattleObstructs(battle.BlueTeam,true);
+            CollectTeamActiveBattleObstructs(battle.RedTeam,true);
+            return true;
         }
 
         internal static WemobaAuthNavEngine Nav
@@ -87,36 +110,42 @@ namespace WemobaLan
         // Keep N02's exact existence query. For corner/obstacle recovery sample
         // cell centers down to half the inset instead of enumerating D4 units.
         private static bool FindFreePoint(int x, int z, int l, int b, int r, int t,
-            bool any, ref long limit, ref LogicVector3 best)
+            bool any, ref long limit, ref LogicVector3 best, LandingRegion region = default(LandingRegion))
         {
             long u = Math.Max(l, Math.Max(-r, 0)), v = Math.Max(b, Math.Max(-t, 0));
             if (u*u + v*v > limit) return false;
             int mx = (l+r) >> 1, mz = (b+t) >> 1, hx = r-mx, hz = t-mz;
-            if (Covered(x+mx, z+mz, hx, hz)) return false;
+            bool landing = region.BudgetSq != 0;
+            if (!region.Intersects(x+mx,z+mz,hx,hz) ||
+                Covered(x+mx,z+mz,hx,hz,landing ? HeroInset : 0)) return false;
             int px, pz, poly;
+            // Do not discard a thin legal strip at maximum range. Prune fully
+            // obstructed cells and refine the remainder to individual D4 points.
+            if (landing && hx+hz < WemobaAuthNavEngine.BuildingInset &&
+                Nav.NearWallD4(x+mx,z+mz,x+mx,z+mz,HeroInset,out px,out pz,hx+hz)) return false;
             if (!Nav.NearestPointD4(x+mx, z+mz, hx+hz, out px, out pz, out poly)) return false;
             long dx = px-x, dz = pz-z;
             long dist = dx*dx + dz*dz;
-            bool found = dist <= limit && (any ? !Covered(px,pz,0,0) : ClearForHero(px,pz));
+            bool found = dist <= limit && region.Intersects(px,pz,0,0) && (any ? !Covered(px,pz,0,0) : ClearForHero(px,pz));
             if (found)
             {
                 limit = dist-1;
                 best.x = px; best.z = pz;
                 if (any || limit < u*u + v*v) return true;
             }
-            if (any ? r == l && t == b : r-l <= HeroInset/2 && t-b <= HeroInset/2) return found;
+            if (any || landing ? r == l && t == b : r-l <= HeroInset/2 && t-b <= HeroInset/2) return found;
             // Visit the half nearer the source first to tighten the distance bound.
             for (int i = 0; i < 2; ++i)
             {
                 if (r-l >= t-b)
                 {
                     bool left = (mx >= 0) == (i == 0);
-                    found |= FindFreePoint(x,z,left ? l : mx+1,b,left ? mx : r,t,any,ref limit,ref best);
+                    found |= FindFreePoint(x,z,left ? l : mx+1,b,left ? mx : r,t,any,ref limit,ref best,region);
                 }
                 else
                 {
                     bool lower = (mz >= 0) == (i == 0);
-                    found |= FindFreePoint(x,z,l,lower ? b : mz+1,r,lower ? mz : t,any,ref limit,ref best);
+                    found |= FindFreePoint(x,z,l,lower ? b : mz+1,r,lower ? mz : t,any,ref limit,ref best,region);
                 }
                 if (found && any) return true;
             }
@@ -153,68 +182,93 @@ namespace WemobaLan
             return pos;
         }
 
-        // Only direct, variable-distance aims have spare range beyond the requested point.
-        // Fixed displacements (including flash) use their authored endpoint as the cap.
+        private static bool IsHeroSafeD4(int x, int z)
+        {
+            int poly;
+            return Nav.ContainsPointD4(x,z,out poly) && ClearForHero(x,z);
+        }
+
+        // Seed the same deterministic nearest-point search used by ProjectHeroD4
+        // with the wall normal. Equal squared distances retain the first candidate.
+        private static bool FindLanding(LogicVector3 aim, LandingRegion region, int radius, out LogicVector3 best)
+        {
+            best = aim;
+            if (region.Intersects(aim.x,aim.z,0,0) && IsHeroSafeD4(aim.x,aim.z)) return true;
+            long limit = (long)radius*radius;
+            int x, z, poly, dx, dz;
+            bool found = false;
+            if (Nav.NearestPointD4(aim.x,aim.z,radius,out x,out z,out poly) &&
+                Nav.NearWallD4(x,z,x,z,HeroInset,out dx,out dz))
+            {
+                x += dx; z += dz;
+                long u = x-aim.x, v = z-aim.z;
+                if (u*u+v*v <= limit && region.Intersects(x,z,0,0) && IsHeroSafeD4(x,z))
+                {
+                    best.x = x; best.z = z;
+                    limit = u*u+v*v-1;
+                    found = true;
+                }
+            }
+            return FindFreePoint(aim.x,aim.z,-radius,-radius,radius,radius,false,ref limit,ref best,region) || found;
+        }
+
         internal static LogicVector3 SkillLandingD4(LogicVector3 src, LogicVector3 dst, int range = 0,
             bool crossTerrain = true)
         {
-            int poly;
-            if (!Nav.ContainsPointD4(src.x,src.z,out poly) || !ClearForHero(src.x,src.z))
-                src = ProjectHeroD4(src);
+            // Keep the budget centered on the actual cast origin, even during overlapping moves.
             long dx = dst.x-src.x, dz = dst.z-src.z;
             long sq = dx*dx+dz*dz;
             if (sq == 0) return src;
             int length = (int)ISqrt64Hooks(sq);
             if ((long)length*length < sq) ++length;
-            if (range == 0) range = length;
+            if (range <= 0) range = length;
+            long budgetSq = (long)range*range;
             if (length > range)
             {
                 dst.x = src.x+(int)(dx*range/length);
                 dst.z = src.z+(int)(dz*range/length);
             }
             LogicVector3 hit;
-            bool clipped = !crossTerrain && Nav.ClipBuildingD4(src.x,src.z,ref dst.x,ref dst.z);
-            if (!crossTerrain && TraceD4(src,dst,out hit))
+            if (!crossTerrain)
             {
-                dst.x = hit.x; dst.z = hit.z;
-                clipped = true;
+                Nav.ClipBuildingD4(src.x,src.z,ref dst.x,ref dst.z);
+                if (TraceD4(src,dst,out hit)) { dst.x = hit.x; dst.z = hit.z; }
             }
+            dx = (long)dst.x-src.x; dz = (long)dst.z-src.z;
+            sq = dx*dx+dz*dz;
+            // A rounded sweep contact must obey the same disk as a searched point.
+            if (sq > budgetSq) return src;
+            int poly;
             bool inside = Nav.ContainsPointD4(dst.x,dst.z,out poly);
             if (inside && ClearForHero(dst.x,dst.z)) return dst;
-            dx = dst.x-src.x; dz = dst.z-src.z;
-            length = (int)ISqrt64Hooks(dx*dx+dz*dz);
+            length = (int)ISqrt64Hooks(sq);
             if (length == 0) return src;
-            int near = length, far;
-            // Validate normal clearance even at oblique incidence. Stay on the cast
-            // line and use only the adjacent walkable bank within range.
-            if (!inside && !clipped && crossTerrain &&
-                Nav.TerrainBanksD4(src.x,src.z,dst.x,dst.z,length,range,out near,out far))
+            if (crossTerrain)
             {
-                int t = far;
-                while (t < range)
-                {
-                    t = Math.Min(range, t + (t == far ? HeroInset : HeroInset/2));
-                    int x = src.x+(int)(dx*t/length), z = src.z+(int)(dz*t/length);
-                    if (!Nav.ContainsPointD4(x,z,out poly)) break;
-                    if (!ClearForHero(x,z)) continue;
-                    if ((long)(x-src.x)*(x-src.x)+(long)(z-src.z)*(z-src.z) > (long)range*range) break;
-                    return new LogicVector3(x,dst.y,z);
-                }
+                // Off mesh, prefer the far bank. On mesh allow a local inward
+                // correction too, but never back across an entire pedestal.
+                long slack = inside ? (long)length*WemobaAuthNavEngine.BuildingInset : 0;
+                LandingRegion region = new LandingRegion { X=src.x, Z=src.z, DX=(int)dx, DZ=(int)dz,
+                    BudgetSq=budgetSq, MinProgress=sq-slack };
+                int radius = 1+(int)ISqrt64Hooks(region.BudgetSq-sq+2*slack);
+                if (FindLanding(dst,region,radius,out hit)) return hit;
             }
-            for (int t = near; t > 0; t -= HeroInset/2)
+            // Blocked moves never leave their swept segment. Crossing moves
+            // only retreat here when there was no safe target-side candidate.
+            for (int t = length-1; t > 0; t -= HeroInset/2)
             {
                 int x = src.x+(int)(dx*t/length), z = src.z+(int)(dz*t/length);
-                if (Nav.ContainsPointD4(x,z,out poly) && ClearForHero(x,z))
-                    return new LogicVector3(x,dst.y,z);
+                if (IsHeroSafeD4(x,z)) return new LogicVector3(x,dst.y,z);
             }
             return src;
         }
 
         private static bool Covered(int x, int z, int hx, int hz, int margin = 0)
         {
-            for (int i = 0; i < _activeOnlineObstructs.Count; ++i)
+            var walls = ShouldUseAuthoritativeNav() ? _activeOnlineObstructs : _offlinePullObstructs;
+            for (int i = 0; i < walls.Count; ++i)
             {
-                OnlineDynamicObstruct wall = _activeOnlineObstructs[i];
+                OnlineDynamicObstruct wall = walls[i];
                 if (wall.IsRing)
                 {
                     long ax = Math.Abs((long)x-wall.CenterX), az = Math.Abs((long)z-wall.CenterZ);
@@ -226,8 +280,8 @@ namespace WemobaLan
                 }
                 OnlineDoorObb box = wall.Obb;
                 long dx = x-box.CenterX, dz = z-box.CenterZ;
-                long u = Math.Abs(dx*box.AxisUX + dz*box.AxisUZ) + hx*Math.Abs(box.AxisUX) + hz*Math.Abs(box.AxisUZ);
-                long v = Math.Abs(dx*box.AxisVX + dz*box.AxisVZ) + hx*Math.Abs(box.AxisVX) + hz*Math.Abs(box.AxisVZ);
+                long u = Math.Abs(dx*box.AxisUX + dz*box.AxisUZ) + (long)hx*Math.Abs(box.AxisUX) + (long)hz*Math.Abs(box.AxisUZ);
+                long v = Math.Abs(dx*box.AxisVX + dz*box.AxisVZ) + (long)hx*Math.Abs(box.AxisVX) + (long)hz*Math.Abs(box.AxisVZ);
                 if (u/10000 <= box.HalfExtU+margin && v/10000 <= box.HalfExtV+margin) return true;
             }
             return false;
@@ -240,6 +294,7 @@ namespace WemobaLan
 
         public static bool GetPositionAround(MeshMapMgr map, ref Vector3 pos, float distance)
         {
+            SnapshotHeroMovesBeforeSample();
             int radius = !(distance >= 0f) ? -1 : distance >= 214748f ? int.MaxValue : (int)(distance * 10000f);
             return Sample(ref pos, radius);
         }

@@ -71,6 +71,18 @@ namespace WemobaLan
             {
                 return;
             }
+            // #18 queues #14 in mOnStartOut before LogicEnterDamage. Requests
+            // execute after the node loop, so the native exchange never runs.
+            if (LanHooks.ShouldUseAuthoritativeNav() && node.owner.skillData.iSkillId / 100 == 19802)
+            {
+                SkillRequestCtrl ctrl = node.owner.requestCtrl;
+                if (ctrl.handle is LocalRequestHandle && !(ctrl.handle is ExchangeRequests))
+                {
+                    ctrl.handle.DeleteThis();
+                    ctrl.handle = new ExchangeRequests().Construct();
+                    ctrl.handle.SetRequestCtrl(ctrl);
+                }
+            }
             // Bugfix #5B: Clown (#98) attack02/03 XML has mWaitTimeDamage(2000) < mWaitTimeQianYao(3000);
             // finish QianYao immediately upon projectile spawn so orb-walking / high-AS never stalls.
             if (node.owner.skillData.iCapIndex < 10 && node.mWaitTimeDamage < node.mWaitTimeQianYao)
@@ -105,6 +117,110 @@ namespace WemobaLan
             }
         }
 
+        // A per-flow local handler. Keep HurtNode's original response, cancellation
+        // and recycling order. Never edit shared SkillPhase data or the summon view.
+        private sealed class ExchangeRequests : LocalRequestHandle
+        {
+            public override void DeleteThis() { Deconstruct(); }
+
+            public override void DealWithRequest(SkillRequest request)
+            {
+                HurtRequest hurt = request as HurtRequest;
+                if (hurt == null || hurt.phase != 0 || hurt.skillId/100 != 19802 ||
+                    hurt.attacker.battleActor != hurt.behit.battleActor)
+                {
+                    base.DealWithRequest(request);
+                    return;
+                }
+                HurtResponse response = HurtResponse.New();
+                requestCtrl.AddResponse(request,response);
+                BattleActor hero = hurt.attacker.battleActor;
+                if (!ExchangeD4.Live(hero)) return;
+                hero.OnBeAttack(hero);
+                if (!ExchangeD4.Live(hero)) return;
+                ActorInfo info = hero.actorInfo;
+                MobaSkillData.SkillPhase phase = hurt.carrier.mobaSkill.skillData.skillPhase[0];
+                if (info.attrib.GetAttrValue(AttrType.EN_ATTR_IMMUNE_ALL_SKILL) > 0 ||
+                    !info.behavior.IsPhaseEffect(hurt.requestCode,hurt.carrier,info,phase.DieCanDo())) return;
+                // Phase 0 contains only exchange and the original 198050 buff.
+                for (int i = 0; i < phase.effectNum; ++i)
+                {
+                    MobaSkillData.SkillEffect data = phase.skillEffects[i];
+                    if (!LogicMovement.CheckRpn(data,hero,hero,hurt.carrier)) continue;
+                    EffectHandler effect;
+                    if (data.effectType == SkillEffectType.SET_EXCHANGE_POS)
+                    {
+                        effect = new ExchangeD4();
+                        effect.Construct();
+                    }
+                    else effect = EffectHandlerFactory.CreateEffectHandlerExt(info,info,data.effectType,data);
+                    effect.Initialize(data.effectType,info,info,hurt.carrier,hurt.requestCode);
+                    effect.SetPhase(0);
+                    effect.LoadSkillEffectParam(data);
+                    effect.CalculateEffectParam();
+                    effect.SetPostion(hurt.centerPos,0);
+                    response.hurtEffect.Add(effect);
+                }
+                ++hurt.carrier.HitNum;
+            }
+        }
+
+        private sealed class ExchangeD4 : EffectHandler
+        {
+            private BattleActor summon;
+            private int attackerId, summonId;
+            private LogicVector3 destination;
+
+            public override void DeleteThis() { Deconstruct(); }
+
+            internal static bool Live(BattleActor actor)
+            {
+                return WemobaAiVisionAndDodge.IsActorAliveValid(actor) &&
+                    actor.actorInfo.behavior != null && actor.actorInfo.behavior.logicMovement != null &&
+                    !actor.actorInfo.behavior.bKillSelf && actor.mRunBehavior != null;
+            }
+
+            private static bool Owned(BattleActor candidate, BattleActor hero)
+            {
+                return Live(candidate) && candidate.GetStatisticsActor() == hero;
+            }
+
+            public override void CalculateEffectParam()
+            {
+                BattleActor hero = attacker.battleActor;
+                if (!Live(hero)) return;
+                attackerId = hero.ActorId;
+                List<BattleActor> members = null;
+                hero.Team.GetMembersByType(BattleActorType.BattleActorTypeSyncSummon,ref members);
+                for (int i = 0; i < members.Count; ++i)
+                {
+                    BattleActor candidate = members[i];
+                    if (!Owned(candidate,hero) || (summon != null && candidate.ActorId >= summonId)) continue;
+                    summon = candidate;
+                    summonId = candidate.ActorId;
+                    destination = candidate.actorInfo.Transform.position;
+                }
+            }
+
+            public override void PerformByEffectParam()
+            {
+                BattleActor hero = attacker.battleActor;
+                if (!Live(hero) || hero.ActorId != attackerId || !Owned(summon,hero) ||
+                    summon.ActorId != summonId) return;
+                LogicVector3 origin = LanHooks.ProjectHeroD4(hero.actorInfo.Transform.position);
+                LogicVector3 landing = LanHooks.ProjectHeroD4(destination);
+                hero.MoveAgentDisable();
+                summon.MoveAgentDisable();
+                hero.SetActorPosition(landing);
+                summon.SetActorPosition(origin);
+                hero.actorInfo.behavior.logicMovement.SetStand();
+                summon.actorInfo.behavior.logicMovement.SetStand();
+                summon.MoveAgentEnable();
+                hero.MoveAgentEnable();
+                WemobaLanDeterministicMoveAgent.CommitTeleportD4(hero,landing);
+            }
+        }
+
         /// <summary>
         /// Batch H2 [P1 #90 吞神童子 1技能 步生花]:
         /// Restore Lv1..Lv4 dash distance scaling (4.5m -> 5.0m -> 5.5m -> 6.0m, PVE 6.0m) from
@@ -116,14 +232,30 @@ namespace WemobaLan
             {
                 return;
             }
-            int sid = node.owner.skillData.iSkillId;
-            if (sid >= 1900100 && sid <= 1900104 && node.mSetTypeParam == 0 && node.mOffset == 50000)
+            node.mOffset = MoveOffsetD4(node.owner.skillData,node);
+        }
+
+        internal static int MoveOffsetD4(MobaSkillData data, SetDirTransform node)
+        {
+            return data != null && data.iSkillId >= 1900100 && data.iSkillId <= 1900104 &&
+                node.mSetTypeParam == 0 && node.mOffset == 50000 && data.iDist > 0 ? data.iDist : node.mOffset;
+        }
+
+        // Skin RefPath loads the parent XML directly, bypassing OverrideSkillFlowXml.
+        internal static void AlignHookWidth(MobaSkill skill)
+        {
+            if (skill == null || skill.owner == null || skill.skillData == null) return;
+            int id = skill.skillData.iSkillId;
+            if (id < 1550100 || id > 1550104) return;
+            string path = skill.owner.GetReplaceSkillPath(id,skill.skillData.display);
+            if (string.IsNullOrEmpty(path)) return;
+            SkillFlowTemplate flow = SkillFlowMgr.ParseTemplateByLowerName(path);
+            if (flow == null) return;
+            for (int i = 0; i < flow.mSkillNodes.Count; ++i)
             {
-                int dist = node.owner.skillData.iDist;
-                if (dist > 0)
-                {
-                    node.mOffset = dist;
-                }
+                CreateFlyArrow arrow = flow.mSkillNodes[i] as CreateFlyArrow;
+                if (arrow != null && arrow.bExtDogface && arrow.mExtDogfaceRadius == 5000)
+                    arrow.mExtDogfaceRadius = 8500;
             }
         }
 
@@ -434,16 +566,16 @@ namespace WemobaLan
                 Moba.MeshMap.MeshMapMgr meshMap = BattleDriver.Instance.CurrentBattle.mMeshMap;
                 LogicVector3 dir = node.posTo - node.posFrom;
                 dir.y = 0;
-                if (dir.magnitudeD4 <= 100 && node.mActor.IsVaild() &&
+                if (dir.magnitudeSq <= 10000L && node.mActor.IsVaild() &&
                     node.mActor.battleActor.actorInfo != null &&
                     node.mActor.battleActor.actorInfo.Transform != null)
                 {
                     dir = node.mActor.battleActor.actorInfo.Transform.faceToD4;
                     dir.y = 0;
                 }
-                if (dir.magnitudeD4 > 100)
+                if (dir.magnitudeSq > 10000L)
                 {
-                    dir.NormalizeD4();
+                    dir = LanHooks.HorizontalOffsetD4(dir,10000);
                     if (ProbeWallFanD4(meshMap, node.posTo, dir, 25000, 22000))
                     {
                         node.bReachObstruct = true;
@@ -660,16 +792,10 @@ namespace WemobaLan
             }
             LogicVector3 toTarget = targetTrans.position - outTrans.position;
             toTarget.y = 0;
-            if (toTarget.magnitudeD4 > 0)
-            {
-                toTarget.NormalizeD4();
-                outTrans.faceToD4 = toTarget;
-            }
-            else if (outTrans.faceToD4.magnitudeD4 > 0)
-            {
-                outTrans.faceToD4 = outTrans.faceToD4 * -1;
-                outTrans.faceToD4.NormalizeD4();
-            }
+            if (toTarget.x != 0 || toTarget.z != 0)
+                outTrans.faceToD4 = LanHooks.HorizontalOffsetD4(toTarget,10000);
+            else
+                outTrans.faceToD4 = LanHooks.HorizontalOffsetD4(outTrans.faceToD4,-10000);
             _rotToHitTransforms[_rotToHitWriteIdx] = outTrans;
             _rotToHitWriteIdx = (_rotToHitWriteIdx + 1) & 15;
         }
@@ -690,7 +816,7 @@ namespace WemobaLan
             {
                 if (_rotToHitTransforms[i] == trans)
                 {
-                    if (trans.faceToD4.magnitudeD4 > 0)
+                    if (trans.faceToD4.x != 0 || trans.faceToD4.z != 0)
                     {
                         return trans.faceToD4;
                     }
@@ -1843,6 +1969,47 @@ namespace WemobaLan
         internal static bool CanSmite(MobaSkill skill)
         {
             return CanIndependentCast(skill, false);
+        }
+
+        // #35 uses two boolean self locks. Never clear them, even temporarily:
+        // other skills and basic attacks must still see both locks.
+        internal static bool CanHookFlash(MobaSkill flash, SkillFlow hook)
+        {
+            BattleActor actor = flash.owner.battleActor;
+            string failure = string.Empty;
+            if (BattleUitls.IsArenaMode() || actor.mSkillState.bInSkillMove || !actor.m_AISystem.IsEnableCmd() ||
+                !CanIndependentCast(flash,true) || !actor.mTomatoMgr.CanCastSkill(ref failure) ||
+                !actor.BuffCtrl.IsNotCastingSkill(true)) return false;
+            if (actor.BuffCtrl.mSelfCtrl.CanNormalAttack() && actor.BuffCtrl.mSelfCtrl.CanCastSkill()) return true;
+            if (actor.BuffCtrl.mSelfCtrl.CanNormalAttack() || actor.BuffCtrl.mSelfCtrl.CanCastSkill()) return false;
+            // BeatBackBuffEffect.EnterCD is the only non-graph writer of
+            // this pair. Its private CD state cannot be attributed to #35.
+            List<Buff> buffs = actor.behavior.lstBuff;
+            for (int i = 0; i < buffs.Count; ++i)
+            {
+                Buff buff = buffs[i];
+                if (buff.bFinished || buff.bIsStoped || buff.IsInterrupt) continue;
+                for (int j = 0; j < buff.lstEffects.Count; ++j)
+                    if (buff.lstEffects[j] is BeatBackBuffEffect) return false;
+            }
+            bool own = false;
+            List<SkillFlow> flows = BattleDriver.Instance.skillFlowMgr.playingFlow;
+            for (int i = 0; i < flows.Count; ++i)
+            {
+                SkillFlow flow = flows[i];
+                if (flow.state != SkillFlowState.Running) continue;
+                for (int j = 0; j < flow.runningNode.Count; ++j)
+                {
+                    ActorStateNode block = flow.runningNode[j] as ActorStateNode;
+                    if (block == null || block.bIsEnd || block.CurrState != NodeState.Running ||
+                        !block.mActor.IsVaild() || block.mActor.battleActor != actor ||
+                        (!block.bCanNotNormalAttack && !block.bCanNotSkill)) continue;
+                    if (flow != hook || block.iId != 35 || !block.bCanNotNormalAttack || !block.bCanNotSkill ||
+                        !block.bDefaultBlock || block.VarName != "IsCanMove" || block.mRefVar == null) return false;
+                    own = true;
+                }
+            }
+            return own;
         }
 
         private static bool CanIndependentCast(MobaSkill skill, bool allowSelfBlock)

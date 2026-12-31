@@ -16,8 +16,7 @@ namespace WemobaLan
 
         private static LogicVector3 FlashLanding(LogicVector3 src, LogicVector3 dir)
         {
-            dir.y = 0;
-            dir.NormalizeD4();
+            dir = HorizontalOffsetD4(dir,10000);
             if (dir.x == 0 && dir.z == 0) return src;
             bool routeB = ShouldUseAuthoritativeNav();
             // Longest safe displacement, breaking ties by angle then fixed side.
@@ -60,6 +59,45 @@ namespace WemobaLan
             return best;
         }
 
+        internal enum HookFlash { None, Denied, Windup, Released }
+
+        internal static HookFlash HookWindow(BattleActor actor, out SkillFlow source)
+        {
+            LogicState state = actor.behavior.logicMovement.state;
+            source = WemobaCastContinuation.Source(state);
+            if (state == null) return HookFlash.None;
+            if (state.stateId == ActorStateId.Spell && actor.actorInfo.iRole == 55) return HookFlash.Denied;
+            if (source != null && source.skillData.iSkillId/100 == 15503) return HookFlash.Denied;
+            if (source == null && (state.stateId == ActorStateId.Standing || state.stateId == ActorStateId.Running))
+            {
+                // NormalAttack can finish before the return. Only the live logic
+                // node counts, never the lifetime of a render-driven line effect.
+                if (actor.actorInfo.iRole != 55) return HookFlash.None;
+                System.Collections.Generic.List<SkillFlow> flows = BattleDriver.Instance.skillFlowMgr.playingFlow;
+                for (int i = flows.Count-1; i >= 0 && source == null; --i)
+                {
+                    SkillFlow f = flows[i];
+                    if (f.state != SkillFlowState.Running || f.actor != actor.actorInfo || f.skill == null ||
+                        f.skillInfo.bIsBuff || WemobaFlashPolicy.Tier(f.skillData.iSkillId) != WemobaFlashPolicy.Hook) continue;
+                    for (int j = 0; j < f.runningNode.Count; ++j)
+                    {
+                        SkillNode n = f.runningNode[j];
+                        if (n is ActorStateNode && n.iId == 35 && !n.bIsEnd && n.CurrState == NodeState.Running)
+                        { source = f; break; }
+                    }
+                }
+            }
+            if (source == null || WemobaFlashPolicy.Tier(source.skillData.iSkillId) != WemobaFlashPolicy.Hook)
+                return HookFlash.None;
+            MobaSkill flash = actor.behavior.FindSkillById(FlashId);
+            if (source.state != SkillFlowState.Running || source.actor != actor.actorInfo || source.skillInfo.bIsBuff ||
+                flash == null || flash.skillData.iSkillId != FlashId || !WemobaHeroFixes.CanHookFlash(flash,source))
+                return HookFlash.Denied;
+            if (!WemobaCastContinuation.BeforeArrow(source)) return HookFlash.Released;
+            return state.stateId == ActorStateId.Attacking && state.GetSkillLSMethod().IsInQianYao()
+                ? HookFlash.Windup : HookFlash.Denied;
+        }
+
         public static bool FlashGesturePreClick(MobaSkill skill, bool showText, bool preCheck)
         {
             if (skill.skillData.iSkillId == WemobaHeroFixes.StasisId)
@@ -69,6 +107,12 @@ namespace WemobaLan
                 if (!BattleUitls.IsArenaMode() && WemobaHeroFixes.CanSmite(skill)) return true;
                 if (showText) skill.PreClick(true, preCheck);
                 return false;
+            }
+            if (skill.skillData.iSkillId == FlashId)
+            {
+                SkillFlow source;
+                HookFlash phase = HookWindow(skill.owner.battleActor,out source);
+                if (phase != HookFlash.None) return phase != HookFlash.Denied;
             }
             return skill.PreClick(showText, preCheck || (skill.skillData.iSkillId == FlashId &&
                 FlashComboWindow(skill.owner.behavior.logicMovement.state)));
@@ -124,8 +168,10 @@ namespace WemobaLan
                 (ShouldUseAuthoritativeNav() && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)) return true;
             if (!IsHumanControlledOperationActor(actor)) return false;
             LogicState state = actor.behavior.logicMovement.state;
-            SkillFlow flow = WemobaCastContinuation.Source(state);
             if (args.dir.x == 0 && args.dir.z == 0) return true;
+            SkillFlow flow;
+            HookFlash phase = HookWindow(actor,out flow);
+            if (phase != HookFlash.None) return phase == HookFlash.Denied || ExecuteCombo(ai,args);
             if (flow != null && WemobaFlashPolicy.Tier(flow.skillData.iSkillId) == WemobaFlashPolicy.C &&
                 !WemobaCastContinuation.HasLanded(flow))
             {
@@ -150,14 +196,16 @@ namespace WemobaLan
         {
             BattleActor actor = ai.m_Owner;
             LogicVector3 src = actor.actorInfo.Transform.position;
-            SkillFlow source = WemobaCastContinuation.Source(actor.behavior.logicMovement.state);
+            SkillFlow source;
+            HookFlash phase = HookWindow(actor,out source);
+            if (phase == HookFlash.Denied) return true;
             MobaSkill flash = actor.behavior.FindSkillById(FlashId);
             string failure = string.Empty;
             if (flash == null || flash.skillData.iSkillId != FlashId || flash.iRestCoolDownFrames > 0 ||
                 !actor.mAutoCtrl.IsAICanUICmd() || !ai.IsEnableCmd() || !flash.mConsume.IsEnough() ||
                 actor.actorInfo.attrib.GetState(ActorStateType.EPSI_CAN_NOT_SPELL_ATTACK) ||
                 !actor.mTomatoMgr.CanCastSkillEx(flash.skillData) ||
-                !actor.m_BuffCtrlEffect.IsCanCastSkill(ref failure, true) ||
+                (phase == HookFlash.None && !actor.m_BuffCtrlEffect.IsCanCastSkill(ref failure, true)) ||
                 !actor.OwnerBattle.GetBattleSkillPtSystem().IsSkillUnlock(actor.actorInfo, flash.skillData.iCapIndex / 10))
                 return true;
             LogicVector3 landing = FlashLanding(src, args.dir);
@@ -168,6 +216,40 @@ namespace WemobaLan
             SkillFlowMgr mgr = BattleDriver.Instance.skillFlowMgr;
             string path = actor.actorInfo.GetReplaceSkillPath(FlashId, flash.skillData.display);
             string key = path + "#combo";
+            SkillTriggerParam param = new SkillTriggerParam { skillData = flash.skillData,
+                specifiedPos = landing, findTarget = SkillFindTarget.FindPosition,
+                bIsSetAttackState = false, iInstId = flash.GernerateInstId() };
+            SkillInfoCarrier info = SkillInfoCarrier.New().Construct();
+            info.attacker = actor.actorInfo;
+            info.mobaSkill = flash;
+            info.iInstId = param.iInstId;
+            info.playSpeed = 10000;
+            SkillVarDomain domain = SkillVarDomain.New().Construct();
+            domain.SetVar("Attacker", SkillVar.New().Construct(actor));
+            domain.SetVar("TargetPos", SkillVar.New().Construct(landing));
+            int sourceGuid = source == null ? 0 : source.iGuid;
+            actor.behavior.TriggerSkillCasting(flash, param);
+            // The native abort hook already releases the carrier on stun/silence.
+            bool aborted = ShouldAbortSkillAfterCastingTriggerV2(flash, info, false);
+            bool valid = !aborted && WemobaAiVisionAndDodge.IsActorAliveValid(actor);
+            if (valid)
+            {
+                SkillFlow afterSource;
+                HookFlash afterPhase = HookWindow(actor,out afterSource);
+                valid = phase == HookFlash.None ? afterPhase != HookFlash.Denied :
+                    afterPhase == phase && object.ReferenceEquals(afterSource,source) &&
+                    source.state == SkillFlowState.Running && source.iGuid == sourceGuid &&
+                    WemobaHeroFixes.CanHookFlash(flash,source);
+                // A non-hook source can also be retired or recycled by the trigger.
+                if (source != null && (source.state != SkillFlowState.Running || source.iGuid != sourceGuid))
+                    source = null;
+            }
+            if (!valid)
+            {
+                if (!aborted) info.DeleteThis();
+                domain.DeleteThis();
+                return true;
+            }
             SkillFlow flow = mgr.GetCacheFlow(key);
             if (flow == null)
             {
@@ -183,18 +265,6 @@ namespace WemobaLan
                     throw new System.InvalidOperationException("Unexpected Flash effect graph: " + path);
                 flow = new SkillFlow(effects) { name = key };
             }
-            SkillTriggerParam param = new SkillTriggerParam { skillData = flash.skillData,
-                specifiedPos = landing, findTarget = SkillFindTarget.FindPosition,
-                bIsSetAttackState = false, iInstId = flash.GernerateInstId() };
-            SkillInfoCarrier info = SkillInfoCarrier.New().Construct();
-            info.attacker = actor.actorInfo;
-            info.mobaSkill = flash;
-            info.iInstId = param.iInstId;
-            info.playSpeed = 10000;
-            SkillVarDomain domain = SkillVarDomain.New().Construct();
-            domain.SetVar("Attacker", SkillVar.New().Construct(actor));
-            domain.SetVar("TargetPos", SkillVar.New().Construct(landing));
-            actor.behavior.TriggerSkillCasting(flash, param);
             int guid = mgr.PlayFlow(flow, info, domain);
             flow.state = SkillFlowState.Running;
             for (int i = 0; i < flow.template.mSkillNodes.Count; ++i)
@@ -206,7 +276,7 @@ namespace WemobaLan
                 // Panda S1 is A2 because its damage also uses the shifted aim.
                 if (tier == WemobaFlashPolicy.A1 || source.skillData.iSkillId / 100 == 14001)
                     ShiftCastEffects(source, src, landing);
-                if (tier == WemobaFlashPolicy.A2 || tier == WemobaFlashPolicy.A3)
+                if (tier == WemobaFlashPolicy.A2 || tier == WemobaFlashPolicy.A3 || phase == HookFlash.Windup)
                 {
                     ShiftAim(source, "Target", landing - src);
                     if (source.skillData.iSkillId / 100 == 16503) ShiftAim(source, "SearchPos", landing - src);
@@ -214,7 +284,7 @@ namespace WemobaLan
             }
             actor.SetActorPosition(landing);
             if (ShouldUseAuthoritativeNav())
-                WemobaLanDeterministicMoveAgent.CommitComboFlash(actor, landing);
+                WemobaLanDeterministicMoveAgent.CommitTeleportD4(actor, landing);
             CommitCastMovement(actor, args.bManual);
             WemobaInputBuffer.Accept(actor.ActorId, FlashId);
             WemobaCastContinuation.Accepted(actor.ActorId, FlashId);

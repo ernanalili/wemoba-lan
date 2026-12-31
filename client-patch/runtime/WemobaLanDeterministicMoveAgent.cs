@@ -40,8 +40,6 @@ namespace WemobaLan
             new Dictionary<int, WemobaLanDeterministicMoveAgent>(128);
         private static readonly FieldInfo FiNearMoveFinished =
             typeof(NearMoveNode).GetField("bMoveFinished", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-        private static readonly FieldInfo FiNearPullerBeginPos =
-            typeof(NearMoveNode).GetField("mPullerBeginPos", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
         // Largest validated corridor is bounded by 1145 polygons plus endpoints.
         private static readonly int[] pathX = new int[1152], pathZ = new int[1152];
@@ -250,22 +248,13 @@ namespace WemobaLan
                 {
                     LogicTransform lt = actor.actorInfo.Transform;
                     LogicVector3 pos = lt.position;
-                    PullBuffEffect activePull = null;
                     bool flying = (ag._forcedMoveThisTick || actor.mSkillState.bInSkillMove) &&
                                   ag.ResolveSkillMoves();
-                    if (!flying && ag._forcedMoveThisTick)
-                    {
-                        activePull = FindActiveUnobstructedPull(actor);
-                        if (activePull != null) flying = true;
-                    }
-                    bool blocked = !ag._chargeThisTick && !ag._crossingThisTick && ag._forcedMoveThisTick && ag._hasPreTickLogicPos &&
+                    bool freePull = ag._forcedMoveThisTick && FindActiveUnobstructedPull(actor) != null;
+                    flying |= freePull;
+                    bool blocked = !freePull && !ag._chargeThisTick && !ag._crossingThisTick &&
+                        ag._forcedMoveThisTick && ag._hasPreTickLogicPos &&
                         LanHooks.Nav.ClipBuildingD4(ag._preTickLogicPos.x, ag._preTickLogicPos.z, ref pos.x, ref pos.z);
-                    if (blocked && activePull != null && activePull.mMoveNode != null)
-                    {
-                        // Bug #27: Building collision during unobstructed pull must end pull immediately
-                        // instead of stalling the victim in 5.0s PassiveMove CC against a tower/crystal.
-                        activePull.mMoveNode.OnObstacleBlock();
-                    }
                     if (!ag._chargeThisTick && (blocked || !flying))
                         pos = LanHooks.ProjectHeroD4(pos);
                     if (pos.x != lt.position.x || pos.z != lt.position.z)
@@ -308,9 +297,15 @@ namespace WemobaLan
                             dash.mReqStart.state == RequestState.Finishing)
                         {
                             SkillMoveResponse rsp = (SkillMoveResponse)dash.mReqStart.response;
-                            int range = !dash.isJudgeObstruct && dash.posToVar == "Target" && dash.owner.skill != null
-                                ? dash.owner.skill.GetAttackDistance() : 0;
-                            rsp.mPoint = LanHooks.SkillLandingD4(dash.posFrom,rsp.mPoint,range,!dash.isJudgeObstruct);
+                            HeroTimeMove template = (HeroTimeMove)dash.template;
+                            dash.isJudgeObstruct = template.isJudgeObstruct;
+                            rsp.mStartPos = dash.posFrom;
+                            LogicVector3 aim = rsp.mPoint;
+                            int range = dash.isJudgeObstruct ? 0 :
+                                LanHooks.CrossingRangeD4(flow,dash.posToVar,dash.posFrom,rsp.mPoint);
+                            rsp.mPoint = LanHooks.SkillLandingD4(dash.posFrom,aim,range,!dash.isJudgeObstruct);
+                            if (dash.isJudgeObstruct && template.mIsSpeedMove)
+                                dash.bReachObstruct = aim.x != rsp.mPoint.x || aim.z != rsp.mPoint.z;
                         }
                         // HState.Fly only. WaitStartRsp and EndWait still protect
                         // the cast from input but must never suspend recovery.
@@ -335,14 +330,6 @@ namespace WemobaLan
             return near != null && FiNearMoveFinished != null && (bool)FiNearMoveFinished.GetValue(near);
         }
 
-        internal static bool TryGetNearPullerBeginPos(NearMoveNode near, out Vector3 beginPos)
-        {
-            beginPos = Vector3.zero;
-            if (near == null || FiNearPullerBeginPos == null) return false;
-            beginPos = (Vector3)FiNearPullerBeginPos.GetValue(near);
-            return true;
-        }
-
         private static PullBuffEffect FindActiveUnobstructedPull(BattleActor actor)
         {
             if (actor == null || actor.actorInfo == null || actor.actorInfo.behavior == null) return null;
@@ -356,7 +343,9 @@ namespace WemobaLan
                 for (int j = 0; j < effs.Count; ++j)
                 {
                     PullBuffEffect pull = effs[j] as PullBuffEffect;
-                    if (pull == null || pull.mMoveNode == null || pull.mMoveNode.mRefObstacle) continue;
+                    // Phase-one wall pushes follow their obstructed dash despite the raw buff flag.
+                    if (pull == null || pull.mMoveNode == null || pull.mMoveNode.mRefObstacle ||
+                        WemobaHeroFixes.IsWallPush(pull)) continue;
                     NearMoveNode near = pull.mMoveNode as NearMoveNode;
                     if (near != null && IsNearMoveFinished(near)) continue;
                     return pull;
@@ -372,11 +361,11 @@ namespace WemobaLan
             return id >= 1880101 && id <= 1880104;
         }
 
-        internal static void CommitComboFlash(BattleActor actor, LogicVector3 landing)
+        internal static void CommitTeleportD4(BattleActor actor, LogicVector3 landing)
         {
-            // FlashLanding already swept the second segment. Never clip a single chord
-            // from the start of this tick's dash across the corner to the flash endpoint.
+            // The landing was already validated. Start the next sweep at the new position.
             WemobaLanDeterministicMoveAgent agent = sAgentByActorId[actor.ActorId];
+            LanHooks.RecordHeroMoveD4(actor,landing);
             agent._preTickLogicPos = landing;
             agent._hasPreTickLogicPos = true;
             agent._hasPathAnchorPos = false;
@@ -833,7 +822,7 @@ namespace WemobaLan
         // SpeedCtrlImp rounds the piecewise map before applying its D4 ratio.
         // Read the attribute even while disabled: an inverted slow and a normal
         // speed can produce identical native floats, including on re-enable.
-        private static int RunSpeedD4(int value)
+        internal static int RunSpeedD4(int value)
         {
             int mapped = value <= 220 ? 110 + value / 2 :
                 value <= 415 ? value : value <= 490 ? 415 + (value - 415) * 4 / 5 :

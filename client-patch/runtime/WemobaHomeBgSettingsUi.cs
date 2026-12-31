@@ -280,6 +280,7 @@ namespace WemobaLan
                 CleanupBaseSettingsFooterAndOtherSet(ctrl);
                 AttachWildRiftTargetingToOperationTab(ctrl);
                 AttachCustomHudButtonToOperationTab(ctrl);
+                AttachCameraSwipeToOperationTab(ctrl);
                 SetupPersonalSettingsTab(ctrl);
                 RefreshAllThemeViews();
             }
@@ -338,6 +339,26 @@ namespace WemobaLan
                     baseSv.ResetPosition();
                     baseSv.UpdateScrollbars(true);
                 }
+            }
+        }
+
+        private static void AttachCameraSwipeToOperationTab(SystemSetingsCtrl ctrl)
+        {
+            Transform root = ctrl.OperSetPanel.transform.Find("BG");
+            if (root.Find("WemobaCameraSwipe") != null) return;
+            Transform bg = root.Find("bg");
+            for (int i = 0; i < bg.childCount; i++)
+            {
+                UISprite panel = bg.GetChild(i).GetComponent(typeof(UISprite)) as UISprite;
+                if (panel == null || panel.height < 1000) continue;
+                Vector3 center = panel.transform.localPosition;
+                float bottom = center.y - panel.height * 0.5f;
+                panel.height += 124;
+                panel.transform.localPosition = center - new Vector3(0f, 62f, 0f);
+                WemobaCameraSwipe.Attach(root.gameObject, ctrl.m_BGMusicVolumeProgress,
+                    bg.localPosition.x + center.x, bottom - 80f, true);
+                ((UIScrollView)ctrl.OperSetPanel.GetComponent(typeof(UIScrollView))).UpdateScrollbars(true);
+                break;
             }
         }
 

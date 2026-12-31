@@ -144,7 +144,7 @@ namespace WemobaLan
         // A portal may be arbitrarily close to a real wall in another polygon.
         // For a step from a clear source, check the endpoint and both wall tips.
         // Raycast2DD4 separately rejects actual edge crossings.
-        internal bool NearWallD4(int sx, int sz, int x, int z, int terrainInset, out int pushX, out int pushZ)
+        internal bool NearWallD4(int sx, int sz, int x, int z, int terrainInset, out int pushX, out int pushZ, int cellRadius = 0)
         {
             pushX = pushZ = 0;
             int reach = Math.Max(terrainInset, BuildingInset);
@@ -164,7 +164,10 @@ namespace WemobaLan
                         {
                             Edge e = d.Edges[i];
                             if (e.Next >= 0) continue;
-                            int radius = buildingWall[i] ? BuildingInset : terrainInset;
+                            // A cell is wholly unsafe only when even the farthest corner
+                            // cannot clear this edge. Round down for this rejection bound.
+                            int radius = (buildingWall[i] ? BuildingInset : terrainInset) - cellRadius;
+                            if (radius <= 0) continue;
                             int a = d.X[e.A], b = d.Z[e.A], c = d.X[e.B], f = d.Z[e.B];
                             if ((sx != x || sz != z) &&
                                 (ClipsVertex(sx,sz,x,z,a,b,radius) || ClipsVertex(sx,sz,x,z,c,f,radius))) return true;
@@ -173,7 +176,7 @@ namespace WemobaLan
                             long dot = (long)(x-a)*(c-a)+(long)(z-b)*(f-b);
                             long length = Sq(c-a,f-b), r2 = (long)radius*radius;
                             long side = Side(e,x,z);
-                            int len = Root(length)+1;
+                            int len = Root(length)+(cellRadius == 0 ? 1 : 0);
                             if (Math.Abs(side) >= (long)radius*len ||
                                 (dot <= 0 && Sq(x-a,z-b) >= r2) ||
                                 (dot >= length && Sq(x-c,z-f) >= r2)) continue;
@@ -379,54 +382,22 @@ namespace WemobaLan
             return true;
         }
 
-        // Clip the ray from an off-mesh aim against convex walkable faces.
-        // A zero-length interval only touches a vertex and cannot be a bank.
-        Hit FirstSurface(int x, int z, int tx, int tz)
+        // A cell can contribute only if it intersects the cast disk and the
+        // target half-plane. Pull landings additionally lie in an anchor annulus.
+        // With zero extents this is the exact candidate predicate.
+        internal struct LandingRegion
         {
-            Hit best = new Hit { N = 1, D = 1 };
-            Begin();
-            int left = Math.Max(0,(Math.Min(x,tx)-d.X0)/d.Cell);
-            int bottom = Math.Max(0,(Math.Min(z,tz)-d.Z0)/d.Cell);
-            int right = Math.Min(d.Width-1,(Math.Max(x,tx)-d.X0)/d.Cell);
-            int top = Math.Min(d.Height-1,(Math.Max(z,tz)-d.Z0)/d.Cell);
-            for (int row = bottom; row <= top; ++row)
-                for (int col = left; col <= right; ++col)
-                {
-                    int[] cell = d.Grid[row*d.Width+col];
-                    for (int j = 0; j < cell.Length; ++j)
-                    {
-                        int p = cell[j];
-                        if (!connected[p] || seen[p] == stamp) continue;
-                        seen[p] = stamp;
-                        Hit enter = new Hit { D = 1 }, exit = best;
-                        for (int i = d.Start[p]; i < d.Start[p+1]; ++i)
-                        {
-                            Edge e = d.Edges[i];
-                            long a = Side(e,x,z), b = Side(e,tx,tz);
-                            if (a > 0 && b > 0) { exit.N = 0; break; }
-                            if (a > 0 && Compare(a,a-b,enter.N,enter.D) > 0)
-                            { enter.N = a; enter.D = a-b; }
-                            if (b > 0 && Compare(-a,b-a,exit.N,exit.D) < 0)
-                            { exit.N = -a; exit.D = b-a; }
-                        }
-                        if (Compare(enter.N,enter.D,exit.N,exit.D) < 0) best = enter;
-                    }
-                }
-            return best;
-        }
+            internal int X, Z, DX, DZ;
+            internal long BudgetSq, MinProgress, InnerSq;
 
-        internal bool TerrainBanksD4(int sx, int sz, int x, int z, int length, int range,
-            out int near, out int far)
-        {
-            Hit back = FirstSurface(x,z,sx,sz);
-            near = length-Scale(length,back.N,back.D);
-            far = 0;
-            if (range <= length) return false;
-            // Equal ray lengths let us compare exact fractions. Ties stay near.
-            Hit ahead = FirstSurface(x,z,x+(x-sx),z+(z-sz));
-            if (Compare(ahead.N,ahead.D,back.N,back.D) >= 0) return false;
-            far = length+Scale(length,ahead.N,ahead.D);
-            return far <= range;
+            internal bool Intersects(int x, int z, int hx, int hz)
+            {
+                if (BudgetSq == 0) return true;
+                long u = (long)x-X, v = (long)z-Z;
+                if (u*DX + v*DZ + (long)hx*Math.Abs(DX) + (long)hz*Math.Abs(DZ) < MinProgress ||
+                    Sq(Math.Max(0L,Math.Abs(u)-hx),Math.Max(0L,Math.Abs(v)-hz)) > BudgetSq) return false;
+                return InnerSq == 0 || Sq(Math.Abs(u)+hx,Math.Abs(v)+hz) >= InnerSq;
+            }
         }
 
         static bool Slab(long start, long delta, long half, int x, int z, ref Hit enter, ref Hit exit)

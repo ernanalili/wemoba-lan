@@ -134,9 +134,17 @@ namespace WemobaLan
                         dir = LogicVector3.FromFloat(BattleCamera.Instance.ChangeScreenDirToWorld(axis.normalized));
                 }
             }
-            dir.y = 0;
-            dir.NormalizeD4();
+            dir = LanHooks.HorizontalOffsetD4(dir,10000);
             return new Frozen { Manual = manual, Direction = dir };
+        }
+
+        // A dragged hook is a direction. Preserve its vector when the flash
+        // changes the origin. Tap targeting is left to the native picker.
+        internal static LogicVector3 RebaseHook(LogicVector3 target, LogicVector3 origin, LogicVector3 landing)
+        {
+            target.x += landing.x-origin.x;
+            target.z += landing.z-origin.z;
+            return target;
         }
 
         internal static void Commit(BattleActor actor, LogicVector3 dir)

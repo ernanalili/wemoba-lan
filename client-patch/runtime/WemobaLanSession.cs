@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v25-hf8";
+        public const string CLIENT_HOTFIX_VERSION = "v26";
         public const string DEFAULT_SERVER_HOST = "moba.920xingke.com";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_IP = "42.194.211.103";
@@ -67,10 +67,22 @@ namespace WemobaLan
         public static ReplayControlData ActiveReplayCtrl = null;
         public static string PendingAutoRejoinRoomCode = "";
         private static string _pendingActiveRoom;
+        private static float _pendingLobbyDeadline;
         private static string _unrecoverableMatchId;
         private static bool _activeRoomLobby;
         private static long _activeRoomDeadline;
+
+        internal static bool RoomEntryPending
+        {
+            get
+            {
+                return _pendingActiveRoom != null || _activeRoomDeadline != 0 ||
+                    !string.IsNullOrEmpty(PendingAutoRejoinRoomCode) ||
+                    !string.IsNullOrEmpty(_pendingActionAfterConnect) || _awaitingRoomJoinResp;
+            }
+        }
         private static float _pendingAutoRejoinReadyAt = 0f;
+        private static float _pendingAutoRejoinDeadline;
 
         public static bool IsReplayMode
         {
@@ -1072,7 +1084,10 @@ namespace WemobaLan
 
         internal static void EnterOfflineMode()
         {
-            if (WemobaLanNativeRoomUI.HandleHeroSelectBackOut()) return;
+            WemobaLanNativeRoomUI.CancelPostExitVerification();
+            // A mode switch must disarm the selection guard before RequestLeaveRoom.
+            bool wasPicking = PickingHeroViaNativeUI;
+            PickingHeroViaNativeUI = false;
             ClearActiveRoom();
             _offlineMode = true;
             PendingAutoRejoinRoomCode = "";
@@ -1083,7 +1098,7 @@ namespace WemobaLan
                 ResetOnlineState("MATCH SETTLED (PENDING SYNC)");
                 return;
             }
-            if (IsOnlineRoom || IsOnlineGame || MatchEndReported || LastMatchWinningTeam != 0 ||
+            if (wasPicking || IsOnlineRoom || IsOnlineGame || MatchEndReported || LastMatchWinningTeam != 0 ||
                 _awaitingRoomJoinResp || !string.IsNullOrEmpty(_pendingActionAfterConnect) ||
                 Socket.IsConnecting || (Socket.IsConnected && _pendingIdleDisconnectAt <= 0f))
                 RequestLeaveRoom();
@@ -1826,6 +1841,7 @@ namespace WemobaLan
         private static void ClearActiveRoom()
         {
             _pendingActiveRoom = null;
+            _pendingLobbyDeadline = 0f;
             _activePlayerId = null;
             _activeRoomDeadline = 0;
             _activeRoomLobby = false;
@@ -1845,18 +1861,50 @@ namespace WemobaLan
             PendingAutoRejoinRoomCode = "";
         }
 
+        private static readonly FieldInfo UiShowQueue = typeof(UIShowMgr).GetField(
+            "queueInfo", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        internal static System.Collections.ICollection PendingUiTransitions
+        {
+            get { return (System.Collections.ICollection)UiShowQueue.GetValue(UIShowMgr.Instance); }
+        }
+
+        private static bool IsLobbyUiReadyForRoomTransition()
+        {
+            if (!string.Equals(Application.loadedLevelName, "mainmenu", StringComparison.OrdinalIgnoreCase) ||
+                UICamera.ProhibitUI || WemobaBalanceOverlay.WaitingForLoginFetch || LanHooks.IsPostBattleExitArmed() ||
+                IsOnlineRoom || IsOnlineGame || _hasPendingEndMatch || _awaitingRoomJoinResp ||
+                !string.IsNullOrEmpty(_pendingActionAfterConnect) || !WemobaAccountAuth.IsLoggedIn ||
+                RoleInfoCache.playerID == 0 || BattleUitls.CurrentBattle != null) return false;
+            UIEntryLogic entry = UIEntryMgr.Instance != null ? UIEntryMgr.Instance.CurrentEntryLogic : null;
+            if (entry == null || entry.EntryFun != UIEntryFun.START_ENTRY || entry.IsHide) return false;
+            GameObject main = UIManager.Instance != null ? UIManager.Instance.GetInterface("MainUI") : null;
+            if (main == null || !main.activeInHierarchy) return false;
+            UITweenPosAnimation tween = main.GetComponent(typeof(UITweenPosAnimation)) as UITweenPosAnimation;
+            if (tween != null && !tween.IsPlayFinish) return false;
+            // UIEntryLogic.OnShow can unlock input before UIShowMgr.GotoNext drains the queue.
+            return PendingUiTransitions.Count == 0;
+        }
+
         private static void ResumeActiveRoom()
         {
-            if (_pendingActiveRoom == null || WemobaBalanceOverlay.WaitingForLoginFetch || IsOnlineRoom || IsOnlineGame || _hasPendingEndMatch ||
-                _awaitingRoomJoinResp || !string.IsNullOrEmpty(_pendingActionAfterConnect) ||
-                !WemobaAccountAuth.IsLoggedIn || LanHooks.IsPostBattleExitArmed() ||
-                !string.Equals(Application.loadedLevelName, "mainmenu", StringComparison.OrdinalIgnoreCase) ||
-                UIEntryMgr.Instance == null || UIEntryMgr.Instance.CurrentEntryLogic == null ||
-                RoleInfoCache.playerID == 0 || BattleUitls.CurrentBattle != null) return;
+            if (_pendingActiveRoom == null) return;
+            bool inMenu = string.Equals(Application.loadedLevelName, "mainmenu", StringComparison.OrdinalIgnoreCase);
+            // Saved login can finish long before the player presses Enter. Bound the wait from menu arrival.
+            if (_pendingLobbyDeadline == 0f && inMenu) _pendingLobbyDeadline = Time.realtimeSinceStartup + 15f;
+            if (_pendingLobbyDeadline != 0f && Time.realtimeSinceStartup >= _pendingLobbyDeadline)
+            {
+                string code = _pendingActiveRoom;
+                ClearActiveRoom();
+                WemobaLanNativeRoomUI.ShowToast("等待大厅就绪超时，请手动重连房间 " + code, 4f);
+                return;
+            }
+            if (!IsLobbyUiReadyForRoomTransition()) return;
 
             // Consume before connecting. A failed request must not enqueue itself via IN_ACTIVE_MATCH.
             _pendingJoinCode = _pendingActiveRoom;
             _pendingActiveRoom = null;
+            _pendingLobbyDeadline = 0f;
             _activeRoomDeadline = LanProtocol.NowUnixMs() + 15000L;
             _pendingActionAfterConnect = _activeRoomLobby ? "JOIN" : "RESUME";
             _offlineMode = false;
@@ -1886,8 +1934,7 @@ namespace WemobaLan
         {
             LoadPrefsIfNeeded();
             if (_activeRoomDeadline == 0 &&
-                !_awaitingRoomJoinResp && string.IsNullOrEmpty(_pendingActionAfterConnect) &&
-                string.IsNullOrEmpty(PendingAutoRejoinRoomCode)) WemobaBalanceOverlay.Tick();
+                !_awaitingRoomJoinResp && string.IsNullOrEmpty(_pendingActionAfterConnect)) WemobaBalanceOverlay.Tick();
             ResumeActiveRoom();
             if (_activeRoomDeadline != 0 && (LanProtocol.NowUnixMs() >= _activeRoomDeadline ||
                 (!Socket.IsConnecting && !Socket.IsConnected)))
@@ -1901,14 +1948,18 @@ namespace WemobaLan
             if (!IsOnlineGame && !IsOnlineRoom && !string.IsNullOrEmpty(PendingAutoRejoinRoomCode) &&
                 Time.realtimeSinceStartup >= _pendingAutoRejoinReadyAt)
             {
-                string loadedScene = Application.loadedLevelName;
-                if (!LanHooks.IsPostBattleExitArmed() && !string.IsNullOrEmpty(loadedScene) &&
-                    string.Equals(loadedScene, "mainmenu", StringComparison.OrdinalIgnoreCase))
+                if (_pendingAutoRejoinDeadline == 0f) _pendingAutoRejoinDeadline = Time.realtimeSinceStartup + 15f;
+                bool expired = Time.realtimeSinceStartup >= _pendingAutoRejoinDeadline;
+                if (expired || IsLobbyUiReadyForRoomTransition())
                 {
                     string rejoinCode = PendingAutoRejoinRoomCode;
                     PendingAutoRejoinRoomCode = "";
                     _pendingAutoRejoinReadyAt = 0f;
-                    RequestJoinRoom(rejoinCode);
+                    _pendingAutoRejoinDeadline = 0f;
+                    if (expired)
+                        WemobaLanNativeRoomUI.ShowToast("等待大厅就绪超时，请手动重连房间 " + rejoinCode, 4f);
+                    else
+                        RequestJoinRoom(rejoinCode);
                 }
             }
 
@@ -2272,6 +2323,8 @@ namespace WemobaLan
                             if (_pendingActiveRoom != null)
                             {
                                 ResumeActiveRoom();
+                                if (_pendingActiveRoom != null)
+                                    WemobaLanNativeRoomUI.ShowToast("存在未结束的对局，请返回大厅自动重连房间 " + _pendingActiveRoom, 4f);
                                 return;
                             }
                         }
@@ -2904,6 +2957,7 @@ namespace WemobaLan
                             if (!string.IsNullOrEmpty(autoRejoin))
                             {
                                 PendingAutoRejoinRoomCode = autoRejoin;
+                                _pendingAutoRejoinDeadline = 0f;
                                 _pendingAutoRejoinReadyAt = Time.realtimeSinceStartup + 1.5f;
                             }
                             ShowOnlineSettlementSyncToast(jd);

@@ -6,6 +6,7 @@ using MAMI_Logic;
 using Moba;
 using MOBAProtocol;
 using MobaResDBMeta;
+using Moba.PullMove;
 using UnityEngine;
 
 namespace WemobaLan
@@ -687,6 +688,7 @@ namespace WemobaLan
                     {
                         return;
                     }
+                    WemobaCameraSwipe.Bind(gp);
                     if (gp.voiceButtonCtrl != null) gp.voiceButtonCtrl.SetActive(false);
                     try
                     {
@@ -1415,11 +1417,11 @@ namespace WemobaLan
 
         public static bool InterceptSendTeamQuit()
         {
-            if (WemobaLanNativeRoomUI.HandleHeroSelectBackOut()) return true;
             if (WemobaOfflineCustomRoom.IsActive)
             {
                 return WemobaOfflineCustomRoom.InterceptSendTeamQuit();
             }
+            if (WemobaLanNativeRoomUI.HandleHeroSelectBackOut()) return true;
             if (!WemobaLanSession.IsOnlineRoom)
             {
                 return false;
@@ -1642,6 +1644,7 @@ namespace WemobaLan
             public int LastState;
         }
 
+        private static readonly List<OnlineDynamicObstruct> _offlinePullObstructs = new List<OnlineDynamicObstruct>(8);
         private static readonly List<OnlineDynamicObstruct> _activeOnlineObstructs = new List<OnlineDynamicObstruct>(8);
         private static readonly Dictionary<int, bool> _sanitizedObstructInstanceIds = new Dictionary<int, bool>();
         private static bool _onlineDoorOpened = false;
@@ -2080,6 +2083,9 @@ namespace WemobaLan
 
         public static void OnPreHeroTimeMoveFlyLogicFinished(Moba.Skill.HeroTimeMove node)
         {
+            if (ShouldUseAuthoritativeNav() && node.mActor.IsVaild() &&
+                node.logicTransform == node.mActor.battleActor.actorInfo.Transform)
+                RecordHeroMoveD4(node.mActor.battleActor,node.posTo);
             WemobaHeroFixes.OnPreHeroTimeMoveFlyLogicFinished(node);
         }
 
@@ -2205,7 +2211,11 @@ namespace WemobaLan
 
         public static void SyncBuilding(BattleActor a)
         {
-            if (!ShouldUseAuthoritativeNav()) return;
+            if (ShouldUseAuthoritativeNav()) SyncNavBuilding(a);
+        }
+
+        private static void SyncNavBuilding(BattleActor a)
+        {
             // BattleActor.IsInvalid also reads sceneObj. Only logic state owns wall lifetime.
             if (a.actorInfo == null || a.actorInfo.attrib == null || a.actorInfo.IsDead())
             {
@@ -2216,7 +2226,7 @@ namespace WemobaLan
             Nav.RegisterBuilding(a.ActorId, center.x, center.z);
         }
 
-        private static void CollectTeamActiveBattleObstructs(BattleTeam team)
+        private static void CollectTeamActiveBattleObstructs(BattleTeam team, bool offlinePull = false)
         {
             if (team == null || team.Members == null)
             {
@@ -2227,14 +2237,14 @@ namespace WemobaLan
             {
                 BattleActor a = members[i];
                 if (a == null) continue;
-                if (a.ActorType == 5 || a.ActorType == 6) SyncBuilding(a);
+                if (a.ActorType == 5 || a.ActorType == 6) SyncNavBuilding(a);
                 if (a.ActorType != 17 || a.IsInvalid) continue;
                 BattleObstruct obs = a as BattleObstruct;
                 if (obs == null || obs.actorInfo == null || obs.actorInfo.IsDead())
                 {
                     continue;
                 }
-                DisableObstructNavMeshCarving(obs);
+                if (!offlinePull) DisableObstructNavMeshCarving(obs);
 
                 LogicTransform lt = obs.actorInfo.Transform;
                 if (lt == null)
@@ -2285,7 +2295,7 @@ namespace WemobaLan
                     entry.IsRing = false;
                     entry.Obb = obb;
                 }
-                _activeOnlineObstructs.Add(entry);
+                (offlinePull ? _offlinePullObstructs : _activeOnlineObstructs).Add(entry);
             }
         }
 
@@ -2848,6 +2858,9 @@ namespace WemobaLan
             _actorOwnerVisitedScratch.Clear();
             _activeOnlineObstructs.Clear();
             _sanitizedObstructInstanceIds.Clear();
+            PullOrigins.Clear();
+            LastHeroMovePosD4.Clear();
+            _offlinePullObstructs.Clear();
             _onlineDoorOpened = false;
             _activeOnlineFlyBackArrows.Clear();
             WemobaHighRefreshRate.ResetArrows();
@@ -3826,7 +3839,7 @@ namespace WemobaLan
         {
             if (effect.mType != AttrType.EN_ATTR_TENACITY) return;
             int id = effect.ownerBuff.buffId;
-            if (id == 179201 || id == 179202 || (id >= 172020 && id <= 172024) || id == 30000008)
+            if (id == 179201 || id == 179202 || (id >= 172020 && id <= 172024))
                 effect.mType = AttrType.EN_ATTR_TENACITY_RATE;
         }
 
@@ -3883,6 +3896,14 @@ namespace WemobaLan
         public static void SyncDisableDuration(Buff buff, bool overlay)
         {
             if (buff.owner == null || buff.owner.behavior == null) return;
+            if (!overlay && ShouldUseAuthoritativeNav())
+            {
+                for (int i = 0; i < buff.lstEffects.Count; ++i)
+                {
+                    PullBuffEffect pull = buff.lstEffects[i] as PullBuffEffect;
+                    if (pull != null && pull.mMoveNode != null) CapturePullD4(pull);
+                }
+            }
             if (!overlay && buff.buffId == 30000017) WemobaHeroFixes.PreserveStasisCast(buff);
             if (overlay && buff.iRestFrames > 0)
                 buff.iRestFrames = (int)DecimalMath.Product(buff.iRestFrames, 10000L - BattleDriver.Instance.toughSys.ToughTimeRate(buff));
@@ -4944,6 +4965,7 @@ namespace WemobaLan
 
         public static void OnBattleInit(Battle battle)
         {
+            WemobaCameraSwipe.BeginBattle();
             WemobaDataOverlay.BeginChargePeriods(battle);
             _isHoldingAllyAvatar = false;
             _holdingAllyInfo = null;
@@ -5527,6 +5549,7 @@ namespace WemobaLan
             catch (Exception ex) { CameraModuleError(4, "cancel", ex); }
             try { WemobaCustomHudLayout.Tick(); }
             catch (Exception ex) { CameraModuleError(5, "hud", ex); }
+            WemobaCameraSwipe.Tick();
             if (!WemobaCustomHudLayout.Editing) WemobaInputBuffer.TickInBattle();
             try
             {
@@ -5973,6 +5996,7 @@ namespace WemobaLan
 
         public static void OnBattleComplete(Battle battle)
         {
+            WemobaCameraSwipe.EndBattle();
             WemobaDataOverlay.RestoreChargePeriods(battle);
             WemobaInputBuffer.ResetForBattle();
             WemobaHdTouchProxy.Clear();
@@ -8479,9 +8503,21 @@ namespace WemobaLan
 
         // ---------------- Native Open-Source & Anti-Resale / Anti-Traffic-Diversion Notice ----------------
 
+        private const string FullOpenSourceNoticeText =
+            "【开源免费 · 倒卖死妈 · 引流死妈】\n" +
+            "本版本完全开源免费，仅供玩家怀旧交流与技术学习，绝不收取任何费用，也无需任何关注、进群、扫码或转发引流！\n" +
+            "凡是在闲鱼、拼多多、淘宝、抖音、B站、公众号、QQ/微信群等渠道倒卖收费、变相引流割韭菜的，倒卖死妈，引流死妈！\n" +
+            "花钱买的请立刻举报退款，遇到强制关注/付费进群请直接拉黑举报！";
+
         private const string ShortOpenSourceNoticeText =
             "【开源免费声明】本版本完全免费开源，不收费不引流，倒卖死妈、引流死妈！花钱买的请立刻举报退款！";
 
+        private static bool _noticeEnqueued;
+        private static bool _noticeLoadFailed;
+        private static UIInterface _noticeLoadingBox;
+        private static MessageBox.MessageInfo _noticeMessage;
+        private static bool _noticeShownThisLaunch = false;
+        private static float _pendingColdStartNoticeTime = 0f;
         private static int _nudgedLoginVersionLabelId = 0;
 
         public static void ApplyLoginVersionNotice(LoginCtrl ctrl)
@@ -8827,15 +8863,28 @@ namespace WemobaLan
                     EnsureCleanLobbyWorldChatNotice(null);
                 }
 
+                private static bool SkipColdStartNotice()
+                {
+                    UIEntryLogic entry = UIEntryMgr.Instance != null ? UIEntryMgr.Instance.CurrentEntryLogic : null;
+                    if (entry == null || entry.EntryFun != UIEntryFun.START_ENTRY || entry.IsHide ||
+                        WemobaLanSession.RoomEntryPending || WemobaLanSession.IsOnlineRoom ||
+                        WemobaLanSession.IsOnlineGame || BattleUitls.CurrentBattle != null || IsPostBattleExitArmed()) return true;
+                    GameObject main = UIManager.Instance != null ? UIManager.Instance.GetInterface("MainUI") : null;
+                    return main == null || !main.activeInHierarchy;
+                }
+
                 public static void ShowColdStartOpenSourceNotice()
                 {
                     EnsureBootstrap();
                     EnsureCleanLobbyWorldChatNotice(null);
+                    if (_noticeShownThisLaunch || _noticeEnqueued || _noticeLoadFailed) return;
+                    _pendingColdStartNoticeTime = Time.realtimeSinceStartup + 1.2f;
                 }
 
                 public static void TickPendingColdStartNotice()
                 {
                     float now = Time.realtimeSinceStartup;
+                    WemobaCameraSwipe.FlushPreference();
                     WemobaSkillMargin.RefreshSettingsVisibility();
                     RefreshPanelArtwork(now);
                     if (BattleUitls.CurrentBattle == null)
@@ -8847,7 +8896,66 @@ namespace WemobaLan
                             EnsureCleanLobbyWorldChatNotice(null);
                         }
                     }
+
+                    if (_noticeShownThisLaunch || _noticeEnqueued || _pendingColdStartNoticeTime <= 0f ||
+                        now < _pendingColdStartNoticeTime || UICamera.ProhibitUI || SkipColdStartNotice()) return;
+                    UIInterface box = UIManager.Instance._interface["MessageBox"];
+                    if (box.bIsLoadWaiting || (box.go != null && box.go.activeSelf) ||
+                        MessageBox.MessageBoxShow.Instance.queueMsg.Count != 0) return;
+                    // Single Show bypasses queueInfo. Reserve this load before Show enqueues the
+                    // message so UIShowMgr.Show cannot start a second, unobservable request.
+                    bool load = box.go == null;
+                    if (load) box.bIsLoadWaiting = true;
+                    _noticeEnqueued = true;
+                    _pendingColdStartNoticeTime = 0f;
+                    box.Destroyed = false;
+                    MessageBox.Show(
+                        FullOpenSourceNoticeText,
+                        0,
+                        null,
+                        null,
+                        MESSAGEBOXTYPE.Single,
+                        "确定",
+                        string.Empty,
+                        null,
+                        "开源免费声明",
+                        false,
+                        true);
+                    if (load)
+                    {
+                        _noticeLoadingBox = box;
+                        _noticeMessage = MessageBox.MessageBoxShow.Instance.queueMsg.Peek();
+                        ResProxy.Res.Load(box.Path, new LoadNotify(OnNoticeLoaded));
+                    }
+                    EnsureCleanLobbyWorldChatNotice(null);
                 }
+
+        private static void OnNoticeLoaded(GameObject obj)
+        {
+            UIInterface box = _noticeLoadingBox;
+            MessageBox.MessageBoxShow dialogs = MessageBox.MessageBoxShow.Instance;
+            bool ownHead = dialogs.queueMsg.Count > 0 && dialogs.queueMsg.Peek() == _noticeMessage &&
+                _noticeMessage.message == FullOpenSourceNoticeText;
+            _noticeLoadingBox = null;
+            _noticeMessage = null;
+            box.bIsLoadWaiting = false;
+            if (obj == null || !ownHead || box.Destroyed || box.go != null)
+            {
+                if (obj != null) UnityEngine.Object.Destroy(obj);
+                _noticeEnqueued = false;
+                _noticeLoadFailed = obj == null;
+                _pendingColdStartNoticeTime = 0f;
+                if (_noticeLoadFailed) Debug.LogWarning("[WemobaLan] Cold-start MessageBox load failed");
+                // OnHide dequeues exactly one item and starts the next native dialog, if any.
+                if (ownHead) dialogs.OnHide("MessageBox");
+                else if (dialogs.queueMsg.Count > 0 && box.go == null && !box.Destroyed)
+                    UIManager.Instance.EnableInterface("MessageBox", dialogs, dialogs.queueMsg.Peek());
+                return;
+            }
+            box.go = obj;
+            box.PreChangeDepth();
+            UIManager.Instance.EnableInterface("MessageBox", dialogs, dialogs.queueMsg.Peek());
+        }
 
         public static void EnsureOpenSourceNoticeMessageBoxLayout(MessageBox box)
         {
@@ -8855,9 +8963,21 @@ namespace WemobaLan
             {
                 return;
             }
+            string txt = box.plainTextLb.text;
+            if (txt == FullOpenSourceNoticeText)
+            {
+                _noticeEnqueued = false;
+                // The async load may finish after a reconnect has already started.
+                if (SkipColdStartNotice())
+                {
+                    _pendingColdStartNoticeTime = Time.realtimeSinceStartup + 1.2f;
+                    box.SingleConfirm();
+                    return;
+                }
+                _noticeShownThisLaunch = true;
+            }
             try
             {
-                string txt = box.plainTextLb.text;
                 if (string.IsNullOrEmpty(txt) || txt.IndexOf("倒卖死妈") < 0)
                 {
                     return;
@@ -9446,6 +9566,8 @@ namespace WemobaLan
 
         public static void OnPostLoadSkillDataPhases(Moba.Skill.MobaSkillData data)
         {
+            // SkillDesc is transient. GameDataMgr retains only the decoded MobaSkillData.
+            if (data.iSkillId == 9000006) data.description = WemobaDataOverlay.CleanseDescription;
             WemobaHeroFixes.ApplySkillDataHotfixes(data);
         }
 
@@ -9457,15 +9579,34 @@ namespace WemobaLan
 
         private static bool SharkPull(PullBuffEffect effect, Moba.PullMove.NearMoveNode near)
         {
-            return near != null && !near.mRefObstacle &&
-                ((near.mPullerActor != null && near.mPullerActor.iRole == 55) ||
-                 (effect.ownerBuff != null && effect.ownerBuff.buffId == 155010));
+            return near != null && !near.mRefObstacle && effect.ownerBuff != null &&
+                (effect.ownerBuff.buffId == 155010 || effect.ownerBuff.buffId == 155011);
         }
 
         public static bool InterceptOnlinePullBuffUpdate(PullBuffEffect effect)
         {
-            return WemobaLanSession.IsOnlineGame || WemobaHeroFixes.IsWallPush(effect) ||
+            return ShouldUseAuthoritativeNav() || WemobaHeroFixes.IsWallPush(effect) ||
                 SharkPull(effect, effect.mMoveNode as Moba.PullMove.NearMoveNode);
+        }
+
+        // Unmapped offline stages only. IsPostionCanReach accepts a 1 m
+        // neighbourhood, so use the sampled point, never the unchecked input.
+        private static bool SamplePvePull(ref LogicVector3 point)
+        {
+            Moba.MeshMap.MeshMapMgr map = BattleDriver.Instance.CurrentBattle.mMeshMap;
+            Vector3 sample = point.ToFloat();
+            if (!map.GetPositionAround(ref sample,2f) || !map.IsPostionCanReach(sample)) return false;
+            point = LogicVector3.FromFloat(sample);
+            return true;
+        }
+
+        private static bool SafePullPoint(LogicVector3 point, bool mapped)
+        {
+            if (mapped) return IsHeroSafeD4(point.x,point.z);
+            LogicVector3 sample = point;
+            if (!SamplePvePull(ref sample)) return false;
+            long x = sample.x-point.x, z = sample.z-point.z;
+            return x*x+z*z <= 4;
         }
 
         // The native float anchor belongs only to NearMoveNode.Update.
@@ -9473,48 +9614,75 @@ namespace WemobaLan
         {
             if (WemobaLanDeterministicMoveAgent.IsNearMoveFinished(near)) return;
             LogicVector3 origin = effect.owner.Transform.position;
+            bool mapped = TryEnsurePullNav();
             ActorInfo puller = near.mPullerActor;
             if (puller == null || !puller.IsVaild() || puller.IsDead() || puller.Transform == null)
             {
-                if (ShouldUseAuthoritativeNav() && effect.owner.battleActor.ActorType == 0)
-                    effect.owner.battleActor.SetActorPosition(ProjectHeroD4(origin));
+                if (mapped) effect.owner.battleActor.SetActorPosition(ProjectHeroD4(origin));
+                else if (SamplePvePull(ref origin)) effect.owner.battleActor.SetActorPosition(origin);
                 near.OnObstacleBlock();
                 return;
             }
             LogicVector3 anchor = puller.Transform.position;
-            LogicVector3 pos = origin;
-            long dx = (long)anchor.x - pos.x, dz = (long)anchor.z - pos.z;
-            long distance = ISqrt64Hooks(dx * dx + dz * dz);
-            long remaining = Math.Max(0L, distance - effect.mMinDistance);
-            long step = Math.Min(remaining, (long)effect.effectDesc.iIntParam1 * frames / fps);
-            bool arrived = step == remaining;
-            if (step > 0)
+            LogicVector3 face = puller.Transform.faceToD4;
+            if (face.x == 0 && face.z == 0) face = origin-anchor;
+            int stop = effect.mMinDistance;
+            int budget = (int)((long)effect.effectDesc.iIntParam1*frames/fps);
+            if (budget <= 0) return;
+            LogicVector3 goal = anchor + HorizontalOffsetD4(face,stop);
+            goal.y = origin.y;
+            long ax = (long)origin.x-anchor.x, az = (long)origin.z-anchor.z;
+            if (!mapped)
             {
-                pos.x += (int)(dx * step / distance);
-                pos.z += (int)(dz * step / distance);
-                if (arrived && ShouldUseAuthoritativeNav() && effect.owner.battleActor.ActorType == 0)
+                if (!SamplePvePull(ref goal) || (goal-anchor).magnitudeSq > (long)stop*stop)
                 {
-                    pos = SkillLandingD4(origin, pos, (int)step, false);
-                    // SkillLandingD4 may first project an obstructed source.
-                    long x = (long)pos.x - origin.x, z = (long)pos.z - origin.z;
-                    if (x * x + z * z > step * step) pos = origin;
+                    goal = anchor;
+                    if (!SamplePvePull(ref goal)) return;
                 }
-                effect.owner.battleActor.SetActorPosition(pos);
             }
-            // NearMoveNode.OnObstacleBlock only calls its one-shot MoveFinished.
-            // Buff.OnExit remains responsible for releasing the move agent.
-            if (arrived) near.OnObstacleBlock();
+            else if (ax*ax+az*az <= (long)(stop+budget)*(stop+budget) && !IsHeroSafeD4(goal.x,goal.z))
+            {
+                // Pick the closest safe point to the facing direction on the 1.8-2 m
+                // ring. If backed into a corner, prefer a closer safe point to a stall.
+                long inner = stop*9L/10;
+                WemobaAuthNavEngine.LandingRegion ring = new WemobaAuthNavEngine.LandingRegion {
+                    X=anchor.x, Z=anchor.z, BudgetSq=(long)stop*stop, InnerSq=inner*inner };
+                LogicVector3 safe;
+                if (!FindLanding(goal,ring,2*stop,out safe))
+                {
+                    ring.InnerSq = 0;
+                    if (!FindLanding(goal,ring,2*stop,out safe)) return;
+                }
+                goal = safe;
+            }
+            LogicVector3 delta = goal-origin;
+            delta.y = 0;
+            LogicVector3 pos = delta.magnitudeSq <= (long)budget*budget
+                ? goal : origin + HorizontalOffsetD4(delta,budget);
+            effect.owner.battleActor.SetActorPosition(pos);
+            // The final write can retire the buff before the move-agent commit.
+            if (ShouldUseAuthoritativeNav() && effect.owner.battleActor.ActorType == 0)
+                WemobaLanDeterministicMoveAgent.MarkCrossing(effect.owner.battleActor);
+            LogicVector3 actual = effect.owner.Transform.position;
+            long dx = (long)actual.x-anchor.x, dz = (long)actual.z-anchor.z;
+            long gapSq = dx*dx+dz*dz;
+            long minGap = stop*9L/10;
+            bool inFront = dx*face.x+dz*face.z > 0 && gapSq >= minGap*minGap;
+            if (gapSq <= (long)stop*stop && (inFront || (actual.x == goal.x && actual.z == goal.z)) &&
+                SafePullPoint(actual,mapped))
+                near.OnObstacleBlock();
         }
 
         public static void OnOnlinePullBuffFrameTick(PullBuffEffect effect, int iFrame)
         {
-            if (effect == null || effect.mMoveNode == null || iFrame <= 0) return;
+            if (effect == null || effect.mMoveNode == null || effect.ownerBuff == null || iFrame <= 0 ||
+                effect.owner == null || effect.owner.IsCleanUP || effect.owner.Transform == null) return;
             if (WemobaHeroFixes.IsWallPush(effect)) { WemobaHeroFixes.TickWallPush(effect); return; }
             Moba.PullMove.NearMoveNode near = effect.mMoveNode as Moba.PullMove.NearMoveNode;
             bool shark = SharkPull(effect, near);
-            if (!WemobaLanSession.IsOnlineGame && !shark) return;
+            if (!ShouldUseAuthoritativeNav() && !shark) return;
 
-            if (effect.ownerBuff != null && (effect.ownerBuff.bFinished || effect.ownerBuff.bIsStoped))
+            if (effect.ownerBuff.bFinished || effect.ownerBuff.IsInterrupt || effect.ownerBuff.bIsStoped)
             {
                 return;
             }
@@ -9524,27 +9692,165 @@ namespace WemobaLan
                 TickSharkPull(effect, near, iFrame, fps);
                 return;
             }
-            float dt = (float)iFrame / (float)fps;
-            if (dt > 0f)
+            TickPullD4(effect,iFrame,fps);
+        }
+
+        // Buff effects are pooled. Replace their snapshot on each OnEnter, keep
+        // it across OnOverlayTime and release the pool references at battle reset.
+        private static readonly Dictionary<PullBuffEffect,LogicVector3> PullOrigins =
+            new Dictionary<PullBuffEffect,LogicVector3>();
+
+        // AddBuffWithPos passes through Vector3. Preserve the producer's integer
+        // point in the same local domain used by the downstream HurtNode instead.
+        private const string PullPoint = "WemobaPullPointD4";
+
+        private static void CapturePullPoint(Moba.Skill.SetDirTransform node)
+        {
+            for (int i = 0; i < node.output.outConnections.Count; ++i)
             {
-                bool wasFinished = near != null && WemobaLanDeterministicMoveAgent.IsNearMoveFinished(near);
-                effect.mMoveNode.Update(dt);
-                // Only non-shark native pulls use the original float anchor.
-                if (near != null && !wasFinished && !near.mRefObstacle &&
-                    WemobaLanDeterministicMoveAgent.IsNearMoveFinished(near) &&
-                    ShouldUseAuthoritativeNav() &&
-                    effect.owner != null && effect.owner.battleActor != null &&
-                    effect.owner.battleActor.ActorType == 0 && effect.owner.Transform != null)
+                Moba.Skill.HurtNode hurt = node.output.outConnections[i].nextNodeTemplate as Moba.Skill.HurtNode;
+                if (hurt == null || hurt.mPosVar != node.setTo) continue;
+                Moba.Skill.SkillVar a = node.GetVar(node.startPoint), b = node.GetVar(node.faceToPoint);
+                if (a == null || b == null || a.GetTransform() == null || b.GetTransform() == null) return;
+                LogicTransform start = a.GetTransform();
+                LogicVector3 end = b.GetTransform().position;
+                LogicVector3 dir = end-start.position;
+                dir.y = 0;
+                if (node.mSetTypeParam == 1)
                 {
-                    Vector3 pullerBegin;
-                    if (WemobaLanDeterministicMoveAgent.TryGetNearPullerBeginPos(near, out pullerBegin))
-                    {
-                        LogicVector3 anchor = LogicVector3.FromFloat(pullerBegin);
-                        LogicVector3 landing = SkillLandingD4(anchor, effect.owner.Transform.position, 0, false);
-                        effect.owner.battleActor.SetActorPosition(landing);
-                    }
+                    if (dir.magnitudeSq > (long)node.mSetParam1*node.mSetParam1)
+                        end = start.position+HorizontalOffsetD4(dir,node.mSetParam1);
+                }
+                else
+                {
+                    if (dir.x == 0 && dir.z == 0) dir = start.faceToD4;
+                    end = start.position+HorizontalOffsetD4(dir,node.mOffset);
+                }
+                node.SetVar(PullPoint,Moba.Skill.SkillVar.New().Construct(end));
+                return;
+            }
+        }
+
+        private static bool TryPullTargetD4(Buff buff, out LogicVector3 target)
+        {
+            target = default(LogicVector3);
+            if (buff.enterCarrier == null) return false;
+            List<Moba.Skill.SkillFlow> flows = BattleDriver.Instance.skillFlowMgr.playingFlow;
+            for (int i = 0; i < flows.Count; ++i)
+            {
+                Moba.Skill.SkillFlow flow = flows[i];
+                if (flow.skillInfo != buff.enterCarrier) continue;
+                for (int j = 0; j < flow.runningNode.Count; ++j)
+                {
+                    Moba.Skill.HurtNode hurt = flow.runningNode[j] as Moba.Skill.HurtNode;
+                    if (hurt == null || string.IsNullOrEmpty(hurt.mPosVar)) continue;
+                    Moba.Skill.HurtRequest request = hurt.request as Moba.Skill.HurtRequest;
+                    if (request == null || request.state != Moba.Skill.RequestState.Finishing ||
+                        request.behit.battleActor != buff.owner.battleActor) continue;
+                    Moba.Skill.SkillVar point = hurt.GetVar(PullPoint);
+                    if (point == null || point.GetTransform() == null) continue;
+                    target = point.GetTransform().position;
+                    return true;
                 }
             }
+            return false;
+        }
+
+        private static void CapturePullD4(PullBuffEffect effect)
+        {
+            BaseMoveNode move = effect.mMoveNode;
+            if (move is FollowMoveNode || WemobaHeroFixes.IsWallPush(effect) ||
+                SharkPull(effect,move as NearMoveNode)) return;
+            LogicVector3 point;
+            if (move is TargetPosMoveNode || move is PushMoveNode)
+            {
+                // All shipped Push nodes follow the live dash via TickWallPush.
+                // An interrupted producer must never reuse a pooled buff's old aim.
+                if (!TryPullTargetD4(effect.ownerBuff,out point))
+                {
+                    PullOrigins.Remove(effect);
+                    effect.OnPullMoveEnd();
+                    return;
+                }
+            }
+            else if (move is DirMoveNode)
+            {
+                int x,z;
+                CordicSinCosD4(effect.ownerBuff.mParam2,out x,out z);
+                point = new LogicVector3(x,0,z);
+            }
+            else
+            {
+                point = move.mPullerActor.Transform.position;
+                if (move is BackMoveNode) point = effect.owner.Transform.position-point;
+            }
+            PullOrigins[effect] = point;
+        }
+
+        private static void TickPullD4(PullBuffEffect effect, int frames, int fps)
+        {
+            BaseMoveNode move = effect.mMoveNode;
+            BattleActor actor = effect.owner.battleActor;
+            LogicVector3 src = effect.owner.Transform.position;
+            int step = (int)(Math.Abs((long)effect.effectDesc.iIntParam1)*frames/fps);
+            bool follow = move is FollowMoveNode;
+            bool push = move is PushMoveNode;
+            if ((follow || push) && (move.mPullerActor == null || move.mPullerActor.IsCleanUP ||
+                move.mPullerActor.Transform == null))
+            {
+                effect.OnPullMoveEnd();
+                return;
+            }
+            LogicVector3 target;
+            if (follow) target = move.mPullerActor.Transform.position;
+            else if (!PullOrigins.TryGetValue(effect,out target))
+            {
+                effect.OnPullMoveEnd();
+                return;
+            }
+            LogicVector3 next;
+            bool done = false;
+            if (move is BackMoveNode || move is DirMoveNode)
+                next = src+HorizontalOffsetD4(target,step);
+            else
+            {
+                LogicVector3 from = push ? move.mPullerActor.Transform.position : src;
+                LogicVector3 delta = target-from;
+                delta.y = 0;
+                int gap = effect.mMinDistance;
+                if (push || move is TargetPosMoveNode)
+                {
+                    if (push) step = gap;
+                    done = delta.magnitudeSq <= (long)step*step;
+                    next = done ? target : from+HorizontalOffsetD4(delta,step);
+                }
+                else
+                {
+                    // Near ends at its original anchor. Follow remains live until timeout.
+                    long distance = ISqrt64Hooks(delta.magnitudeSq);
+                    long remaining = Math.Max(0L,distance-gap);
+                    done = !follow && remaining <= step;
+                    next = from+HorizontalOffsetD4(delta,(int)Math.Min(remaining,step));
+                }
+            }
+            next.y = src.y;
+            bool blocked = false;
+            if (move.mRefObstacle)
+            {
+                LogicVector3 clipped = SkillLandingD4(src,next,0,false);
+                blocked = clipped.x != next.x || clipped.z != next.z;
+                next = clipped;
+            }
+            else
+            {
+                if (done) next = ProjectHeroD4(next);
+                if (actor.ActorType == 0) WemobaLanDeterministicMoveAgent.MarkCrossing(actor);
+            }
+            actor.SetActorPosition(next);
+            if (!blocked && !done) return;
+            if (move is NearMoveNode || blocked) move.OnObstacleBlock();
+            if (!(move is NearMoveNode)) effect.OnPullMoveEnd();
+            PullOrigins.Remove(effect);
         }
 
         private static Moba.HeroIconOp.EnemyHeroIconContainer _chargeIcons;
@@ -11014,10 +11320,15 @@ namespace WemobaLan
 
         public static bool InterceptOnlineHeroTimeMoveFlyFrameUpdate(Moba.Skill.HeroTimeMove node, long lLogicDeltaTime)
         {
-            if (ShouldUseAuthoritativeNav() && node != null && !node.isJudgeObstruct &&
-                node.mActor.IsVaild() && node.mActor.battleActor.ActorType == 0 &&
+            if (ShouldUseAuthoritativeNav() && node != null && node.mActor.IsVaild() &&
+                node.mActor.battleActor.ActorType == 0 &&
                 node.logicTransform == node.mActor.battleActor.actorInfo.Transform)
-                WemobaLanDeterministicMoveAgent.MarkCrossing(node.mActor.battleActor);
+            {
+                // This hook precedes the native increment and GetPos write.
+                long blend = (node.timePass+lLogicDeltaTime)*10000L/node.mMovingTime;
+                RecordHeroMoveD4(node.mActor.battleActor,node.GetPos(blend));
+                if (!node.isJudgeObstruct) WemobaLanDeterministicMoveAgent.MarkCrossing(node.mActor.battleActor);
+            }
             if (!WemobaLanSession.IsOnlineGame || node == null || node.logicTransform != null)
             {
                 return false;
@@ -11057,7 +11368,9 @@ namespace WemobaLan
             if (ShouldUseAuthoritativeNav() && node != null && node.logicTransform != null &&
                 node.owner.actor != null && node.logicTransform == node.owner.actor.Transform)
             {
-                if (node.timePass == 0) node.posTo = SkillLandingD4(node.posFrom, node.posTo);
+                if (node.timePass == 0) node.posTo = SkillLandingD4(node.posFrom,node.posTo,0,!node.isJudgeObstruct);
+                if (!node.isJudgeObstruct && node.owner.actor.battleActor.ActorType == 0)
+                    WemobaLanDeterministicMoveAgent.MarkCrossing(node.owner.actor.battleActor);
                 // MoveP2PNode.GetPos extrapolates beyond posTo on the final partial tick.
                 if (node.timePass + lLogicDeltaTime > node.movingTimeLen)
                     node.timePass = node.movingTimeLen - lLogicDeltaTime;
@@ -12213,9 +12526,10 @@ namespace WemobaLan
         public static void OnPreSetDirTransformStart(Moba.Skill.SetDirTransform node)
         {
             WemobaHeroFixes.OnPreSetDirTransformStart(node);
+            if (ShouldUseAuthoritativeNav()) CapturePullPoint(node);
         }
 
-        private static LogicVector3 HorizontalOffsetD4(LogicVector3 dir, int distance)
+        internal static LogicVector3 HorizontalOffsetD4(LogicVector3 dir, int distance)
         {
             long x = dir.x, z = dir.z;
             if (x == 0 && z == 0) return default(LogicVector3);
@@ -12227,44 +12541,120 @@ namespace WemobaLan
             return new LogicVector3((int)(x * distance / length), 0, (int)(z * distance / length));
         }
 
+        internal static int CrossingRangeD4(Moba.Skill.SkillFlow flow, string output,
+            LogicVector3 src, LogicVector3 aim)
+        {
+            int range = flow.skill == null ? 0 : flow.skill.GetAttackDistance();
+            long dx = (long)aim.x-src.x, dz = (long)aim.z-src.z;
+            long sq = dx*dx+dz*dz;
+            int length = (int)ISqrt64Hooks(sq);
+            if ((long)length*length < sq) ++length;
+            // Stored marks and direct position inputs have an explicit range cap.
+            // Fixed movement offsets can exceed the targeting distance. Actor-relative
+            // points can also include body radii or a second local target.
+            List<Moba.Skill.SkillNode> nodes = flow.template.mSkillNodes;
+            for (int i = 0; i < nodes.Count; ++i)
+            {
+                Moba.Skill.ActorPosMark mark = nodes[i] as Moba.Skill.ActorPosMark;
+                if (mark != null && mark.mOpType == 2 && mark.mTargetName == output && range > 0)
+                    return range;
+                Moba.Skill.SetDirTransform set = nodes[i] as Moba.Skill.SetDirTransform;
+                Moba.Skill.GetPositionRoleToward role = nodes[i] as Moba.Skill.GetPositionRoleToward;
+                if (set != null && set.setTo == output && set.mSetTypeParam == 0 && set.mOffset != 0)
+                    return Math.Abs(WemobaHeroFixes.MoveOffsetD4(flow.skillData,set));
+                if (role != null && role.posName == output && role.target == "Attacker")
+                    return Math.Abs(role.deltaDist);
+                Moba.Skill.CreatePosition create = nodes[i] as Moba.Skill.CreatePosition;
+                Moba.Skill.GetActorFrontPos front = nodes[i] as Moba.Skill.GetActorFrontPos;
+                if ((create != null && create.posName == output) || (front != null && front.mPosVarName == output) ||
+                    (role != null && role.posName == output)) return Math.Max(length,range);
+            }
+            return range > 0 ? range : length;
+        }
+
+        private static void RestoreMoveAim(Moba.Skill.HeroTimeMove node)
+        {
+            Moba.Skill.SkillVar output = node.GetVar(node.posToVar);
+            if (output == null || output.type != Moba.Skill.SkillVarType.Transform) return;
+            LogicTransform result = output.GetTransform();
+            if (result == null) return;
+            List<Moba.Skill.SkillNode> nodes = node.owner.template.mSkillNodes;
+            for (int i = 0; i < nodes.Count; ++i)
+            {
+                Moba.Skill.CreatePosition create = nodes[i] as Moba.Skill.CreatePosition;
+                if (create != null && create.posName == node.posToVar)
+                {
+                    LogicTransform src = node.GetVar(create.player).GetTransform();
+                    Moba.Skill.SkillVar target = node.GetVar(create.target);
+                    LogicTransform dst = target == null ? null : target.GetTransform();
+                    result.position = dst == null ? src.position + HorizontalOffsetD4(src.faceToD4,create.deltaDist)
+                        : dst.position + HorizontalOffsetD4(src.position-dst.position,
+                            create.backOfHit ? -create.deltaDist : create.deltaDist);
+                    return;
+                }
+                Moba.Skill.SetDirTransform set = nodes[i] as Moba.Skill.SetDirTransform;
+                if (set != null && set.setTo == node.posToVar && set.mSetTypeParam == 0)
+                {
+                    LogicTransform start = node.GetVar(set.startPoint).GetTransform();
+                    LogicVector3 dir = node.GetVar(set.faceToPoint).GetTransform().position - start.position;
+                    if (dir.x == 0 && dir.z == 0) dir = start.faceToD4;
+                    result.faceToD4 = HorizontalOffsetD4(dir,10000);
+                    result.position = start.position + HorizontalOffsetD4(dir,WemobaHeroFixes.MoveOffsetD4(node.owner.skillData,set));
+                    return;
+                }
+                Moba.Skill.GetActorFrontPos front = nodes[i] as Moba.Skill.GetActorFrontPos;
+                if (front != null && front.mPosVarName == node.posToVar)
+                {
+                    BattleActor mover = node.GetVar(front.mMoveVarName).GetActor();
+                    Moba.Skill.SkillVar target = node.GetVar(front.mTargetVarName);
+                    BattleActor other = target.GetActor();
+                    LogicVector3 dst = target.GetTransform().position;
+                    int offset = front.mDistance;
+                    if (front.bUseMoveActorRadius) offset += (int)mover.radius;
+                    if (front.bUseTargetActorRadius && other != null) offset += (int)other.radius;
+                    result.position = dst + HorizontalOffsetD4(mover.actorInfo.Transform.position-dst,offset);
+                    return;
+                }
+            }
+        }
+
         public static void OnPreHeroTimeMoveStart(Moba.Skill.HeroTimeMove node)
         {
-            if (ShouldUseAuthoritativeNav() && !node.isJudgeObstruct && node.owner.skill != null)
+            if (ShouldUseAuthoritativeNav())
             {
-                int group = node.owner.skillData.iSkillId / 100;
-                if (group == 19201 && node.posToVar == "FrontPos")
+                Moba.Skill.SkillVar mover = node.GetVar(node.mActorName);
+                BattleActor actor = mover == null ? null : mover.GetActor();
+                if (actor != null && actor.ActorType == 0)
+                    LastHeroMovePosD4.Add(new HeroMoveD4 { Node=node, Actor=actor,
+                        Position=actor.actorInfo.Transform.position });
+                if (node.owner.skill != null && (!node.isJudgeObstruct || node.mIsSpeedMove))
+                    RestoreMoveAim(node);
+                if (node.mIsSpeedMove)
                 {
-                    // CreatePosition samples the walking mesh before the jump. Rebuild
-                    // its offset and allow the far bank only up to the actual target.
-                    List<Moba.Skill.SkillNode> nodes = node.owner.template.mSkillNodes;
-                    for (int i = 0; i < nodes.Count; ++i)
+                    // NodeCloneHelper restores all three fields from the template on reuse.
+                    node.mIsSpeedMove = false;
+                    node.movingTimeLen = 1000L;
+                    if (actor == null) return; // Native OnStart rejects the missing actor.
+                    LogicVector3 src = actor.actorInfo.Transform.position;
+                    Moba.Skill.SkillVar target = node.GetVar(node.posToVar);
+                    LogicTransform end = target == null ? null : target.GetTransform();
+                    long speed = node.mIsUserAttriSpeed ? WemobaLanDeterministicMoveAgent.RunSpeedD4(
+                        actor.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_MOVE_SPEED)) : node.mSpeed;
+                    bool obstruct = node.isJudgeObstruct;
+                    // The response restores the template flag and records the actual hit.
+                    node.isJudgeObstruct = false;
+                    if (speed <= 0 || end == null)
                     {
-                        Moba.Skill.CreatePosition create = nodes[i] as Moba.Skill.CreatePosition;
-                        if (create == null || create.posName != node.posToVar) continue;
-                        LogicVector3 src = node.GetVar(create.player).GetTransform().position;
-                        LogicVector3 target = node.GetVar(create.target).GetTransform().position;
-                        LogicVector3 toward = src - target;
-                        toward.y = 0;
-                        LogicVector3 aim = target + HorizontalOffsetD4(toward, create.backOfHit ? -create.deltaDist : create.deltaDist);
-                        int range = (int)ISqrt64Hooks(toward.magnitudeSq);
-                        node.GetVar(node.posToVar).GetTransform().position = SkillLandingD4(src, aim, range);
-                        break;
+                        // A missing target must not become a dash to world zero.
+                        node.posToVar = "WemobaStationaryMove";
+                        node.SetVar(node.posToVar,Moba.Skill.SkillVar.New().Construct(src));
                     }
-                }
-                else if (group == 17601 && node.posToVar == "TPos")
-                {
-                    // SetDirTransform normalizes via float magnitudeD4. Use the same
-                    // authored offset with a horizontal D4 direction for this dash.
-                    List<Moba.Skill.SkillNode> nodes = node.owner.template.mSkillNodes;
-                    for (int i = 0; i < nodes.Count; ++i)
+                    else
                     {
-                        Moba.Skill.SetDirTransform set = nodes[i] as Moba.Skill.SetDirTransform;
-                        if (set == null || set.setTo != node.posToVar || set.mSetTypeParam != 0) continue;
-                        LogicTransform start = node.GetVar(set.startPoint).GetTransform();
-                        LogicVector3 dir = node.GetVar(set.faceToPoint).GetTransform().position - start.position;
-                        if (dir.x == 0 && dir.z == 0) dir = start.faceToD4;
-                        node.GetVar(node.posToVar).GetTransform().position = start.position + HorizontalOffsetD4(dir, set.mOffset);
-                        break;
+                        LogicVector3 aim = obstruct ? SkillLandingD4(src,end.position,0,false) : end.position;
+                        long x = (long)aim.x-src.x, z = (long)aim.z-src.z;
+                        long dur = ISqrt64Hooks(x*x+z*z)*10000L/speed;
+                        node.movingTimeLen = dur <= 0L ? 1000L : dur;
                     }
                 }
             }
@@ -12282,30 +12672,34 @@ namespace WemobaLan
                 outTrans.faceToD4 = dir;
                 outTrans.position = FlashLanding(targetTrans.position, dir);
             }
-            else if (ShouldUseAuthoritativeNav() && node.target == "Attacker" && node.posName == "TargetPos")
+            else if (ShouldUseAuthoritativeNav())
             {
-                // Caster-relative displacements are sampled within 4 m by stock code.
-                // Stock GetPositionRoleToward already scaled outTrans.faceToD4 in-place via ProductD4(deltaDist);
-                // recompute from unit targetTrans.faceToD4 on a local copy to avoid squaring deltaDist.
-                LogicVector3 dir = node.frontOfHit ? targetTrans.faceToD4 : targetTrans.faceToD4 * -1;
-                outTrans.position = targetTrans.position + dir.ProductD4(node.deltaDist);
+                // Use the producer's live input, including a local RangeHit actor on chained jumps.
+                int offset = node.frontOfHit ? node.deltaDist : -node.deltaDist;
+                outTrans.position = targetTrans.position + HorizontalOffsetD4(targetTrans.faceToD4,offset);
             }
             WemobaHeroFixes.OnPostGetPositionRoleToward(node, targetTrans, outTrans);
         }
 
         public static bool PreserveTeleportAim(Moba.Skill.TeleportNode node)
         {
+            if (node.owner.skill != null && node.owner.skillData.iSkillId == FlashId)
+                WemobaCastContinuation.BindFlash(node.owner);
             return ShouldUseAuthoritativeNav() && !node.mTargetNameIsActor &&
                 node.mActor.IsVaild() && node.mActor.battleActor.ActorType == 0;
         }
 
         public static bool ResolveTeleportLanding(Moba.Skill.TeleportNode node)
         {
+            // DoTeleport runs synchronously. Drain observes the committed coordinates
+            // after SkillFlowMgr.Update, including the native offline position write.
+            if (node.owner.skill != null && node.owner.skillData.iSkillId == FlashId)
+                WemobaCastContinuation.FlashLanded(node.owner);
             if (!ShouldUseAuthoritativeNav() || node.mActor.battleActor.ActorType != 0) return false;
             BattleActor actor = node.mActor.battleActor;
             LogicVector3 src = actor.actorInfo.Transform.position;
-            int range = !node.mTargetNameIsActor && node.mDestName == "Target" && node.owner.skill != null
-                ? node.owner.skill.GetAttackDistance() : 0;
+            int range = node.mTargetNameIsActor || (node.owner.skill != null && node.owner.skillData.iSkillId == FlashId)
+                ? 0 : CrossingRangeD4(node.owner,node.mDestName,src,node.mPos);
             node.mPos = SkillLandingD4(src, node.mPos, range);
             if (node.setRot)
             {
@@ -12314,6 +12708,7 @@ namespace WemobaLan
             }
             // GoOut publishes this exact D4 point as EndPos.
             actor.SetActorPosition(node.mPos);
+            RecordHeroMoveD4(actor,node.mPos);
             WemobaLanDeterministicMoveAgent.MarkCrossing(actor);
             return true;
         }
@@ -12501,6 +12896,13 @@ namespace WemobaLan
         {
             string xml = WemobaDataOverlay.ResolveSkillFlowXml(origXml, path);
             if (xml != null && path != null &&
+                (path.EndsWith("h_haidaoshen_skill01_fire", StringComparison.OrdinalIgnoreCase) ||
+                 path.EndsWith("h_haidaoshen_skill01_fire.xml", StringComparison.OrdinalIgnoreCase)))
+            {
+                const string radius = "<var name=\"mExtDogfaceRadius\" desc=\"额外检测小兵距离\" type=\"System.Int32\" val=\"";
+                return xml.Replace(radius + "5000\"", radius + "8500\"");
+            }
+            if (xml != null && path != null &&
                 (path.EndsWith("h_huniu_skilla03_fire", StringComparison.OrdinalIgnoreCase) ||
                  path.EndsWith("h_huniu_skilla03_fire.xml", StringComparison.OrdinalIgnoreCase)))
             {
@@ -12532,6 +12934,7 @@ namespace WemobaLan
 
         public static void OnBeforePlaySkillFlow(Moba.Skill.MobaSkill skill)
         {
+            WemobaHeroFixes.AlignHookWidth(skill);
             WemobaHeroFixes.OnBeforeParseAndPlaySkillFlow(skill);
         }
 
@@ -12595,6 +12998,15 @@ namespace WemobaLan
         private static readonly Dictionary<int, PendingCast> PendingCasts = new Dictionary<int, PendingCast>();
         private static FieldInfo _finishedHandlers;
         private static Delegate _castFinished;
+
+        internal static bool FlashQueued(BattleActor actor)
+        {
+            PendingCast pending;
+            return PendingCasts.TryGetValue(actor.ActorId,out pending) && pending.Command != null &&
+                pending.Skill.skillData.iSkillId == FlashId && pending.Command.seqID == pending.Sequence &&
+                pending.Command.mobaSkill == pending.Skill &&
+                actor.m_AISystem.GetAICmdSystem().HasCurFrameCmd(Bev_Command.BEVCMD_CASTSKILL);
+        }
 
         private static void TrackCastExecution(Moba.Skill.MobaSkill skill, int instance)
         {
@@ -13202,6 +13614,7 @@ namespace WemobaLan
 
         public static void OnLocalDriverDeInit()
         {
+            WemobaCameraSwipe.EndBattle();
             WemobaDataOverlay.EndLocalChargePeriods();
             WemobaSuperCreepSystem.Reset();
             WemobaInputBuffer.ResetForBattle();

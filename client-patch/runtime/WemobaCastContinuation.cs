@@ -13,7 +13,7 @@ namespace WemobaLan
         {
             internal int ActorId, SourceSkillId, SourceInstId, SourceFlowGuid, NextSkillId, ExpireFrame;
             internal bool Manual;
-            internal LogicVector3 Position, Direction;
+            internal LogicVector3 Position, Direction, Origin;
         }
 
         // One slot per caster. Only the ordered list is iterated, in command arrival order.
@@ -83,7 +83,9 @@ namespace WemobaLan
 
         internal static void Arrow(SkillFlow flow)
         {
-            if (flow.skill != null && WemobaFlashPolicy.Tier(flow.skillData.iSkillId) == WemobaFlashPolicy.A3)
+            if (flow.skill == null) return;
+            int tier = WemobaFlashPolicy.Tier(flow.skillData.iSkillId);
+            if (tier == WemobaFlashPolicy.A3 || tier == WemobaFlashPolicy.Hook)
                 Allocated[flow.actor.battleActor.ActorId] = flow.iGuid;
         }
 
@@ -115,9 +117,57 @@ namespace WemobaLan
                 !actor.actorInfo.attrib.GetState(ActorStateType.EPSI_CAN_NOT_SPELL_ATTACK);
         }
 
+        internal static void BindFlash(SkillFlow flow)
+        {
+            for (int i = 0; i < Queue.Count; ++i)
+            {
+                Pending p = Queue[i];
+                if (p.ActorId != flow.actor.battleActor.ActorId || p.SourceSkillId != LanHooks.FlashId ||
+                    p.SourceFlowGuid != 0) continue;
+                p.SourceFlowGuid = flow.iGuid;
+                p.SourceInstId = flow.skillInfo.iInstId;
+                Queue[i] = p;
+            }
+        }
+
+        internal static void FlashLanded(SkillFlow flow)
+        {
+            Landed[flow.actor.battleActor.ActorId] = flow.iGuid;
+        }
+
+        private static bool AfterFlash(BattleActor actor, BattleInputArgs_PlaySkill args)
+        {
+            if (draining || (LanHooks.ShouldUseAuthoritativeNav() && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame))
+                return false;
+            MobaSkill flash = actor.behavior.FindSkillById(LanHooks.FlashId);
+            if (flash == null || flash.skillData.iSkillId != LanHooks.FlashId) return false;
+            // Flash finishes its 200 D4 attack state before its teleport response.
+            // Track the actual node through this gap, not the current SkillLS alone.
+            for (int i = flash.playingFlows.Count-1; i >= 0; --i)
+            {
+                SkillFlowHandle handle = flash.playingFlows[i];
+                if (!handle.IsValid() || handle.flow.state != SkillFlowState.Running ||
+                    HasLanded(handle.flow)) continue;
+                SkillFlow flow = handle.flow;
+                for (int j = 0; j < flow.runningNode.Count; ++j)
+                {
+                    SkillNode node = flow.runningNode[j];
+                    if (!(node is TeleportNode || node is NormalAttack) || node.bIsEnd ||
+                        node.CurrState != NodeState.Running) continue;
+                    Enqueue(actor,flow,args);
+                    return true;
+                }
+            }
+            // Two inputs in the same frame can precede BevActionSkill.OnEnter.
+            if (!LanHooks.FlashQueued(actor)) return false;
+            Enqueue(actor,null,args);
+            return true;
+        }
+
         internal static bool Direct(AISystem ai, BattleInputArgs_PlaySkill args)
         {
             int id = args.skillID;
+            if (WemobaFlashPolicy.Tier(id) == WemobaFlashPolicy.Hook) return AfterFlash(ai.m_Owner,args);
             int group = id / 100;
             bool displacement = group == 17601 || group == 16002 || group == 16012;
             if (id != 7000001 && (id % 100 > 4 || (!displacement && group != 15402 && group != 16311 &&
@@ -145,8 +195,9 @@ namespace WemobaLan
             if (next == null || next.skillData.iSkillId != args.skillID || next.iRestCoolDownFrames > 0 ||
                 !next.mConsume.IsEnough()) return;
             Clear(actor.ActorId);
-            Queue.Add(new Pending { ActorId = actor.ActorId, SourceSkillId = flow.skillData.iSkillId,
-                SourceInstId = flow.skillInfo.iInstId, SourceFlowGuid = flow.iGuid, NextSkillId = args.skillID,
+            Queue.Add(new Pending { ActorId = actor.ActorId, SourceSkillId = flow == null ? LanHooks.FlashId : flow.skillData.iSkillId,
+                SourceInstId = flow == null ? 0 : flow.skillInfo.iInstId, SourceFlowGuid = flow == null ? 0 : flow.iGuid,
+                NextSkillId = args.skillID, Origin = actor.actorInfo.Transform.position,
                 ExpireFrame = actor.OwnerBattle.FrameCount + 15, Manual = args.bManual,
                 Position = args.dst, Direction = args.dir });
             WemobaInputBuffer.Accept(actor.ActorId, args.skillID);
@@ -173,9 +224,16 @@ namespace WemobaLan
                     LogicState state = actor.behavior.logicMovement.state;
                     SkillFlow flow = Source(state);
                     bool flash = p.NextSkillId == LanHooks.FlashId;
-                    bool ready = flash ? Matches(Landed, p.ActorId, p.SourceFlowGuid) :
+                    bool hook = p.SourceSkillId == LanHooks.FlashId;
+                    bool ready = flash || hook ? Matches(Landed, p.ActorId, p.SourceFlowGuid) :
                         Matches(Damage, p.ActorId, p.SourceFlowGuid) && Matches(Windup, p.ActorId, p.SourceFlowGuid);
-                    if (flow == null ? (!ready || state == null || state.stateId != ActorStateId.Standing) :
+                    if (hook && !ready && (flow == null || flow.skillData.iSkillId == LanHooks.FlashId))
+                    {
+                        ++i;
+                        continue;
+                    }
+                    if (flow == null ? (!ready || state == null || (state.stateId != ActorStateId.Standing &&
+                        !(hook && state.stateId == ActorStateId.Running))) :
                         (flow.iGuid != p.SourceFlowGuid || flow.skillInfo.iInstId != p.SourceInstId ||
                          flow.skillData.iSkillId != p.SourceSkillId))
                     {
@@ -190,6 +248,11 @@ namespace WemobaLan
                     Queue.RemoveAt(i);
                     MobaSkill next = actor.behavior.FindSkillById(p.NextSkillId);
                     if (next == null || next.skillData.iSkillId != p.NextSkillId) continue;
+                    if (hook)
+                    {
+                        if (next.iRestCoolDownFrames > 0 || !next.mConsume.IsEnough()) continue;
+                        if (p.Manual) p.Position = WemobaFlashIntent.RebaseHook(p.Position,p.Origin,actor.actorInfo.Transform.position);
+                    }
                     Dispatched[p.ActorId] = frame;
                     BattleInputArgs_PlaySkill args = new BattleInputArgs_PlaySkill();
                     args.Init(p.NextSkillId, p.Manual, p.Position, p.Direction);
@@ -213,6 +276,63 @@ namespace WemobaLan
         public static void OnAfterSkillLogicUpdate() { WemobaCastContinuation.Drain(); }
         public static void OnAfterWindup(SNAttack node) { WemobaCastContinuation.AttackStage(node.owner, false); }
         public static void OnArrowAllocation(SkillFlow flow) { WemobaCastContinuation.Arrow(flow); }
-        public static void OnAfterHeroMove(HeroTimeMove node) { WemobaCastContinuation.EndMove(node); }
+
+        private struct HeroMoveD4
+        {
+            internal HeroTimeMove Node;
+            internal BattleActor Actor;
+            internal LogicVector3 Position;
+        }
+
+        // Ordered by start, including overlapping moves in the same frame.
+        private static readonly List<HeroMoveD4> LastHeroMovePosD4 = new List<HeroMoveD4>(10);
+
+        internal static void RecordHeroMoveD4(BattleActor actor, LogicVector3 position)
+        {
+            for (int i = 0; i < LastHeroMovePosD4.Count; ++i)
+            {
+                HeroMoveD4 move = LastHeroMovePosD4[i];
+                if (move.Actor != actor) continue;
+                move.Position = position;
+                LastHeroMovePosD4[i] = move;
+            }
+        }
+
+        // OnEndMove calls GetPositionAround before writing the sampled Vector3.
+        // Capture at that boundary, never on a GetActorPosition read: the stop
+        // reporter can read the rounded value again before OnAfterHeroMove.
+        private static void SnapshotHeroMovesBeforeSample()
+        {
+            if (LastHeroMovePosD4.Count == 0 || !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame) return;
+            for (int i = 0; i < LastHeroMovePosD4.Count; ++i)
+            {
+                HeroMoveD4 move = LastHeroMovePosD4[i];
+                if (!move.Node.mActor.IsVaild() || move.Node.mActor.battleActor != move.Actor) continue;
+                move.Position = move.Actor.actorInfo.Transform.position;
+                LastHeroMovePosD4[i] = move;
+            }
+        }
+
+        public static void OnAfterHeroMove(HeroTimeMove node)
+        {
+            for (int i = LastHeroMovePosD4.Count-1; i >= 0; --i)
+            {
+                HeroMoveD4 move = LastHeroMovePosD4[i];
+                if (move.Node != node) continue;
+                LastHeroMovePosD4.RemoveAt(i);
+                BattleActor actor = move.Actor;
+                // Only local self ops perform the native float write. The snapshot
+                // already includes any later displacement during EndWait or cancellation.
+                if (ShouldUseAuthoritativeNav() && node.mActor.IsVaild() &&
+                    node.mActor.battleActor == actor && actor.ActorType == 0 &&
+                    actor.mRunBehavior.GetSelfOp() != null)
+                {
+                    LogicVector3 exact = move.Position;
+                    actor.SetActorPosition(IsHeroSafeD4(exact.x,exact.z) ? exact : ProjectHeroD4(exact));
+                }
+                break;
+            }
+            WemobaCastContinuation.EndMove(node);
+        }
     }
 }

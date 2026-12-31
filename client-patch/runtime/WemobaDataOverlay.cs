@@ -16,11 +16,12 @@ namespace WemobaLan
     ///   tdr/ini.bytes                      (optional UTF-8 language table override)
     ///   skillflow/<logical_path>.xml       (plain UTF-8 XML matching SkillFlowTemplate path, e.g. skillflow/hero/...)
     ///
-    /// When the overlay directory does not exist or contains no files, ActiveDataHash is "" and
-    /// all hooks short-circuit with zero filesystem overhead, keeping 100% vanilla behavior.
+    /// Built-in combat rules contribute to ActiveDataHash even without external files.
     /// </summary>
     public static class WemobaDataOverlay
     {
+        internal const string CleanseDescription = "立即解除可驱散的控制效果，并获得1.5秒霸体，期间免疫控制效果。";
+
         internal static void EnsurePoseidonInRoster()
         {
             if (GodxRankedLocal.IsRankedDraft() || !MAMI.CoreEntry.gameContext.IDIPInfo.IsHeroShow(59)) return;
@@ -211,6 +212,7 @@ namespace WemobaLan
                     _spawnerCount = 0;
                     _mapDictOverridePath = "";
                 }
+                SetBalanceHash(0, "");
                 _initialized = true;
             }
         }
@@ -304,7 +306,6 @@ namespace WemobaLan
             _spawnerCount = SpawnerFiles.Count;
 
             baseHashLines = hashLines;
-            SetBalanceHash(0, "");
         }
 
         private static List<string> baseHashLines = new List<string>();
@@ -312,24 +313,21 @@ namespace WemobaLan
         internal static void SetBalanceHash(int rev, string sha)
         {
             List<string> hashLines = new List<string>(baseHashLines);
+            hashLines.Add("combat|v26.2|purify:15000:89:1|hook:8500");
             if (rev > 0 && sha.Length > 0) hashLines.Add("balance_patch|" + rev + "|" + sha);
-            _activeDataHash = "";
-            if (hashLines.Count > 0)
+            SortStringsOrdinal(hashLines);
+            StringBuilder sb = new StringBuilder(hashLines.Count * 80);
+            for (int i = 0; i < hashLines.Count; i++)
             {
-                SortStringsOrdinal(hashLines);
-                StringBuilder sb = new StringBuilder(hashLines.Count * 80);
-                for (int i = 0; i < hashLines.Count; i++)
-                {
-                    sb.Append(hashLines[i]);
-                    sb.Append('\n');
-                }
-                string fullHex = ComputeSha256Hex(Encoding.UTF8.GetBytes(sb.ToString()));
-                _activeDataHash = fullHex.Substring(0, 16);
-                Debug.Log("[WemobaDataOverlay] Active overlay loaded: tdr=" + _tdrCount +
-                    ", skillflow=" + _skillFlowCount + ", bevtree=" + _bevTreeCount +
-                    ", spawner=" + _spawnerCount + ", mapdict=" + (_mapDictOverridePath.Length > 0 ? 1 : 0) +
-                    ", data_hash=" + _activeDataHash + ", root=" + _overlayRoot);
+                sb.Append(hashLines[i]);
+                sb.Append('\n');
             }
+            string fullHex = ComputeSha256Hex(Encoding.UTF8.GetBytes(sb.ToString()));
+            _activeDataHash = fullHex.Substring(0, 16);
+            Debug.Log("[WemobaDataOverlay] Active overlay loaded: tdr=" + _tdrCount +
+                ", skillflow=" + _skillFlowCount + ", bevtree=" + _bevTreeCount +
+                ", spawner=" + _spawnerCount + ", mapdict=" + (_mapDictOverridePath.Length > 0 ? 1 : 0) +
+                ", data_hash=" + _activeDataHash + ", root=" + _overlayRoot);
         }
 
         private static string GetStemName(string fullPath)
@@ -667,10 +665,23 @@ namespace WemobaLan
         /// </summary>
         public static void InjectBackportedTdrRows(GameDataMgr dm)
         {
-            if (_backportedTdrInjected || dm == null || dm.gameTables == null)
+            if (dm == null || dm.gameTables == null)
             {
                 return;
             }
+            // Reapply on TDR reload, independently of the one-shot skin injection.
+            BuffDescCompress cleanse = ((GameData<DataKey1, BuffDescCompress>)
+                dm.gameTables[typeof(BuffDescCompress).GetHashCode()]).dataTable[DataKey1.Key(30000008)];
+            cleanse.iBuffTime = 15000;
+            BuffEffectDescCompress endure = cleanse.astEffects[0];
+            endure.bType = (byte)BuffEffectType.BET_ENDURE_EFFECT;
+            endure.iIntParam1 = 1;
+            endure.szStringParam1 = 0; // DescCompressHelper reserves index zero for "".
+            SummonerSkillDesc tipRow = ((GameData<DataKey1, SummonerSkillDesc>)
+                dm.gameTables[typeof(SummonerSkillDesc).GetHashCode()]).dataTable[DataKey1.Key(24000005)];
+            tipRow.szSkillDesc = new byte[SummonerSkillDesc.LENGTH_szSkillDesc];
+            GameDataMgr.StringToDBBytes(tipRow.szSkillDesc, CleanseDescription);
+            if (_backportedTdrInjected) return;
             _backportedTdrInjected = true;
             // #90: keep the native AttackCount target, icon and 190001 lifetime.
             // Unequal thresholds fire twice, so change both ends of the cycle.
