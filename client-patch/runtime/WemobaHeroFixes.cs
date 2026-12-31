@@ -2042,7 +2042,7 @@ namespace WemobaLan
                 return;
             }
 
-            // P2 #57 科技之神 S2 range 6.0m -> 9.0m (150%), R cooldown 80s -> 30s.
+            // P2 #57 科技之神 S2 range 6.0m -> 9.0m (150%), R cooldown 80s -> 40s.
             if (sid >= 1570200 && sid <= 1570204)
             {
                 data.iDist = 90000;
@@ -2051,8 +2051,8 @@ namespace WemobaLan
             }
             if (sid >= 1570300 && sid <= 1570302)
             {
-                data.iCoolDown = 300000;
-                data.fCoolDown = 30.0f;
+                data.iCoolDown = 400000;
+                data.fCoolDown = 40.0f;
                 return;
             }
 
