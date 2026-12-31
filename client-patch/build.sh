@@ -610,16 +610,19 @@ fi
 OVERLAY_ARGS=()
 IOS_LOSSLESS_MANIFEST=""
 if [[ "${IOS_LOSSLESS_ASSETS}" == "1" ]]; then
-  if [[ ! -f "${IOS_IPA}" ]]; then
-    echo "[ERROR] IOS_LOSSLESS_ASSETS=1 but IOS_IPA missing: ${IOS_IPA}" >&2
+  IOS_LOSSLESS_CACHE_DIR="${OUT_DIR}/.ios-lossless-cache"
+  IOS_LOSSLESS_MANIFEST="${IOS_LOSSLESS_CACHE_DIR}/manifest.json"
+  if [[ -f "${IOS_IPA}" ]]; then
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/patch_ios_lossless_assets.py" \
+      --ipa "${IOS_IPA}" \
+      --base-apk "${BASE_APK}" \
+      --out-dir "${IOS_LOSSLESS_CACHE_DIR}"
+  elif [[ -f "${IOS_LOSSLESS_MANIFEST}" ]]; then
+    echo "  [CACHE HIT] IOS_IPA missing (${IOS_IPA}); reusing prebuilt .ios-lossless-cache manifest."
+  else
+    echo "[ERROR] IOS_LOSSLESS_ASSETS=1 but IOS_IPA missing: ${IOS_IPA} (and no cached manifest at ${IOS_LOSSLESS_MANIFEST})" >&2
     exit 1
   fi
-  IOS_LOSSLESS_CACHE_DIR="${OUT_DIR}/.ios-lossless-cache"
-  "${PYTHON_BIN}" "${SCRIPT_DIR}/patcher/patch_ios_lossless_assets.py" \
-    --ipa "${IOS_IPA}" \
-    --base-apk "${BASE_APK}" \
-    --out-dir "${IOS_LOSSLESS_CACHE_DIR}"
-  IOS_LOSSLESS_MANIFEST="${IOS_LOSSLESS_CACHE_DIR}/manifest.json"
   OVERLAY_ARGS+=("--overlay-manifest=${IOS_LOSSLESS_MANIFEST}")
 fi
 
