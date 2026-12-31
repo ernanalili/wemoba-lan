@@ -426,8 +426,10 @@ namespace WemobaLan
                     Vector3 center = card.transform.localPosition;
                     float bottom = center.y - card.height * 0.5f;
                     float mid = bg.localPosition.x + center.x;
-                    card.height += 276;
-                    card.transform.localPosition = center - new Vector3(0f, 138f, 0f);
+                    card.height += 360;
+                    card.transform.localPosition = center - new Vector3(0f, 180f, 0f);
+                    if (card.GetComponent(typeof(Collider)) == null) NGUITools.AddWidgetCollider(card.gameObject, true);
+                    BindDragScrollView(card.gameObject, scroll);
                     _marginSlider = WemobaCameraSwipe.CloneSlider(root.gameObject, ctrl.m_BGMusicVolumeProgress,
                         "WemobaSkillMargin", mid - 232f, bottom - 56f, 17, out _marginTitle);
                     EventDelegate.Add(_marginSlider.onChange, MarginChanged);
@@ -439,9 +441,15 @@ namespace WemobaLan
                     break;
                 }
             }
+            if (scroll != null)
+            {
+                scroll.movement = UIScrollView.Movement.Vertical;
+                scroll.mDisableMove = false;
+                scroll.disableDragIfFits = false;
+            }
             RefreshMarginControls();
             RefreshOperationRows();
-            scroll.UpdateScrollbars(true);
+            if (scroll != null) scroll.UpdateScrollbars(true);
         }
 
         internal static void RefreshMarginControls()
@@ -501,8 +509,8 @@ namespace WemobaLan
             }
             GameObject spacer = NGUITools.AddChild(rows);
             spacer.name = "BottomSpacer";
-            spacer.transform.localPosition = new Vector3(96f, -276f, 0f);
-            ((UIWidget)spacer.AddComponent(typeof(UIWidget))).SetDimensions(100, 36);
+            spacer.transform.localPosition = new Vector3(96f, -350f, 0f);
+            ((UIWidget)spacer.AddComponent(typeof(UIWidget))).SetDimensions(100, 64);
             BindDragScrollView(rows, scroll);
         }
 
