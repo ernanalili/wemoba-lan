@@ -1235,6 +1235,23 @@ namespace WemobaLan
             return true;
         }
 
+        private static void RecordDwarfUltStart(BattleActor caster)
+        {
+            if (caster == null || caster.actorInfo == null || caster.actorInfo.iRole != 47) return;
+            int now = BuildingHitFrame(caster);
+            int slot = -1;
+            int freeSlot = -1;
+            for (int i = 0; i < _dwarfUltStates.Length; i++)
+            {
+                if (_dwarfUltStates[i].ActorId == caster.ActorId) { slot = i; break; }
+                if (freeSlot < 0 && _dwarfUltStates[i].ActorId == 0) freeSlot = i;
+            }
+            if (slot < 0) slot = (freeSlot >= 0) ? freeSlot : 0;
+            _dwarfUltStates[slot].ActorId = caster.ActorId;
+            _dwarfUltStates[slot].StartFrame = now;
+            _dwarfUltStates[slot].LastRefreshFrame = now;
+        }
+
         private static void TryRefreshDwarfUlt(BattleActor attacker, BattleActor target)
         {
             if (attacker == null || target == null || attacker.actorInfo == null ||
@@ -2362,6 +2379,11 @@ namespace WemobaLan
                 return;
             }
             int id = skill.skillData.iSkillId;
+            // P3 #47 矮人之神 R (1470300..1470302): lock exact cast frame so the 10.0s hard cap never drifts.
+            if (id >= 1470300 && id <= 1470302)
+            {
+                RecordDwarfUltStart(skill.owner.battleActor);
+            }
             // P3 #97 叶晓晓 S1 (1970100..1970104, 1.0s) & R (1970300..1970302, 1.5s):
             // reuse #23 剑魔's native BET_WUDI_EFFECT (123031, model-free invuln + untargetable).
             if (id >= 1970100 && id <= 1970104 && skill.owner.behavior != null)
