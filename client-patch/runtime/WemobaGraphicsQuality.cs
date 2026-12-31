@@ -10,6 +10,7 @@ namespace WemobaLan
     {
         private const string PrefPictureToggleKey = "Wemoba_PictureToggle_v1";
         private const string PrefFrameRateKey = "Wemoba_FrameRate_v1";
+        private const string PrefCharOutlineKey = "Wemoba_CharOutline_v1";
 
         // PictureToggle values (matching original SystemSetingsCtrl.PictureLevel):
         //   2 = Low (省电), 0 = Middle (流畅), 1 = High (清晰), 3 = 高清 (SD, default), 4 = HD
@@ -21,6 +22,151 @@ namespace WemobaLan
 
         private static bool _frameRateLoaded = false;
         private static int _cachedFrameRate = (int)SystemSetingsConstant.FrameRateType.eFrame60;
+
+        private static bool _charOutlineLoaded = false;
+        private static bool _cachedCharOutline = true;
+        private static bool _outlineDirty = false;
+        private static int _nextOutlineFrame = 0;
+        private static Shader _noOutlineOpaque;
+        private static Shader _noOutlineTransparent;
+        private static readonly Dictionary<int, OutlineBackup> _outlineBackups = new Dictionary<int, OutlineBackup>(64);
+
+        private struct OutlineBackup
+        {
+            internal Material Mat;
+            internal Shader OrigShader;
+            internal bool HasSize;
+            internal float OrigSize;
+        }
+
+        public static bool IsCharOutlineEnabled()
+        {
+            if (!_charOutlineLoaded)
+            {
+                _cachedCharOutline = PlayerPrefs.GetInt(PrefCharOutlineKey, 1) != 0;
+                _charOutlineLoaded = true;
+            }
+            return _cachedCharOutline;
+        }
+
+        public static void SetCharOutlineEnabled(bool enabled)
+        {
+            _charOutlineLoaded = true;
+            _cachedCharOutline = enabled;
+            try
+            {
+                PlayerPrefs.SetInt(PrefCharOutlineKey, enabled ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+            catch
+            {
+            }
+            _outlineDirty = true;
+            _nextOutlineFrame = 0;
+        }
+
+        private static void RestoreOutlines()
+        {
+            if (_outlineBackups.Count == 0) return;
+            foreach (KeyValuePair<int, OutlineBackup> kv in _outlineBackups)
+            {
+                OutlineBackup b = kv.Value;
+                if (b.Mat == null) continue;
+                if (b.OrigShader != null && b.Mat.shader != b.OrigShader)
+                    b.Mat.shader = b.OrigShader;
+                if (b.HasSize && b.Mat.HasProperty("_OutLightSize"))
+                    b.Mat.SetFloat("_OutLightSize", b.OrigSize);
+            }
+            _outlineBackups.Clear();
+        }
+
+        private static void ApplyOutlineToRenderer(Renderer r)
+        {
+            if (r == null) return;
+            Material[] mats = r.sharedMaterials;
+            if (mats == null) return;
+            for (int i = 0; i < mats.Length; ++i)
+            {
+                Material m = mats[i];
+                if (m == null || m.shader == null) continue;
+                string sn = m.shader.name;
+                Shader target = null;
+                if (sn == "Moba/Charater-Low Quality")
+                {
+                    if (_noOutlineOpaque == null) _noOutlineOpaque = Shader.Find("Moba/Charater-Low Quality-NoOutLine");
+                    target = _noOutlineOpaque;
+                }
+                else if (sn == "Moba/Charater-Low Quality-Transparent")
+                {
+                    if (_noOutlineTransparent == null) _noOutlineTransparent = Shader.Find("Moba/Charater-Low Quality-Transparent-NoOutLine");
+                    target = _noOutlineTransparent;
+                }
+                bool hasSize = m.HasProperty("_OutLightSize");
+                if (target == null && !hasSize) continue;
+                int id = m.GetInstanceID();
+                if (!_outlineBackups.ContainsKey(id))
+                {
+                    _outlineBackups[id] = new OutlineBackup
+                    {
+                        Mat = m,
+                        OrigShader = m.shader,
+                        HasSize = hasSize,
+                        OrigSize = hasSize ? m.GetFloat("_OutLightSize") : 0f
+                    };
+                }
+                if (target != null && m.shader != target) m.shader = target;
+                else if (hasSize && m.GetFloat("_OutLightSize") != 0f) m.SetFloat("_OutLightSize", 0f);
+            }
+        }
+
+        private static void ApplyOutlineToTeam(BattleTeam team)
+        {
+            if (team == null || team.Members == null) return;
+            List<BattleActor> actors = team.Members;
+            for (int i = 0; i < actors.Count; ++i)
+            {
+                BattleActor actor = actors[i];
+                if (actor == null || actor.behavior == null || actor.behavior.actorMovement == null) continue;
+                ActorEffectCtrl effects = actor.behavior.actorMovement.actorEffect;
+                Renderer[] parts = effects == null ? null : effects.CachedRenderers;
+                if (parts == null) continue;
+                for (int j = 0; j < parts.Length; ++j)
+                    ApplyOutlineToRenderer(parts[j]);
+            }
+        }
+
+        private static void TickOutlines(Battle battle)
+        {
+            bool enabled = IsCharOutlineEnabled();
+            if (enabled)
+            {
+                if (_outlineDirty || _outlineBackups.Count > 0)
+                {
+                    RestoreOutlines();
+                    _outlineDirty = false;
+                }
+                return;
+            }
+            if (!_outlineDirty && Time.frameCount < _nextOutlineFrame) return;
+            bool fullScan = _outlineDirty;
+            _outlineDirty = false;
+            _nextOutlineFrame = Time.frameCount + 24;
+            if (battle != null)
+            {
+                ApplyOutlineToTeam(battle.BlueTeam);
+                ApplyOutlineToTeam(battle.RedTeam);
+                ApplyOutlineToTeam(battle.WhiteTeam);
+            }
+            if (fullScan)
+            {
+                UnityEngine.Object[] all = UnityEngine.Object.FindObjectsOfType(typeof(Renderer));
+                if (all != null)
+                {
+                    for (int i = 0; i < all.Length; ++i)
+                        ApplyOutlineToRenderer(all[i] as Renderer);
+                }
+            }
+        }
 
         private static bool _applyingQuality = false;
         private static bool _pendingVisuals;
@@ -553,6 +699,7 @@ namespace WemobaLan
                     // The new scene does not exist yet. Index it from BattleCamera.LateUpdate.
                     _notifyVisuals = false;
                     _pendingVisuals = true;
+                    _outlineDirty = !IsCharOutlineEnabled();
                 }
                 ApplyRenderSettings(pic, inBattleScene);
                 if (inBattleScene)
@@ -756,6 +903,9 @@ namespace WemobaLan
         {
             Shadows(false);
             RestoreSkins();
+            RestoreOutlines();
+            _outlineDirty = false;
+            _nextOutlineFrame = 0;
             WemobaEffectSanitizer.RestoreEmission();
             WemobaHudPerf.Reset();
             _nextSkinFrame = 0;
@@ -772,8 +922,9 @@ namespace WemobaLan
                 _nextSkinFrame = 0;
             }
             if (pic != 2) WemobaEffectSanitizer.RestoreEmission();
-            if (pic == 4) return;
             Battle battle = BattleUitls.CurrentBattle;
+            TickOutlines(battle);
+            if (pic == 4) return;
             if (battle == null || (!_pendingVisuals && Time.frameCount < _nextSkinFrame)) return;
             _nextSkinFrame = Time.frameCount + 24;
             ReduceSkins(battle.BlueTeam, pic);
