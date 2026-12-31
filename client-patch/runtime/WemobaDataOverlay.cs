@@ -858,6 +858,9 @@ namespace WemobaLan
                         BuffDescCompress b1245b;
                         if (buffTbl.dataTable.TryGetValue(DataKey1.Key(12450004), out b1245b) && b1245b != null)
                             b1245b.bCategory = 0;
+
+                        // 5. Balance Batch P1/P2/P3 (in-memory BuffDescCompress overrides, deterministic across clients):
+                        ApplyBalanceBuffOverrides(buffTbl.dataTable);
                     }
                 }
 
@@ -902,6 +905,93 @@ namespace WemobaLan
                     b.iID = newGroupId;
                 }
             }
+        }
+
+        private static int GetCompressedStringId(string value)
+        {
+            System.Reflection.FieldInfo fi = typeof(WareDescCompress).GetField(
+                "helper", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            if (fi == null) return 0;
+            DescCompressHelper helper = fi.GetValue(null) as DescCompressHelper;
+            return (helper != null) ? helper.GetStringId(value) : 0;
+        }
+
+        private static void SetBuffTime(Dictionary<DataKey1, BuffDescCompress> buffs, int id, int timeD4)
+        {
+            BuffDescCompress b;
+            if (buffs.TryGetValue(DataKey1.Key(id), out b) && b != null)
+            {
+                b.iBuffTime = timeD4;
+            }
+        }
+
+        private static void SetBuffFirstEffectFormula(Dictionary<DataKey1, BuffDescCompress> buffs, int id, string formula)
+        {
+            BuffDescCompress b;
+            if (!buffs.TryGetValue(DataKey1.Key(id), out b) || b == null ||
+                b.astEffects == null || b.astEffects.Length == 0 || b.astEffects[0] == null)
+            {
+                return;
+            }
+            int sid = GetCompressedStringId(formula);
+            if (sid > 0) b.astEffects[0].szStringParam1 = sid;
+        }
+
+        private static void ApplyBalanceBuffOverrides(Dictionary<DataKey1, BuffDescCompress> buffs)
+        {
+            // P1 #56 路西法 S2 (156021, 156023, 156025, 156027, 156029): remove physical/magic DR (attr 48/49), keep move speed (attr 34).
+            int[] luciferS2 = new int[] { 156021, 156023, 156025, 156027, 156029 };
+            for (int i = 0; i < luciferS2.Length; i++)
+            {
+                BuffDescCompress b;
+                if (!buffs.TryGetValue(DataKey1.Key(luciferS2[i]), out b) || b == null || b.astEffects == null) continue;
+                for (int e = 0; e < b.astEffects.Length; e++)
+                {
+                    BuffEffectDescCompress ef = b.astEffects[e];
+                    if (ef != null && ef.bType == 6 && (ef.iIntParam1 == 48 || ef.iIntParam1 == 49))
+                    {
+                        ef.szStringParam1 = 0;
+                        ef.szStringParam2 = 0;
+                    }
+                }
+            }
+            // P1 #56 路西法 R: Lv1 5.0s -> 4.0s, Lv2 7.0s -> 5.0s.
+            SetBuffTime(buffs, 156033, 40000);
+            SetBuffTime(buffs, 156035, 40000);
+            SetBuffTime(buffs, 156036, 50000);
+            SetBuffTime(buffs, 156038, 50000);
+
+            // P1 #90 吞神童子 S2: mark 5.0s -> 3.0s, stun 2.0s -> 0.5s (single-trigger clear already in WemobaHeroFixes.cs).
+            SetBuffTime(buffs, 190200, 30000);
+            SetBuffTime(buffs, 190201, 5000);
+
+            // P2 #72 雷神之锤 R: 10s total heal 30%/50% -> 55%/65% max HP.
+            SetBuffFirstEffectFormula(buffs, 172031, "tar.EN_ATTR_MAX_HP*55/1000");
+            SetBuffFirstEffectFormula(buffs, 172032, "tar.EN_ATTR_MAX_HP*65/1000");
+
+            // P2 #67 吕布 S2: boost shield base values (120/180/240/300 -> 240/320/410/500).
+            SetBuffFirstEffectFormula(buffs, 167021, "240+att.EN_ATTR_MAX_HP/20+att.EN_ATTR_ATK/4");
+            SetBuffFirstEffectFormula(buffs, 167022, "320+att.EN_ATTR_MAX_HP/20+att.EN_ATTR_ATK/4");
+            SetBuffFirstEffectFormula(buffs, 167023, "410+att.EN_ATTR_MAX_HP/20+att.EN_ATTR_ATK/4");
+            SetBuffFirstEffectFormula(buffs, 167024, "500+att.EN_ATTR_MAX_HP/20+att.EN_ATTR_ATK/4");
+
+            // P3 #47 矮人之神 R: base duration 6.0s -> 5.0s (refresh on hero AA capped at 10.0s in WemobaHeroFixes.cs).
+            SetBuffTime(buffs, 147030, 50000);
+            SetBuffTime(buffs, 147031, 50000);
+            SetBuffTime(buffs, 147032, 50000);
+            SetBuffTime(buffs, 147041, 50000);
+
+            // P3 #97 叶晓晓 S2: snappier pull toward center (keep 5s shield duration to prevent near-permanent shield).
+            BuffDescCompress pull97;
+            if (buffs.TryGetValue(DataKey1.Key(197201), out pull97) && pull97 != null &&
+                pull97.astEffects != null && pull97.astEffects.Length > 0 && pull97.astEffects[0] != null)
+            {
+                pull97.astEffects[0].iIntParam1 = 60000;
+            }
+            SetBuffFirstEffectFormula(buffs, 197204, "att.EN_ATTR_ATK*25/100+80");
+            SetBuffFirstEffectFormula(buffs, 197205, "att.EN_ATTR_ATK*25/100+160");
+            SetBuffFirstEffectFormula(buffs, 197206, "att.EN_ATTR_ATK*25/100+280");
+            SetBuffFirstEffectFormula(buffs, 197207, "att.EN_ATTR_ATK*25/100+400");
         }
     }
 }

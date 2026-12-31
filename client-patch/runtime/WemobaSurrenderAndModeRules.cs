@@ -18,8 +18,11 @@ namespace WemobaLan
         public const uint SURRENDER_TIMEOUT_FRAMES = 455u;   // 30s
         public const uint SURRENDER_COOLDOWN_FRAMES = 1818u; // 120s
         public const int ARAM_MAP_ID = 1908;
-        public const int ARAM_INITIAL_LEVEL = 3;
-        public const int ARAM_INITIAL_GOLD = 1400;
+        public const int FIRE_ARAM_MAP_ID = 1915;
+        public const int ARAM_INITIAL_LEVEL = 2;
+        public const int ARAM_INITIAL_GOLD = 1000;
+        private const int FIRE_ARAM_CD_RATE_PCT = 60; // -40% skill cooldown in 1915
+        private const int FIRE_ARAM_MIN_CD_FRAMES = 15; // ignore <1.0s micro/toggle locks
         public const long ARAM_FOUNTAIN_RADIUS_SQ_D4 = 16900000000L; // (13.0m * 10000)^2
         private const int ARAM_BLUE_FOUNTAIN_SRV_X = 431392;
         private const int ARAM_BLUE_FOUNTAIN_SRV_Y = 414638;
@@ -46,6 +49,17 @@ namespace WemobaLan
                 for (int i = 0; i < 5; i++) { EligibleSlots[i] = -1; EligibleActorIds[i] = 0; Votes[i] = 0; }
             }
         }
+
+        private struct FireCdEntry
+        {
+            public int ActorId;
+            public int SkillId;
+            public int LastFrames;
+        }
+
+        private static FireCdEntry[] _fireCdEntries = new FireCdEntry[128];
+        private static int _fireCdCount = 0;
+        private static int _lastFireCdFrame = -1;
 
         private static readonly TeamSurrenderState[] _teams = new TeamSurrenderState[2] { new TeamSurrenderState(), new TeamSurrenderState() };
         private static uint _lastAuthoritativeFrame = 0u;
@@ -76,6 +90,8 @@ namespace WemobaLan
             _aramInitialGoldApplied = false;
             _lastLocalAramCanBuy = -1;
             _aramFountainCentersCached = false;
+            _fireCdCount = 0;
+            _lastFireCdFrame = -1;
         }
 
         public static void OnOnlineSurrenderInit(SurrenderAI ai)
@@ -118,6 +134,7 @@ namespace WemobaLan
                     ResolveTeamSurrender(t + 1, _teams[t], false, frame, isFastForward);
             }
             TickAramFountainLock();
+            TickFireAramCooldowns(BattleUitls.CurrentBattle, (int)frame);
         }
 
         public static void TickOfflineFrame()
@@ -126,6 +143,89 @@ namespace WemobaLan
             {
                 TickAramFountainLock();
             }
+            Battle battle = BattleUitls.CurrentBattle;
+            if (battle != null)
+            {
+                TickFireAramCooldowns(battle, battle.FrameCount);
+            }
+        }
+
+        private static int GetAndSetFireCd(int actorId, int skillId, int curFrames)
+        {
+            for (int i = 0; i < _fireCdCount; i++)
+            {
+                if (_fireCdEntries[i].ActorId == actorId && _fireCdEntries[i].SkillId == skillId)
+                {
+                    int prev = _fireCdEntries[i].LastFrames;
+                    int next = curFrames;
+                    if (curFrames > prev + 1 && curFrames >= FIRE_ARAM_MIN_CD_FRAMES)
+                    {
+                        next = curFrames * FIRE_ARAM_CD_RATE_PCT / 100;
+                        if (next < 1) next = 1;
+                    }
+                    _fireCdEntries[i].LastFrames = next;
+                    return next;
+                }
+            }
+            int initial = curFrames;
+            if (curFrames >= FIRE_ARAM_MIN_CD_FRAMES)
+            {
+                initial = curFrames * FIRE_ARAM_CD_RATE_PCT / 100;
+                if (initial < 1) initial = 1;
+            }
+            if (_fireCdCount >= _fireCdEntries.Length)
+            {
+                FireCdEntry[] grown = new FireCdEntry[_fireCdEntries.Length * 2];
+                Array.Copy(_fireCdEntries, grown, _fireCdEntries.Length);
+                _fireCdEntries = grown;
+            }
+            _fireCdEntries[_fireCdCount].ActorId = actorId;
+            _fireCdEntries[_fireCdCount].SkillId = skillId;
+            _fireCdEntries[_fireCdCount].LastFrames = initial;
+            _fireCdCount++;
+            return initial;
+        }
+
+        private static void TickFireAramCooldownsForTeam(BattleTeam team)
+        {
+            if (team == null) return;
+            List<BattleActor> heroes = null;
+            team.GetMembersByType(BattleActorType.BattleActorTypeHero, ref heroes);
+            if (heroes == null) return;
+            for (int i = 0; i < heroes.Count; i++)
+            {
+                BattleActor hero = heroes[i];
+                if (hero == null || hero.IsInvalid || hero.actorInfo == null ||
+                    hero.actorInfo.behavior == null || hero.actorInfo.behavior.containerArray == null)
+                {
+                    continue;
+                }
+                Moba.Skill.SkillContainer common = hero.actorInfo.behavior.containerArray.GetCommon();
+                if (common == null || common.skillGroups == null) continue;
+                List<Moba.Skill.SkillGroup> groups = common.skillGroups;
+                for (int g = 0; g < groups.Count; g++)
+                {
+                    Moba.Skill.SkillGroup grp = groups[g];
+                    if (grp == null || grp.currSkill == null || grp.currSkill.skillData == null) continue;
+                    Moba.Skill.MobaSkill sk = grp.currSkill;
+                    if (sk.skillData.iCapIndex < 10) continue;
+                    int cur = sk.iRestCoolDownFrames;
+                    int adjusted = GetAndSetFireCd(hero.ActorId, sk.skillData.iSkillId, cur);
+                    if (adjusted != cur)
+                    {
+                        sk.iRestCoolDownFrames = adjusted;
+                    }
+                }
+            }
+        }
+
+        private static void TickFireAramCooldowns(Battle battle, int frameNo)
+        {
+            if (battle == null || BattleServerLogicCtrl.iMapID != FIRE_ARAM_MAP_ID) return;
+            if (frameNo == _lastFireCdFrame) return;
+            _lastFireCdFrame = frameNo;
+            TickFireAramCooldownsForTeam(battle.BlueTeam);
+            TickFireAramCooldownsForTeam(battle.RedTeam);
         }
 
         public static void OnSlotVoteEligibilityChanged(int normalizedSlot, bool isEligible, uint frame, bool isFastForward)

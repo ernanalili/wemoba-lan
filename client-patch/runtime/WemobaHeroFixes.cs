@@ -43,6 +43,13 @@ namespace WemobaLan
             }
         }
         private static readonly CrystalHits[] crystalHits = new CrystalHits[2];
+        private struct DwarfUltState
+        {
+            public int ActorId;
+            public int StartFrame;
+            public int LastRefreshFrame;
+        }
+        private static readonly DwarfUltState[] _dwarfUltStates = new DwarfUltState[10];
 
         public static void ResetMatchTransientState()
         {
@@ -52,6 +59,7 @@ namespace WemobaLan
             }
             _rotToHitWriteIdx = 0;
             Array.Clear(crystalHits, 0, crystalHits.Length);
+            Array.Clear(_dwarfUltStates, 0, _dwarfUltStates.Length);
             SmiteReports.Clear();
         }
 
@@ -890,6 +898,18 @@ namespace WemobaLan
             return eff < 0L ? 0L : eff;
         }
 
+        private static bool HasBackdoorProtectionBuff(BattleActor actor)
+        {
+            if (actor == null || actor.IsBiology() || actor.actorInfo == null || actor.actorInfo.behavior == null)
+            {
+                return false;
+            }
+            Buff b20 = actor.actorInfo.behavior.GetBuff(20020020);
+            if (b20 != null && !b20.bFinished) return true;
+            Buff b21 = actor.actorInfo.behavior.GetBuff(20020021);
+            return b21 != null && !b21.bFinished;
+        }
+
         public static long ComputeArmorCoe(DamageCalculator dc)
         {
             if (dc == null || dc.input.attacker == null || dc.input.behit == null ||
@@ -900,6 +920,12 @@ namespace WemobaLan
             long pierceRate = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_ARMOR_PIERCE_RATE);
             long flatPierce = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_ARMOR_PIERCE);
             long armor = dc.input.behit.attrib.GetAttr(AttrType.EN_ATTR_ARMOR);
+            // Neutralize legacy backdoor +300 armor buff when 66% final damage reduction is active.
+            if (HasBackdoorProtectionBuff(dc.input.behit.battleActor))
+            {
+                armor -= 300L;
+                if (armor < 0L) armor = 0L;
+            }
             long effArmor = ComputeEffectiveResistance(dc, armor, pierceRate, flatPierce);
 
             if (dc is PveDamageCalculator)
@@ -950,6 +976,12 @@ namespace WemobaLan
             long mdPierceRate = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_MD_PIERCE_RATE);
             long mdPierce = dc.input.attacker.attrib.GetAttr(AttrType.EN_ATTR_MD_PIERCE);
             long md = dc.input.behit.attrib.GetAttr(AttrType.EN_ATTR_MAGIC_DEF);
+            // Neutralize legacy backdoor +1200 MR buff when 66% final damage reduction is active.
+            if (HasBackdoorProtectionBuff(dc.input.behit.battleActor))
+            {
+                md -= 1200L;
+                if (md < 0L) md = 0L;
+            }
             long effMd = ComputeEffectiveResistance(dc, md, mdPierceRate, mdPierce);
 
             // PVE / Challenge uses RoleLevelCoeDesc.iMagicDefAttenuation and ConstantCoeDesc(3)/(4)
@@ -1104,11 +1136,120 @@ namespace WemobaLan
         }
 
         /// <summary>
-        /// Batch H3 [P1 #33/#35/#37/#44] + W6 Plan B [Building Magic Resistance #56/#57/7160022]:
+        /// Batch H3 [P1 #33/#35/#37/#44] + W6 Plan B [Building Magic Resistance #56/#57/7160022]
+        /// + P0 Backdoor Protection (66% final damage reduction across all damage types & summons).
         /// Deterministic pure-Int64 formula damage override for audited skills & building damage balance.
         /// Returns true if handled (result written to finalDmg), false to fall through to vanilla CalcHitValue.
         /// </summary>
         public static bool TryCalcDeterministicFormulaHurt(DoHurtEffect effect, out long finalDmg)
+        {
+            finalDmg = 0L;
+            if (effect == null || effect.damageCalculator == null)
+            {
+                return false;
+            }
+            BattleActor target = effect.behit.IsVaild() ? effect.behit.battleActor : null;
+            bool backdoorProtected = HasBackdoorProtectionBuff(target);
+            bool handled = TryCalcDeterministicFormulaHurtInner(effect, out finalDmg);
+            if (!backdoorProtected)
+            {
+                return handled;
+            }
+            if (!handled)
+            {
+                DamageCalculator dc = effect.damageCalculator;
+                long val = dc.CalcHitValue();
+                if (!string.IsNullOrEmpty(effect.skillEffect.szFormula))
+                {
+                    BattleActor attacker = effect.attacker.IsVaild() ? effect.attacker.battleActor : null;
+                    MobaHitVars hitVars = new MobaHitVars();
+                    hitVars.varHelper.SetVar("dmg", (int)val);
+                    RPN rpn = BattleDriver.Instance.rpnCache.GetRpn(effect.skillEffect.szFormula);
+                    MobaVarHelper.ApplyRPNBaseVar(rpn, attacker, target, effect.carrier, hitVars);
+                    if (rpn != null)
+                    {
+                        val = rpn.Evaluate();
+                    }
+                    dc.DoPVCDamageMultiplier(ref val);
+                }
+                finalDmg = val;
+            }
+            if (finalDmg > 0L)
+            {
+                finalDmg = finalDmg * 3400L / 10000L; // 66% damage reduction without enemy minions
+            }
+            return true;
+        }
+
+        private static void TryRefreshDwarfUlt(BattleActor attacker, BattleActor target)
+        {
+            if (attacker == null || target == null || attacker.actorInfo == null ||
+                attacker.actorInfo.iRole != 47 || !(target is BattleHero) ||
+                attacker.actorInfo.behavior == null)
+            {
+                return;
+            }
+            Buff bUlt = attacker.actorInfo.behavior.GetBuff(147031);
+            if (bUlt == null || bUlt.bFinished) bUlt = attacker.actorInfo.behavior.GetBuff(147032);
+            if (bUlt == null || bUlt.bFinished) return;
+            Buff bImmu = attacker.actorInfo.behavior.GetBuff(147041);
+
+            int now = BuildingHitFrame(attacker);
+            int slot = -1;
+            int freeSlot = -1;
+            for (int i = 0; i < _dwarfUltStates.Length; i++)
+            {
+                if (_dwarfUltStates[i].ActorId == attacker.ActorId) { slot = i; break; }
+                if (freeSlot < 0 && _dwarfUltStates[i].ActorId == 0) freeSlot = i;
+            }
+            if (slot < 0)
+            {
+                slot = (freeSlot >= 0) ? freeSlot : 0;
+                _dwarfUltStates[slot].ActorId = attacker.ActorId;
+                _dwarfUltStates[slot].StartFrame = now;
+                _dwarfUltStates[slot].LastRefreshFrame = now;
+            }
+            else if (now < _dwarfUltStates[slot].LastRefreshFrame || now - _dwarfUltStates[slot].LastRefreshFrame > 90)
+            {
+                _dwarfUltStates[slot].StartFrame = now;
+            }
+            // Hard cap: 10.0s (150 frames @ 15Hz) total duration.
+            int elapsed = now - _dwarfUltStates[slot].StartFrame;
+            if (elapsed >= 150) return;
+            int extendFrames = Math.Min(75, 150 - elapsed);
+            if (extendFrames <= 0) return;
+            bUlt.iRestFrames = extendFrames;
+            if (bImmu != null && !bImmu.bFinished)
+            {
+                bImmu.iRestFrames = extendFrames;
+            }
+            _dwarfUltStates[slot].LastRefreshFrame = now;
+        }
+
+        public static void OnHeroKillRefundUlt(ActorInfo killer, ActorInfo victim)
+        {
+            if (killer == null || victim == null || killer.iRole != 54 ||
+                !(victim.battleActor is BattleHero) || killer.behavior == null ||
+                killer.behavior.containerArray == null)
+            {
+                return;
+            }
+            SkillContainer common = killer.behavior.containerArray.GetCommon();
+            if (common == null || common.skillGroups == null) return;
+            List<SkillGroup> groups = common.skillGroups;
+            for (int i = 0; i < groups.Count; i++)
+            {
+                SkillGroup grp = groups[i];
+                if (grp == null || grp.currSkill == null || grp.currSkill.skillData == null) continue;
+                MobaSkill sk = grp.currSkill;
+                if (sk.skillData.iCapIndex == 30 && sk.iRestCoolDownFrames > 0)
+                {
+                    sk.iRestCoolDownFrames = sk.iRestCoolDownFrames / 2;
+                }
+            }
+        }
+
+        private static bool TryCalcDeterministicFormulaHurtInner(DoHurtEffect effect, out long finalDmg)
         {
             finalDmg = 0L;
             if (effect == null || effect.damageCalculator == null ||
@@ -1122,6 +1263,81 @@ namespace WemobaLan
             DamageCalculator dc = effect.damageCalculator;
             BattleActor attacker = effect.attacker.IsVaild() ? effect.attacker.battleActor : null;
             BattleActor target = effect.behit.IsVaild() ? effect.behit.battleActor : null;
+
+            // P3 #47 矮人之神: basic attacks vs enemy heroes refresh ult duration (5s base, 10s hard cap).
+            if (sid / 100 == 14700 && attacker != null && target is BattleHero)
+            {
+                TryRefreshDwarfUlt(attacker, target);
+            }
+
+            // P3 #97 叶晓晓 被动强化普攻 (1972002/1972003): add flat base damage (60 + 8*lv) for early jungle clear.
+            if ((sid == 1972002 || sid == 1972003) && attacker != null && target != null &&
+                attacker.actorInfo != null && attacker.actorInfo.attrib != null)
+            {
+                long baseHit97 = dc.CalcHitValue();
+                if (baseHit97 < 0L) baseHit97 = 0L;
+                int lv97 = (attacker.actorInfo.RoleData != null && attacker.actorInfo.RoleData.Level > 0)
+                    ? (int)attacker.actorInfo.RoleData.Level : 1;
+                long bonus97 = IsPhysicalImmune(dc) ? 0L : ((60L + lv97 * 8L) * dc.ArmorCoe() / 10000L);
+                long total97 = baseHit97 + bonus97;
+                dc.DoPVCDamageMultiplier(ref total97);
+                finalDmg = total97;
+                return true;
+            }
+
+            // P1 #98 小丑傀儡师 傀儡普攻 (1980002..1980006):
+            // Original formula 'hit.dmg+att.Sp1*tar.EN_ATTR_HP/100' bypassed armor AND hit monsters/buildings!
+            if (sid >= 1980002 && sid <= 1980006 && attacker != null && target != null &&
+                attacker.actorInfo != null && attacker.actorInfo.attrib != null &&
+                target.actorInfo != null && target.actorInfo.attrib != null)
+            {
+                long basePuppet = dc.CalcHitValue();
+                if (basePuppet < 0L) basePuppet = 0L;
+                if (IsNeutralMonsterOrBoss(target) || !target.IsBiology())
+                {
+                    dc.DoPVCDamageMultiplier(ref basePuppet);
+                    finalDmg = basePuppet;
+                    return true;
+                }
+                long pctRaw = 0L;
+                if (!string.IsNullOrEmpty(effect.skillEffect.szFormula))
+                {
+                    MobaHitVars pVars = new MobaHitVars();
+                    pVars.varHelper.SetVar("dmg", (int)basePuppet);
+                    RPN pRpn = BattleDriver.Instance.rpnCache.GetRpn(effect.skillEffect.szFormula);
+                    MobaVarHelper.ApplyRPNBaseVar(pRpn, attacker, target, effect.carrier, pVars);
+                    long pVal = (pRpn != null) ? pRpn.Evaluate() : basePuppet;
+                    if (pVal > basePuppet) pctRaw = pVal - basePuppet;
+                }
+                long pctDmg = IsPhysicalImmune(dc) ? 0L : (pctRaw * dc.ArmorCoe() / 10000L);
+                long totalPuppet = basePuppet + pctDmg;
+                dc.DoPVCDamageMultiplier(ref totalPuppet);
+                finalDmg = totalPuppet;
+                return true;
+            }
+
+            // P0 #96 戚歌 大招 奥义勾元术 (1960310..1960312):
+            // Original formula hardcoded *100/(tar.EN_ATTR_ARMOR+100) (zero armor pierce!) with low base (25% AD + 75/125).
+            if (sid >= 1960310 && sid <= 1960312 && attacker != null && target != null &&
+                attacker.actorInfo != null && attacker.actorInfo.attrib != null)
+            {
+                if (IsPhysicalImmune(dc))
+                {
+                    finalDmg = 0L;
+                    return true;
+                }
+                long atk = attacker.actorInfo.attrib.GetAttr(AttrType.EN_ATTR_ATK);
+                long baseAdd = (sid == 1960312) ? 175L : 105L;
+                long rawBase = atk * 35L / 100L + baseAdd;
+                int qigeVar = (target.varHelper != null) ? target.varHelper.GetVar("qigevar1") : 0;
+                long rampPct = 100L + (long)qigeVar * 4L / 1000L; // +20% per 0.5s in field
+                if (rampPct < 100L) rampPct = 100L;
+                long raw = rawBase * rampPct / 100L;
+                long dmg = raw * dc.ArmorCoe() / 10000L;
+                dc.DoPVCDamageMultiplier(ref dmg);
+                finalDmg = dmg;
+                return true;
+            }
 
             long towerRate = 0L;
             int map = 0;
@@ -1491,8 +1707,39 @@ namespace WemobaLan
         /// abort ONLY when the caster was NOT disabled before TriggerSkillCasting and just became
         /// stunned (VERTIGO=5) or silenced (DISABLE_ALL_SKILL=4) reactively on cast start.
         /// </summary>
+        private static bool IsGarenSpinning(ActorInfo owner)
+        {
+            if (owner == null || owner.behavior == null) return false;
+            for (int bid = 141040; bid <= 141044; bid++)
+            {
+                Buff b = owner.behavior.GetBuff(bid);
+                if (b != null && !b.bFinished) return true;
+            }
+            if (owner.behavior.containerArray == null) return false;
+            SkillContainer common = owner.behavior.containerArray.GetCommon();
+            if (common == null || common.skillGroups == null) return false;
+            List<SkillGroup> groups = common.skillGroups;
+            for (int i = 0; i < groups.Count; i++)
+            {
+                SkillGroup g = groups[i];
+                if (g == null || g.currSkill == null || g.currSkill.skillData == null) continue;
+                int gsid = g.currSkill.skillData.iSkillId;
+                if (gsid >= 1410200 && gsid <= 1410204 && g.currSkill.IsPlaying()) return true;
+            }
+            return false;
+        }
+
         public static bool ShouldAbortSkillAfterCastingTriggerV2(MobaSkill skill, SkillInfoCarrier carrier, bool wasDisabledBefore)
         {
+            // P2 #41 凯文: disallow casting ult while S2 spin is active (matches Garen rule).
+            if (skill != null && skill.skillData != null && skill.owner != null &&
+                skill.skillData.iSkillId >= 1410300 && skill.skillData.iSkillId <= 1410302 &&
+                IsGarenSpinning(skill.owner))
+            {
+                if (carrier != null) carrier.DeleteThis();
+                skill.ClearCoolDown();
+                return true;
+            }
             if (wasDisabledBefore)
             {
                 return false;
@@ -1641,6 +1888,175 @@ namespace WemobaLan
             if (sid == 1980500)
             {
                 data.mCoolDownType = CoolDownType.CDT_PUSH;
+                return;
+            }
+
+            // P1 #98 小丑傀儡师 傀儡普攻 (1980003..1980006): lower AD scaling & 70% attack speed.
+            if (sid >= 1980003 && sid <= 1980006)
+            {
+                int[] newPhy = new int[] { 4000, 7000, 10000, 13000 };
+                data.iCoolDown = 10714;
+                data.fCoolDown = 10714 / 10000f;
+                if (data.skillPhase.Count > 0 && data.skillPhase[0].skillEffects != null && data.skillPhase[0].skillEffects.Count > 0)
+                {
+                    MobaSkillData.SkillEffect ef = data.skillPhase[0].skillEffects[0];
+                    ef.iPhyCoe = newPhy[sid - 1980003];
+                    data.skillPhase[0].skillEffects[0] = ef;
+                }
+                return;
+            }
+
+            // P1 #56 路西法 R: shrink range 7.0m -> 5.5m (duration nerfed in WemobaDataOverlay).
+            if (sid >= 1560300 && sid <= 1560302)
+            {
+                data.iDist = 55000;
+                data.fDist = 5.5f;
+                if (data.skillPhase.Count > 0)
+                {
+                    MobaSkillData.SkillPhase p0 = data.skillPhase[0];
+                    p0.iRange = 55000;
+                    p0.fRange = 5.5f;
+                    data.skillPhase[0] = p0;
+                }
+                return;
+            }
+
+            // P2 #54 灵狐公主 R: remove 1s stun buff (154030); kill refunds 50% CD in OnHeroKillRefundUlt.
+            if (sid >= 1540300 && sid <= 1540302)
+            {
+                if (data.skillPhase.Count > 0 && data.skillPhase[0].skillEffects != null)
+                {
+                    List<MobaSkillData.SkillEffect> effs = data.skillPhase[0].skillEffects;
+                    for (int e = effs.Count - 1; e >= 0; e--)
+                    {
+                        MobaSkillData.SkillEffect ef = effs[e];
+                        if ((int)ef.effectType == 4 && ef.param != null && ef.param.Length > 0 && ef.param[0] == 154030)
+                        {
+                            effs.RemoveAt(e);
+                        }
+                    }
+                }
+                return;
+            }
+
+            // P2 #66 光速小子 S1: boost AD scaling 106% -> 148%.
+            if (sid >= 1660100 && sid <= 1660104)
+            {
+                if (data.skillPhase.Count > 0 && data.skillPhase[0].skillEffects != null && data.skillPhase[0].skillEffects.Count > 0)
+                {
+                    MobaSkillData.SkillEffect ef = data.skillPhase[0].skillEffects[0];
+                    if ((int)ef.effectType == 15)
+                    {
+                        ef.iPhyCoe = 14800;
+                        data.skillPhase[0].skillEffects[0] = ef;
+                    }
+                }
+                return;
+            }
+
+            // P2 #57 科技之神 S2 range 6.0m -> 9.0m (150%), R cooldown 80s -> 30s.
+            if (sid >= 1570200 && sid <= 1570204)
+            {
+                data.iDist = 90000;
+                data.fDist = 9.0f;
+                return;
+            }
+            if (sid >= 1570300 && sid <= 1570302)
+            {
+                data.iCoolDown = 300000;
+                data.fCoolDown = 30.0f;
+                return;
+            }
+
+            // P2 #67 吕布 S2 cooldown 12s -> 10s (shield bases doubled in WemobaDataOverlay).
+            if (sid >= 1670200 && sid <= 1670204)
+            {
+                data.iCoolDown = 100000;
+                data.fCoolDown = 10.0f;
+                return;
+            }
+
+            // P3 #38 孙悟空 S1 假身: halve incoming damage multiplier (param[4]: 10000 -> 5000).
+            if (sid >= 1380100 && sid <= 1380104)
+            {
+                if (data.skillPhase.Count > 0 && data.skillPhase[0].skillEffects != null && data.skillPhase[0].skillEffects.Count > 0)
+                {
+                    MobaSkillData.SkillEffect ef = data.skillPhase[0].skillEffects[0];
+                    if ((int)ef.effectType == 25 && ef.param != null && ef.param.Length >= 5)
+                    {
+                        ef.param[4] = 5000;
+                        data.skillPhase[0].skillEffects[0] = ef;
+                    }
+                }
+                return;
+            }
+
+            // P3 #97 叶晓晓 被动强化普攻 (1972002/1972003): extend range 5.1m -> 8.5m, rebalance AD 150% -> 110%.
+            if (sid == 1972002 || sid == 1972003)
+            {
+                data.iDist = 85000;
+                data.fDist = 8.5f;
+                if (data.skillPhase.Count > 0 && data.skillPhase[0].skillEffects != null && data.skillPhase[0].skillEffects.Count > 0)
+                {
+                    MobaSkillData.SkillEffect ef = data.skillPhase[0].skillEffects[0];
+                    if ((int)ef.effectType == 15)
+                    {
+                        ef.iPhyCoe = 11000;
+                        data.skillPhase[0].skillEffects[0] = ef;
+                    }
+                }
+                return;
+            }
+
+            // P2 #23 玉面剑魔: S1 74%->92% AD, S2 clone 25%->45% atk / 600%->300% dmg taken, R 55%->72% AD.
+            if (sid >= 1230100 && sid <= 1230104)
+            {
+                for (int p = 0; p < data.skillPhase.Count; p++)
+                {
+                    List<MobaSkillData.SkillEffect> effs = data.skillPhase[p].skillEffects;
+                    if (effs == null) continue;
+                    for (int e = 0; e < effs.Count; e++)
+                    {
+                        MobaSkillData.SkillEffect ef = effs[e];
+                        if ((int)ef.effectType == 15 && ef.iPhyCoe == 7400)
+                        {
+                            ef.iPhyCoe = 9200;
+                            effs[e] = ef;
+                        }
+                    }
+                }
+                return;
+            }
+            if (sid >= 1230200 && sid <= 1230204)
+            {
+                if (data.skillPhase.Count > 0 && data.skillPhase[0].skillEffects != null && data.skillPhase[0].skillEffects.Count > 0)
+                {
+                    MobaSkillData.SkillEffect ef = data.skillPhase[0].skillEffects[0];
+                    if ((int)ef.effectType == 25 && ef.param != null && ef.param.Length >= 5)
+                    {
+                        ef.param[3] = 4500;
+                        ef.param[4] = 30000;
+                        data.skillPhase[0].skillEffects[0] = ef;
+                    }
+                }
+                return;
+            }
+            if (sid >= 1230300 && sid <= 1230302)
+            {
+                for (int p = 0; p < data.skillPhase.Count; p++)
+                {
+                    List<MobaSkillData.SkillEffect> effs = data.skillPhase[p].skillEffects;
+                    if (effs == null) continue;
+                    for (int e = 0; e < effs.Count; e++)
+                    {
+                        MobaSkillData.SkillEffect ef = effs[e];
+                        if ((int)ef.effectType == 15 && ef.iPhyCoe == 5500)
+                        {
+                            ef.iPhyCoe = 7200;
+                            effs[e] = ef;
+                        }
+                    }
+                }
                 return;
             }
 
@@ -1831,6 +2247,8 @@ namespace WemobaLan
 
         private static System.Reflection.FieldInfo _doomHandlers;
         private static Delegate _doomBreak;
+        private static System.Reflection.FieldInfo _clonerMaxTick;
+        private static System.Reflection.FieldInfo _clonerNowTick;
 
         // MySpellLS raises this before stopping the flow. Keep PUSH and its
         // single MP charge: unlike #44, all three waves start from onStart.
@@ -1871,6 +2289,46 @@ namespace WemobaLan
                 return;
             }
             int id = skill.skillData.iSkillId;
+            // P3 #97 叶晓晓 S1 (1970100..1970104, 1.0s) & R (1970300..1970302, 1.5s):
+            // reuse #23 剑魔's native BET_WUDI_EFFECT (123031, model-free invuln + untargetable).
+            if (id >= 1970100 && id <= 1970104 && skill.owner.behavior != null)
+            {
+                skill.owner.behavior.AddBuffWithPos(123031, skill.owner, 1, UnityEngine.Vector3.zero, false, 0, 10000, skill.owner, null);
+            }
+            if (id >= 1970300 && id <= 1970302 && skill.owner.behavior != null)
+            {
+                skill.owner.behavior.AddBuffWithPos(123031, skill.owner, 1, UnityEngine.Vector3.zero, false, 0, 15000, skill.owner, null);
+            }
+            // P3 #38 孙悟空 S2 (1380200..1380204): grant clean self move-speed boost (12450002, 2.5s).
+            if (id >= 1380200 && id <= 1380204 && skill.owner.behavior != null)
+            {
+                skill.owner.behavior.AddBuffWithPos(12450002, skill.owner, 1, UnityEngine.Vector3.zero, false, 0, 25000, skill.owner, null);
+            }
+            // P3 #39 风暴天使: keep active clones alive (>= 6.0s left) when casting S2 heal or R pull.
+            if (((id >= 1390200 && id <= 1390204) || (id >= 1390300 && id <= 1390302)) &&
+                skill.owner.battleActor.Team != null && skill.owner.battleActor.Team.Members != null)
+            {
+                if (_clonerMaxTick == null)
+                {
+                    const System.Reflection.BindingFlags bf = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+                    _clonerMaxTick = typeof(BattleClonerActor).GetField("mMaxTick", bf);
+                    _clonerNowTick = typeof(BattleClonerActor).GetField("mNowTick", bf);
+                }
+                if (_clonerMaxTick != null && _clonerNowTick != null)
+                {
+                    BattleActor ownerActor = skill.owner.battleActor;
+                    List<BattleActor> members = ownerActor.Team.Members;
+                    for (int i = 0; i < members.Count; i++)
+                    {
+                        BattleClonerActor cloner = members[i] as BattleClonerActor;
+                        if (cloner == null || cloner.IsInvalid || !cloner.bParamInit || cloner.GetCaller() != ownerActor) continue;
+                        int nowTick = (int)_clonerNowTick.GetValue(cloner);
+                        int maxTick = (int)_clonerMaxTick.GetValue(cloner);
+                        int minMaxTick = nowTick + 90; // >= 6.0s @ 15Hz
+                        if (maxTick < minMaxTick) _clonerMaxTick.SetValue(cloner, minMaxTick);
+                    }
+                }
+            }
             if (id >= 1750300 && id <= 1750302)
             {
                 // Action<T1,T2> lives in the game's System.Core. Bind the

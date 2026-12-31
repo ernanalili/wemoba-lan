@@ -3352,7 +3352,8 @@ namespace WemobaLan
                     {
                         int baseGold = 2;
                         int goldIncr = 0;
-                        if (growthDesc != null && growthDesc.astNatureGoldGrowthList != null)
+                        if (!WemobaSurrenderAndModeRules.IsAramMap(timer.mainlandID) &&
+                            growthDesc != null && growthDesc.astNatureGoldGrowthList != null)
                         {
                             int prevLastTime = 0;
                             int elapsedMs = curElapsedSec * 1000;
@@ -9677,9 +9678,15 @@ namespace WemobaLan
                 (effect.ownerBuff.buffId == 155010 || effect.ownerBuff.buffId == 155011);
         }
 
+        private static bool IsQiGeMonsterKnockback(PullBuffEffect effect)
+        {
+            return effect != null && effect.ownerBuff != null && effect.ownerBuff.buffId == 196202 &&
+                effect.owner != null && effect.owner.battleActor != null && IsMobaNeutral(effect.owner.battleActor);
+        }
+
         public static bool InterceptOnlinePullBuffUpdate(PullBuffEffect effect)
         {
-            return ShouldUseAuthoritativeNav() || WemobaHeroFixes.IsWallPush(effect) ||
+            return IsQiGeMonsterKnockback(effect) || ShouldUseAuthoritativeNav() || WemobaHeroFixes.IsWallPush(effect) ||
                 SharkPull(effect, effect.mMoveNode as Moba.PullMove.NearMoveNode);
         }
 
@@ -9771,6 +9778,11 @@ namespace WemobaLan
         {
             if (effect == null || effect.mMoveNode == null || effect.ownerBuff == null || iFrame <= 0 ||
                 effect.owner == null || effect.owner.IsCleanUP || effect.owner.Transform == null) return;
+            if (IsQiGeMonsterKnockback(effect))
+            {
+                if (!effect.ownerBuff.bFinished) effect.ownerBuff.bFinished = true;
+                return;
+            }
             if (WemobaHeroFixes.IsWallPush(effect)) { WemobaHeroFixes.TickWallPush(effect); return; }
             Moba.PullMove.NearMoveNode near = effect.mMoveNode as Moba.PullMove.NearMoveNode;
             bool shark = SharkPull(effect, near);
@@ -11169,6 +11181,7 @@ namespace WemobaLan
         // Bonus gold has its own ledger entry. Only the popup depends on the viewer.
         public static void CreditKillBonus(BattleRecordSystem record, ActorInfo killer, ActorInfo victim, int bonus)
         {
+            WemobaHeroFixes.OnHeroKillRefundUlt(killer, victim);
             if (!(record is BattlePvcMobaRecordSystem))
             {
                 victim.popupGold += bonus; // Preserve the guide's original display.
