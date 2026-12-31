@@ -311,16 +311,27 @@ namespace WemobaLan
                         -276f, baseSv, PresenceChanged);
                     _allyTrim = AddSwitch(energy, "WemobaAllyTrim", "省电精简队友特效",
                         new Vector3(40f, energy.localPosition.y - 105f, 0f), -358f, baseSv, AllyTrimChanged);
-                    _charOutline = AddSwitch(energy, "WemobaCharOutline", "角色描边",
-                        new Vector3(40f, energy.localPosition.y - 210f, 0f), -276f, baseSv, CharOutlineChanged);
+                    bool inBattle = WemobaGraphicsQuality.IsInBattleScene();
+                    Transform existingOutline = checks.Find("WemobaCharOutline");
+                    if (inBattle)
+                    {
+                        if (existingOutline != null) existingOutline.gameObject.SetActive(false);
+                        _charOutline = null;
+                    }
+                    else
+                    {
+                        _charOutline = AddSwitch(energy, "WemobaCharOutline", "角色描边",
+                            new Vector3(40f, energy.localPosition.y - 210f, 0f), -276f, baseSv, CharOutlineChanged);
+                        _charOutline.gameObject.SetActive(true);
+                        _charOutline.value = WemobaGraphicsQuality.IsCharOutlineEnabled();
+                    }
                     RefreshPresence();
                     _allyTrim.value = WemobaVfxBudget.TrimAllyNonUltInPowerSaver;
-                    _charOutline.value = WemobaGraphicsQuality.IsCharOutlineEnabled();
 
-                    // Keep the native top edge at 268. Reserve room for the 3rd custom switch row.
+                    // Keep the native top edge at 268. Reserve room for the 3rd switch only outside battle.
                     Transform card = spriteBgTr.Find("bg");
-                    ((UISprite)card.GetComponent(typeof(UISprite))).height = 704;
-                    card.localPosition = new Vector3(card.localPosition.x, -84f, card.localPosition.z);
+                    ((UISprite)card.GetComponent(typeof(UISprite))).height = inBattle ? 600 : 704;
+                    card.localPosition = new Vector3(card.localPosition.x, inBattle ? -32f : -84f, card.localPosition.z);
                 }
                 if (baseSv != null)
                 {
@@ -386,11 +397,9 @@ namespace WemobaLan
 
         private static void CharOutlineChanged()
         {
-            if (_charOutline.value == WemobaGraphicsQuality.IsCharOutlineEnabled()) return;
+            if (_charOutline == null || _charOutline.value == WemobaGraphicsQuality.IsCharOutlineEnabled()) return;
             WemobaGraphicsQuality.SetCharOutlineEnabled(_charOutline.value);
-            ShowToast(_charOutline.value
-                ? "角色描边：已开启"
-                : (WemobaGraphicsQuality.IsInBattleScene() ? "角色描边：已关闭" : "角色描边：已关闭（进战生效）"));
+            ShowToast(_charOutline.value ? "角色描边：已开启（进战生效）" : "角色描边：已关闭（进战生效）");
         }
 
         private static void SymmetricChanged()
