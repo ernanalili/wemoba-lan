@@ -50,6 +50,12 @@ namespace WemobaLan
             public int LastRefreshFrame;
         }
         private static readonly DwarfUltState[] _dwarfUltStates = new DwarfUltState[10];
+        private struct LuciferS2RewardState
+        {
+            public int ActorId;
+            public int ExpireFrame;
+        }
+        private static readonly LuciferS2RewardState[] _luciferS2States = new LuciferS2RewardState[10];
 
         public static void ResetMatchTransientState()
         {
@@ -60,6 +66,7 @@ namespace WemobaLan
             _rotToHitWriteIdx = 0;
             Array.Clear(crystalHits, 0, crystalHits.Length);
             Array.Clear(_dwarfUltStates, 0, _dwarfUltStates.Length);
+            Array.Clear(_luciferS2States, 0, _luciferS2States.Length);
             SmiteReports.Clear();
         }
 
@@ -1141,6 +1148,48 @@ namespace WemobaLan
         /// Deterministic pure-Int64 formula damage override for audited skills & building damage balance.
         /// Returns true if handled (result written to finalDmg), false to fall through to vanilla CalcHitValue.
         /// </summary>
+        private static void GrantLuciferS2HitReward(BattleActor caster)
+        {
+            if (caster == null || caster.actorInfo == null || caster.actorInfo.iRole != 56) return;
+            int now = BuildingHitFrame(caster);
+            int slot = -1;
+            int freeSlot = -1;
+            for (int i = 0; i < _luciferS2States.Length; i++)
+            {
+                if (_luciferS2States[i].ActorId == caster.ActorId) { slot = i; break; }
+                if (freeSlot < 0 && _luciferS2States[i].ActorId == 0) freeSlot = i;
+            }
+            if (slot < 0) slot = (freeSlot >= 0) ? freeSlot : 0;
+            _luciferS2States[slot].ActorId = caster.ActorId;
+            _luciferS2States[slot].ExpireFrame = now + 75; // 5.0s @ 15Hz
+            if (caster.actorInfo.behavior != null)
+            {
+                caster.actorInfo.behavior.AddBuffWithPos(12450002, caster.actorInfo, 1, UnityEngine.Vector3.zero, false, 0, 50000, caster.actorInfo, null);
+            }
+        }
+
+        private static bool HasLuciferS2HitReward(BattleActor target)
+        {
+            if (target == null || target.actorInfo == null || target.actorInfo.iRole != 56) return false;
+            int now = BuildingHitFrame(target);
+            for (int i = 0; i < _luciferS2States.Length; i++)
+            {
+                if (_luciferS2States[i].ActorId == target.ActorId)
+                {
+                    return now <= _luciferS2States[i].ExpireFrame;
+                }
+            }
+            return false;
+        }
+
+        private static long ApplyLuciferS2Dr(BattleActor target, DamageCalculator dc, long dmg)
+        {
+            if (dmg <= 0L || dc == null || !HasLuciferS2HitReward(target)) return dmg;
+            if (dc.input.dmgType == MobaSkillData.DamageType.Phy) return dmg * 7000L / 10000L; // -30% phy
+            if (dc.input.dmgType == MobaSkillData.DamageType.Magic) return dmg * 8000L / 10000L; // -20% mag
+            return dmg;
+        }
+
         public static bool TryCalcDeterministicFormulaHurt(DoHurtEffect effect, out long finalDmg)
         {
             finalDmg = 0L;
@@ -1150,8 +1199,9 @@ namespace WemobaLan
             }
             BattleActor target = effect.behit.IsVaild() ? effect.behit.battleActor : null;
             bool backdoorProtected = HasBackdoorProtectionBuff(target);
+            bool luciferReward = HasLuciferS2HitReward(target);
             bool handled = TryCalcDeterministicFormulaHurtInner(effect, out finalDmg);
-            if (!backdoorProtected)
+            if (!backdoorProtected && !luciferReward)
             {
                 return handled;
             }
@@ -1174,9 +1224,13 @@ namespace WemobaLan
                 }
                 finalDmg = val;
             }
-            if (finalDmg > 0L)
+            if (backdoorProtected && finalDmg > 0L)
             {
                 finalDmg = finalDmg * 3400L / 10000L; // 66% damage reduction without enemy minions
+            }
+            if (luciferReward && finalDmg > 0L)
+            {
+                finalDmg = ApplyLuciferS2Dr(target, effect.damageCalculator, finalDmg);
             }
             return true;
         }
@@ -1263,6 +1317,12 @@ namespace WemobaLan
             DamageCalculator dc = effect.damageCalculator;
             BattleActor attacker = effect.attacker.IsVaild() ? effect.attacker.battleActor : null;
             BattleActor target = effect.behit.IsVaild() ? effect.behit.battleActor : null;
+
+            // P1 #56 路西法 S2: landing on an enemy hero unlocks conditional DR (-30% phy/-20% mag) + bonus speed for 5s.
+            if (sid >= 1560200 && sid <= 1560204 && attacker != null && target is BattleHero)
+            {
+                GrantLuciferS2HitReward(attacker);
+            }
 
             // P3 #47 矮人之神: basic attacks vs enemy heroes refresh ult duration (5s base, 10s hard cap).
             if (sid / 100 == 14700 && attacker != null && target is BattleHero)
@@ -1906,9 +1966,11 @@ namespace WemobaLan
                 return;
             }
 
-            // P1 #56 路西法 R: shrink range 7.0m -> 5.5m (duration nerfed in WemobaDataOverlay).
+            // P1 #56 路西法 R: shrink range 7.0m -> 5.5m, reduce CD 45s -> 35s (duration nerfed in WemobaDataOverlay).
             if (sid >= 1560300 && sid <= 1560302)
             {
+                data.iCoolDown = 350000;
+                data.fCoolDown = 35.0f;
                 data.iDist = 55000;
                 data.fDist = 5.5f;
                 if (data.skillPhase.Count > 0)
@@ -2005,6 +2067,17 @@ namespace WemobaLan
                         data.skillPhase[0].skillEffects[0] = ef;
                     }
                 }
+                return;
+            }
+
+            // P3 #46 牛头人 (1460300..1460302): convert passive self-revive into active ally/self Zilean-style mark (5.0s window).
+            if (sid >= 1460300 && sid <= 1460302)
+            {
+                data.skillType = (MobaSkillData.SkillType)0;
+                data.mCoolDownType = CoolDownType.CDT_NORMAL;
+                data.display = "skillflow/SkillA/H_Default_Skilla";
+                data.iDist = 75000;
+                data.fDist = 7.5f;
                 return;
             }
 
@@ -2345,7 +2418,63 @@ namespace WemobaLan
                 if (!handlers.Contains(_doomBreak)) handlers.Add(_doomBreak);
             }
             AlignGeminiCone(skill);
+            AlignThorHammerPierce(skill);
             skill.owner.battleActor.mCommCD.SetCD(skill.skillData.iCapIndex);
+        }
+
+        // P3 #72 雷神之锤 S1 (1720100..1720104): pierce lane minions across default & all skin templates.
+        private static void AlignThorHammerPierce(MobaSkill skill)
+        {
+            if (skill == null || skill.owner == null || skill.skillData == null) return;
+            int id = skill.skillData.iSkillId;
+            if (id < 1720100 || id > 1720104) return;
+            string path = skill.owner.GetReplaceSkillPath(id, skill.skillData.display);
+            if (string.IsNullOrEmpty(path)) return;
+            SkillFlowTemplate flow = SkillFlowMgr.ParseTemplateByLowerName(path);
+            if (flow == null) return;
+            for (int i = 0; i < flow.mSkillNodes.Count; i++)
+            {
+                CreateFlyArrow arrow = flow.mSkillNodes[i] as CreateFlyArrow;
+                if (arrow != null) arrow.bNotAttackDogface = true;
+            }
+        }
+
+        // P0 #23 玉面剑魔 分身 (7000, BevTree 1010.xml): BattleClonerActor.Init only called EnableAI(true),
+        // never EnableAutoAI(true). Enable auto-combat deterministically and mirror caller target when idle.
+        public static void TickCloneMaintenance(Battle battle)
+        {
+            if (battle == null) return;
+            TickCloneMaintenanceForTeam(battle.BlueTeam);
+            TickCloneMaintenanceForTeam(battle.RedTeam);
+        }
+
+        private static void TickCloneMaintenanceForTeam(BattleTeam team)
+        {
+            if (team == null || team.Members == null) return;
+            List<BattleActor> members = team.Members;
+            for (int i = 0; i < members.Count; i++)
+            {
+                BattleClonerActor cloner = members[i] as BattleClonerActor;
+                if (cloner == null || cloner.IsInvalid || cloner.actorInfo == null ||
+                    cloner.actorInfo.iRole != 7000 || cloner.actorInfo.IsDead())
+                {
+                    continue;
+                }
+                cloner.EnableAutoAI(true);
+                if (cloner.m_AISystem == null || cloner.m_AISystem.GetActorAIVisual() == null) continue;
+                if (cloner.m_AISystem.GetActorAIVisual().GetTarget() != null) continue;
+                BattleActor caller = cloner.GetCaller();
+                if (caller != null && !caller.IsInvalid && caller.m_AISystem != null &&
+                    caller.m_AISystem.GetActorAIVisual() != null)
+                {
+                    BattleActor target = caller.m_AISystem.GetActorAIVisual().GetTarget();
+                    if (target != null && !target.IsInvalid && target.actorInfo != null &&
+                        !target.actorInfo.IsDead() && target.Team != cloner.Team)
+                    {
+                        cloner.m_AISystem.GetActorAIVisual().LockTargetByTime(target, 1500);
+                    }
+                }
+            }
         }
 
         // Bugfix #6A: Allow summoner skills (Ignite/Exhaust/Smite/Golden) during SelfCantCastNode (e.g. Garen Spin)

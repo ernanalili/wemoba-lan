@@ -134,7 +134,9 @@ namespace WemobaLan
                     ResolveTeamSurrender(t + 1, _teams[t], false, frame, isFastForward);
             }
             TickAramFountainLock();
-            TickFireAramCooldowns(BattleUitls.CurrentBattle, (int)frame);
+            Battle liveBattle = BattleUitls.CurrentBattle;
+            TickFireAramCooldowns(liveBattle, (int)frame);
+            WemobaHeroFixes.TickCloneMaintenance(liveBattle);
         }
 
         public static void TickOfflineFrame()
@@ -147,6 +149,7 @@ namespace WemobaLan
             if (battle != null)
             {
                 TickFireAramCooldowns(battle, battle.FrameCount);
+                WemobaHeroFixes.TickCloneMaintenance(battle);
             }
         }
 

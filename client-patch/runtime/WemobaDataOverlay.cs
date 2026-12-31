@@ -939,19 +939,28 @@ namespace WemobaLan
 
         private static void ApplyBalanceBuffOverrides(Dictionary<DataKey1, BuffDescCompress> buffs)
         {
-            // P1 #56 路西法 S2 (156021, 156023, 156025, 156027, 156029): remove physical/magic DR (attr 48/49), keep move speed (attr 34).
+            // P1 #56 路西法 S2 (156021, 156023, 156025, 156027, 156029):
+            // Base cast (miss): remove physical/magic DR (attr 48/49) & halve move speed (30/35/40/45% -> 15/18/20/22%).
+            // Landing S2 on an enemy hero unlocks conditional DR + bonus speed in WemobaHeroFixes.cs.
             int[] luciferS2 = new int[] { 156021, 156023, 156025, 156027, 156029 };
+            string[] luciferMissSpeed = new string[] { "1500", "1500", "1800", "2000", "2200" };
             for (int i = 0; i < luciferS2.Length; i++)
             {
                 BuffDescCompress b;
                 if (!buffs.TryGetValue(DataKey1.Key(luciferS2[i]), out b) || b == null || b.astEffects == null) continue;
+                int missSpdSid = GetCompressedStringId(luciferMissSpeed[i]);
                 for (int e = 0; e < b.astEffects.Length; e++)
                 {
                     BuffEffectDescCompress ef = b.astEffects[e];
-                    if (ef != null && ef.bType == 6 && (ef.iIntParam1 == 48 || ef.iIntParam1 == 49))
+                    if (ef == null || ef.bType != 6) continue;
+                    if (ef.iIntParam1 == 48 || ef.iIntParam1 == 49)
                     {
                         ef.szStringParam1 = 0;
                         ef.szStringParam2 = 0;
+                    }
+                    else if (ef.iIntParam1 == 34 && missSpdSid > 0)
+                    {
+                        ef.szStringParam2 = missSpdSid;
                     }
                 }
             }
@@ -992,6 +1001,14 @@ namespace WemobaLan
             SetBuffFirstEffectFormula(buffs, 197205, "att.EN_ATTR_ATK*25/100+160");
             SetBuffFirstEffectFormula(buffs, 197206, "att.EN_ATTR_ATK*25/100+280");
             SetBuffFirstEffectFormula(buffs, 197207, "att.EN_ATTR_ATK*25/100+400");
+
+            // P3 #46 牛头人: Zilean-style revive mark window (-1 permanent -> 5.0s), matched with death-slow window.
+            SetBuffTime(buffs, 146040, 50000);
+            SetBuffTime(buffs, 146041, 50000);
+            SetBuffTime(buffs, 146042, 50000);
+            SetBuffTime(buffs, 146050, 50000);
+            SetBuffTime(buffs, 146051, 50000);
+            SetBuffTime(buffs, 146052, 50000);
         }
     }
 }
