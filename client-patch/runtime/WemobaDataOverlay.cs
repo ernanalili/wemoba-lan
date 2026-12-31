@@ -1009,6 +1009,13 @@ namespace WemobaLan
             SetBuffTime(buffs, 146050, 50000);
             SetBuffTime(buffs, 146051, 50000);
             SetBuffTime(buffs, 146052, 50000);
+
+            // #85 赵云 S1 (185010..185014): align duration with #56 路西法 S1 (156010..156014): 5.0s -> 15.0s.
+            SetBuffTime(buffs, 185010, 150000);
+            SetBuffTime(buffs, 185011, 150000);
+            SetBuffTime(buffs, 185012, 150000);
+            SetBuffTime(buffs, 185013, 150000);
+            SetBuffTime(buffs, 185014, 150000);
         }
     }
 }
