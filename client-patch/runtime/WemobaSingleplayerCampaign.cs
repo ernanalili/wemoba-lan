@@ -133,6 +133,8 @@ namespace WemobaLan
                 {
                     SetActiveSafe(ctrl.ActiveObj, false);
                     SetActiveSafe(ctrl.gildTeamBtn, false);
+                    GameObject money = UIManager.Instance.GetInterface("Money");
+                    if (money != null) LanHooks.FixMoneyBarOverflow(money.GetComponent(typeof(MoneyBarCtrl)) as MoneyBarCtrl);
                 }
 
                 UnityEngine.Object[] entries = UnityEngine.Object.FindObjectsOfType(typeof(EntryUI));

@@ -1495,8 +1495,30 @@ namespace WemobaLan
         private static void ToggleRoomPresence(GameObject button)
         {
             WemobaSocial.TogglePresence();
-            UILabel label = button.GetComponentInChildren(typeof(UILabel)) as UILabel;
-            if (label != null) label.text = WemobaLanSession.DoNotDisturb ? "勿扰" : "在线";
+        }
+
+        internal static void RefreshPresence()
+        {
+            PVPTeamPanelCtrl panel = WemobaOfflineCustomRoom.IsActive ? WemobaOfflineCustomRoom.ActiveTeamPanel : ActiveTeamPanel;
+            if (panel == null) return;
+            Transform caption = panel.transform.Find("WemobaPresence/Label");
+            if (caption != null)
+                ((UILabel)caption.GetComponent(typeof(UILabel))).text = WemobaLanSession.DoNotDisturb ? "勿扰" : "在线";
+        }
+
+        private static void StyleFriendTab(UILabel title)
+        {
+            if (title == null) return;
+            title.rawPivot = UIWidget.Pivot.Center;
+            title.alignment = NGUIText.Alignment.Center;
+            title.transform.localScale = Vector3.one;
+            title.transform.localPosition = Vector3.zero;
+            title.overflowMethod = UILabel.Overflow.ShrinkContent;
+            title.SetDimensions(116, 34);
+            title.maxLineCount = 1;
+            title.fontSize = 22;
+            title.text = title.text.TrimStart();
+            title.MarkAsChanged();
         }
 
         private static void RoomTab(PVPTeamPanelCtrl panel, string name, float x, string text,
@@ -1517,8 +1539,7 @@ namespace WemobaLan
                 UISprite bg = go.GetComponent(typeof(UISprite)) as UISprite;
                 if (bg != null)
                 {
-                    bg.width = 60;
-                    bg.height = 38;
+                    bg.SetDimensions(60, 38);
                     bg.depth = 40;
                     NGUITools.UpdateWidgetCollider(go);
                 }
@@ -1530,9 +1551,11 @@ namespace WemobaLan
             tab.localPosition = new Vector3(x, 252f, 0f);
             UILabel label = tab.GetComponentInChildren(typeof(UILabel)) as UILabel;
             if (label == null) return;
+            label.rawPivot = UIWidget.Pivot.Center;
+            label.transform.localScale = Vector3.one;
             label.transform.localPosition = Vector3.zero;
-            label.width = 54;
-            label.height = 30;
+            label.overflowMethod = UILabel.Overflow.ShrinkContent;
+            label.SetDimensions(54, 30);
             label.fontSize = 19;
             label.depth = 41;
             label.alignment = NGUIText.Alignment.Center;
@@ -1568,6 +1591,12 @@ namespace WemobaLan
 
                 bool custom = WemobaLanSession.IsOnlineRoom || WemobaOfflineCustomRoom.IsActive;
                 bool collapsed = custom && FriendsCollapsed;
+                if (custom)
+                {
+                    if (panel.gildBtn != null) panel.gildBtn.SetActive(false);
+                    StyleFriendTab(panel.myFriendTxt);
+                    StyleFriendTab(panel.myFriendTxt2);
+                }
 
                 // 1. Left_logic (contains BOTH left map/chat AND right '我的好友' children at hardcoded +760/+766/+790!)
                 Transform leftLogicTr = panel.transform.Find("Left_logic");

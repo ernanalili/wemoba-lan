@@ -1539,8 +1539,7 @@ namespace WemobaLan
             // Scene teardown can call UIInterface.DestroyImmediate without OnHide.
             WemobaHiddenSkinsAndAudio.UnbindSelectionVoice(null);
             _lateMenuPoster = null;
-            _pendingResultEfx = null;
-            _offlineCrystalResult = null;
+            ResetResultFrameState();
             DisarmPostBattleExitWatchdog();
             WemobaHomeBgSwitcher.TrimCacheOnBattleEnter();
             WemobaHeroFixes.ResetMatchTransientState();
@@ -5215,6 +5214,10 @@ namespace WemobaLan
                     {
                         return false;
                     }
+                    if (uiName == "ResultFrame")
+                        return BeginResultFrameRequest();
+                    if (uiName == "BattleResultEfxWin" || uiName == "BattleResultEfxLose")
+                        return RedirectBattleResult(uiName == "BattleResultEfxWin");
                     switch (uiName)
                     {
                         case "WelcomeNewPlayer":
@@ -6038,7 +6041,7 @@ namespace WemobaLan
                 {
                     WemobaLanRoomOverlay.EnsureCreated();
                     _offlineCrystalResult = saved;
-                    // Complete.OnEnter waits 6s for the explosion, then BattleResultEfx waits 6s.
+                    // Recovery only if the native completion phase never requests the result UI.
                     _offlineResultDeadline = Time.realtimeSinceStartup + 14f;
                 }
                 return;
@@ -6079,25 +6082,116 @@ namespace WemobaLan
             }
         }
 
+        private static bool _redirectingBattleResult;
+
+        private static bool RedirectBattleResult(bool victory)
+        {
+            if (UIGlobalMethods.IsSchoolStatic()) return false;
+            if (_redirectingBattleResult || IsResultFrameOpenOrLoading()) return true;
+            _redirectingBattleResult = true;
+            try
+            {
+                BattleInfo info = CoreEntry.gameContext == null ? null : CoreEntry.gameContext.battleInfo;
+                BattleResult br = WemobaLanSession.IsOnlineGame || WemobaLanSession.MatchEndReported
+                    ? PrepareAuthoritativeBattleResultAndStats(BattleUitls.CurrentBattle,
+                        WemobaLanSession.LastMatchWinningTeam, WemobaLanSession.LastMatchEndReason == "SURRENDER")
+                    : (BattleResult)EnsureValidResultFrameParam(info == null ? _offlineCrystalResult : info.BattleResult);
+                WemobaLanSession.ClearCachedResultDataLists();
+                BattleServerLogicCtrl.PVPResult = br;
+                BattleServerLogicCtrl.teamInfoData = null;
+                BattleServerLogicCtrl.forbidNotifyData = null;
+                BattleServerLogicCtrl.banPhase = Ban_Choose_Phase.Min;
+                if (CoreEntry.voiceManager != null) CoreEntry.voiceManager.ClearVoice();
+                UIManager ui = UIManager.Instance;
+                ui.DisableInterface("ShopingamePanel", null, false);
+                ui.DisableInterface("CombatInterface", null, false);
+                ui.DisableInterface("CombatInterface5v5", null, false);
+                ui.DisableInterface("HUDContainer", null, false);
+                ui.DisableInterface("MiniMap", null, false);
+                if (victory && FmodMgr.Instance != null)
+                    FmodMgr.Instance.PlayOneShot("AudioEvent/Voice/kill/announcer_Victory");
+                ui.EnableInterface("ResultFrame", null, br, false);
+                return true;
+            }
+            finally
+            {
+                _redirectingBattleResult = false;
+            }
+        }
+
         private static BattleResult _offlineCrystalResult;
         private static float _offlineResultDeadline;
         private static BattleResultEfx _pendingResultEfx;
 
+        private const float ResultFrameTimeout = 8f;
+        private static float _resultFrameRequestedAt = -1f;
+        private static int _resultFrameRequests;
+        private static bool _resultFrameShown;
+
+        private static UIInterface GetResultFrame()
+        {
+            UIManager ui = UIManager.Instance;
+            UIInterface rf;
+            return ui != null && ui._interface != null && ui._interface.TryGetValue("ResultFrame", out rf)
+                ? rf : null;
+        }
+
+        private static void RetirePendingResultFrame(UIInterface rf)
+        {
+            if (rf == null || rf.Destroyed) return;
+            bool stuck = rf.bIsLoadWaiting || (rf.go != null && rf.go.activeInHierarchy && !_resultFrameShown);
+            if (!stuck) return;
+            rf.bIsLoadWaiting = false;
+            if (rf.go != null)
+            {
+                UnityEngine.Object.Destroy(rf.go);
+                rf.go = null;
+            }
+            // UIShowInfo keeps the original descriptor. A late callback must not show it over the retry.
+            rf.Destroyed = true;
+            UIManager ui = UIManager.Instance;
+            if (ui != null && ui._interface != null)
+                ui._interface["ResultFrame"] = new UIInterface(rf.mName, rf.Path, rf.layer, rf.MemoryUsage);
+        }
+
+        private static void ResetResultFrameState()
+        {
+            if (_resultFrameRequestedAt >= 0f) RetirePendingResultFrame(GetResultFrame());
+            _resultFrameRequestedAt = -1f;
+            _resultFrameRequests = 0;
+            _resultFrameShown = false;
+            _pendingResultEfx = null;
+            _offlineCrystalResult = null;
+        }
+
+        // The EnableInterface hook covers both redirected overlays and native direct settlement.
+        private static bool BeginResultFrameRequest()
+        {
+            if (_postBattleExitArmed || IsResultFrameOpenOrLoading()) return true;
+            _resultFrameRequestedAt = Time.realtimeSinceStartup;
+            ++_resultFrameRequests;
+            if (!WemobaLanSession.IsOnlineGame && !WemobaLanSession.MatchEndReported &&
+                !WemobaLanSession.IsReplayMode && BattleServerLogicCtrl.PVPResult != null)
+            {
+                WemobaLanRoomOverlay.EnsureCreated();
+                _offlineCrystalResult = BattleServerLogicCtrl.PVPResult;
+            }
+            return false;
+        }
+
         public static void TickOfflineCrystalResult()
         {
-            if (_offlineCrystalResult == null) return;
-            if (_postBattleExitArmed || WemobaLanSession.IsOnlineGame || WemobaLanSession.IsReplayMode ||
-                CoreEntry.transActionMgr.currentSceneType != SceneType.Battle ||
-                CoreEntry.gameContext.battleInfo.BattleResult != _offlineCrystalResult)
+            if (_offlineCrystalResult == null || _postBattleExitArmed || WemobaLanSession.IsOnlineGame ||
+                WemobaLanSession.IsReplayMode || CoreEntry.transActionMgr.currentSceneType != SceneType.Battle) return;
+            if (_resultFrameRequests != 0)
             {
-                _offlineCrystalResult = null;
+                if (!WaitForResultFrame(_offlineCrystalResult)) ArmPostBattleExitWatchdog(false);
                 return;
             }
-            if (Time.realtimeSinceStartup < _offlineResultDeadline || IsResultFrameOpenOrLoading()) return;
+            if (Time.realtimeSinceStartup < _offlineResultDeadline || IsResultFrameOpenOrLoading() ||
+                CoreEntry.gameContext.battleInfo.BattleResult != _offlineCrystalResult) return;
 
-            BattleResult saved = _offlineCrystalResult;
-            _offlineCrystalResult = null;
-            BattleServerLogicCtrl.PVPResult = saved;
+            BattleServerLogicCtrl.PVPResult = _offlineCrystalResult;
             UIManager ui = UIManager.Instance;
             ui.DisableInterface("BattleResultEfxWin", null, false);
             ui.DisableInterface("BattleResultEfxLose", null, false);
@@ -6106,11 +6200,13 @@ namespace WemobaLan
             ui.DisableInterface("CombatInterface5v5", null, false);
             ui.DisableInterface("HUDContainer", null, false);
             ui.DisableInterface("MiniMap", null, false);
-            ui.EnableInterface("ResultFrame", null, saved, false);
+            ui.EnableInterface("ResultFrame", null, _offlineCrystalResult, false);
         }
 
         public static void OnResultFrameShown()
         {
+            _resultFrameShown = true;
+            _resultFrameRequestedAt = -1f;
             if (_pendingResultEfx != null) _pendingResultEfx.m_bResultFrameShow = true;
             _pendingResultEfx = null;
             _offlineCrystalResult = null;
@@ -6118,24 +6214,33 @@ namespace WemobaLan
 
         public static bool IsResultFrameOpenOrLoading()
         {
-            try
+            if (_resultFrameShown) return true;
+            UIInterface rf = GetResultFrame();
+            bool pending = rf != null && !rf.Destroyed &&
+                (rf.bIsLoadWaiting || (rf.go != null && rf.go.activeInHierarchy));
+            if (_resultFrameRequestedAt < 0f)
             {
-                if (UIManager.Instance != null && UIManager.Instance._interface != null)
-                {
-                    UIInterface rf;
-                    if (UIManager.Instance._interface.TryGetValue("ResultFrame", out rf) && rf != null && !rf.Destroyed)
-                    {
-                        if (rf.bIsLoadWaiting || (rf.go != null && rf.go.activeInHierarchy))
-                        {
-                            return true;
-                        }
-                    }
-                }
+                if (!pending) return false;
+                _resultFrameRequestedAt = Time.realtimeSinceStartup;
+                ++_resultFrameRequests;
             }
-            catch
-            {
-            }
+            if (Time.realtimeSinceStartup - _resultFrameRequestedAt < ResultFrameTimeout) return true;
+
+            // UIShowMgr.OnLoadFinish(null) leaves bIsLoadWaiting set indefinitely, and a failed
+            // ResultFrameCtrl.OnShow can leave rf.go active without ever calling OnResultFrameShown().
+            RetirePendingResultFrame(rf);
+            _resultFrameRequestedAt = -1f;
+            Debug.LogWarning("[WemobaLan] ResultFrame load/show timed out, attempt " + _resultFrameRequests);
             return false;
+        }
+
+        internal static bool WaitForResultFrame(BattleResult result)
+        {
+            if (_postBattleExitArmed || IsResultFrameOpenOrLoading()) return true;
+            // Retry once without replaying combat cleanup, audio or authoritative frames.
+            if (_resultFrameRequests != 1 || result == null || UIManager.Instance == null) return false;
+            UIManager.Instance.EnableInterface("ResultFrame", null, result, false);
+            return true;
         }
 
         public static BattleResult PrepareAuthoritativeBattleResultAndStats(Battle battle, int winningTeam, bool isSurrender)
@@ -7573,6 +7678,8 @@ namespace WemobaLan
 
         public static void AdaptRankDrawer21x9(RankMainUICtrl rank)
         {
+            // RankMainUICtrl.OnShow calls ShowEffect immediately before the existing drawer hook.
+            WemobaHomeBgSwitcher.ApplyWinterFxToRankMain(rank, WemobaHomeBgSwitcher.IsWinterFestivalFxEnabled());
             if (rank == null || rank.transform == null || Moba.BattleUitls.CurrentBattle != null)
             {
                 return;
@@ -7772,6 +7879,8 @@ namespace WemobaLan
         public static void FixMoneyBarOverflow(MoneyBarCtrl ctrl)
         {
             if (ctrl == null) return;
+            if (ctrl.activityBtn != null) ctrl.activityBtn.SetActive(false);
+            if (ctrl.actBtn != null) ctrl.actBtn.SetActive(false);
             AdaptMoneyBar21x9(ctrl);
             ConfigureTopBarCurrencyLabel(ctrl.mGoldTxtLb, ctrl.goldAddBtn);
             ConfigureTopBarCurrencyLabel(ctrl.mDiamondTxtLb, ctrl.diamondAddBtn);
@@ -8189,22 +8298,7 @@ namespace WemobaLan
             try
             {
                 WemobaHomeBgSettingsUi.ApplySavedLobbyBgm(true);
-                bool winterFxOn = WemobaHomeBgSwitcher.IsWinterFestivalFxEnabled();
-                if (ctrl.festivalObj != null && ctrl.festivalObj.activeSelf != winterFxOn)
-                {
-                    ctrl.festivalObj.SetActive(winterFxOn);
-                }
-                if (ctrl.effectObjs != null)
-                {
-                    for (int i = 0; i < ctrl.effectObjs.Length; i++)
-                    {
-                        if (ctrl.effectObjs[i] != null && ctrl.effectObjs[i].activeSelf != winterFxOn)
-                        {
-                            ctrl.effectObjs[i].SetActive(winterFxOn);
-                        }
-                    }
-                }
-
+                WemobaHomeBgSwitcher.ApplyWinterFxToMainEntry(ctrl, WemobaHomeBgSwitcher.IsWinterFestivalFxEnabled());
                 if (ctrl.activityObj != null)
                 {
                     WemobaHomeBgSwitcher.ApplyHomeBgAdaptiveScale(ctrl, ctrl.activityObj);
@@ -13655,6 +13749,7 @@ namespace WemobaLan
 
         public static void OnMainEntryShowPkg3(MainEntryCtrl ctrl)
         {
+            ResetResultFrameState();
             WemobaSuperCreepSystem.CancelClassicPool();
             WemobaBattleMapTheme.CleanupBattleTheme();
             WemobaSingleplayerCampaign.SanitizeBotNamePool();
@@ -14160,6 +14255,7 @@ namespace WemobaLan
 
         public static void OnGamePlayPveAwake(GamePlayPVE gp)
         {
+            WemobaHudPerf.LayoutPvePings(gp);
             WemobaPveSandbox.OnGamePlayPveAwake(gp);
         }
 

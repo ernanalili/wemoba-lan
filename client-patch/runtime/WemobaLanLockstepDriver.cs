@@ -179,7 +179,7 @@ namespace WemobaLan
         private int _lastPollRenderFrame = -1;
 
         // Local 15Hz tick accumulator used once MatchEndReported == true so PvcMobaPhase_Complete
-        // smoothly plays the crystal explosion timeline and opens the native Victory/Defeat settlement screen!
+        // plays the crystal explosion timeline before opening ResultFrame.
         private bool _postMatchLocalTickInit = false;
         private bool _postMatchResidualDrained = false;
         private float _lastPostMatchLocalTickTime = 0f;
@@ -716,6 +716,16 @@ namespace WemobaLan
                 WemobaLanSession.PollNetwork();
             }
 
+            // A pending UI request pauses simulation, but still needs a real-time watchdog.
+            if (_forcedResultFrame && !_forcedLobbyExit)
+            {
+                if (!LanHooks.WaitForResultFrame(BattleServerLogicCtrl.PVPResult) &&
+                    (_lastPostMatchWallTime <= 0f ||
+                     _postMatchTotalElapsed + Time.realtimeSinceStartup - _lastPostMatchWallTime >= 14f))
+                    ForceExitBattleToLobby();
+                return;
+            }
+
             if (WemobaLanSession.ForceImmediateLobbyAbort)
             {
                 ForceExitBattleToLobby();
@@ -751,29 +761,6 @@ namespace WemobaLan
                 // before visual CurrentBattle.OnUpdate advances animations and VFX.
                 StepLockstepFrames();
             }
-            else if (WemobaLanSession.MatchEndReported && _forcedResultFrame && !_forcedLobbyExit && !m_bBattleIsFinished)
-            {
-                // Stage A-5 [Review 1 P1-2]: Keep 14.0s fallback lobby exit watchdog alive even after
-                // ForceShowSettlementOrFallbackExit() stopped lockstep ticks, in case ResultFrame fails to open.
-                if (!LanHooks.IsResultFrameOpenOrLoading())
-                {
-                    float nowPost = Time.realtimeSinceStartup;
-                    if (_lastPostMatchWallTime > 0f)
-                    {
-                        float dtPost = nowPost - _lastPostMatchWallTime;
-                        if (dtPost > 0f)
-                        {
-                            _postMatchTotalElapsed += (dtPost > 0.5f ? 0.5f : dtPost);
-                        }
-                    }
-                    _lastPostMatchWallTime = nowPost;
-                    if (_postMatchTotalElapsed >= 14.0f)
-                    {
-                        ForceExitBattleToLobby();
-                    }
-                }
-            }
-
             if (CurrentBattle != null && !_forcedResultFrame && !m_bBattleIsFinished)
             {
                 WemobaLanDetRandom.BeginVisualOnlyScope();
@@ -1391,6 +1378,14 @@ namespace WemobaLan
             }
         }
 
+        private bool StopForResultFrame()
+        {
+            if (!_forcedResultFrame && !LanHooks.IsResultFrameOpenOrLoading()) return false;
+            _forcedResultFrame = true;
+            m_bBattleRuning = false;
+            return true;
+        }
+
         private void StepLockstepFrames()
         {
             if (WemobaLanSession.ForceImmediateLobbyAbort)
@@ -1413,7 +1408,7 @@ namespace WemobaLan
             // Once base crystal is destroyed (MatchEndReported == true), server has received END_MATCH_REQ and stopped
             // sending frames. Drain the continuous prefix of buffered server frames and step
             // empty authoritative frames locally every 0.066s so PvcMobaPhase_Complete finishes the crystal explosion
-            // animation and opens the native Victory/Defeat settlement panel!
+            // animation and opens ResultFrame.
             if (WemobaLanSession.MatchEndReported)
             {
                 VisualStepHz = 15;
@@ -1424,12 +1419,7 @@ namespace WemobaLan
                     m_bBattleRuning = false;
                     return;
                 }
-                if (_forcedResultFrame || LanHooks.IsResultFrameOpenOrLoading())
-                {
-                    _forcedResultFrame = true;
-                    m_bBattleRuning = false;
-                    return;
-                }
+                if (StopForResultFrame()) return;
 
                 try
                 {
@@ -1491,6 +1481,7 @@ namespace WemobaLan
                             {
                                 _renderFrameStepElapsedSec += resDt;
                             }
+                            if (StopForResultFrame()) return;
                             drainedResidual++;
                             _stepsThisRenderFrame++;
                             if (CheckAndFinishBattleIfNeeded())
@@ -1519,7 +1510,7 @@ namespace WemobaLan
                 // Remote Surrender immediate native settlement:
                 // SurrenderAI runs locally on the surrendering phone without emitting lockstep commands.
                 // Once all buffered authoritative frames have drained, drive CurrentBattle.OnSurrenderResult
-                // on remote clients so the surrendering team's crystal explodes and native Victory/Defeat UI opens!
+                // on remote clients so the surrendering team's crystal explodes before settlement.
                 if (!_remoteSettlementApplied &&
                     CurrentBattle != null &&
                     !CurrentBattle.CheckRunningComplete() &&
@@ -1527,6 +1518,7 @@ namespace WemobaLan
                     (WemobaLanSession.LastMatchWinningTeam == 1 || WemobaLanSession.LastMatchWinningTeam == 2))
                 {
                     ApplyRemoteAuthoritativeSettlement(WemobaLanSession.LastMatchWinningTeam, true);
+                    if (StopForResultFrame()) return;
                 }
 
                 int localStepped = 0;
@@ -1556,13 +1548,7 @@ namespace WemobaLan
                     localStepped++;
                     _stepsThisRenderFrame++;
 
-                    if (LanHooks.IsResultFrameOpenOrLoading())
-                    {
-                        _forcedResultFrame = true;
-                        m_bBattleRuning = false;
-                        return;
-                    }
-
+                    if (StopForResultFrame()) return;
                     if (CheckAndFinishBattleIfNeeded())
                     {
                         return;
@@ -1582,6 +1568,7 @@ namespace WemobaLan
                             (wt == 1 || wt == 2))
                         {
                             ApplyRemoteAuthoritativeSettlement(wt, WemobaLanSession.LastMatchEndReason == "SURRENDER");
+                            if (StopForResultFrame()) return;
                             if (CurrentBattle.CheckRunningComplete())
                             {
                                 _postMatchUnfinishedElapsed = 0f;
@@ -1684,6 +1671,7 @@ namespace WemobaLan
                 _nextStepDeadline += period;
                 VisualStepHz = stepHz;
                 ExecuteSingleAuthoritativeFrame(fb, isCatchingUp);
+                if (WemobaLanSession.MatchEndReported && StopForResultFrame()) return;
                 float stepEnd = Time.realtimeSinceStartup;
                 float stepDt = stepEnd - stepT0;
                 if (stepDt > 0f)
@@ -1736,6 +1724,11 @@ namespace WemobaLan
                     if (!_remoteSettlementApplied && (wt == 1 || wt == 2))
                     {
                         ApplyRemoteAuthoritativeSettlement(wt, isSurrender);
+                        if (LanHooks.IsResultFrameOpenOrLoading())
+                        {
+                            m_bBattleRuning = false;
+                            return;
+                        }
                     }
 
                     BattleResult res = LanHooks.PrepareAuthoritativeBattleResultAndStats(CurrentBattle, wt, isSurrender);
@@ -1774,7 +1767,13 @@ namespace WemobaLan
             {
                 return;
             }
-            if (LanHooks.IsPostBattleExitArmed() || LanHooks.IsResultFrameOpenOrLoading())
+            if (LanHooks.IsResultFrameOpenOrLoading())
+            {
+                _forcedResultFrame = true;
+                m_bBattleRuning = false;
+                return;
+            }
+            if (LanHooks.IsPostBattleExitArmed())
             {
                 _forcedLobbyExit = true;
                 m_bBattleRuning = false;

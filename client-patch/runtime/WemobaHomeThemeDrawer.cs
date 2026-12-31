@@ -1,4 +1,5 @@
 using System;
+using System.Reflection;
 using UnityEngine;
 
 namespace WemobaLan
@@ -85,8 +86,15 @@ namespace WemobaLan
                     ConfigureThemeEntryButton(ctrl, obGo);
                 }
                 RelayoutVisibleBottomBarButtons(ctrl);
+                bool reuse = _boundMainCtrl == ctrl && _drawerRoot != null;
+                if (!reuse)
+                {
+                    ResetDrawerCache();
+                    _boundMainCtrl = ctrl;
+                }
+                LayoutTicker(ctrl);
 
-                if (_boundMainCtrl == ctrl && _drawerRoot != null)
+                if (reuse)
                 {
                     if (_drawerOpen)
                     {
@@ -94,9 +102,6 @@ namespace WemobaLan
                     }
                     return;
                 }
-
-                ResetDrawerCache();
-                _boundMainCtrl = ctrl;
 
                 Transform anchorTr = ctrl.transform.Find("DiBianLanAnchor");
                 Transform parentTr = (anchorTr != null) ? anchorTr : ctrl.transform;
@@ -147,6 +152,15 @@ namespace WemobaLan
             {
                 return;
             }
+            Transform popup = barRoot.Find("BattleSetting_lojic/GameObject");
+            if (popup != null)
+            {
+                ((UIWidget)popup.GetComponent(typeof(UIWidget))).SetAnchor((Transform)null);
+                popup.localPosition = Vector3.zero;
+                LayoutBattleOption(popup.Find("button_Equipment"), 96f);
+                LayoutBattleOption(popup.Find("button_setting"), 160f);
+                LayoutBattleOption(popup.Find("button_Stone"), 224f);
+            }
             Transform[] visible = new Transform[OrderedBottomBarNames.Length];
             int count = 0;
             for (int i = 0; i < OrderedBottomBarNames.Length; i++)
@@ -169,6 +183,98 @@ namespace WemobaLan
                 Vector3 lp = visible[i].localPosition;
                 visible[i].localPosition = new Vector3(leftX + step * (float)i, lp.y, lp.z);
             }
+        }
+
+        private static void LayoutBattleOption(Transform button, float y)
+        {
+            button.localPosition = new Vector3(0f, y, 0f);
+            UIPanel panel = (UIPanel)button.GetComponent(typeof(UIPanel));
+            panel.depth = 45;
+            panel.RebuildAllDrawCalls();
+        }
+
+        private static FChatMiniPanel _ticker;
+
+        private static void LayoutTicker(MainEntryCtrl ctrl)
+        {
+            Transform chat = ctrl.transform.Find("Main/logic/ChatRoom_lojin");
+            if (chat == null) return;
+            _ticker = (FChatMiniPanel)chat.GetComponent(typeof(FChatMiniPanel));
+            // Main/logic is offset -30. Keep the 420-wide strip clear of the rank board and adventure icon.
+            Vector3 shown = new Vector3(120f, -174f, 0f);
+            Vector3 hidden = new Vector3(-607f, shown.y, 0f);
+            _ticker.rightTarget.localPosition = shown;
+            ResizeTickerBackground(_ticker.openBtn);
+            ResizeTickerBackground(chat.Find("snow/openBtnBG").gameObject);
+            UITweenPosAnimation animation = ctrl.Tween;
+            chat.localPosition = shown;
+            SetTickerTween(animation, animation.EnterPosAnimation, chat, "enterPos", hidden, shown);
+            SetTickerTween(animation, animation.ExitPosAnimation, chat, "exitPos", shown, hidden);
+            // MainEntryCtrl toggles individual buttons, leaving their container active.
+            BindBattleMenuClick(ctrl.bzBtn);
+            BindBattleMenuClick(ctrl.bzBg);
+            BindBattleMenuClick(ctrl.equBtn);
+            BindBattleMenuClick(ctrl.kjBtn);
+            BindBattleMenuClick(ctrl.stoneBtn);
+            // FChatMiniPanel.setAnchor can run after either entrance animation.
+            Messenger.RemoveListener("UI_CHAT_MAINUI_FINISH", FitTickerText);
+            Messenger.RemoveListener("UI_CHAT_RANKUI_FINISH", FitTickerText);
+            Messenger.AddListener("UI_CHAT_MAINUI_FINISH", FitTickerText);
+            Messenger.AddListener("UI_CHAT_RANKUI_FINISH", FitTickerText);
+            FitTickerText();
+        }
+
+        private static void SetTickerTween(UITweenPosAnimation animation, TweenPosition[] tweens,
+            Transform chat, string prefix, Vector3 from, Vector3 to)
+        {
+            // UITweenPosAnimation.Awake snapshots the endpoints and reuses them on every show/hide.
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            for (int i = 0; i < tweens.Length; ++i)
+            {
+                TweenPosition tween = tweens[i];
+                if (tween == null || tween.mTrans != chat) continue;
+                tween.from = from;
+                tween.to = to;
+                if (tween.enabled) tween.Sample(tween.tweenFactor, false);
+                ((Vector3[])typeof(UITweenPosAnimation).GetField(prefix + "From", flags).GetValue(animation))[i] = from;
+                ((Vector3[])typeof(UITweenPosAnimation).GetField(prefix + "To", flags).GetValue(animation))[i] = to;
+            }
+        }
+
+        private static void ResizeTickerBackground(GameObject go)
+        {
+            ((UISprite)go.GetComponent(typeof(UISprite))).SetDimensions(420, 60);
+            NGUITools.UpdateWidgetCollider(go);
+        }
+
+        private static void BindBattleMenuClick(GameObject button)
+        {
+            UIEventListener listener = UIEventListener.Get(button);
+            listener.onClick -= OnBattleMenuClick;
+            listener.onClick += OnBattleMenuClick;
+        }
+
+        private static void OnBattleMenuClick(GameObject button)
+        {
+            // Runs after ShowBZList / HideBzMenu, in the same click dispatch.
+            FitTickerText();
+        }
+
+        private static void FitTickerText()
+        {
+            MainEntryCtrl ctrl = _boundMainCtrl;
+            if (_ticker == null || ctrl == null) return;
+            bool open = ctrl.equBtn.activeSelf || ctrl.kjBtn.activeSelf || ctrl.stoneBtn.activeSelf;
+            if (_ticker.gameObject.activeSelf == open) _ticker.gameObject.SetActive(!open);
+            if (open) return;
+            // Re-enabling the ticker can reapply FChatMiniPanel's native anchors.
+            // Use FChatText's widget-relative placement instead of its hardcoded aspect offsets.
+            _ticker.chatView.chatText.isMin = false;
+            UIPanel panel = _ticker.panel;
+            panel.SetAnchor((Transform)null);
+            panel.baseClipRegion = new Vector4(-210f - panel.transform.localPosition.x, 0f, 404f, 60f);
+            if (_ticker.chatView.showChat && _ticker.gameObject.activeInHierarchy)
+                _ticker.chatView.ShowChat();
         }
 
         /// <summary>
@@ -393,6 +499,9 @@ namespace WemobaLan
 
             if (titleLbl != null)
             {
+                titleLbl.rawPivot = UIWidget.Pivot.Center;
+                titleLbl.alignment = NGUIText.Alignment.Center;
+                titleLbl.transform.localScale = Vector3.one;
                 titleLbl.text = "主题";
                 titleLbl.fontSize = 18;
                 titleLbl.width = 56;
@@ -744,13 +853,13 @@ namespace WemobaLan
                 {
                     lbl.bitmapFont = _cachedUiFont;
                 }
+                lbl.rawPivot = UIWidget.Pivot.Center;
+                lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
                 lbl.fontSize = fontSize;
-                lbl.width = width;
-                lbl.height = height;
+                lbl.SetDimensions(width, height);
                 lbl.color = color;
                 lbl.text = text;
                 lbl.alignment = alignment;
-                lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
                 lbl.effectStyle = UILabel.Effect.Outline;
                 lbl.effectColor = new Color(0f, 0f, 0f, 0.85f);
                 lbl.effectDistance = new Vector2(1f, 1f);

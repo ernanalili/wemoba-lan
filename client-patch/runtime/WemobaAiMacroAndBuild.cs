@@ -576,7 +576,8 @@ namespace WemobaLan
                 BattleActor a = team.Members[i];
                 int home;
                 if (a == null || a.ActorType != 0 || !_homeLane.TryGetValue(a.ActorId, out home) ||
-                    WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA) continue;
+                    WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA ||
+                    WemobaSmartAiV2.ReturningToTower(a)) continue;
                 if (DefendingBaron(idx, a.ActorId))
                 {
                     if (!WemobaSmartAiV2.IsHeroInEscapeNode(a))
@@ -595,7 +596,7 @@ namespace WemobaLan
             for (int i = 0; i < members.Count; i++)
             {
                 BattleActor a = members[i];
-                if (IsAliveActor(a) && a.ActorType == 6)
+                if (a != null && a.ActorType == 6 && IsAliveActor(a))
                 {
                     return a;
                 }
@@ -740,6 +741,77 @@ namespace WemobaLan
                 long d = DistPointToSegmentSqXZ(point, path[k - 1], path[k]);
                 if (d < best) best = d;
             }
+            return best;
+        }
+
+        // A shielded crystal can be the last waypoint on every lane. Assign
+        // each tower to just one polyline, even where the highland lanes merge.
+        internal static BattleActor FindReturnTower(BattleActor owner, BattleActor crystal, bool nearEnd,
+            out LogicVector3 stage)
+        {
+            stage = LogicVector3.zero;
+            Battle battle = owner.OwnerBattle;
+            AIMapPathSystem sys = battle.GetAIMapPathSystem();
+            int current = owner.GetMobaPathID();
+            CollectValidTeamPaths(battle, owner.Team, _candidatePathBuf);
+            if (sys.GetMobaSeekPath(current) != null && !_candidatePathBuf.Contains(current))
+                _candidatePathBuf.Add(current);
+            int map = BattleServerLogicCtrl.iMapID;
+            if ((map == 1 || map == 3) && !battle.IsPveMobaMode())
+            {
+                // A sparse 1v1 roster need not have populated both lane IDs.
+                int first = owner.Team.m_TeamType == BattleTeamType.TeamType_Red ? 3 : 1;
+                for (int id = first; id <= first + 1; ++id)
+                    if (sys.GetMobaSeekPath(id) != null && !_candidatePathBuf.Contains(id)) _candidatePathBuf.Add(id);
+            }
+
+            LogicVector3 here = owner.actorInfo.Position, home = owner.actorInfo.m_SpawnPos;
+            BattleActor best = null;
+            int bestLane = -1;
+            long bestSq = long.MaxValue;
+            List<BattleActor> towers = WemobaAiVisionAndDodge.Alive(crystal.Team, 5);
+            for (int i = 0; i < towers.Count; ++i)
+            {
+                BattleActor t = towers[i];
+                if (t.ActorType != 5 || !WemobaSmartAiV2.IsBuildingDamageable(owner, t)) continue;
+                LogicVector3 pos = t.actorInfo.Position;
+                int lane = -1;
+                long nearest = long.MaxValue;
+                for (int j = 0; j < _candidatePathBuf.Count; ++j)
+                {
+                    int pid = _candidatePathBuf[j];
+                    List<LogicVector3> path = sys.GetMobaSeekPath(pid);
+                    if (path == null || path.Count < 2) continue;
+                    long d = LaneDistanceSq(pos, path);
+                    if (d < nearest || (d == nearest && lane != current && (pid == current || pid < lane)))
+                    {
+                        nearest = d;
+                        lane = pid;
+                    }
+                }
+                // Frontmost on the current lane, otherwise nearest to the hero.
+                bool local = lane == current;
+                long score = DistSqXZ(pos, local ? home : here);
+                if (best != null)
+                {
+                    if (!local && bestLane == current) continue;
+                    if (local == (bestLane == current) &&
+                        (score > bestSq || (score == bestSq && t.ActorId >= best.ActorId))) continue;
+                }
+                best = t;
+                bestSq = score;
+                bestLane = lane;
+            }
+            if (best == null) return null;
+            LogicVector3 tower = best.actorInfo.Position;
+            if (!nearEnd)
+            {
+                // Also catch a hero that slipped past its own lane's front tower.
+                if (bestLane != current || DistSqXZ(here, crystal.actorInfo.Position) >=
+                    DistSqXZ(tower, crystal.actorInfo.Position) || DistSqXZ(here, home) <= bestSq) return null;
+            }
+            if (!battle.IsPveMobaMode() && !WemobaSurrenderAndModeRules.IsAramMap(map)) SetLane(owner, bestLane);
+            stage = OffsetToward(tower, home, WemobaSmartAiV2.GetSpecificTowerRangeD4(best, owner) + 18000);
             return best;
         }
 
@@ -1108,7 +1180,8 @@ namespace WemobaLan
                         {
                             BattleActor a = allies[i];
                             if (!IsAliveActor(a) || a.ActorType != 0 || WemobaSmartAiV2.IsHeroInEscapeNode(a) ||
-                                WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA) continue;
+                                WemobaSmartAiV2.ResolveHeroAiTier(a) == WemobaSmartAiV2.TIER_VANILLA ||
+                                WemobaSmartAiV2.ReturningToTower(a)) continue;
                             if (a.GetMobaPathID() != bestPathId) a.SetMobaPathID(bestPathId);
                         }
                     }

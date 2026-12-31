@@ -33,9 +33,6 @@ namespace WemobaLan
         private static UILabel _targetLabel;
         private static UIToggle _syncToggle;
         private static readonly GameObject[] CancelChecks = new GameObject[3];
-        private static UILabel _sysMarginLabel;
-        private static UILabel _sysSyncLabel;
-
         private static MethodInfo _miUiAnchorUpdate;
         private static bool _miUiAnchorChecked = false;
 
@@ -265,52 +262,12 @@ namespace WemobaLan
             }
         }
 
-        // ==================== Lobby Settings (SystemSetingsCtrl) ====================
-
         public static void AttachToSystemSettings(SystemSetingsCtrl ctrl)
         {
             if (ctrl == null) return;
-            EnsureLoaded();
-            try
-            {
-                // Repurpose dead Tencent Kefu button -> Skill Side-Margin cycle
-                UIButton marginBtn = ctrl.m_KefuButton;
-                if (marginBtn != null && marginBtn.gameObject != null)
-                {
-                    marginBtn.gameObject.SetActive(true);
-                    if (marginBtn.onClick != null) marginBtn.onClick.Clear();
-                    UIEventListener ev = UIEventListener.Get(marginBtn.gameObject);
-                    if (ev != null) ev.onClick = new UIEventListener.VoidDelegate(OnCyclePresetClicked);
-                    UILabel lbl = marginBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
-                    _sysMarginLabel = lbl;
-                    if (lbl != null)
-                    {
-                        lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
-                    }
-                }
-
-                // Repurpose dead Tencent CDKey button -> Symmetric Left/Right inset toggle
-                UIButton syncBtn = ctrl.m_CDKeyButton;
-                if (syncBtn != null && syncBtn.gameObject != null)
-                {
-                    syncBtn.gameObject.SetActive(true);
-                    if (syncBtn.onClick != null) syncBtn.onClick.Clear();
-                    UIEventListener ev = UIEventListener.Get(syncBtn.gameObject);
-                    if (ev != null) ev.onClick = new UIEventListener.VoidDelegate(OnToggleSyncClicked);
-                    UILabel lbl = syncBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
-                    _sysSyncLabel = lbl;
-                    if (lbl != null)
-                    {
-                        lbl.overflowMethod = UILabel.Overflow.ShrinkContent;
-                    }
-                }
-
-                RefreshAllLabels();
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning("[WemobaSkillMargin] AttachToSystemSettings failed: " + ex.Message);
-            }
+            // Both controls now live in the operation tab.
+            if (ctrl.m_KefuButton != null) ctrl.m_KefuButton.gameObject.SetActive(false);
+            if (ctrl.m_CDKeyButton != null) ctrl.m_CDKeyButton.gameObject.SetActive(false);
         }
 
         // ==================== In-Battle Settings (PVPSetingsCtrl) ====================
@@ -331,31 +288,33 @@ namespace WemobaLan
             UIPanel clip = (UIPanel)content.parent.GetComponent(typeof(UIPanel));
             GameObject group = NGUITools.AddChild(content.gameObject);
             group.name = "WemobaSettings";
-            group.transform.localPosition = new Vector3(clip.baseClipRegion.x - content.localPosition.x, bottom - 54f, 0f);
+            group.transform.localPosition = new Vector3(clip.baseClipRegion.x - content.localPosition.x, bottom - 56f, 0f);
             GameObject heading = Clone(group, title, "Title", 0, 0);
             ((UILabel)heading.transform.Find("Label").GetComponent(typeof(UILabel))).text = "拓展设置";
 
             Transform label = choice.Find("Label");
-            string[] names = { "指定区取消", "拖出范围", "双模式" };
+            string[] names = { "指定区取消", "拖出范围取消", "双模式取消" };
             for (int i = 0; i < names.Length; ++i)
             {
                 GameObject option = NGUITools.AddChild(group);
                 option.name = "Cancel" + i;
-                option.transform.localPosition = new Vector3((i - 1) * 168, -61, 0);
-                GameObject radio = Clone(option, choice.Find("Sprite"), "Radio", -54, 0);
+                option.transform.localPosition = new Vector3((i - 1) * 170, -66, 0);
+                GameObject radio = Clone(option, choice.Find("Sprite"), "Radio", -65, 0);
+                radio.transform.localScale = new Vector3(0.76f, 0.76f, 1f);
                 CancelChecks[i] = radio.transform.Find("Sprite").gameObject;
-                Caption(option, label, names[i], 24, 0, 108);
-                Click(option, 160, 54, OnPvpCancelModeClicked);
+                Caption(option, label, names[i], -42, 0, 124, 20);
+                Click(option, 168, 54, OnPvpCancelModeClicked);
             }
 
-            _pvpValueLabel = Caption(group, label, "", -122, -131, 210);
-            Click(_pvpValueLabel.gameObject, 210, 48, OnCyclePresetClicked);
+            _pvpValueLabel = Caption(group, label, "", -216, -132, 220, 21);
+            Click(_pvpValueLabel.gameObject, 220, 48, OnCyclePresetClicked);
+            ((BoxCollider)_pvpValueLabel.GetComponent(typeof(BoxCollider))).center = new Vector3(110f, 0f, 0f);
             // The child icons identify the signs. The outer sprite names are reversed.
-            Click(Clone(group, volume.Find("sub"), "Minus", 86, -131), 54, 54, OnStepMinusClicked);
-            Click(Clone(group, volume.Find("add"), "Plus", 188, -131), 54, 54, OnStepPlusClicked);
+            Click(Clone(group, volume.Find("sub"), "Minus", 72, -132), 54, 54, OnStepMinusClicked);
+            Click(Clone(group, volume.Find("add"), "Plus", 168, -132), 54, 54, OnStepPlusClicked);
 
-            Caption(group, label, "左右对称", -122, -201, 210);
-            GameObject toggle = Clone(group, ctrl.m_IsPickPointMoveToggle.transform, "Symmetric", 137, -201);
+            Caption(group, label, "左右对称", -216, -198, 220, 21);
+            GameObject toggle = Clone(group, ctrl.m_IsPickPointMoveToggle.transform, "Symmetric", 120, -198);
             toggle.transform.Find("04").gameObject.SetActive(false);
             toggle.transform.Find("norm").localPosition = Vector3.zero;
             toggle.transform.Find("check").localPosition = Vector3.zero;
@@ -366,21 +325,18 @@ namespace WemobaLan
             Click(toggle, 144, 56, OnToggleSyncClicked);
 
             Transform button = ctrl.m_SurrenderBtn.transform;
-            ActionButton(group, button, "自定义键位", -116, -390, WemobaCustomHudLayout.Open);
-            ActionButton(group, button, "修复黑屏", 116, -390, OnRepairRender);
+            ActionButton(group, button, "自定义键位", -114, -384, WemobaCustomHudLayout.Open);
+            ActionButton(group, button, "修复黑屏", 114, -384, OnRepairRender);
             _targetLabel = WemobaWildRiftTargeting.FeatureHidden ? null :
                 ActionButton(group, button, WemobaWildRiftTargeting.Label, 0, -464, WemobaWildRiftTargeting.Cycle);
 
-            Component[] nodes = group.GetComponentsInChildren(typeof(Transform), true);
-            for (int i = 0; i < nodes.Length; ++i)
-            {
-                GameObject go = nodes[i].gameObject;
-                UIDragScrollView drag = go.GetComponent(typeof(UIDragScrollView)) as UIDragScrollView;
-                if (drag == null) drag = (UIDragScrollView)go.AddComponent(typeof(UIDragScrollView));
-                drag.scrollView = scroll;
-            }
-            // Attach after vertical drag binding so the slider owns horizontal drags.
-            WemobaCameraSwipe.Attach(group, ctrl.m_BGMusicVolumeProgress, 0f, -308f, false);
+            GameObject spacer = NGUITools.AddChild(group);
+            spacer.name = "BottomSpacer";
+            spacer.transform.localPosition = new Vector3(0f, _targetLabel == null ? -432f : -512f, 0f);
+            ((UIWidget)spacer.AddComponent(typeof(UIWidget))).SetDimensions(100, 36);
+
+            WemobaCameraSwipe.Attach(group, ctrl.m_BGMusicVolumeProgress, 0f, -296f, false);
+            WemobaHomeBgSettingsUi.BindDragScrollView(group, scroll);
             RefreshAllLabels();
         }
 
@@ -429,15 +385,17 @@ namespace WemobaLan
             UIEventListener.Get(go).onClick = callback;
         }
 
-        private static UILabel Caption(GameObject parent, Transform source, string text, int x, int y, int width)
+        private static UILabel Caption(GameObject parent, Transform source, string text, int x, int y, int width, int fontSize)
         {
             GameObject go = Clone(parent, source, "Caption", x, y);
             UILabel label = (UILabel)go.GetComponent(typeof(UILabel));
-            label.rawPivot = UIWidget.Pivot.Center;
-            label.alignment = NGUIText.Alignment.Center;
-            label.SetDimensions(width, 32);
-            label.fontSize = 21;
+            label.transform.localScale = Vector3.one;
+            label.rawPivot = UIWidget.Pivot.Left;
+            label.alignment = NGUIText.Alignment.Left;
             label.overflowMethod = UILabel.Overflow.ShrinkContent;
+            label.SetDimensions(width, 32);
+            label.fontSize = fontSize;
+            label.maxLineCount = 1;
             label.text = text;
             return label;
         }
@@ -446,13 +404,17 @@ namespace WemobaLan
             UIEventListener.VoidDelegate callback)
         {
             GameObject go = Clone(parent, source, "Action", x, y);
-            Click(go, 176, 60, callback);
-            ((UISprite)go.GetComponent(typeof(UISprite))).SetDimensions(176, 60);
+            Click(go, 196, 56, callback);
+            ((UISprite)go.GetComponent(typeof(UISprite))).SetDimensions(196, 56);
             PauseEffect.MakeGray(go, false);
             UILabel label = (UILabel)go.transform.Find("Label").GetComponent(typeof(UILabel));
-            label.SetDimensions(158, 36);
-            label.fontSize = 22;
+            label.transform.localScale = Vector3.one;
+            label.transform.localPosition = Vector3.zero;
+            label.rawPivot = UIWidget.Pivot.Center;
+            label.alignment = NGUIText.Alignment.Center;
             label.overflowMethod = UILabel.Overflow.ShrinkContent;
+            label.SetDimensions(176, 34);
+            label.fontSize = 22;
             label.text = text;
             return label;
         }
@@ -518,7 +480,7 @@ namespace WemobaLan
         {
             EnsureLoaded();
             string pctStr = (_rightInsetPermille / 10).ToString() + "." + (_rightInsetPermille % 10).ToString() + "%";
-            return "技能边距:" + pctStr;
+            return "技能边距 " + pctStr;
         }
 
         private static void OnPvpCancelModeClicked(GameObject go)
@@ -545,8 +507,7 @@ namespace WemobaLan
                 if (selected) ((UISprite)CancelChecks[i].GetComponent(typeof(UISprite))).alpha = 1f;
             }
             if (_settingsScroll != null) _settingsScroll.UpdateScrollbars(true);
-            if (_sysMarginLabel != null) _sysMarginLabel.text = text;
-            if (_sysSyncLabel != null) _sysSyncLabel.text = _syncLeft ? "左右对称:开" : "左右对称:关";
+            WemobaHomeBgSettingsUi.RefreshMarginControls();
         }
 
         private static void ShowToast(string msg)

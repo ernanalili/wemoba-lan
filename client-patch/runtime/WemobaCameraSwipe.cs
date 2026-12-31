@@ -151,22 +151,35 @@ namespace WemobaLan
             _swipe = null;
         }
 
-        internal static void Attach(GameObject parent, UIProgressExtend template, float x, float y, bool home)
+        internal static UIProgressExtend Attach(GameObject parent, UIProgressExtend template, float x, float y, bool home)
+        {
+            UILabel title;
+            UIProgressExtend progress = CloneSlider(parent, template, "WemobaCameraSwipe", x, y, 26, out title);
+            if (home) { _home = progress; _homeLabel = title; }
+            else { _battle = progress; _battleLabel = title; }
+            Refresh();
+            EventDelegate.Add(progress.onChange, Changed);
+            return progress;
+        }
+
+        internal static UIProgressExtend CloneSlider(GameObject parent, UIProgressExtend template,
+            string name, float x, float y, int steps, out UILabel title)
         {
             GameObject go = NGUITools.AddChild(parent, template.gameObject);
-            go.name = "WemobaCameraSwipe";
+            go.name = name;
             go.transform.localPosition = new Vector3(x, y, 0f);
             UIProgressExtend progress = (UIProgressExtend)go.GetComponent(typeof(UIProgressExtend));
             progress.onChange.Clear();
             progress.m_Slider.onChange.Clear();
-            progress.m_Slider.numberOfSteps = 26;
-            progress.m_OnceScale = 1f / 25f;
+            progress.m_Slider.numberOfSteps = steps;
+            progress.m_OnceScale = 1f / (steps - 1);
             Component[] buttons = go.GetComponentsInChildren(typeof(UIButton), true);
             for (int i = 0; i < buttons.Length; i++) ((UIButton)buttons[i]).onClick.Clear();
-            Component[] drags = go.GetComponentsInChildren(typeof(UIDragScrollView), true);
+            // Only bar/bg and bar/thumb belong to the horizontal slider.
+            Component[] drags = progress.m_Slider.gameObject.GetComponentsInChildren(typeof(UIDragScrollView), true);
             for (int i = 0; i < drags.Length; i++) ((UIDragScrollView)drags[i]).enabled = false;
             // Both prefabs have two "Label" children. Only the music title has a help icon.
-            UILabel title = null;
+            title = null;
             Component[] labels = go.GetComponentsInChildren(typeof(UILabel), true);
             for (int i = 0; i < labels.Length; i++)
             {
@@ -179,15 +192,15 @@ namespace WemobaLan
                     title = label;
                 }
             }
+            title.transform.localScale = Vector3.one;
+            title.rawPivot = UIWidget.Pivot.Center;
+            title.overflowMethod = UILabel.Overflow.ShrinkContent;
             title.transform.localPosition = new Vector3(0f, 46f, 0f);
             title.SetDimensions(320, 34);
             title.fontSize = 22;
             title.alignment = NGUIText.Alignment.Center;
-            if (home) { _home = progress; _homeLabel = title; }
-            else { _battle = progress; _battleLabel = title; }
-            Refresh();
-            EventDelegate.Add(progress.onChange, Changed);
             go.SetActive(true);
+            return progress;
         }
 
         private static void Changed()

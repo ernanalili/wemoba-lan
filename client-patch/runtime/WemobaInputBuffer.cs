@@ -50,16 +50,10 @@ namespace WemobaLan
             get { return Enabled && BufferWindowMs > 0; }
         }
 
-        internal static string Label
+        internal static void SetBufferWindowMs(int ms)
         {
-            get { return IsEnabled ? "技能缓冲:" + BufferWindowMs + "ms" : "技能缓冲:关闭"; }
-        }
-
-        internal static void Cycle()
-        {
-            int next = !IsEnabled ? 180 : BufferWindowMs == 180 ? 120 : 0;
-            BufferWindowMs = next;
-            Enabled = next != 0;
+            BufferWindowMs = ms;
+            Enabled = ms != 0;
             PlayerPrefs.Save();
         }
 

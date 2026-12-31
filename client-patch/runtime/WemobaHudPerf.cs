@@ -53,6 +53,79 @@ namespace WemobaLan
             }
         }
 
+        internal static void LayoutPvePings(GamePlayPVE gameplay)
+        {
+            if (gameplay == null) return;
+            // PVEInfo and MobaInfo are visibility-bound alternatives. Instance only tracks the last Awake.
+            Component[] pings = gameplay.gameObject.GetComponentsInChildren(typeof(PingDelay), true);
+            for (int i = 0; i < pings.Length; ++i) NormalizePingLayout((PingDelay)pings[i]);
+        }
+
+        private static void NormalizePingLayout(PingDelay pd)
+        {
+            if (pd == null) return;
+            Transform fps = pd.transform.Find("FPSPanel");
+            if (pd.delayPanel == null || fps == null || pd.delaySprite == null || pd.delayTime == null || pd.fps == null) return;
+            Transform caption = fps.Find("label");
+            UILabel captionLabel = caption == null ? null : caption.GetComponent(typeof(UILabel)) as UILabel;
+            if (captionLabel == null) return;
+            Transform delay = pd.delayPanel.transform;
+            bool reversed = delay.localPosition.x >= fps.localPosition.x;
+            if (reversed)
+            {
+                // -92..-54, -48..-2, 4..30, 36..96. Both PVE parents have room to the right.
+                fps.localPosition = new Vector3(-51f, 0f, 0f);
+                delay.localPosition = new Vector3(17f, 0f, 0f);
+                Transform info = pd.transform.parent;
+                if (info != null && info.name == "PVEInfo")
+                {
+                    // In the 270px row the timer shares the baseline. Leave 6px before FPS.
+                    Transform timer = info.Find("Sprite");
+                    if (timer != null)
+                    {
+                        timer.localPosition = new Vector3(-97f, -1f, 0f);
+                        UISprite timerBg = timer.GetComponent(typeof(UISprite)) as UISprite;
+                        if (timerBg != null) timerBg.SetDimensions(72, 34);
+                        Transform clockTr = timer.Find("Label");
+                        UILabel clock = clockTr == null ? null : clockTr.GetComponent(typeof(UILabel)) as UILabel;
+                        if (clock != null)
+                        {
+                            clock.overflowMethod = UILabel.Overflow.ShrinkContent;
+                            clock.SetDimensions(68, 28);
+                            clock.fontSize = 22;
+                            clock.MarkAsChanged();
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // 618..646, 652..712, 718..762, 768..814. Split padding is 22 / 4 = 5.5.
+                delay.localPosition = new Vector3(632f, 34f, 0f);
+                fps.localPosition = new Vector3(765f, 34f, 0f);
+            }
+            UISprite icon = pd.delaySprite;
+            icon.rawPivot = UIWidget.Pivot.Center;
+            icon.transform.localScale = Vector3.one;
+            icon.transform.localPosition = Vector3.zero;
+            icon.SetDimensions(reversed ? 26 : 28, reversed ? 22 : 24);
+            icon.MarkAsChanged();
+            AlignPingLabel(pd.delayTime, reversed ? 19f : 20f, 60, false);
+            AlignPingLabel(captionLabel, -3f, reversed ? 38 : 44, true);
+            AlignPingLabel(pd.fps, 3f, 46, false);
+        }
+
+        private static void AlignPingLabel(UILabel label, float x, int width, bool right)
+        {
+            label.rawPivot = right ? UIWidget.Pivot.Right : UIWidget.Pivot.Left;
+            label.alignment = right ? NGUIText.Alignment.Right : NGUIText.Alignment.Left;
+            label.transform.localPosition = new Vector3(x, 0f, 0f);
+            label.overflowMethod = UILabel.Overflow.ShrinkContent;
+            label.SetDimensions(width, 22);
+            label.fontSize = 16;
+            label.MarkAsChanged();
+        }
+
         internal static void Tick(int pic)
         {
             if (head == null && HUDRoot.inst != null)
@@ -66,6 +139,7 @@ namespace WemobaLan
                 Labels[0] = pd.fps;
                 Labels[1] = pd.delayTime;
                 Transform info = pd.transform.parent;
+                if (info != null && info.name == "Info") NormalizePingLayout(pd);
                 Transform timer = info == null ? null : info.Find("BattleTime/time");
                 Labels[2] = timer == null ? null : timer.GetComponent(typeof(UILabel)) as UILabel;
                 UIPanel panel = pd.fps.panel;

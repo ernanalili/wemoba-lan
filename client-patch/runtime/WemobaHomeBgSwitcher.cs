@@ -548,7 +548,7 @@ namespace WemobaLan
             return null;
         }
 
-        private static void ApplyWinterFxToMainEntry(MainEntryCtrl ctrl, bool enabled)
+        internal static void ApplyWinterFxToMainEntry(MainEntryCtrl ctrl, bool enabled)
         {
             if (ctrl == null)
             {
@@ -570,7 +570,7 @@ namespace WemobaLan
             }
         }
 
-        private static void ApplyWinterFxToRankMain(RankMainUICtrl rankCtrl, bool enabled)
+        internal static void ApplyWinterFxToRankMain(RankMainUICtrl rankCtrl, bool enabled)
         {
             if (rankCtrl == null)
             {

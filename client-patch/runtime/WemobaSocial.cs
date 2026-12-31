@@ -275,6 +275,9 @@ namespace WemobaLan
         {
             bool dnd = !WemobaLanSession.DoNotDisturb;
             WemobaLanSession.DoNotDisturb = dnd;
+            WemobaHomeBgSettingsUi.RefreshPresence();
+            WemobaLanNativeRoomUI.RefreshPresence();
+            WemobaHomeBgSettingsUi.ShowSettingsToast(dnd ? "已开启勿扰模式（不再接收房间邀请）" : "已切换为在线状态");
             if (dnd) WemobaSocialPanel.ClearInvitations();
             if (!opened || !wire.IsConnected || ticket != WemobaAccountAuth.CurrentToken) return;
             JsonData req = Request(LanProtocol.SocialPresence);
