@@ -61,7 +61,7 @@ case "${OBFUSCATE_RUNTIME}" in
   0|1) ;;
   *) echo "OBFUSCATE_RUNTIME must be 0 or 1" >&2; exit 1 ;;
 esac
-HOTFIX_VERSION="${HOTFIX_VERSION:-v26}"
+HOTFIX_VERSION="${HOTFIX_VERSION:-v27}"
 HOTFIX_BASE_URL="${HOTFIX_BASE_URL:-}"
 IOS_LOSSLESS_ASSETS="${IOS_LOSSLESS_ASSETS:-1}"
 IOS_IPA="${IOS_IPA:-/Users/xianjuchuxiawushuiqi/Downloads/全民超神_1.21.1.ipa}"
