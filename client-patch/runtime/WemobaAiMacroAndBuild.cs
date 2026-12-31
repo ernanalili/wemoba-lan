@@ -1431,6 +1431,24 @@ namespace WemobaLan
             {
                 return;
             }
+            if (aiArm.mRequestBuyItems != null && aiArm.mRequestBuyItems.Count > 0 &&
+                !WemobaShopAndGems.HasSmiteSkill(aiArm.mActorInfoRef))
+            {
+                List<uint> removeKeys = null;
+                foreach (KeyValuePair<uint, ArmRecommendRule.QuickBuyItem> kv in aiArm.mRequestBuyItems)
+                {
+                    if (WemobaShopAndGems.IsJungleKnifeArm(kv.Value != null ? kv.Value.itemId : kv.Key))
+                    {
+                        if (removeKeys == null) removeKeys = new List<uint>();
+                        removeKeys.Add(kv.Key);
+                    }
+                }
+                if (removeKeys != null)
+                {
+                    for (int i = 0; i < removeKeys.Count; i++)
+                        aiArm.mRequestBuyItems.Remove(removeKeys[i]);
+                }
+            }
             ActorInfo actorInfo = aiArm.mActorInfoRef;
             if (actorInfo == null || actorInfo.battleActor == null || actorInfo.battleActor.IsInvalid)
             {
