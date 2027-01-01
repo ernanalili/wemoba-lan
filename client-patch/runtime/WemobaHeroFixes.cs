@@ -2366,17 +2366,17 @@ namespace WemobaLan
                 return;
             }
             // The base patch relocated the only PlaySkill SetCD call to this hook.
-            if (skill.skillData.iSkillId == 9000006 && skill.owner.behavior != null &&
-                skill.owner.behavior.logicMovement != null)
-            {
-                // #69: Cleanse (9000006) only clears Category=2 buffs; Captain S1 knockup (SET_BEAT_UP)
-                // enters BeatBackLS directly without a buff, so exit it explicitly on cast.
-                skill.owner.behavior.logicMovement.ExitBeatUp();
-            }
             if (WemobaLanSession.IsOfficialRankedMatch())
             {
                 skill.owner.battleActor.mCommCD.SetCD(skill.skillData.iCapIndex);
                 return;
+            }
+            if (skill.skillData.iSkillId == 9000006 && skill.owner.behavior != null &&
+                skill.owner.behavior.logicMovement != null)
+            {
+                // #69: Cleanse (9000006) only clears Category=2 buffs; Captain S1 knockup (SET_BEAT_UP)
+                // enters BeatBackLS directly without a buff, so exit it explicitly on cast (non-ranked only).
+                skill.owner.behavior.logicMovement.ExitBeatUp();
             }
             if (skill.skillData.iSkillId == 1980500)
             {
