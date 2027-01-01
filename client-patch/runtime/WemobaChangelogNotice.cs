@@ -5,12 +5,18 @@ namespace WemobaLan
 {
     public static class WemobaChangelogNotice
     {
-        private const string EntryBtnName = "__WemobaChangelogBtn__";
+        private const string LegacyEntryBtnName = "__WemobaChangelogBtn__";
         private const string PanelRootName = "__WemobaChangelogPanel__";
+        private const string BottomBarSlotPath = "DiBianLanAnchor/DiBianLan_logic/DiBianLan/GameObject/YouXiang_lojic";
+        private const float ViewCenterY = -24f;
+        private const float ViewWidth = 624f;
+        private const float ViewHeight = 336f;
+        private const float TrackHeight = 320f;
+        private const float MinThumbHeight = 44f;
 
         private const string NoticeTitle = "更新公告";
         private const string NoticeBody =
-            "v27-hf13（2027-01-01）\n" +
+            "v27-hf14（2027-01-01）\n" +
             "\n" +
             "【排位赛】\n" +
             "· 单人匹配改为创建 5V5 十人联机房间（可选 1901 小地图 / 1902 大地图）\n" +
@@ -48,9 +54,16 @@ namespace WemobaLan
             "· 违禁词：扩充昵称与聊天敏感词库并支持全角字母数字识别";
 
         private static MainEntryCtrl _boundCtrl;
-        private static GameObject _entryBtn;
         private static GameObject _panelRoot;
+        private static GameObject _scrollGo;
+        private static UIPanel _clipPanel;
+        private static UIScrollView _scrollView;
+        private static UILabel _bodyLabel;
+        private static UIWidget _thumbWidget;
         private static bool _isOpen;
+
+        private static UIAtlas _panelAtlas;
+        private static UIAtlas _closeAtlas;
         private static Texture2D _whiteTex;
         private static Font _ttfFont;
         private static UIFont _uiFont;
@@ -62,23 +75,30 @@ namespace WemobaLan
             if (ctrl == null || ctrl.gameObject == null) return;
             EnsureWhiteTex();
             HarvestFont(ctrl.gameObject);
+            HarvestOfficialAtlases(ctrl);
 
-            // Attach directly to MainEntryCtrl root (screen center) so popup never sinks under the bottom bar.
             Transform parentTr = ctrl.transform;
+            DestroyLegacyObjects(parentTr);
+            Transform legacyAnchor = parentTr.Find("DiBianLanAnchor");
+            if (legacyAnchor != null) DestroyLegacyObjects(legacyAnchor);
 
-            if (_boundCtrl == ctrl && _entryBtn != null && _panelRoot != null)
+            Transform slotTr = parentTr.Find(BottomBarSlotPath);
+            if (slotTr != null)
+            {
+                ConfigureBottomBarButton(ctrl, slotTr.gameObject);
+            }
+            else
+            {
+                Debug.LogWarning("[WemobaChangelogNotice] Bottom bar slot not found: " + BottomBarSlotPath);
+            }
+
+            if (_boundCtrl == ctrl && _panelRoot != null)
             {
                 return;
             }
             _boundCtrl = ctrl;
             _isOpen = false;
 
-            Transform oldBtn = parentTr.Find(EntryBtnName);
-            if (oldBtn != null)
-            {
-                oldBtn.gameObject.SetActive(false);
-                UnityEngine.Object.Destroy(oldBtn.gameObject);
-            }
             Transform oldPanel = parentTr.Find(PanelRootName);
             if (oldPanel != null)
             {
@@ -86,35 +106,7 @@ namespace WemobaLan
                 UnityEngine.Object.Destroy(oldPanel.gameObject);
             }
 
-            Transform legacyAnchor = ctrl.transform.Find("DiBianLanAnchor");
-            if (legacyAnchor != null)
-            {
-                Transform lb = legacyAnchor.Find(EntryBtnName);
-                if (lb != null) { lb.gameObject.SetActive(false); UnityEngine.Object.Destroy(lb.gameObject); }
-                Transform lp = legacyAnchor.Find(PanelRootName);
-                if (lp != null) { lp.gameObject.SetActive(false); UnityEngine.Object.Destroy(lp.gameObject); }
-            }
-
-            int layer = parentTr.gameObject.layer;
-            // Wrap button in its own UIPanel so it sits cleanly above lobby background at top-right empty slot.
-            _entryBtn = BuildButton(
-                parentTr,
-                EntryBtnName,
-                new Vector3(410f, 276f, 0f),
-                86,
-                34,
-                new Color(0.10f, 0.16f, 0.26f, 0.92f),
-                new Color(0.75f, 0.85f, 0.98f, 0.65f),
-                "公告",
-                17,
-                new Color(1f, 0.94f, 0.76f, 1f),
-                2,
-                layer,
-                new UIEventListener.VoidDelegate(OnEntryClicked));
-            UIPanel btnPanel = (UIPanel)_entryBtn.AddComponent(typeof(UIPanel));
-            btnPanel.depth = 115;
-
-            _panelRoot = BuildPanel(parentTr, layer);
+            _panelRoot = BuildPanel(parentTr, parentTr.gameObject.layer);
             _panelRoot.SetActive(false);
         }
 
@@ -127,6 +119,138 @@ namespace WemobaLan
             }
         }
 
+        private static void DestroyLegacyObjects(Transform root)
+        {
+            Transform oldBtn = root.Find(LegacyEntryBtnName);
+            if (oldBtn != null)
+            {
+                oldBtn.gameObject.SetActive(false);
+                UnityEngine.Object.Destroy(oldBtn.gameObject);
+            }
+        }
+
+        private static void ConfigureBottomBarButton(MainEntryCtrl ctrl, GameObject slotGo)
+        {
+            slotGo.SetActive(true);
+
+            EntryUI entryUi = slotGo.GetComponent(typeof(EntryUI)) as EntryUI;
+            if (entryUi != null) entryUi.enabled = false;
+
+            ClearUiButtonClicks(slotGo);
+            UIEventListener.VoidDelegate onClick = new UIEventListener.VoidDelegate(OnEntryClicked);
+            UIEventListener.Get(slotGo).onClick = onClick;
+
+            Transform contentTr = slotGo.transform.Find("YouXiang");
+            if (contentTr == null && slotGo.transform.childCount > 0)
+            {
+                contentTr = slotGo.transform.GetChild(0);
+            }
+            if (contentTr == null) return;
+
+            contentTr.gameObject.SetActive(true);
+            ClearUiButtonClicks(contentTr.gameObject);
+            if (contentTr.GetComponent(typeof(Collider)) != null)
+            {
+                UIEventListener.Get(contentTr.gameObject).onClick = onClick;
+            }
+
+            UILabel refLabel = FindReferenceBottomBarLabel(ctrl);
+            for (int i = 0; i < contentTr.childCount; i++)
+            {
+                Transform ch = contentTr.GetChild(i);
+                if (ch == null) continue;
+                string lower = (ch.name ?? string.Empty).ToLower();
+                if (lower.Contains("red") || lower.Contains("dot") || lower.Contains("hong") ||
+                    lower.Contains("tip") || lower.Contains("num") || lower.Contains("clip") ||
+                    lower.Contains("dian"))
+                {
+                    ch.gameObject.SetActive(false);
+                    continue;
+                }
+                if (ch.name == "label")
+                {
+                    ch.gameObject.SetActive(false);
+                    continue;
+                }
+                UISprite sp = ch.GetComponent(typeof(UISprite)) as UISprite;
+                if (sp != null)
+                {
+                    ch.gameObject.SetActive(true);
+                    if (ch.GetComponent(typeof(Collider)) != null)
+                    {
+                        UIEventListener.Get(ch.gameObject).onClick = onClick;
+                    }
+                    continue;
+                }
+                UILabel lbl = ch.GetComponent(typeof(UILabel)) as UILabel;
+                if (lbl != null)
+                {
+                    ch.gameObject.SetActive(true);
+                    ApplyBottomBarLabelStyle(lbl, refLabel);
+                }
+            }
+
+            Transform upperLbl = contentTr.Find("Label");
+            if (upperLbl == null)
+            {
+                UILabel created = CreateLabel(
+                    contentTr, "Label", 0f, -20f, 56, 24, 18, "公告",
+                    new Color(0.95f, 0.90f, 0.72f, 1f), 20, contentTr.gameObject.layer,
+                    UIWidget.Pivot.Center, NGUIText.Alignment.Center);
+                ApplyBottomBarLabelStyle(created, refLabel);
+            }
+        }
+
+        private static UILabel FindReferenceBottomBarLabel(MainEntryCtrl ctrl)
+        {
+            Transform setTr = ctrl.transform.Find("DiBianLanAnchor/DiBianLan_logic/DiBianLan/GameObject/SetBG_lojic");
+            if (setTr == null) return null;
+            Component[] labels = setTr.gameObject.GetComponentsInChildren(typeof(UILabel), true);
+            if (labels == null) return null;
+            for (int i = 0; i < labels.Length; i++)
+            {
+                UILabel lb = labels[i] as UILabel;
+                if (lb != null && lb.gameObject.activeInHierarchy) return lb;
+            }
+            return null;
+        }
+
+        private static void ApplyBottomBarLabelStyle(UILabel dst, UILabel refLbl)
+        {
+            dst.rawPivot = UIWidget.Pivot.Center;
+            dst.alignment = NGUIText.Alignment.Center;
+            dst.overflowMethod = UILabel.Overflow.ShrinkContent;
+            dst.transform.localScale = Vector3.one;
+            if (refLbl != null)
+            {
+                dst.fontSize = refLbl.fontSize;
+                dst.color = refLbl.color;
+                dst.effectStyle = refLbl.effectStyle;
+                dst.effectColor = refLbl.effectColor;
+                dst.effectDistance = refLbl.effectDistance;
+                dst.width = Mathf.Max(56, refLbl.width);
+                dst.height = Mathf.Max(24, refLbl.height);
+                dst.depth = refLbl.depth;
+                Vector3 rp = refLbl.transform.localPosition;
+                dst.transform.localPosition = new Vector3(0f, rp.y, rp.z);
+            }
+            else
+            {
+                dst.fontSize = 18;
+                dst.color = new Color(0.86f, 0.90f, 0.96f, 1f);
+                dst.width = 56;
+                dst.height = 24;
+                dst.transform.localPosition = new Vector3(0f, -20f, 0f);
+            }
+            dst.text = "公告";
+        }
+
+        private static void ClearUiButtonClicks(GameObject go)
+        {
+            UIButton btn = go.GetComponent(typeof(UIButton)) as UIButton;
+            if (btn != null && btn.onClick != null) btn.onClick.Clear();
+        }
+
         private static void OnEntryClicked(GameObject go)
         {
             if (_panelRoot == null) return;
@@ -134,14 +258,47 @@ namespace WemobaLan
             if (nextOpen)
             {
                 WemobaHomeThemeDrawer.CloseDrawerIfOpen();
+                ResetScrollToTop();
             }
             _isOpen = nextOpen;
             _panelRoot.SetActive(_isOpen);
+            if (_isOpen) UpdateScrollThumb();
         }
 
         private static void OnCloseClicked(GameObject go)
         {
             CloseIfOpen();
+        }
+
+        private static void ResetScrollToTop()
+        {
+            if (_scrollView != null) _scrollView.DisableSpring();
+            if (_scrollGo != null) _scrollGo.transform.localPosition = new Vector3(0f, ViewCenterY, 0f);
+            if (_clipPanel != null) _clipPanel.clipOffset = Vector2.zero;
+        }
+
+        private static void OnScrollMoved(float x, float y)
+        {
+            UpdateScrollThumb();
+        }
+
+        private static void UpdateScrollThumb()
+        {
+            if (_thumbWidget == null || _clipPanel == null) return;
+            float contentH = (_bodyLabel != null) ? (float)_bodyLabel.height + 24f : 900f;
+            if (contentH <= ViewHeight + 1f)
+            {
+                _thumbWidget.height = (int)TrackHeight;
+                _thumbWidget.transform.localPosition = new Vector3(304f, ViewCenterY, 0f);
+                return;
+            }
+            float thumbH = Mathf.Clamp(TrackHeight * (ViewHeight / contentH), MinThumbHeight, TrackHeight);
+            _thumbWidget.height = Mathf.RoundToInt(thumbH);
+            float maxScroll = contentH - ViewHeight;
+            float t = Mathf.Clamp01(-_clipPanel.clipOffset.y / maxScroll);
+            float travel = (TrackHeight - thumbH) * 0.5f;
+            float y = ViewCenterY + travel - t * travel * 2f;
+            _thumbWidget.transform.localPosition = new Vector3(304f, y, 0f);
         }
 
         private static GameObject BuildPanel(Transform parent, int layer)
@@ -153,122 +310,152 @@ namespace WemobaLan
             root.transform.localRotation = Quaternion.identity;
             root.transform.localScale = Vector3.one;
 
+            // Sit above lobby hero VFX and theme drawer (4600).
             UIPanel rootPanel = (UIPanel)root.AddComponent(typeof(UIPanel));
-            rootPanel.depth = 120;
+            rootPanel.depth = 4610;
 
-            // Dim backdrop (click to close)
-            GameObject maskGo = CreateRect(root.transform, "Mask", 0f, 0f, 2400, 1400,
-                new Color(0f, 0f, 0f, 0.56f), 1, layer);
+            GameObject maskGo = CreateRect(root.transform, "Mask", 0f, 0f, 2600, 1600,
+                new Color(0f, 0f, 0f, 0.62f), 1, layer);
             BoxCollider maskCol = (BoxCollider)maskGo.AddComponent(typeof(BoxCollider));
-            maskCol.size = new Vector3(2400f, 1400f, 1f);
+            maskCol.size = new Vector3(2600f, 1600f, 2f);
             UIEventListener.Get(maskGo).onClick = new UIEventListener.VoidDelegate(OnCloseClicked);
 
-            // Card border + background (680x440, safely clear of top & bottom bars at activeHeight=640)
-            CreateRect(root.transform, "Border", 0f, 0f, 684, 444,
-                new Color(0.55f, 0.72f, 0.94f, 0.68f), 2, layer);
-            GameObject cardBg = CreateRect(root.transform, "Bg", 0f, 0f, 680, 440,
-                new Color(0.07f, 0.11f, 0.18f, 0.97f), 3, layer);
-            BoxCollider cardCol = (BoxCollider)cardBg.AddComponent(typeof(BoxCollider));
-            cardCol.size = new Vector3(680f, 440f, 1f);
+            // Official 9-slice panel frame (sanjimianban_bg).
+            UIWidget frameBg = CreateOfficialSliced(root.transform, "CardBg", _panelAtlas, "sanjimianban_bg",
+                0f, 0f, 700, 460, new Color(0.90f, 0.94f, 1f, 0.98f), new Color(0.08f, 0.12f, 0.20f, 0.97f), 2, layer);
+            BoxCollider cardCol = (BoxCollider)frameBg.gameObject.AddComponent(typeof(BoxCollider));
+            cardCol.size = new Vector3(700f, 460f, 2f);
 
-            // Header divider & title
-            CreateRect(root.transform, "HeaderLine", 0f, 158f, 640, 2,
-                new Color(0.55f, 0.72f, 0.94f, 0.35f), 4, layer);
-            CreateLabel(root.transform, "Title", -300f, 188f, 320, 34, 24, NoticeTitle,
-                new Color(1f, 0.93f, 0.74f, 1f), 5, layer, UIWidget.Pivot.Left, NGUIText.Alignment.Left);
+            // Official opaque inner content recess.
+            CreateOfficialSliced(root.transform, "ContentRecess", _panelAtlas, "sanjimianban_butoumingquyu",
+                0f, ViewCenterY, 648, 356, new Color(0.70f, 0.78f, 0.90f, 0.85f), new Color(0.05f, 0.08f, 0.14f, 0.85f), 3, layer);
 
-            BuildButton(
-                root.transform,
-                "CloseBtn",
-                new Vector3(276f, 188f, 0f),
-                74,
-                34,
-                new Color(0.42f, 0.16f, 0.18f, 0.94f),
-                new Color(0.95f, 0.65f, 0.65f, 0.58f),
-                "关闭",
-                17,
-                Color.white,
-                6,
-                layer,
-                new UIEventListener.VoidDelegate(OnCloseClicked));
+            // Official header banner + centered gold title + divider.
+            CreateOfficialSliced(root.transform, "TitleBanner", _panelAtlas, "slice_title_bg",
+                0f, 192f, 668, 52, new Color(0.88f, 0.94f, 1f, 0.92f), new Color(0.11f, 0.18f, 0.30f, 0.90f), 4, layer);
+            CreateRect(root.transform, "HeaderLine", 0f, 162f, 648, 2,
+                new Color(0.76f, 0.66f, 0.42f, 0.55f), 5, layer);
+            CreateLabel(root.transform, "Title", 0f, 192f, 320, 36, 24, NoticeTitle,
+                new Color(1f, 0.93f, 0.72f, 1f), 6, layer, UIWidget.Pivot.Center, NGUIText.Alignment.Center);
 
-            // Scrollable text viewport centered below header
-            GameObject scrollGo = new GameObject("Scroll");
-            scrollGo.layer = layer;
-            scrollGo.transform.parent = root.transform;
-            scrollGo.transform.localPosition = new Vector3(0f, -26f, 0f);
-            scrollGo.transform.localRotation = Quaternion.identity;
-            scrollGo.transform.localScale = Vector3.one;
+            // Official close button sprite (highest collider depth inside rootPanel).
+            BuildCloseButton(root.transform, layer);
 
-            UIPanel clipPanel = (UIPanel)scrollGo.AddComponent(typeof(UIPanel));
-            clipPanel.depth = 122;
-            clipPanel.clipping = UIDrawCall.Clipping.SoftClip;
-            clipPanel.baseClipRegion = new Vector4(0f, 0f, 628f, 344f);
-            clipPanel.clipSoftness = new Vector2(2f, 8f);
-            clipPanel.clipOffset = Vector2.zero;
+            // Scrollable text viewport (child panel above rootPanel).
+            _scrollGo = new GameObject("Scroll");
+            _scrollGo.layer = layer;
+            _scrollGo.transform.parent = root.transform;
+            _scrollGo.transform.localPosition = new Vector3(0f, ViewCenterY, 0f);
+            _scrollGo.transform.localRotation = Quaternion.identity;
+            _scrollGo.transform.localScale = Vector3.one;
 
-            UIScrollView scrollView = (UIScrollView)scrollGo.AddComponent(typeof(UIScrollView));
-            scrollView.movement = UIScrollView.Movement.Vertical;
-            scrollView.dragEffect = UIScrollView.DragEffect.MomentumAndSpring;
-            scrollView.disableDragIfFits = false;
-            scrollView.contentPivot = UIWidget.Pivot.TopLeft;
+            _clipPanel = (UIPanel)_scrollGo.AddComponent(typeof(UIPanel));
+            _clipPanel.depth = 4612;
+            _clipPanel.clipping = UIDrawCall.Clipping.SoftClip;
+            _clipPanel.baseClipRegion = new Vector4(0f, 0f, ViewWidth, ViewHeight);
+            _clipPanel.clipSoftness = new Vector2(0f, 6f);
+            _clipPanel.clipOffset = Vector2.zero;
 
-            UILabel bodyLabel = CreateLabel(
-                scrollGo.transform,
-                "Body",
-                -296f,
-                160f,
-                592,
-                920,
-                17,
-                NoticeBody,
-                new Color(0.91f, 0.95f, 1f, 1f),
-                8,
-                layer,
-                UIWidget.Pivot.TopLeft,
-                NGUIText.Alignment.Left);
-            bodyLabel.overflowMethod = UILabel.Overflow.ResizeHeight;
-            bodyLabel.spacingY = 6;
+            _scrollView = (UIScrollView)_scrollGo.AddComponent(typeof(UIScrollView));
+            _scrollView.movement = UIScrollView.Movement.Vertical;
+            _scrollView.mDisableMove = false;
+            _scrollView.restrictWithinPanel = true;
+            _scrollView.disableDragIfFits = false;
+            _scrollView.dragEffect = UIScrollView.DragEffect.MomentumAndSpring;
+            _scrollView.contentPivot = UIWidget.Pivot.TopLeft;
+            _scrollView.scrollWheelFactor = 0.35f;
+            _scrollView.m_OnAfterScrollViewMove = new UIScrollView.OnAfterScrollViewMove(OnScrollMoved);
 
-            int dragH = 1040;
-            GameObject dragGo = new GameObject("DragSurface");
-            dragGo.layer = layer;
-            dragGo.transform.parent = scrollGo.transform;
-            dragGo.transform.localPosition = new Vector3(0f, 160f - dragH * 0.5f, 0f);
-            dragGo.transform.localRotation = Quaternion.identity;
-            dragGo.transform.localScale = Vector3.one;
+            _bodyLabel = CreateLabel(
+                _scrollGo.transform, "Body", -292f, 158f, 572, 1000, 17, NoticeBody,
+                new Color(0.92f, 0.95f, 1f, 1f), 8, layer, UIWidget.Pivot.TopLeft, NGUIText.Alignment.Left);
+            _bodyLabel.overflowMethod = UILabel.Overflow.ResizeHeight;
+            _bodyLabel.spacingY = 6;
+            _bodyLabel.text = NoticeBody;
+
+            // Static hit surface on rootPanel (depth 10 > CardBg 2) so NGUI always routes drags to ScrollView.
+            GameObject dragGo = CreateRect(root.transform, "DragSurface", 0f, ViewCenterY,
+                (int)ViewWidth, (int)ViewHeight, new Color(1f, 1f, 1f, 0.004f), 10, layer);
             BoxCollider dragCol = (BoxCollider)dragGo.AddComponent(typeof(BoxCollider));
-            dragCol.size = new Vector3(628f, (float)dragH, 1f);
+            dragCol.size = new Vector3(ViewWidth, ViewHeight, 2f);
             UIDragScrollView dragComp = (UIDragScrollView)dragGo.AddComponent(typeof(UIDragScrollView));
-            dragComp.scrollView = scrollView;
+            dragComp.scrollView = _scrollView;
+
+            // Visual vertical scrollbar indicator on right edge of viewport.
+            CreateRect(root.transform, "ScrollTrack", 304f, ViewCenterY, 6, (int)TrackHeight,
+                new Color(1f, 1f, 1f, 0.14f), 12, layer);
+            _thumbWidget = CreateRectWidget(root.transform, "ScrollThumb", 304f, ViewCenterY + 100f, 6, 96,
+                new Color(0.88f, 0.78f, 0.54f, 0.78f), 13, layer);
 
             return root;
         }
 
-        private static GameObject BuildButton(
-            Transform parent, string name, Vector3 pos, int width, int height,
-            Color bgColor, Color borderColor, string text, int fontSize, Color textColor,
-            int depth, int layer, UIEventListener.VoidDelegate onClick)
+        private static void BuildCloseButton(Transform parent, int layer)
         {
-            GameObject go = new GameObject(name);
+            GameObject go = new GameObject("CloseBtn");
             go.layer = layer;
             go.transform.parent = parent;
-            go.transform.localPosition = pos;
+            go.transform.localPosition = new Vector3(310f, 192f, 0f);
             go.transform.localRotation = Quaternion.identity;
             go.transform.localScale = Vector3.one;
 
-            CreateRect(go.transform, "Border", 0f, 0f, width + 2, height + 2, borderColor, depth, layer);
-            CreateRect(go.transform, "Bg", 0f, 0f, width, height, bgColor, depth + 1, layer);
-            CreateLabel(go.transform, "Label", 0f, 0f, width - 8, height - 4, fontSize, text,
-                textColor, depth + 2, layer, UIWidget.Pivot.Center, NGUIText.Alignment.Center);
+            if (_closeAtlas != null && _closeAtlas.GetSprite("close") != null)
+            {
+                UISprite sp = (UISprite)go.AddComponent(typeof(UISprite));
+                sp.atlas = _closeAtlas;
+                sp.spriteName = "close";
+                sp.type = UISprite.Type.Simple;
+                sp.width = 48;
+                sp.height = 44;
+                sp.depth = 20;
+            }
+            else
+            {
+                CreateOfficialSliced(go.transform, "Bg", _panelAtlas, "huangse_teshubtn_zhong",
+                    0f, 0f, 68, 34, Color.white, new Color(0.45f, 0.18f, 0.18f, 0.96f), 20, layer);
+                CreateLabel(go.transform, "Label", 0f, 0f, 60, 28, 17, "关闭",
+                    Color.white, 21, layer, UIWidget.Pivot.Center, NGUIText.Alignment.Center);
+            }
 
             BoxCollider col = (BoxCollider)go.AddComponent(typeof(BoxCollider));
-            col.size = new Vector3((float)width, (float)height, 1f);
-            UIEventListener.Get(go).onClick = onClick;
-            return go;
+            col.size = new Vector3(60f, 52f, 2f);
+            UIEventListener.Get(go).onClick = new UIEventListener.VoidDelegate(OnCloseClicked);
+        }
+
+        private static UIWidget CreateOfficialSliced(
+            Transform parent, string name, UIAtlas atlas, string spriteName,
+            float x, float y, int w, int h, Color tint, Color fallbackColor, int depth, int layer)
+        {
+            if (atlas != null && atlas.GetSprite(spriteName) != null)
+            {
+                GameObject go = new GameObject(name);
+                go.layer = layer;
+                go.transform.parent = parent;
+                go.transform.localPosition = new Vector3(x, y, 0f);
+                go.transform.localRotation = Quaternion.identity;
+                go.transform.localScale = Vector3.one;
+
+                UISprite sp = (UISprite)go.AddComponent(typeof(UISprite));
+                sp.atlas = atlas;
+                sp.spriteName = spriteName;
+                sp.type = UISprite.Type.Sliced;
+                sp.width = w;
+                sp.height = h;
+                sp.color = tint;
+                sp.depth = depth;
+                return sp;
+            }
+            return CreateRectWidget(parent, name, x, y, w, h, fallbackColor, depth, layer);
         }
 
         private static GameObject CreateRect(
+            Transform parent, string name, float x, float y, int w, int h,
+            Color color, int depth, int layer)
+        {
+            return CreateRectWidget(parent, name, x, y, w, h, color, depth, layer).gameObject;
+        }
+
+        private static UIWidget CreateRectWidget(
             Transform parent, string name, float x, float y, int w, int h,
             Color color, int depth, int layer)
         {
@@ -281,10 +468,11 @@ namespace WemobaLan
 
             UITexture tex = (UITexture)go.AddComponent(typeof(UITexture));
             tex.mainTexture = _whiteTex;
+            tex.shader = Shader.Find("Unlit/Transparent Colored");
             tex.color = color;
             tex.SetDimensions(w, h);
             tex.depth = depth;
-            return go;
+            return tex;
         }
 
         private static UILabel CreateLabel(
@@ -302,25 +490,93 @@ namespace WemobaLan
             UILabel lb = (UILabel)go.AddComponent(typeof(UILabel));
             if (_ttfFont != null) lb.trueTypeFont = _ttfFont;
             else if (_uiFont != null) lb.bitmapFont = _uiFont;
+            // Use rawPivot so NGUI never shifts localPosition from default Center (100x100) corners.
+            lb.rawPivot = pivot;
+            lb.alignment = alignment;
             lb.fontSize = fontSize;
             lb.color = color;
-            lb.pivot = pivot;
-            lb.alignment = alignment;
             lb.effectStyle = UILabel.Effect.Outline;
-            lb.effectColor = new Color(0f, 0f, 0f, 0.72f);
+            lb.effectColor = new Color(0f, 0f, 0f, 0.85f);
+            lb.effectDistance = new Vector2(1f, 1f);
             lb.SetDimensions(w, h);
             lb.depth = depth;
             lb.text = text ?? string.Empty;
             return lb;
         }
 
+        private static void HarvestOfficialAtlases(MainEntryCtrl ctrl)
+        {
+            if (_panelAtlas != null && _panelAtlas.GetSprite("sanjimianban_bg") != null &&
+                _closeAtlas != null && _closeAtlas.GetSprite("close") != null)
+            {
+                return;
+            }
+            if (_panelAtlas == null)
+            {
+                _panelAtlas = FindAtlasInRoot(ctrl.equBtn, "sanjimianban_bg");
+                if (_panelAtlas == null) _panelAtlas = FindAtlasInRoot(ctrl.kjBtn, "sanjimianban_bg");
+                if (_panelAtlas == null) _panelAtlas = FindAtlasInRoot(ctrl.gameObject, "sanjimianban_bg");
+            }
+            if (_closeAtlas == null && _panelAtlas != null && _panelAtlas.GetSprite("close") != null)
+            {
+                _closeAtlas = _panelAtlas;
+            }
+            if (_panelAtlas == null || _closeAtlas == null)
+            {
+                UnityEngine.Object[] all = Resources.FindObjectsOfTypeAll(typeof(UIAtlas));
+                if (all != null)
+                {
+                    int bestScore = -1;
+                    for (int i = 0; i < all.Length; i++)
+                    {
+                        UIAtlas at = all[i] as UIAtlas;
+                        if (at == null) continue;
+                        if (_closeAtlas == null && at.GetSprite("close") != null) _closeAtlas = at;
+                        if (_panelAtlas == null && at.GetSprite("sanjimianban_bg") != null)
+                        {
+                            int score = 1;
+                            if (at.GetSprite("sanjimianban_butoumingquyu") != null) score += 2;
+                            if (at.GetSprite("slice_title_bg") != null) score += 2;
+                            if (at.GetSprite("close") != null) score += 2;
+                            if (score > bestScore)
+                            {
+                                bestScore = score;
+                                _panelAtlas = at;
+                            }
+                        }
+                    }
+                }
+            }
+            if (_closeAtlas == null && _panelAtlas != null && _panelAtlas.GetSprite("close") != null)
+            {
+                _closeAtlas = _panelAtlas;
+            }
+        }
+
+        private static UIAtlas FindAtlasInRoot(GameObject root, string spriteName)
+        {
+            if (root == null) return null;
+            Component[] sprites = root.GetComponentsInChildren(typeof(UISprite), true);
+            if (sprites == null) return null;
+            for (int i = 0; i < sprites.Length; i++)
+            {
+                UISprite sp = sprites[i] as UISprite;
+                if (sp != null && sp.atlas != null && sp.atlas.GetSprite(spriteName) != null)
+                {
+                    return sp.atlas;
+                }
+            }
+            return null;
+        }
+
         private static void EnsureWhiteTex()
         {
             if (_whiteTex != null) return;
-            _whiteTex = new Texture2D(2, 2, TextureFormat.ARGB32, false);
+            _whiteTex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
             _whiteTex.name = "WemobaChangelogWhite";
             _whiteTex.SetPixels(new Color[] { Color.white, Color.white, Color.white, Color.white });
-            _whiteTex.Apply();
+            _whiteTex.Apply(false, false);
+            _whiteTex.hideFlags = HideFlags.HideAndDontSave;
         }
 
         private static void HarvestFont(GameObject root)
@@ -337,9 +593,14 @@ namespace WemobaLan
                     _ttfFont = lb.trueTypeFont;
                     return;
                 }
-                if (_uiFont == null && lb.bitmapFont != null)
+                if (lb.bitmapFont != null)
                 {
-                    _uiFont = lb.bitmapFont;
+                    if (lb.bitmapFont.isDynamic && lb.bitmapFont.dynamicFont != null)
+                    {
+                        _ttfFont = lb.bitmapFont.dynamicFont;
+                        return;
+                    }
+                    if (_uiFont == null) _uiFont = lb.bitmapFont;
                 }
             }
         }

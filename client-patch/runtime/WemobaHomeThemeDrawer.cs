@@ -85,6 +85,7 @@ namespace WemobaLan
                 {
                     ConfigureThemeEntryButton(ctrl, obGo);
                 }
+                WemobaChangelogNotice.AttachToMainEntry(ctrl);
                 RelayoutVisibleBottomBarButtons(ctrl);
                 bool reuse = _boundMainCtrl == ctrl && _drawerRoot != null;
                 if (!reuse)
@@ -100,7 +101,6 @@ namespace WemobaLan
                     {
                         RefreshDrawerVisuals();
                     }
-                    WemobaChangelogNotice.AttachToMainEntry(ctrl);
                     return;
                 }
 
@@ -116,7 +116,6 @@ namespace WemobaLan
 
                 BuildDrawer(parentTr);
                 RefreshDrawerVisuals();
-                WemobaChangelogNotice.AttachToMainEntry(ctrl);
             }
             catch (Exception ex)
             {
@@ -134,12 +133,12 @@ namespace WemobaLan
             "HeroBG_lojic",
             "BattleSetting_lojic",
             "TalentSkill_lojic",
-            "YouXiang_lojic",
             "RenWu_lojic",
             "BeiBao_lojic",
             "League_lojic",
             "HaoYou_lojic",
             "OB_logic",
+            "YouXiang_lojic",
             "SetBG_lojic"
         };
 
