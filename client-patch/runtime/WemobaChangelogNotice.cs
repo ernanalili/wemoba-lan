@@ -16,7 +16,7 @@ namespace WemobaLan
 
         private const string NoticeTitle = "更新公告";
         private const string NoticeBody =
-            "v27-hf14（2027-01-01）\n" +
+            "v27-hf15（2027-01-01）\n" +
             "\n" +
             "【排位赛】\n" +
             "· 单人匹配改为创建 5V5 十人联机房间（可选 1901 小地图 / 1902 大地图）\n" +
@@ -155,50 +155,72 @@ namespace WemobaLan
             }
 
             UILabel refLabel = FindReferenceBottomBarLabel(ctrl);
-            for (int i = 0; i < contentTr.childCount; i++)
+            // Disable every descendant UILabel except the single owned "Label" on contentTr.
+            Component[] allLabels = slotGo.GetComponentsInChildren(typeof(UILabel), true);
+            UILabel primaryLabel = null;
+            Transform upperLbl = contentTr.Find("Label");
+            if (upperLbl != null) primaryLabel = upperLbl.GetComponent(typeof(UILabel)) as UILabel;
+            if (allLabels != null)
             {
-                Transform ch = contentTr.GetChild(i);
-                if (ch == null) continue;
-                string lower = (ch.name ?? string.Empty).ToLower();
-                if (lower.Contains("red") || lower.Contains("dot") || lower.Contains("hong") ||
-                    lower.Contains("tip") || lower.Contains("num") || lower.Contains("clip") ||
-                    lower.Contains("dian"))
+                for (int i = 0; i < allLabels.Length; i++)
                 {
-                    ch.gameObject.SetActive(false);
-                    continue;
-                }
-                if (ch.name == "label")
-                {
-                    ch.gameObject.SetActive(false);
-                    continue;
-                }
-                UISprite sp = ch.GetComponent(typeof(UISprite)) as UISprite;
-                if (sp != null)
-                {
-                    ch.gameObject.SetActive(true);
-                    if (ch.GetComponent(typeof(Collider)) != null)
-                    {
-                        UIEventListener.Get(ch.gameObject).onClick = onClick;
-                    }
-                    continue;
-                }
-                UILabel lbl = ch.GetComponent(typeof(UILabel)) as UILabel;
-                if (lbl != null)
-                {
-                    ch.gameObject.SetActive(true);
-                    ApplyBottomBarLabelStyle(lbl, refLabel);
+                    UILabel lb = allLabels[i] as UILabel;
+                    if (lb == null || lb == primaryLabel) continue;
+                    lb.text = string.Empty;
+                    lb.gameObject.SetActive(false);
                 }
             }
 
-            Transform upperLbl = contentTr.Find("Label");
-            if (upperLbl == null)
+            // Keep only the main envelope icon UISprite; hide any badge, dot, or baked text sprite.
+            Component[] allSprites = slotGo.GetComponentsInChildren(typeof(UISprite), true);
+            UISprite iconSprite = null;
+            int bestScore = int.MinValue;
+            if (allSprites != null)
             {
-                UILabel created = CreateLabel(
-                    contentTr, "Label", 0f, -20f, 56, 24, 18, "公告",
-                    new Color(0.95f, 0.90f, 0.72f, 1f), 20, contentTr.gameObject.layer,
-                    UIWidget.Pivot.Center, NGUIText.Alignment.Center);
-                ApplyBottomBarLabelStyle(created, refLabel);
+                for (int i = 0; i < allSprites.Length; i++)
+                {
+                    UISprite sp = allSprites[i] as UISprite;
+                    if (sp == null) continue;
+                    string lower = (sp.name ?? string.Empty).ToLower();
+                    if (lower.Contains("red") || lower.Contains("dot") || lower.Contains("hong") ||
+                        lower.Contains("tip") || lower.Contains("num") || lower.Contains("clip") ||
+                        lower.Contains("dian") || lower.Contains("zi") || lower.Contains("txt") ||
+                        lower.Contains("text") || lower.Contains("label"))
+                    {
+                        sp.gameObject.SetActive(false);
+                        continue;
+                    }
+                    int score = sp.width * sp.height;
+                    if (sp.name == "Sprite") score += 100000;
+                    if (sp.transform.localPosition.y >= -6f) score += 50000;
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        iconSprite = sp;
+                    }
+                }
+                for (int i = 0; i < allSprites.Length; i++)
+                {
+                    UISprite sp = allSprites[i] as UISprite;
+                    if (sp == null) continue;
+                    bool keep = (sp == iconSprite);
+                    sp.gameObject.SetActive(keep);
+                    if (keep && sp.GetComponent(typeof(Collider)) != null)
+                    {
+                        UIEventListener.Get(sp.gameObject).onClick = onClick;
+                    }
+                }
             }
+
+            if (primaryLabel == null)
+            {
+                primaryLabel = CreateLabel(
+                    contentTr, "Label", 0f, -20f, 56, 24, 18, "公告",
+                    new Color(0.86f, 0.90f, 0.96f, 1f), 20, contentTr.gameObject.layer,
+                    UIWidget.Pivot.Center, NGUIText.Alignment.Center);
+            }
+            primaryLabel.gameObject.SetActive(true);
+            ApplyBottomBarLabelStyle(primaryLabel, refLabel);
         }
 
         private static UILabel FindReferenceBottomBarLabel(MainEntryCtrl ctrl)
@@ -367,7 +389,7 @@ namespace WemobaLan
             _scrollView.m_OnAfterScrollViewMove = new UIScrollView.OnAfterScrollViewMove(OnScrollMoved);
 
             _bodyLabel = CreateLabel(
-                _scrollGo.transform, "Body", -292f, 158f, 572, 1000, 17, NoticeBody,
+                _scrollGo.transform, "Body", -298f, 158f, 590, 1000, 17, NoticeBody,
                 new Color(0.92f, 0.95f, 1f, 1f), 8, layer, UIWidget.Pivot.TopLeft, NGUIText.Alignment.Left);
             _bodyLabel.overflowMethod = UILabel.Overflow.ResizeHeight;
             _bodyLabel.spacingY = 6;
