@@ -61,6 +61,15 @@ namespace WemobaLan
 
         internal enum HookFlash { None, Denied, Windup, Released }
 
+        private static bool IsBlockedByCaptainUltPull(BattleActor actor)
+        {
+            if (actor == null || actor.actorInfo == null || actor.actorInfo.behavior == null) return false;
+            Buff b32 = actor.actorInfo.behavior.GetBuff(160032);
+            if (b32 != null && !b32.bFinished && !b32.bIsStoped) return true;
+            Buff b35 = actor.actorInfo.behavior.GetBuff(160035);
+            return b35 != null && !b35.bFinished && !b35.bIsStoped;
+        }
+
         internal static HookFlash HookWindow(BattleActor actor, out SkillFlow source)
         {
             LogicState state = actor.behavior.logicMovement.state;
@@ -94,8 +103,12 @@ namespace WemobaLan
                 flash == null || flash.skillData.iSkillId != FlashId || !WemobaHeroFixes.CanHookFlash(flash,source))
                 return HookFlash.Denied;
             if (!WemobaCastContinuation.BeforeArrow(source)) return HookFlash.Released;
-            return state.stateId == ActorStateId.Attacking && state.GetSkillLSMethod().IsInQianYao()
-                ? HookFlash.Windup : HookFlash.Denied;
+            if (state.stateId == ActorStateId.Attacking)
+            {
+                MAMI_Logic.SkillLS.OpMethod ls = state.GetSkillLSMethod();
+                if (ls != null && ls.IsInQianYao()) return HookFlash.Windup;
+            }
+            return HookFlash.Denied;
         }
 
         public static bool FlashGesturePreClick(MobaSkill skill, bool showText, bool preCheck)
@@ -110,6 +123,7 @@ namespace WemobaLan
             }
             if (skill.skillData.iSkillId == FlashId)
             {
+                if (IsBlockedByCaptainUltPull(skill.owner.battleActor)) return false;
                 SkillFlow source;
                 HookFlash phase = HookWindow(skill.owner.battleActor,out source);
                 if (phase != HookFlash.None) return phase != HookFlash.Denied;
@@ -167,6 +181,7 @@ namespace WemobaLan
             if (!WemobaLanLockstepDriver.IsAliveForTargeting(actor) ||
                 (ShouldUseAuthoritativeNav() && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame)) return true;
             if (!IsHumanControlledOperationActor(actor)) return false;
+            if (IsBlockedByCaptainUltPull(actor)) return true;
             LogicState state = actor.behavior.logicMovement.state;
             if (args.dir.x == 0 && args.dir.z == 0) return true;
             SkillFlow flow;
@@ -195,6 +210,7 @@ namespace WemobaLan
         internal static bool ExecuteCombo(AISystem ai, BattleInputArgs_PlaySkill args)
         {
             BattleActor actor = ai.m_Owner;
+            if (IsBlockedByCaptainUltPull(actor)) return true;
             LogicVector3 src = actor.actorInfo.Transform.position;
             SkillFlow source;
             HookFlash phase = HookWindow(actor,out source);

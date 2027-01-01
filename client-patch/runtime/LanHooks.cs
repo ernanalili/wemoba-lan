@@ -9766,7 +9766,11 @@ namespace WemobaLan
                 if (!FindLanding(goal,ring,2*stop,out safe))
                 {
                     ring.InnerSq = 0;
-                    if (!FindLanding(goal,ring,2*stop,out safe)) return;
+                    if (!FindLanding(goal,ring,2*stop,out safe))
+                    {
+                        if (IsHeroSafeD4(anchor.x, anchor.z)) safe = anchor;
+                        else return;
+                    }
                 }
                 goal = safe;
             }
@@ -10390,6 +10394,16 @@ namespace WemobaLan
             return WemobaLanSession.IsOnlineGame;
         }
 
+        private struct AdjustSkillDirState
+        {
+            public bool Turning;
+            public int TargetXD4;
+            public int TargetZD4;
+        }
+        private static readonly Dictionary<int, AdjustSkillDirState> _onlineAdjustSkillDir =
+            new Dictionary<int, AdjustSkillDirState>();
+        private static Battle _onlineAdjustSkillDirBattle;
+
         public static void OnOnlineRockerProcessFrameUpdate(Moba.Skill.RockerProcess rp, long lLogicDeltaTime)
         {
             if (!WemobaLanSession.IsOnlineGame || rp == null || rp.mActor == null || rp.mActor.IsInvalid)
@@ -10401,10 +10415,24 @@ namespace WemobaLan
             {
                 return;
             }
+            Battle curBattle = BattleUitls.CurrentBattle;
+            if (!object.ReferenceEquals(_onlineAdjustSkillDirBattle, curBattle))
+            {
+                _onlineAdjustSkillDirBattle = curBattle;
+                _onlineAdjustSkillDir.Clear();
+            }
 
             bool isTurning = rp.bTurning;
             Vector3 rawTarget = rp.mTargetPos;
-            if (rp.mCmdProxy != null)
+            bool hasAuthState = false;
+            AdjustSkillDirState authState;
+            if (_onlineAdjustSkillDir.TryGetValue(rp.mActor.ActorId, out authState))
+            {
+                hasAuthState = true;
+                isTurning = authState.Turning;
+                rawTarget = new LogicVector3(authState.TargetXD4, 0, authState.TargetZD4).ToFloat();
+            }
+            if (!hasAuthState && rp.mCmdProxy != null)
             {
                 if (rp.mCmdProxy.mLocal != null && rp.mCmdProxy.mLocal.bTurning)
                 {
@@ -10423,7 +10451,7 @@ namespace WemobaLan
             }
 
             LogicVector3 p0 = ai.Transform.position;
-            LogicVector3 p1 = LogicVector3.FromFloat(rawTarget);
+            LogicVector3 p1 = hasAuthState ? new LogicVector3(authState.TargetXD4, 0, authState.TargetZD4) : LogicVector3.FromFloat(rawTarget);
             long dx = (long)p1.x - (long)p0.x;
             long dz = (long)p1.z - (long)p0.z;
             if (dx == 0L && dz == 0L)
@@ -10457,6 +10485,10 @@ namespace WemobaLan
                 while (deltaAng > 1800000) deltaAng -= 3600000;
                 while (deltaAng < -1800000) deltaAng += 3600000;
                 int stepAng = (int)(((long)deltaAng * tD4) / 10000L);
+                if (stepAng == 0 && deltaAng != 0)
+                {
+                    stepAng = (deltaAng > 0) ? 1 : -1;
+                }
                 int newAng = curAng + stepAng;
                 int fx;
                 int fz;
@@ -10799,6 +10831,17 @@ namespace WemobaLan
             {
                 return;
             }
+            Battle curBattle = BattleUitls.CurrentBattle;
+            if (!object.ReferenceEquals(_onlineAdjustSkillDirBattle, curBattle))
+            {
+                _onlineAdjustSkillDirBattle = curBattle;
+                _onlineAdjustSkillDir.Clear();
+            }
+            AdjustSkillDirState st;
+            st.Turning = (moveType != 0);
+            st.TargetXD4 = posXD4;
+            st.TargetZD4 = posZD4;
+            _onlineAdjustSkillDir[actor.ActorId] = st;
             Moba.Skill.SkillMsgMgr.MsgParamEasyJock param = new Moba.Skill.SkillMsgMgr.MsgParamEasyJock();
             param.mType = (moveType != 0) ? 1 : 0;
             param.JockType = 1;
