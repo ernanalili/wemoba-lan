@@ -10,7 +10,7 @@ namespace WemobaLan
 
         private const string NoticeTitle = "更新公告";
         private const string NoticeBody =
-            "v27-hf11（2027-01-01）\n" +
+            "v27-hf12（2027-01-01）\n" +
             "\n" +
             "【排位赛】\n" +
             "· 单人匹配改为创建 5V5 十人联机房间（可选 1901 小地图 / 1902 大地图）\n" +
@@ -63,8 +63,8 @@ namespace WemobaLan
             EnsureWhiteTex();
             HarvestFont(ctrl.gameObject);
 
-            Transform anchorTr = ctrl.transform.Find("DiBianLanAnchor");
-            Transform parentTr = (anchorTr != null) ? anchorTr : ctrl.transform;
+            // Attach directly to MainEntryCtrl root (screen center) so popup never sinks under the bottom bar.
+            Transform parentTr = ctrl.transform;
 
             if (_boundCtrl == ctrl && _entryBtn != null && _panelRoot != null)
             {
@@ -86,22 +86,33 @@ namespace WemobaLan
                 UnityEngine.Object.Destroy(oldPanel.gameObject);
             }
 
+            Transform legacyAnchor = ctrl.transform.Find("DiBianLanAnchor");
+            if (legacyAnchor != null)
+            {
+                Transform lb = legacyAnchor.Find(EntryBtnName);
+                if (lb != null) { lb.gameObject.SetActive(false); UnityEngine.Object.Destroy(lb.gameObject); }
+                Transform lp = legacyAnchor.Find(PanelRootName);
+                if (lp != null) { lp.gameObject.SetActive(false); UnityEngine.Object.Destroy(lp.gameObject); }
+            }
+
             int layer = parentTr.gameObject.layer;
-            // Place at upper-right clear zone inside DiBianLanAnchor (away from bottom bar & center hero).
+            // Wrap button in its own UIPanel so it sits cleanly above lobby background at top-right empty slot.
             _entryBtn = BuildButton(
                 parentTr,
                 EntryBtnName,
-                new Vector3(440f, 200f, 0f),
-                96,
-                38,
-                new Color(0.10f, 0.16f, 0.26f, 0.90f),
-                new Color(0.75f, 0.85f, 0.98f, 0.55f),
+                new Vector3(410f, 276f, 0f),
+                86,
+                34,
+                new Color(0.10f, 0.16f, 0.26f, 0.92f),
+                new Color(0.75f, 0.85f, 0.98f, 0.65f),
                 "公告",
-                18,
+                17,
                 new Color(1f, 0.94f, 0.76f, 1f),
-                40,
+                2,
                 layer,
                 new UIEventListener.VoidDelegate(OnEntryClicked));
+            UIPanel btnPanel = (UIPanel)_entryBtn.AddComponent(typeof(UIPanel));
+            btnPanel.depth = 115;
 
             _panelRoot = BuildPanel(parentTr, layer);
             _panelRoot.SetActive(false);
@@ -138,42 +149,42 @@ namespace WemobaLan
             GameObject root = new GameObject(PanelRootName);
             root.layer = layer;
             root.transform.parent = parent;
-            root.transform.localPosition = new Vector3(0f, 10f, 0f);
+            root.transform.localPosition = Vector3.zero;
             root.transform.localRotation = Quaternion.identity;
             root.transform.localScale = Vector3.one;
 
             UIPanel rootPanel = (UIPanel)root.AddComponent(typeof(UIPanel));
-            rootPanel.depth = 60;
+            rootPanel.depth = 120;
 
             // Dim backdrop (click to close)
-            GameObject maskGo = CreateRect(root.transform, "Mask", 0f, 0f, 2000, 1200,
-                new Color(0f, 0f, 0f, 0.52f), 1, layer);
+            GameObject maskGo = CreateRect(root.transform, "Mask", 0f, 0f, 2400, 1400,
+                new Color(0f, 0f, 0f, 0.56f), 1, layer);
             BoxCollider maskCol = (BoxCollider)maskGo.AddComponent(typeof(BoxCollider));
-            maskCol.size = new Vector3(2000f, 1200f, 1f);
+            maskCol.size = new Vector3(2400f, 1400f, 1f);
             UIEventListener.Get(maskGo).onClick = new UIEventListener.VoidDelegate(OnCloseClicked);
 
-            // Card border + background
-            CreateRect(root.transform, "Border", 0f, 0f, 704, 464,
-                new Color(0.55f, 0.72f, 0.94f, 0.65f), 2, layer);
-            GameObject cardBg = CreateRect(root.transform, "Bg", 0f, 0f, 700, 460,
-                new Color(0.07f, 0.11f, 0.18f, 0.96f), 3, layer);
+            // Card border + background (680x440, safely clear of top & bottom bars at activeHeight=640)
+            CreateRect(root.transform, "Border", 0f, 0f, 684, 444,
+                new Color(0.55f, 0.72f, 0.94f, 0.68f), 2, layer);
+            GameObject cardBg = CreateRect(root.transform, "Bg", 0f, 0f, 680, 440,
+                new Color(0.07f, 0.11f, 0.18f, 0.97f), 3, layer);
             BoxCollider cardCol = (BoxCollider)cardBg.AddComponent(typeof(BoxCollider));
-            cardCol.size = new Vector3(700f, 460f, 1f);
+            cardCol.size = new Vector3(680f, 440f, 1f);
 
             // Header divider & title
-            CreateRect(root.transform, "HeaderLine", 0f, 174f, 660, 2,
+            CreateRect(root.transform, "HeaderLine", 0f, 158f, 640, 2,
                 new Color(0.55f, 0.72f, 0.94f, 0.35f), 4, layer);
-            CreateLabel(root.transform, "Title", -180f, 202f, 300, 36, 24, NoticeTitle,
+            CreateLabel(root.transform, "Title", -300f, 188f, 320, 34, 24, NoticeTitle,
                 new Color(1f, 0.93f, 0.74f, 1f), 5, layer, UIWidget.Pivot.Left, NGUIText.Alignment.Left);
 
             BuildButton(
                 root.transform,
                 "CloseBtn",
-                new Vector3(294f, 202f, 0f),
+                new Vector3(276f, 188f, 0f),
                 74,
                 34,
-                new Color(0.42f, 0.16f, 0.18f, 0.92f),
-                new Color(0.95f, 0.65f, 0.65f, 0.55f),
+                new Color(0.42f, 0.16f, 0.18f, 0.94f),
+                new Color(0.95f, 0.65f, 0.65f, 0.58f),
                 "关闭",
                 17,
                 Color.white,
@@ -181,19 +192,20 @@ namespace WemobaLan
                 layer,
                 new UIEventListener.VoidDelegate(OnCloseClicked));
 
-            // Scrollable text viewport
+            // Scrollable text viewport centered below header
             GameObject scrollGo = new GameObject("Scroll");
             scrollGo.layer = layer;
             scrollGo.transform.parent = root.transform;
-            scrollGo.transform.localPosition = new Vector3(0f, -20f, 0f);
+            scrollGo.transform.localPosition = new Vector3(0f, -26f, 0f);
             scrollGo.transform.localRotation = Quaternion.identity;
             scrollGo.transform.localScale = Vector3.one;
 
             UIPanel clipPanel = (UIPanel)scrollGo.AddComponent(typeof(UIPanel));
-            clipPanel.depth = 62;
+            clipPanel.depth = 122;
             clipPanel.clipping = UIDrawCall.Clipping.SoftClip;
-            clipPanel.baseClipRegion = new Vector4(0f, 0f, 648f, 366f);
-            clipPanel.clipSoftness = new Vector2(4f, 8f);
+            clipPanel.baseClipRegion = new Vector4(0f, 0f, 628f, 344f);
+            clipPanel.clipSoftness = new Vector2(2f, 8f);
+            clipPanel.clipOffset = Vector2.zero;
 
             UIScrollView scrollView = (UIScrollView)scrollGo.AddComponent(typeof(UIScrollView));
             scrollView.movement = UIScrollView.Movement.Vertical;
@@ -204,13 +216,13 @@ namespace WemobaLan
             UILabel bodyLabel = CreateLabel(
                 scrollGo.transform,
                 "Body",
-                -314f,
-                174f,
-                628,
-                900,
+                -296f,
+                160f,
+                592,
+                920,
                 17,
                 NoticeBody,
-                new Color(0.90f, 0.94f, 0.99f, 1f),
+                new Color(0.91f, 0.95f, 1f, 1f),
                 8,
                 layer,
                 UIWidget.Pivot.TopLeft,
@@ -218,19 +230,18 @@ namespace WemobaLan
             bodyLabel.overflowMethod = UILabel.Overflow.ResizeHeight;
             bodyLabel.spacingY = 6;
 
-            int dragH = 980;
+            int dragH = 1040;
             GameObject dragGo = new GameObject("DragSurface");
             dragGo.layer = layer;
             dragGo.transform.parent = scrollGo.transform;
-            dragGo.transform.localPosition = new Vector3(0f, 174f - dragH * 0.5f, 0f);
+            dragGo.transform.localPosition = new Vector3(0f, 160f - dragH * 0.5f, 0f);
             dragGo.transform.localRotation = Quaternion.identity;
             dragGo.transform.localScale = Vector3.one;
             BoxCollider dragCol = (BoxCollider)dragGo.AddComponent(typeof(BoxCollider));
-            dragCol.size = new Vector3(648f, (float)dragH, 1f);
+            dragCol.size = new Vector3(628f, (float)dragH, 1f);
             UIDragScrollView dragComp = (UIDragScrollView)dragGo.AddComponent(typeof(UIDragScrollView));
             dragComp.scrollView = scrollView;
 
-            scrollView.ResetPosition();
             return root;
         }
 
