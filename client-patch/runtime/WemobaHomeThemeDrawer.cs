@@ -100,6 +100,7 @@ namespace WemobaLan
                     {
                         RefreshDrawerVisuals();
                     }
+                    WemobaChangelogNotice.AttachToMainEntry(ctrl);
                     return;
                 }
 
@@ -115,6 +116,7 @@ namespace WemobaLan
 
                 BuildDrawer(parentTr);
                 RefreshDrawerVisuals();
+                WemobaChangelogNotice.AttachToMainEntry(ctrl);
             }
             catch (Exception ex)
             {
@@ -283,6 +285,7 @@ namespace WemobaLan
         public static void CloseDrawerIfOpen()
         {
             _drawerOpen = false;
+            WemobaChangelogNotice.CloseIfOpen();
             try
             {
                 if (_drawerRoot != null && _drawerRoot.activeSelf)

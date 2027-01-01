@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v27-hf9";
+        public const string CLIENT_HOTFIX_VERSION = "v27-hf10";
         public const string DEFAULT_SERVER_HOST = "42.194.211.103";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_HOST = "moba.920xingke.com";
