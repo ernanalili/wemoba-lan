@@ -546,6 +546,7 @@ namespace WemobaLan
 
         private static bool EnsureBoundAndSupported5v5(Battle battle)
         {
+            if (WemobaLanSession.IsOfficialRankedMatch()) return false;
             if (!object.ReferenceEquals(battle, _boundBattle))
             {
                 ResetStateInternal();
@@ -1238,6 +1239,40 @@ namespace WemobaLan
             }
         }
 
+        // Both drivers advance Battle.FrameCount in AccumulateTime. Scale only new lives.
+        private static int SpawnMaxHealth(BattleActor actor, int hp)
+        {
+            Battle battle = actor.OwnerBattle;
+            if (WemobaLanSession.IsOfficialRankedMatch() || (!(battle is PVCMobaBattle) && !(battle is PVPMobaBattle)) ||
+                battle.IsPveMobaMode() || battle.IsGuideMode() ||
+                battle.IsPVEHDMode() || BattleUitls.IsPVEMode() || BattleUitls.IsArenaMode() ||
+                (!WemobaLanSession.IsOnlineGame && GodxModesLocal.ChallengeActive())) return hp;
+            const int start = 5 * 60 * 15;
+            const int ramp = 15 * 60 * 15;
+            int elapsed = Math.Min(battle.FrameCount - start, ramp);
+            if (elapsed <= 0) return hp;
+            return (int)Math.Min(int.MaxValue, hp + (long)hp * elapsed * 120 / (ramp * 100));
+        }
+
+        internal static void ScaleSpawnHealth(BattleActor actor)
+        {
+            if (actor.GetCaller() != null || actor.Team == null) return;
+            if (actor.ActorType == 1)
+            {
+                if (!(actor is BattleDogface) || (actor.Team != actor.OwnerBattle.RedTeam &&
+                    actor.Team != actor.OwnerBattle.BlueTeam)) return;
+            }
+            else if ((!(actor is BattleMonster) && !(actor is BattleBoss)) || actor.Team.m_TeamType != BattleTeamType.TeamType_White) return;
+
+            ActorAttribute attr = actor.actorInfo.attrib;
+            int limit = attr.GetAttrBase(AttrType.EN_ATTR_MAX_HP);
+            int scaled = SpawnMaxHealth(actor, limit);
+            if (limit <= 0 || scaled == limit) return;
+            int hp = attr.GetAttrBase(AttrType.EN_ATTR_HP);
+            attr.SetAttrBase(AttrType.EN_ATTR_MAX_HP, scaled);
+            attr.SetAttrBase(AttrType.EN_ATTR_HP, (int)((long)hp * scaled / limit));
+        }
+
         private static void ApplyDeterministicSuperStats(
             BattleActor actor,
             int expectedResId,
@@ -1256,6 +1291,8 @@ namespace WemobaLan
                 return;
             }
 
+            // Compare two independently scaled floors. Never multiply the spawned base a second time.
+            targetMaxHp = SpawnMaxHealth(actor, targetMaxHp);
             if (attrib.GetAttrValue(AttrType.EN_ATTR_MAX_HP) < targetMaxHp)
             {
                 attrib.SetAttrBase(AttrType.EN_ATTR_MAX_HP, targetMaxHp);

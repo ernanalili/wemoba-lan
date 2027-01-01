@@ -41,6 +41,117 @@ namespace WemobaLan
             return result;
         }
 
+        private static void CopyPhases(MobaSkillData data)
+        {
+            data.skillPhase = new List<MobaSkillData.SkillPhase>(data.skillPhase);
+            for (int i = 0; i < data.skillPhase.Count; i++)
+            {
+                MobaSkillData.SkillPhase p = data.skillPhase[i];
+                p.rangeParam = (int[])p.rangeParam.Clone();
+                p.skillEffects = new List<MobaSkillData.SkillEffect>(p.skillEffects);
+                for (int j = 0; j < p.skillEffects.Count; j++)
+                {
+                    MobaSkillData.SkillEffect e = p.skillEffects[j];
+                    e.param = (int[])e.param.Clone();
+                    p.skillEffects[j] = e;
+                }
+                data.skillPhase[i] = p;
+            }
+        }
+
+        // LoadPhaseFinishCheck runs before GameDataMgr publishes its skill dictionary.
+        private static readonly List<MobaSkillData> pendingSkills = new List<MobaSkillData>();
+        private static readonly ArrayList skillRows = new ArrayList();
+        private static readonly ArrayList tdrRows = new ArrayList();
+        private static IDictionary buffTable;
+        private static bool official;
+
+        internal static void EditSkill(MobaSkillData data)
+        {
+            pendingSkills.Add((MobaSkillData)Copy.Invoke(data, null));
+            CopyPhases(data);
+        }
+
+        internal static void SkillsReady(GameDataMgr dm)
+        {
+            IDictionary table = ((GameData<DataKey1, MobaSkillData>)dm.gameTables[typeof(MobaSkillData).GetHashCode()]).dataTable;
+            skillRows.Clear();
+            for (int i = 0; i < pendingSkills.Count; ++i)
+            {
+                MobaSkillData original = pendingSkills[i];
+                skillRows.Add(new object[] { table, DataKey1.Key(original.iSkillId), original });
+                // GameDataMgr copies iUseMode into a separate capability index.
+                if (original.iSkillId == 1760204)
+                {
+                    HeroSkillCapability caps = ((GameData<DataKey1, HeroSkillCapability>)
+                        dm.gameTables[typeof(HeroSkillCapability).GetHashCode()]).dataTable[DataKey1.Key(original.iRole)];
+                    skillRows.Add(new object[] { caps.skillFlags, original.iSkillId, new SkillFlags(original.iUseMode, original.iFlag) });
+                }
+            }
+            pendingSkills.Clear();
+            if (official) Swap(skillRows);
+        }
+
+        internal static bool BeginTdr(IDictionary buffs)
+        {
+            if (buffTable == buffs) return false;
+            buffTable = buffs;
+            tdrRows.Clear();
+            snapshots.Clear();
+            return true;
+        }
+
+        internal static object EditRow(IDictionary table, int id)
+        {
+            DataKey1 key = DataKey1.Key(id);
+            object row = table[key];
+            tdrRows.Add(new object[] { table, key, row });
+            if (row == null) return null; // newly inserted row, absent in ranked
+            object work = Copy.Invoke(row, null);
+            BuffDescCompress buff = work as BuffDescCompress;
+            if (buff != null) buff.astEffects = (BuffEffectDescCompress[])CopyRecords(buff.astEffects);
+            PVPArmDesc arm = work as PVPArmDesc;
+            if (arm != null) arm.astBuffList = (PVPArmBuff[])CopyRecords(arm.astBuffList);
+            table[key] = work;
+            return work;
+        }
+
+        private static void Swap(ArrayList rows)
+        {
+            for (int i = 0; i < rows.Count; ++i)
+            {
+                object[] item = (object[])rows[i];
+                object live = ((IDictionary)item[0])[item[1]];
+                Put(item);
+                item[2] = live;
+            }
+        }
+
+        internal static void FinishTdr()
+        {
+            if (official) Swap(tdrRows);
+        }
+
+        internal static void SyncMode()
+        {
+            bool ranked = WemobaLanSession.IsOfficialRankedMatch();
+            if (ranked == official) return;
+            // A server patch may replace the very same row as a built-in edit.
+            if (ranked) Swap(snapshots);
+            Swap(skillRows);
+            Swap(tdrRows);
+            if (!ranked) Swap(snapshots);
+            official = ranked;
+            SkillHandlerMgr.Instance.Reset();
+            SkillFlowMgr.ClearTemplate();
+            GameDataMgr dm = MAMI.CoreEntry.dataMgr;
+            if (buffTable != null)
+            {
+                ArmCache.SetValue(dm, null);
+                Populate.Invoke(dm, null);
+            }
+        }
+
         private static int Count(JsonData row, string name)
         {
             return LanProtocol.HasKey(row, name) ? row[name].Count : 0;
@@ -68,20 +179,7 @@ namespace WemobaLan
                 data.iDist = (int)s["iDist"];
                 data.fDist = data.iDist / 10000f;
             }
-            data.skillPhase = new List<MobaSkillData.SkillPhase>(data.skillPhase);
-            for (int i = 0; i < data.skillPhase.Count; i++)
-            {
-                MobaSkillData.SkillPhase p = data.skillPhase[i];
-                p.rangeParam = (int[])p.rangeParam.Clone();
-                p.skillEffects = new List<MobaSkillData.SkillEffect>(p.skillEffects);
-                for (int j = 0; j < p.skillEffects.Count; j++)
-                {
-                    MobaSkillData.SkillEffect e = p.skillEffects[j];
-                    e.param = (int[])e.param.Clone();
-                    p.skillEffects[j] = e;
-                }
-                data.skillPhase[i] = p;
-            }
+            CopyPhases(data);
             for (int i = 0; i < Count(s, "phases"); i++)
             {
                 JsonData change = s["phases"][i];
@@ -210,7 +308,8 @@ namespace WemobaLan
                     JsonData b = a["astBuffList"][i];
                     buff.iID = (int)b["iID"];
                     buff.iBuffID = (int)b["iBuffID"];
-                    if (buff.iBuffID == 14080002 && buff.iID == 32) buff.iID = 132;
+                    if ((buff.iBuffID == 13270003 || buff.iBuffID == 13470003) && buff.iID == 25) buff.iID = 125;
+                    else if (buff.iBuffID == 14080002 && buff.iID == 32) buff.iID = 132;
                     else if (buff.iBuffID == 14090002 && buff.iID == 33) buff.iID = 133;
                     buff.iPriority = (int)b["iPriority"];
                     GameDataMgr.StringToDBBytes(buff.szDesc, (string)b["szDesc"]);
@@ -253,6 +352,7 @@ namespace WemobaLan
 
         internal static void Apply(GameDataMgr dm, JsonData patch)
         {
+            if (official) throw new InvalidOperationException("Balance update in ranked mode");
             if (owner != dm) snapshots.Clear();
             owner = dm;
             ArrayList active = new ArrayList();

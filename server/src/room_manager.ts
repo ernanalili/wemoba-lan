@@ -597,6 +597,7 @@ export interface Room {
   navGeomHash: string;
   hotfixVersion: string;
   dataHash: string;
+  readonly ranked: boolean;
   mapId: number;
   mainlandPlayType: number;
   joinSeqCounter: number;
@@ -1668,6 +1669,12 @@ export class RoomManager {
 
     const spec = MODE_SPECS[mode];
     const mapId = sanitizeMapIdForMode(mode, req.map_id, spec.defaultMapId);
+    const ranked = req.ranked === true;
+    if (ranked && (mode !== '5v5' || (req.map_id !== 1901 && req.map_id !== 1902) ||
+        !this.hasClientCapability(req.capabilities, 'ranked_v1'))) {
+      session.sendError('INVALID_RANKED_ROOM', '排位仅支持新版客户端的 5v5 超神峡谷大图或小图', MsgType.CREATE_ROOM_REQ);
+      return;
+    }
     const aram = isAramMap(mapId) ? createAramState() : null;
     const roomCode = this.generateUniqueRoomCode();
     const nickname = sanitizeNickname(
@@ -1686,7 +1693,7 @@ export class RoomManager {
       heroId: aram ? 0 : sanitizeValidHeroId(req.hero_id, 0),
       skinId: sanitizeSkinId(req.skin_id, 0),
       summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 101),
-      summonerSkill2: sanitizeNonNegInt(req.summoner_skill_2, 0),
+      summonerSkill2: ranked ? 0 : sanitizeNonNegInt(req.summoner_skill_2, 0),
       stoneIds: normalizeStoneIds(req.stone_ids),
       ready: true,
       loaded: false,
@@ -1722,6 +1729,7 @@ export class RoomManager {
       hotfixVersion: session.hotfixVersion,
       dataHash: clientDataHash,
       mapId,
+      ranked,
       aram,
       mainlandPlayType: spec.defaultMainlandPlayType,
       joinSeqCounter: 1,
@@ -1842,6 +1850,10 @@ export class RoomManager {
     }
 
     const room = this.rooms.get(roomCode);
+    if (room?.ranked && !this.hasClientCapability(req.capabilities, 'ranked_v1')) {
+      session.sendError('VERSION_MISMATCH', '排位需要新版客户端及原版数据，请更新或移除外部 TDR 替换表并重启', MsgType.JOIN_ROOM_REQ);
+      return;
+    }
     if (room && !this.checkRoomHotfix(session, room, req, MsgType.JOIN_ROOM_REQ, payload.length)) return;
     if (!this.checkHotfix(session, MsgType.JOIN_ROOM_REQ, payload.length, req.hotfix_version)) return;
     if (req.invite_token !== undefined) this.social.consume(session, roomCode, req.invite_token);
@@ -2500,6 +2512,10 @@ export class RoomManager {
     this.broadcastRoomState(room);
   }
 
+  private rankedTeamsFull(room: Room): boolean {
+    return room.slots.size === 10 && Array.from(room.slots.values()).every(p => !p.isAi && p.connected);
+  }
+
   private handleSelectHero(session: ClientSession, payload: Buffer): void {
     const ctx = this.requireBoundPlayer(
       session,
@@ -2558,6 +2574,10 @@ export class RoomManager {
 
     const req = parseJsonPayload<SelectHeroReq>(payload);
     const isHost = player.playerId === room.hostPlayerId;
+    if (room.ranked && isHost && !room.heroSelectLocked && req.summoner_skill_2 === 1 && !this.rankedTeamsFull(room)) {
+      session.sendError('RANKED_NOT_FULL', '排位需 10 名玩家在线才能选人', MsgType.SELECT_HERO_REQ);
+      return;
+    }
     if (isHost && room.heroSelectLocked && req.summoner_skill_2 !== undefined && req.summoner_skill_2 !== 1) {
       session.sendError('HERO_SELECT_LOCKED', '选人阶段不可退回等待房间', MsgType.SELECT_HERO_REQ);
       return;
@@ -2915,9 +2935,13 @@ export class RoomManager {
     }
 
     const req = parseJsonPayload<StartMatchReq>(payload);
+    if (room.ranked && (!this.rankedTeamsFull(room) || !room.heroSelectLocked)) {
+      session.sendError('RANKED_NOT_FULL', '排位需 10 名玩家在线并进入选人', MsgType.START_MATCH_REQ);
+      return;
+    }
     if (req.map_id !== undefined) {
       const mapId = sanitizeMapIdForMode(room.mode, req.map_id, room.mapId);
-      if (mapId !== room.mapId && (room.logicEngineVer === 2 || room.aram || isAramMap(mapId))) {
+      if (mapId !== room.mapId && (room.ranked || room.logicEngineVer === 2 || room.aram || isAramMap(mapId))) {
         session.sendError('NAV_GEOM_MISMATCH', '地图已变更，请按新地图重新建房', MsgType.START_MATCH_REQ);
         return;
       }
@@ -2925,7 +2949,7 @@ export class RoomManager {
     }
     room.mainlandPlayType = MODE_SPECS[room.mode].defaultMainlandPlayType;
 
-    const fillAi = req.fill_ai !== false; // Default true per specification
+    const fillAi = !room.ranked && req.fill_ai !== false;
     const randomSeed =
       typeof req.random_seed === 'number' &&
       Number.isInteger(req.random_seed) &&
@@ -3208,6 +3232,7 @@ export class RoomManager {
       match_id: matchId,
       mode: room.mode,
       map_id: room.mapId,
+      ranked: room.ranked,
       mainland_play_type: room.mainlandPlayType,
       random_seed: randomSeed,
       tick_ms: this.config.tickMs,
@@ -3464,6 +3489,10 @@ export class RoomManager {
       return;
     }
 
+    if (room?.ranked && !this.hasClientCapability(req.capabilities, 'ranked_v1')) {
+      session.sendError('VERSION_MISMATCH', '排位需要新版客户端及原版数据，请更新或移除外部 TDR 替换表并重启', MsgType.RECONNECT_REQ);
+      return;
+    }
     if (!this.checkRoomHotfix(session, room, req, MsgType.RECONNECT_REQ, payload.length)) return;
     session.hotfixVersion = validHotfixVersion(req.hotfix_version);
     if (!this.checkGeometry(session, MsgType.RECONNECT_REQ, req, clientBuild, room)) return;
@@ -4985,6 +5014,7 @@ export class RoomManager {
       max_players: room.maxPlayers,
       team_size: room.teamSize,
       map_id: room.mapId,
+      ranked: room.ranked,
       mainland_play_type: room.mainlandPlayType,
       tick_ms: this.config.tickMs,
       match_id: room.matchId,
@@ -5871,6 +5901,7 @@ export class RoomManager {
       match_id: matchId,
       mode: room.mode,
       map_id: room.mapId,
+      ranked: room.ranked,
       mainland_play_type: room.mainlandPlayType,
       random_seed: randomSeed,
       tick_ms: this.config.tickMs,

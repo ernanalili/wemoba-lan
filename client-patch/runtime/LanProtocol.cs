@@ -172,6 +172,7 @@ namespace WemobaLan
         public int MaxPlayers = 10;
         public int TeamSize = 5;
         public int MapId = 1902;
+        public bool Ranked;
         public int MainlandPlayType = 11;
         public int TickMs = 66;
         public string MatchId = "";
@@ -230,6 +231,7 @@ namespace WemobaLan
         public string MatchId = "";
         public string Mode = "5v5";
         public int MapId = 1902;
+        public bool Ranked;
         public int MainlandPlayType = 11;
         public uint RandomSeed = 1;
         public int TickMs = 66;
@@ -694,6 +696,7 @@ namespace WemobaLan
             snap.MaxPlayers = GetInt(roomObj, "max_players", 10);
             snap.TeamSize = GetInt(roomObj, "team_size", 5);
             snap.MapId = GetInt(roomObj, "map_id", 1902);
+            snap.Ranked = GetBool(roomObj, "ranked", false);
             int defaultSnapPt = ResolveDefaultMainlandPlayType(snap.Mode);
             int parsedSnapPt = GetInt(roomObj, "mainland_play_type", defaultSnapPt);
             snap.MainlandPlayType = (parsedSnapPt > 0) ? parsedSnapPt : defaultSnapPt;
@@ -763,6 +766,7 @@ namespace WemobaLan
             init.MatchId = GetString(obj, "match_id", "");
             init.Mode = GetString(obj, "mode", "5v5");
             init.MapId = GetInt(obj, "map_id", 1902);
+            init.Ranked = GetBool(obj, "ranked", false);
             int defaultInitPt = ResolveDefaultMainlandPlayType(init.Mode);
             int parsedInitPt = GetInt(obj, "mainland_play_type", defaultInitPt);
             init.MainlandPlayType = (parsedInitPt > 0) ? parsedInitPt : defaultInitPt;

@@ -3352,7 +3352,7 @@ namespace WemobaLan
                     {
                         int baseGold = 2;
                         int goldIncr = 0;
-                        if (!WemobaSurrenderAndModeRules.IsAramMap(timer.mainlandID) &&
+                        if (BattleServerLogicCtrl.iMapID != WemobaSurrenderAndModeRules.FIRE_ARAM_MAP_ID &&
                             growthDesc != null && growthDesc.astNatureGoldGrowthList != null)
                         {
                             int prevLastTime = 0;
@@ -3739,7 +3739,7 @@ namespace WemobaLan
 
         public static void OnDoHurtAfterTriggerActorBehit(Moba.Skill.DoHurtEffect effect)
         {
-            TryTriggerEquipmentBurnForSummonChildSkill(effect);
+            if (!WemobaLanSession.IsOfficialRankedMatch()) TryTriggerEquipmentBurnForSummonChildSkill(effect);
             if (effect.dmg != 0L || effect.absorbHurt <= 0 || effect.effectType == SkillEffectType.SET_CURESKILL ||
                 !effect.behit.IsVaild() || !effect.attacker.IsVaild()) return;
             BattleHero victim = effect.behit.battleActor as BattleHero;
@@ -3904,6 +3904,8 @@ namespace WemobaLan
                     if (pull != null && pull.mMoveNode != null) CapturePullD4(pull);
                 }
             }
+            if (buff.buffId >= 146040 && buff.buffId <= 146042)
+                WemobaHeroFixes.ArmRebornMark(buff);
             if (!overlay && buff.buffId == 30000017) WemobaHeroFixes.PreserveStasisCast(buff);
             if (overlay && buff.iRestFrames > 0)
                 buff.iRestFrames = (int)DecimalMath.Product(buff.iRestFrames, 10000L - BattleDriver.Instance.toughSys.ToughTimeRate(buff));
@@ -4965,6 +4967,8 @@ namespace WemobaLan
 
         public static void OnBattleInit(Battle battle)
         {
+            WemobaBalanceTables.SyncMode();
+            WemobaHeroFixes.BindBattleEvents(!WemobaLanSession.IsOfficialRankedMatch());
             WemobaCameraSwipe.BeginBattle();
             WemobaDataOverlay.BeginChargePeriods(battle);
             _isHoldingAllyAvatar = false;
@@ -4980,7 +4984,7 @@ namespace WemobaLan
             WemobaSkillCancelFix.ResetMatchState();
             WemobaShopAndGems.ResetInBattlePreOrder();
             WemobaSurrenderAndModeRules.OnBattleReset();
-            WemobaSurrenderAndModeRules.ApplyAramInitialGoldIfNeeded(battle);
+            WemobaShopAndGems.ResetHuntSkills();
             ResetOnlineBattleHooksState();
             EnsureBattleEffectPoolCaps();
             WemobaBattleMapTheme.CleanupBattleTheme();
@@ -6000,6 +6004,7 @@ namespace WemobaLan
 
         public static void OnBattleComplete(Battle battle)
         {
+            WemobaHeroFixes.BindBattleEvents(false);
             WemobaCameraSwipe.EndBattle();
             WemobaDataOverlay.RestoreChargePeriods(battle);
             WemobaInputBuffer.ResetForBattle();
@@ -7160,7 +7165,7 @@ namespace WemobaLan
                             ShowShopCenterBlockedTip("1617", "离开泉水后阵亡才可出售装备");
                             return true;
                         }
-                        return false;
+                        return WemobaShopAndGems.SellLocalArm(shop);
                     }
                     if (WemobaLanSession.IsExecutingFrameCmd)
                     {
@@ -8472,6 +8477,7 @@ namespace WemobaLan
 
         public static void OnRankedStartBattle()
         {
+            WemobaBalanceTables.SyncMode();
             if (GodxRankedLocal.ranked)
             {
                 AIBattleSetting.SetBevAI_LVL(BevAI_LVL.BevAI_MODE_LVL3);
@@ -8544,6 +8550,9 @@ namespace WemobaLan
 
         public static bool InterceptOnlineInitModifyAttribute(BattlePvcMobaRecordSystem sys, BattleActor actor)
         {
+            // Init and pool ReuseInit both reload base attributes before this hook.
+            if (actor is BattleDogface || actor is BattleMonster || actor is BattleBoss)
+                WemobaSuperCreepSystem.ScaleSpawnHealth(actor);
             if (!WemobaLanSession.IsOnlineGame)
             {
                 return false;
@@ -9686,7 +9695,11 @@ namespace WemobaLan
         public static void OnPostLoadSkillDataPhases(Moba.Skill.MobaSkillData data)
         {
             // SkillDesc is transient. GameDataMgr retains only the decoded MobaSkillData.
-            if (data.iSkillId == 9000006) data.description = WemobaDataOverlay.CleanseDescription;
+            if (data.iSkillId == 9000006)
+            {
+                WemobaBalanceTables.EditSkill(data);
+                data.description = WemobaDataOverlay.CleanseDescription;
+            }
             WemobaHeroFixes.ApplySkillDataHotfixes(data);
         }
 
@@ -9702,15 +9715,9 @@ namespace WemobaLan
                 (effect.ownerBuff.buffId == 155010 || effect.ownerBuff.buffId == 155011);
         }
 
-        private static bool IsQiGeMonsterKnockback(PullBuffEffect effect)
-        {
-            return effect != null && effect.ownerBuff != null && effect.ownerBuff.buffId == 196202 &&
-                effect.owner != null && effect.owner.battleActor != null && IsMobaNeutral(effect.owner.battleActor);
-        }
-
         public static bool InterceptOnlinePullBuffUpdate(PullBuffEffect effect)
         {
-            return IsQiGeMonsterKnockback(effect) || ShouldUseAuthoritativeNav() || WemobaHeroFixes.IsWallPush(effect) ||
+            return ShouldUseAuthoritativeNav() || WemobaHeroFixes.IsWallPush(effect) ||
                 SharkPull(effect, effect.mMoveNode as Moba.PullMove.NearMoveNode);
         }
 
@@ -9802,11 +9809,6 @@ namespace WemobaLan
         {
             if (effect == null || effect.mMoveNode == null || effect.ownerBuff == null || iFrame <= 0 ||
                 effect.owner == null || effect.owner.IsCleanUP || effect.owner.Transform == null) return;
-            if (IsQiGeMonsterKnockback(effect))
-            {
-                if (!effect.ownerBuff.bFinished) effect.ownerBuff.bFinished = true;
-                return;
-            }
             if (WemobaHeroFixes.IsWallPush(effect)) { WemobaHeroFixes.TickWallPush(effect); return; }
             Moba.PullMove.NearMoveNode near = effect.mMoveNode as Moba.PullMove.NearMoveNode;
             bool shark = SharkPull(effect, near);
@@ -11198,17 +11200,16 @@ namespace WemobaLan
 
         public static int AdjustKillBounty(int gold, BattleRecordSystem record, ActorInfo victim)
         {
-            return record is BattlePvcMobaRecordSystem ?
+            return !WemobaLanSession.IsOfficialRankedMatch() && record is BattlePvcMobaRecordSystem ?
                 ScaleKillBounty(gold, record.GetATMLikeAttenuationFactor(victim)) : gold;
         }
 
         // Bonus gold has its own ledger entry. Only the popup depends on the viewer.
         public static void CreditKillBonus(BattleRecordSystem record, ActorInfo killer, ActorInfo victim, int bonus)
         {
-            WemobaHeroFixes.OnHeroKillRefundUlt(killer, victim);
-            if (!(record is BattlePvcMobaRecordSystem))
+            if (WemobaLanSession.IsOfficialRankedMatch() || !(record is BattlePvcMobaRecordSystem))
             {
-                victim.popupGold += bonus; // Preserve the guide's original display.
+                victim.popupGold += bonus; // Native first blood popup.
                 return;
             }
             if (bonus <= 0) return;
@@ -11219,7 +11220,14 @@ namespace WemobaLan
 
         public static void CreditShutdown(BattleRecordSystem record, ActorInfo killer, ActorInfo victim, BaseConfig reward)
         {
-            if (reward != null) CreditKillBonus(record, killer, victim, reward.iValue);
+            if (reward == null) return;
+            if (WemobaLanSession.IsOfficialRankedMatch())
+            {
+                BattleActor viewer = BattleUitls.GetOwnerControlledActor();
+                if (viewer != null && viewer.actorInfo == killer) victim.popupGold += reward.iValue;
+                return;
+            }
+            CreditKillBonus(record, killer, victim, reward.iValue);
         }
 
         private static int AverageHeroLevel(BattleTeam team)
@@ -11250,7 +11258,7 @@ namespace WemobaLan
         // Called after sharing, once per recipient. Never scale neutral monsters, buildings, or timed grants.
         public static uint CatchUpCombatExp(uint exp, BattleRecordSystem record, ActorInfo from, ActorInfo to)
         {
-            if (exp == 0 || !(record is BattlePvcMobaRecordSystem) || from == null || from.battleActor == null ||
+            if (WemobaLanSession.IsOfficialRankedMatch() || exp == 0 || !(record is BattlePvcMobaRecordSystem) || from == null || from.battleActor == null ||
                 from.battleActor.ActorType < 0 || from.battleActor.ActorType > 1 || to == null || to.RoleData == null ||
                 to.RoleData.Level >= 10 || to.battleActor == null || to.battleActor.ActorType != 0 ||
                 to.battleActor.Team == null || record.mBattle == null) return exp;
@@ -11289,6 +11297,7 @@ namespace WemobaLan
 
         public static void TickPvpCatchUp(BattleRecordSystem record, ref int lastSecond)
         {
+            if (WemobaLanSession.IsOfficialRankedMatch()) return;
             Battle battle = record.mBattle;
             if (battle == null || battle.CheckRunningComplete()) return;
             int fps = DecimalMath.iFramesPerSecond > 0 ? DecimalMath.iFramesPerSecond : 15;
@@ -12550,9 +12559,11 @@ namespace WemobaLan
         public static void OnHeroRebornRestoreArmBuffs(BattleHero hero)
         {
             if (hero == null) return;
+            WemobaHeroFixes.UpdateRebornMark(hero.actorInfo.behavior, true);
             ResetAimForLifeChange(hero);
             WemobaLanDeterministicMoveAgent.OnHeroRespawnOrReborn(hero);
             if (hero.mArmMgr != null) hero.mArmMgr.OnRespawn();
+            WemobaShopAndGems.SyncJungleHuntSkill(hero.actorInfo);
             if (hero.actorInfo != null && hero.actorInfo.mPassivitySkill != null)
                 hero.actorInfo.mPassivitySkill.ReSetAll();
         }
@@ -13025,6 +13036,7 @@ namespace WemobaLan
         // Runtime Resource Override: SkillFlow XMLs (SkillFlowTemplate::ParseTemplatePath / ParseByTextAsset)
         public static string OverrideSkillFlowXml(string origXml, string path)
         {
+            if (WemobaLanSession.IsOfficialRankedMatch()) return origXml;
             string xml = WemobaDataOverlay.ResolveSkillFlowXml(origXml, path);
             if (xml != null && path != null &&
                 (path.EndsWith("h_haidaoshen_skill01_fire", StringComparison.OrdinalIgnoreCase) ||
@@ -13053,7 +13065,7 @@ namespace WemobaLan
         // Runtime Resource Override: PVP & PVE Spawner binaries (GameDataMgr / MobaPveConfigSerializer)
         public static byte[] OverridePvpSpawnerBytes(byte[] origBytes, string mapName, int id)
         {
-            return WemobaDataOverlay.ResolvePvpSpawnerBytes(origBytes, mapName, id);
+            return WemobaLanSession.IsOfficialRankedMatch() ? origBytes : WemobaDataOverlay.ResolvePvpSpawnerBytes(origBytes, mapName, id);
         }
 
         public static byte[] OverridePveSpawnerBytes(byte[] origBytes, int id)
@@ -13238,6 +13250,13 @@ namespace WemobaLan
                 }
             }
             if (args != null && IsRecall(args.skillID) && WemobaSurrenderAndModeRules.IsAramMode()) return true;
+            if (args != null && args.skillID >= 1460300 && args.skillID <= 1460302 &&
+                !WemobaLanSession.IsOfficialRankedMatch())
+            {
+                BattleActor ally = input.mExtFriendActor;
+                if (!(caster is BattleHero) || !(ally is BattleHero) || ally.IsInvalid ||
+                    ally.Team != caster.Team || ally.actorInfo.IsDead()) return true;
+            }
             if (args != null && args.skillID == FlashId) return ConsumeFlash(ai, args);
             if (args != null && args.skillID != WemobaHeroFixes.SmiteId && ai != null && ai.m_Owner != null &&
                 !ai.m_Owner.IsInvalid && WemobaCastContinuation.Direct(ai, args)) return true;
@@ -13441,6 +13460,8 @@ namespace WemobaLan
                 ResetAimForLifeChange(hero);
                 WemobaLanDeterministicMoveAgent.OnHeroRespawnOrReborn(hero);
                 WemobaSurrenderAndModeRules.OnHeroRespawnOrReborn(hero.ActorId);
+                if (!hero.actorInfo.IsDead()) WemobaShopAndGems.SyncJungleHuntSkill(hero.actorInfo);
+                else if (hero.hasRebornBuff > 0) WemobaHeroFixes.UpdateRebornMark(hero.actorInfo.behavior, false);
                 if (BattleUitls.IsUNLIMITED())
                 {
                     ActorBehavior behavior = hero.actorInfo.behavior;
@@ -13519,7 +13540,10 @@ namespace WemobaLan
 
         public static int ResolveNatureGrowthMainlandId(int mainlandId)
         {
-            return WemobaSurrenderAndModeRules.IsAramMap(mainlandId) ? 1901 : ResolveRebornMainlandId(mainlandId);
+            // BattleTimer.OnInit also calls this offline. Stage 1908 is shared by both modes.
+            if (BattleServerLogicCtrl.iMapID == WemobaSurrenderAndModeRules.FIRE_ARAM_MAP_ID ||
+                mainlandId == WemobaSurrenderAndModeRules.FIRE_ARAM_MAP_ID) return 1915;
+            return mainlandId == WemobaSurrenderAndModeRules.ARAM_MAP_ID ? 1901 : ResolveRebornMainlandId(mainlandId);
         }
 
         public static int ResolveRebornMainlandId(int mainlandId)
@@ -13650,7 +13674,10 @@ namespace WemobaLan
             uint realPrice = battleInfo.GetItemRealPrice(objId, armId);
             uint curMoney = (uint)Math.Max(0, owner.actorInfo.Money);
             int ignoredMoney = 0;
-            if (!battleInfo.SellArm(armId, owner.actorInfo, curMoney, ref ignoredMoney))
+            WemobaShopAndGems.BeforeArmChange(owner.actorInfo);
+            bool sold = battleInfo.SellArm(armId, owner.actorInfo, curMoney, ref ignoredMoney);
+            WemobaShopAndGems.SyncJungleHuntSkill(owner.actorInfo);
+            if (!sold)
             {
                 return false;
             }
@@ -13721,6 +13748,10 @@ namespace WemobaLan
 
         public static void OnBotPreAutoBuy(Moba.AIPVPArm aiArm)
         {
+            // Native BuyArmPVC writes ConsumeMoney after its purchases. MoneyChanged
+            // synchronously re-enters this hook, including on vanilla AI builds.
+            if (aiArm != null && aiArm.mActorType == AIActorType.PVC && aiArm.mActorInfo != null)
+                WemobaShopAndGems.SyncJungleHuntSkill(aiArm.mActorInfo);
             WemobaAiMacroAndBuild.OnBotPreAutoBuy(aiArm);
         }
 
@@ -13746,6 +13777,7 @@ namespace WemobaLan
         public static void OnLocalDriverDeInit()
         {
             WemobaCameraSwipe.EndBattle();
+            WemobaHeroFixes.BindBattleEvents(false);
             WemobaDataOverlay.EndLocalChargePeriods();
             WemobaSuperCreepSystem.Reset();
             WemobaInputBuffer.ResetForBattle();
@@ -13798,6 +13830,7 @@ namespace WemobaLan
         public static void OnQualifyingShowPkg3(QualifyingSystemCtrl ctrl)
         {
             WemobaSingleplayerCampaign.CleanQualifyingDeadButtons(ctrl);
+            WemobaLanNativeRoomUI.ConfigureRankedRoom(ctrl);
         }
 
         public static void OnChallengePanelShow(ChallengePanelCtrl ctrl)
@@ -14262,6 +14295,7 @@ namespace WemobaLan
 
         public static void OnBalanceSkillsReady(GameDataMgr dm)
         {
+            WemobaBalanceTables.SkillsReady(dm);
             WemobaBalanceOverlay.SkillsReady(dm);
         }
 

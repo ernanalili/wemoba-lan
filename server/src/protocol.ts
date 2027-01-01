@@ -264,6 +264,7 @@ export interface AramStateView {
 }
 
 export interface RoomSnapshot {
+  ranked?: boolean;
   room_code: string;
   mode: MatchMode;
   state: RoomPhase;
@@ -310,6 +311,7 @@ export interface AuthFailure { ok: false; code: string; message: string }
 export type AuthResponse = AuthSuccess | AuthFailure;
 
 export interface CreateRoomReq extends HelloReq, GeometryHandshake, ClientIdentity {
+  ranked?: boolean;
   auth_token?: string;
   mode?: MatchMode;
   create_secret?: string;
@@ -451,6 +453,7 @@ export interface ReplayControlSpec {
 }
 
 export interface MatchInitPayload {
+  ranked?: boolean;
   room_code: string;
   match_id: string;
   mode: MatchMode;
@@ -477,6 +480,7 @@ export interface BattleStartPayload {
 }
 
 export interface ReconnectReq extends HelloReq, GeometryHandshake, ClientIdentity {
+  capabilities?: string[];
   auth_token?: string;
   room_code: string;
   player_id: string;

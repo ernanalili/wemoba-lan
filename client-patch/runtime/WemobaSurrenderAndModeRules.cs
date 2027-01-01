@@ -19,8 +19,10 @@ namespace WemobaLan
         public const uint SURRENDER_COOLDOWN_FRAMES = 1818u; // 120s
         public const int ARAM_MAP_ID = 1908;
         public const int FIRE_ARAM_MAP_ID = 1915;
-        public const int ARAM_INITIAL_LEVEL = 2;
-        public const int ARAM_INITIAL_GOLD = 1000;
+        public const int ARAM_INITIAL_LEVEL = 3;
+        public const int ARAM_INITIAL_GOLD = 1400;
+        private const int FIRE_ARAM_INITIAL_LEVEL = 2;
+        private const int FIRE_ARAM_INITIAL_GOLD = 1000;
         private const int FIRE_ARAM_CD_RATE_PCT = 60; // -40% skill cooldown in 1915
         private const int FIRE_ARAM_MIN_CD_FRAMES = 15; // ignore <1.0s micro/toggle locks
         public const long ARAM_FOUNTAIN_RADIUS_SQ_D4 = 16900000000L; // (13.0m * 10000)^2
@@ -53,7 +55,7 @@ namespace WemobaLan
         private struct FireCdEntry
         {
             public int ActorId;
-            public int SkillId;
+            public int CapIndex;
             public int LastFrames;
         }
 
@@ -72,7 +74,7 @@ namespace WemobaLan
         private static long _aramRedFountainClientX = 0L;
         private static long _aramRedFountainClientZ = 0L;
 
-        public static bool IsAramMap(int id) { return id == ARAM_MAP_ID || id == 1915; }
+        public static bool IsAramMap(int id) { return id == ARAM_MAP_ID || id == FIRE_ARAM_MAP_ID; }
 
         public static int StageId(int id) { return id == 1915 ? ARAM_MAP_ID : id; }
 
@@ -153,11 +155,11 @@ namespace WemobaLan
             }
         }
 
-        private static int GetAndSetFireCd(int actorId, int skillId, int curFrames)
+        private static int GetAndSetFireCd(int actorId, int capIndex, int curFrames)
         {
             for (int i = 0; i < _fireCdCount; i++)
             {
-                if (_fireCdEntries[i].ActorId == actorId && _fireCdEntries[i].SkillId == skillId)
+                if (_fireCdEntries[i].ActorId == actorId && _fireCdEntries[i].CapIndex == capIndex)
                 {
                     int prev = _fireCdEntries[i].LastFrames;
                     int next = curFrames;
@@ -183,7 +185,7 @@ namespace WemobaLan
                 _fireCdEntries = grown;
             }
             _fireCdEntries[_fireCdCount].ActorId = actorId;
-            _fireCdEntries[_fireCdCount].SkillId = skillId;
+            _fireCdEntries[_fireCdCount].CapIndex = capIndex;
             _fireCdEntries[_fireCdCount].LastFrames = initial;
             _fireCdCount++;
             return initial;
@@ -211,9 +213,13 @@ namespace WemobaLan
                     Moba.Skill.SkillGroup grp = groups[g];
                     if (grp == null || grp.currSkill == null || grp.currSkill.skillData == null) continue;
                     Moba.Skill.MobaSkill sk = grp.currSkill;
-                    if (sk.skillData.iCapIndex < 10) continue;
+                    // Common also holds summoners (580xx) and active item roles.
+                    int slot = sk.skillData.iCapIndex / 10;
+                    if (slot < 1 || slot > 3 || sk.skillData.iRole != hero.actorInfo.iRole ||
+                        sk.skillData.skillType != Moba.Skill.MobaSkillData.SkillType.Normal) continue;
                     int cur = sk.iRestCoolDownFrames;
-                    int adjusted = GetAndSetFireCd(hero.ActorId, sk.skillData.iSkillId, cur);
+                    // FreshSkill carries remaining frames to the next level at the same cap.
+                    int adjusted = GetAndSetFireCd(hero.ActorId, sk.skillData.iCapIndex, cur);
                     if (adjusted != cur)
                     {
                         sk.iRestCoolDownFrames = adjusted;
@@ -522,7 +528,11 @@ namespace WemobaLan
 
         // ==================== 1908 ARAM ("原汁原味") Symmetric Rules ====================
 
-        public static int ResolveInitialHeroLevel(int defaultLevel) { return IsAramMode() ? ARAM_INITIAL_LEVEL : defaultLevel; }
+        public static int ResolveInitialHeroLevel(int defaultLevel)
+        {
+            if (!IsAramMode()) return defaultLevel;
+            return BattleServerLogicCtrl.iMapID == FIRE_ARAM_MAP_ID ? FIRE_ARAM_INITIAL_LEVEL : ARAM_INITIAL_LEVEL;
+        }
 
         public static void ApplyAramInitialGoldIfNeeded(Battle battle)
         {
@@ -546,7 +556,9 @@ namespace WemobaLan
                 if (actor == null || actor.IsInvalid || actor.actorInfo == null) continue;
                 ActorInfo info = actor.actorInfo;
                 // SINGLE mode: Money = (Gold + TimeGainGold - LoseGold - ConsumeMoney + AssistMoney + SellMoney + TestMoney) * AILVLRatio / 10000
-                info.TestMoney = 0; info.TimeGainGold = 0; info.Gold = ARAM_INITIAL_GOLD;
+                info.TestMoney = 0;
+                info.TimeGainGold = 0;
+                info.Gold = BattleServerLogicCtrl.iMapID == FIRE_ARAM_MAP_ID ? FIRE_ARAM_INITIAL_GOLD : ARAM_INITIAL_GOLD;
                 _aramLeftFountain[actor.ActorId] = false;
             }
         }

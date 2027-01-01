@@ -46,6 +46,7 @@ namespace WemobaLan
 
             internal void Finish(ActorInfo actor)
             {
+                if (WemobaLanSession.IsOfficialRankedMatch()) return;
                 if (hp <= 0 || limit <= 0 || actor.IsDead()) return;
                 ActorAttribute attr = actor.attrib;
                 int max = attr.GetAttr(AttrType.EN_ATTR_MAX_HP);
@@ -60,8 +61,9 @@ namespace WemobaLan
 
         internal static bool IsJungleKnifeArm(uint id)
         {
+            // Ranked uses the native shop's eligibility and virtual role handling.
+            if (WemobaLanSession.IsOfficialRankedMatch()) return false;
             return id == 1501u || id == 1521u || id == 1522u || id == 1523u ||
-                id == 9001u || id == 9002u || id == 9003u ||
                 id == 5501u || id == 5521u || id == 5522u || id == 5523u ||
                 id == 6501u || id == 6521u || id == 6522u || id == 6523u;
         }
@@ -82,67 +84,65 @@ namespace WemobaLan
             return false;
         }
 
-        private static readonly Dictionary<int, bool> _huntSkillInjectedActors = new Dictionary<int, bool>();
-        private static Battle _huntSkillBattle;
+        private static readonly Dictionary<int, int> InjectedHunt = new Dictionary<int, int>();
 
-        private static bool HasActiveHuntBuff(ActorBehavior beh)
+        internal static void ResetHuntSkills()
         {
-            if (beh == null) return false;
-            return IsActiveBuff(beh, 15010004) || IsActiveBuff(beh, 15210004) ||
-                IsActiveBuff(beh, 15220004) || IsActiveBuff(beh, 15230004);
+            InjectedHunt.Clear();
         }
 
-        private static bool IsActiveBuff(ActorBehavior beh, int buffId)
+        // Release only our hidden skill before the item manager can restore a suppressed
+        // virtual role (selling a higher priority burn or spellblade, for example).
+        internal static void BeforeArmChange(ActorInfo actor)
         {
-            Buff b = beh.GetBuff(buffId);
-            return b != null && !b.bFinished && !b.bIsStoped;
-        }
-
-        private static bool HasLoadedSkill(ActorBehavior beh, int skillId)
-        {
-            if (beh == null || beh.mobaSkills == null) return false;
-            List<Moba.Skill.MobaSkill> skills = beh.mobaSkills;
-            for (int i = 0; i < skills.Count; i++)
-            {
-                Moba.Skill.MobaSkill sk = skills[i];
-                if (sk != null && sk.skillData != null && sk.skillData.iSkillId == skillId) return true;
-            }
-            return false;
+            int skill;
+            int id = actor.behavior.objID;
+            if (!InjectedHunt.TryGetValue(id, out skill)) return;
+            InjectedHunt.Remove(id);
+            actor.behavior.DelMobaSkill(ActorDataBase.GetSkill(skill));
         }
 
         internal static void SyncJungleHuntSkill(ActorInfo actor)
         {
-            if (actor == null || actor.behavior == null) return;
-            Battle curBattle = BattleUitls.CurrentBattle;
-            if (!object.ReferenceEquals(_huntSkillBattle, curBattle))
-            {
-                _huntSkillBattle = curBattle;
-                _huntSkillInjectedActors.Clear();
-            }
+            if (WemobaLanSession.IsOfficialRankedMatch()) return;
             ActorBehavior beh = actor.behavior;
-            int objId = beh.objID;
-            bool wantsHunt = HasActiveHuntBuff(beh);
-            bool hasHuntSkill = HasLoadedSkill(beh, 7160019);
-            if (wantsHunt && !hasHuntSkill)
+            int role = 0, skill = 0;
+            // Group 33 selects one active buff across all three shop series.
+            List<Buff> active = beh.lstBuff;
+            for (int i = 0; i < active.Count; i++)
             {
-                beh.DynamicLoadSkill(21000019);
-                _huntSkillInjectedActors[objId] = true;
+                Buff buff = active[i];
+                if (buff.bFinished || buff.bIsStoped) continue;
+                switch (buff.buffId)
+                {
+                    case 15010004: role = 21000018; skill = 7160018; break;
+                    case 15210004: role = 21000019; skill = 7160019; break;
+                    case 15220004: role = 21000020; skill = 7160021; break;
+                    case 15230004: role = 21000022; skill = 7160023; break;
+                }
+                if (skill != 0) break;
             }
-            else if (!wantsHunt && _huntSkillInjectedActors.ContainsKey(objId))
-            {
-                _huntSkillInjectedActors.Remove(objId);
-                beh.DynamicUnLoadSkill(21000019);
-            }
+            int previous;
+            if (InjectedHunt.TryGetValue(beh.objID, out previous) && previous != skill)
+                BeforeArmChange(actor);
+            // mobaSkills only exposes Common. Hunt lives in Hide (cap 16180..16230).
+            if (skill == 0 || beh.containerArray.FindMobaSkillInfoById(skill) != null) return;
+            Moba.Skill.MobaSkillData data = ActorDataBase.GetSkill(skill);
+            if (data.iRole != role) throw new InvalidOperationException("Unexpected hunt role for " + skill);
+            // Do not load the entire role: 21000020/22 would re-enable suppressed group 9/16 passives.
+            beh.AddMobaSkill(data);
+            InjectedHunt[beh.objID] = skill;
         }
 
         internal static bool BuyArm(BattleInfo battle, uint id, ActorInfo actor, uint money, ref int cost)
         {
             if (IsJungleKnifeArm(id) && !HasSmiteSkill(actor)) return false;
             PurchaseHealth health = new PurchaseHealth(actor, id);
-            if (!battle.BuyArm(id, actor, money, ref cost)) return false;
-            health.Finish(actor);
+            BeforeArmChange(actor);
+            bool bought = battle.BuyArm(id, actor, money, ref cost);
             SyncJungleHuntSkill(actor);
-            return true;
+            if (bought) health.Finish(actor);
+            return bought;
         }
 
         // BuyAttrArm replaces the previous level with two SetAttrBase calls.
@@ -179,7 +179,10 @@ namespace WemobaLan
             if (owner == null) return false;
             ActorInfo actor = owner.actorInfo;
             PurchaseHealth health = new PurchaseHealth(actor, id);
-            if (health.limit == 0) return false;
+            // A non-HP spellblade upgrade can suppress 1523's virtual role as well.
+            if (health.limit == 0 && !IsJungleKnifeArm(id) && !actor.behavior.HasBuff(15230004) &&
+                !actor.behavior.HasBuff(15220004) && !InjectedHunt.ContainsKey(actor.behavior.objID)) return false;
+            BeforeArmChange(actor);
             // Both frozen hooks are prefixes. Re-enter the native body once
             // to retain price checks, material consumption and shop callbacks.
             insideLocalBuy = true;
@@ -192,7 +195,23 @@ namespace WemobaLan
             {
                 insideLocalBuy = false;
             }
+            SyncJungleHuntSkill(actor);
             health.Finish(actor);
+            return true;
+        }
+
+        internal static bool SellLocalArm(GameShopingPanelCtrl shop)
+        {
+            if (insideLocalBuy || shop == null || MobaGameType.gameType != GameType.SINGLE) return false;
+            BattleActor owner = BattleUitls.GetOwnerControlledActor();
+            if (owner == null || shop.selHandler == null) return false;
+            ActorInfo actor = owner.actorInfo;
+            if (!IsJungleKnifeArm(shop.selHandler.GetSelArmItemId()) && !InjectedHunt.ContainsKey(actor.behavior.objID)) return false;
+            BeforeArmChange(actor);
+            insideLocalBuy = true;
+            try { shop._Sell(); }
+            finally { insideLocalBuy = false; }
+            SyncJungleHuntSkill(actor);
             return true;
         }
 

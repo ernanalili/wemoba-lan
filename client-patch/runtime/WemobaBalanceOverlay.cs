@@ -80,7 +80,8 @@ namespace WemobaLan
 
         private static void ColdStart()
         {
-            if (loaded || tdr == null || skills != tdr || BattleUitls.CurrentBattle != null) return;
+            if (loaded || tdr == null || skills != tdr || BattleUitls.CurrentBattle != null ||
+                WemobaLanSession.IsOfficialRankedMatch()) return;
             loaded = true;
             rev = 0;
             activeSha = "";
@@ -169,6 +170,8 @@ namespace WemobaLan
                 idle = false;
                 return;
             }
+            WemobaBalanceTables.SyncMode();
+            if (WemobaLanSession.IsOfficialRankedMatch()) return;
             ColdStart();
             if (!loaded || !WemobaAccountAuth.IsLoggedIn) { idle = false; return; }
             float now = Time.realtimeSinceStartup;

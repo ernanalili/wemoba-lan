@@ -166,6 +166,15 @@ namespace WemobaLan
         private static string _pendingJoinCode = "";
         private static string _pendingCreateMode = "5v5";
         private static int _pendingCreateMapId = 1902;
+        private static bool _pendingCreateRanked;
+
+        internal static bool IsOfficialRankedMatch()
+        {
+            // Settlement can clear the room before the driver releases the battle.
+            if (IsOnlineGame) return CurrentMatchInit.Ranked;
+            if (IsOnlineRoom) return CurrentRoom != null && CurrentRoom.Ranked;
+            return GodxRankedLocal.ranked;
+        }
 
         public static string MakeDefaultAsciiNick()
         {
@@ -718,9 +727,14 @@ namespace WemobaLan
             _pendingAutoRejoinReadyAt = 0f;
         }
 
-        public static void RequestCreateRoom(string mode, int mapId)
+        public static void RequestCreateRoom(string mode, int mapId, bool ranked)
         {
             if (WemobaLanNativeRoomUI.HandleHeroSelectBackOut() || _activeRoomDeadline != 0 || _pendingActiveRoom != null) return;
+            if (ranked && WemobaDataOverlay.HasExternalTdr)
+            {
+                WemobaLanNativeRoomUI.ShowToast("排位需要原版数据，请移除 wemoba_overlay/tdr 替换表并重启");
+                return;
+            }
             if (!RequireAccount()) return;
             _offlineMode = false;
             _pendingIdleDisconnectAt = 0f;
@@ -744,6 +758,7 @@ namespace WemobaLan
             SelectedMapId = mapId;
             _pendingCreateMode = SelectedMode;
             _pendingCreateMapId = mapId;
+            _pendingCreateRanked = ranked;
             if (SelectedMode == "5v5")
             {
                 UseBig5v5Map = (mapId != 1901);
@@ -771,7 +786,7 @@ namespace WemobaLan
 
             string mode = string.IsNullOrEmpty(_pendingCreateMode) ? SelectedMode : _pendingCreateMode;
             int mapId = (_pendingCreateMapId > 0) ? _pendingCreateMapId : GetPreferredMapIdForMode(mode);
-            RequestCreateRoom(mode, mapId);
+            RequestCreateRoom(mode, mapId, _pendingCreateRanked);
         }
 
         private static void AddGeometry(JsonData req, int mapId)
@@ -797,6 +812,7 @@ namespace WemobaLan
             int targetMap = GetPreferredMapIdForMode(SelectedMode);
             JsonData req = new JsonData();
             req["mode"] = SelectedMode;
+            req["ranked"] = _pendingCreateRanked;
             req["nickname"] = Nickname;
             if (!AttachAccount(req)) return;
             if (!WemobaSurrenderAndModeRules.IsAramMap(targetMap))
@@ -812,7 +828,7 @@ namespace WemobaLan
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             req["hotfix_version"] = CLIENT_HOTFIX_VERSION;
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
-            req["capabilities"] = BuildBpCapabilitiesArray();
+            req["capabilities"] = BuildCapabilitiesArray();
             if (!string.IsNullOrEmpty(CreateRoomSecret))
             {
                 req["create_secret"] = CreateRoomSecret.Trim();
@@ -914,18 +930,19 @@ namespace WemobaLan
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             req["hotfix_version"] = CLIENT_HOTFIX_VERSION;
             req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
-            req["capabilities"] = BuildBpCapabilitiesArray();
+            req["capabilities"] = BuildCapabilitiesArray();
             _awaitingRoomJoinResp = true;
             AddGeometry(req, 0);
             Socket.SendJson(MsgType.JOIN_ROOM_REQ, req);
             StatusMessage = "JOINING ROOM [" + code + "]...";
         }
 
-        private static JsonData BuildBpCapabilitiesArray()
+        private static JsonData BuildCapabilitiesArray()
         {
             JsonData arr = new JsonData();
             arr.SetJsonType(JsonType.Array);
             arr.Add("bp_v1");
+            if (!WemobaDataOverlay.HasExternalTdr) arr.Add("ranked_v1");
             return arr;
         }
 
@@ -1447,10 +1464,10 @@ namespace WemobaLan
             if (!Socket.IsConnected || !IsOnlineRoom || CurrentRoom == null) return;
             int targetMap = WemobaLanDetRandom.ResolveCanonicalMapId(CurrentRoom.Mode, CurrentRoom.MapId > 0 ? CurrentRoom.MapId : GetPreferredMapIdForMode(CurrentRoom.Mode));
             JsonData req = new JsonData();
-            req["fill_ai"] = FillAiBots;
+            req["fill_ai"] = !CurrentRoom.Ranked && FillAiBots;
             req["map_id"] = targetMap;
             Socket.SendJson(MsgType.START_MATCH_REQ, req);
-            StatusMessage = "STARTING MATCH (BOTS: " + (FillAiBots ? "ON" : "OFF") + ")...";
+            StatusMessage = "STARTING MATCH (BOTS: " + (!CurrentRoom.Ranked && FillAiBots ? "ON" : "OFF") + ")...";
             WemobaLanNativeRoomUI.ShowToast("全员就绪，正在同步开局加载战场...", 1.5f);
         }
 
@@ -1743,6 +1760,7 @@ namespace WemobaLan
             RoomCode = "";
             CurrentRoom = null;
             CurrentMatchInit = null;
+            WemobaBalanceTables.SyncMode();
             OnlineSlotNames = null;
             OnlineSlotHeroes = null;
             OnlineSlotSkins = null;
@@ -1934,6 +1952,7 @@ namespace WemobaLan
             if (!AttachAccount(rec)) return;
             rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
+            rec["capabilities"] = BuildCapabilitiesArray();
             AddGeometry(rec, 0);
             Socket.SendJson(MsgType.RECONNECT_REQ, rec);
             StatusMessage = "RECONNECTING (F:" + lastFrame + ")...";
@@ -2433,7 +2452,13 @@ namespace WemobaLan
                                 2.6f);
                             return;
                         }
-                        if (code == "PLAYER_RECONNECTING")
+                        if (code == "RANKED_NOT_FULL" && reqType == (int)MsgType.SELECT_HERO_REQ)
+                        {
+                            RoomHeroSelectSignal = 0;
+                            WemobaLanNativeRoomUI.ShowToast(msg);
+                            return;
+                        }
+                        if (code == "PLAYER_RECONNECTING" || code == "RANKED_NOT_FULL")
                         {
                             if (IsOnlineRoom && !IsOnlineGame && IsHost() && IsLocalPlayerReadyInSnapshot())
                             {
@@ -2600,6 +2625,13 @@ namespace WemobaLan
                             }
                         }
 
+                        if (pkt.MsgType == MsgType.CREATE_ROOM_RESP && _pendingCreateRanked && (CurrentRoom == null || !CurrentRoom.Ranked))
+                        {
+                            RequestLeaveRoom();
+                            WemobaLanNativeRoomUI.ShowToast("服务器未启用排位房间，请更新服务端");
+                            break;
+                        }
+                        WemobaBalanceTables.SyncMode();
                         RefreshNicknameFromRoleIfAvailable();
                         if (!WemobaLanNativeRoomUI.IsSelecting(CurrentRoom))
                         {
@@ -2668,6 +2700,7 @@ namespace WemobaLan
                             if (!string.IsNullOrEmpty(snap.RoomCode)) RoomCode = snap.RoomCode;
                             if (snap.MapId > 0) SelectedMapId = snap.MapId;
                             IsOnlineRoom = true;
+                            WemobaBalanceTables.SyncMode();
                             SyncMySlotFromSnapshot(snap);
                             WemobaVoiceClient.UpdatePhase(IsOnlineGame, MySlot);
                             WemobaLanNativeRoomUI.OnRoomStateUpdated(snap);
@@ -2783,6 +2816,7 @@ namespace WemobaLan
                         if (st != "ENDED" && !(IsOnlineGame && st == "LOBBY"))
                         {
                             IsOnlineRoom = true;
+                            WemobaBalanceTables.SyncMode();
                             ConfigureVoice(jd, st == "LOADING" || st == "IN_BATTLE");
                         }
                         else WemobaVoiceClient.ClearSession(true);
@@ -3426,6 +3460,7 @@ namespace WemobaLan
                 LanHooks.ApplyFrameRateAndVSync();
                 IsOnlineRoom = true;
                 IsOnlineGame = true;
+                WemobaBalanceTables.SyncMode();
                 IsBattleStarted = false;
                 IsExecutingFrameCmd = false;
                 PickingHeroViaNativeUI = false;

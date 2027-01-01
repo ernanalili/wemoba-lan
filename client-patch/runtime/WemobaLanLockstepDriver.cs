@@ -2511,9 +2511,11 @@ namespace WemobaLan
                             int objId = (aInfo.behavior != null) ? aInfo.behavior.objID : actor.ActorId;
                             uint realPrice = bInfo.GetItemRealPrice(objId, armId);
                             int modMoney = 0;
-                            if (bInfo.SellArm(armId, aInfo, money, ref modMoney))
+                            WemobaShopAndGems.BeforeArmChange(aInfo);
+                            bool sold = bInfo.SellArm(armId, aInfo, money, ref modMoney);
+                            WemobaShopAndGems.SyncJungleHuntSkill(aInfo);
+                            if (sold)
                             {
-                                WemobaShopAndGems.SyncJungleHuntSkill(aInfo);
                                 int detRefund = (int)(((ulong)realPrice * 3uL) / 4uL);
                                 aInfo.SellMoney += detRefund;
                                 if (isLocalSlot)
