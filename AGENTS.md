@@ -37,3 +37,10 @@
 - 新运行时模块使用纯 `static class`，**禁止新增 `MonoBehaviour` 子类**，禁止 `System.Linq`、闭包 lambda、泛型 `MethodSpec`、`OnGUI(`，禁止在 15 Hz 战斗逻辑帧内使用 `Time.time` / 浮点三角函数 / 非确定性随机源 / 无序容器遍历参与权威裁决。
 - 逆向优先使用本地三件套：`python3 tools/query_xref.py`（`ref-xref.sqlite`，5~15 ms）、`python3 tools/data_compiler.py`（TDR/SkillFlow/BevTree/Spawner 双向编译）、`ref-assets-dump/` JSON；**严禁盲目全目录 `grep` 166 MB `ref-decompiled-cs/`**。
 - 严禁修改根目录只读底包 APK / `.unity3d`；严禁读取/打印/提交任何 `*.pem`、`*.key`、`.env*`、`*.keystore`。
+
+---
+
+## 4. 排位模式隔离铁律（默认按官方原版执行）
+
+- **排位对局零自定义改动**：`WemobaLanSession.IsOfficialRankedMatch()` 为 `true` 的排位赛对局，英雄数值与机制、召唤师技能（如净化、闪现）、装备价格/属性/效果、Buff、兵线与野怪曲线、对局规则**一律按官方原版执行**，不得套用任何自定义平衡性调整或非官方行为改动。
+- **新增改动必须显式豁免排位**：后续在运行时 Hook 或数据覆盖层新增任何战斗/数值/机制改动时，必须先判断 `WemobaLanSession.IsOfficialRankedMatch()`（或走官方表快照隔离），确保排位入口不受影响。
