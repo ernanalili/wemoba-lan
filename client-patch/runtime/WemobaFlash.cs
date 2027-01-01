@@ -63,6 +63,7 @@ namespace WemobaLan
 
         private static bool IsBlockedByCaptainUltPull(BattleActor actor)
         {
+            if (WemobaLanSession.IsOfficialRankedMatch()) return false;
             if (actor == null || actor.actorInfo == null || actor.actorInfo.behavior == null) return false;
             Buff b32 = actor.actorInfo.behavior.GetBuff(160032);
             if (b32 != null && !b32.bFinished && !b32.bIsStoped) return true;
