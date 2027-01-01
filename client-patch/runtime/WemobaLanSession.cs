@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v27-hf15";
+        public const string CLIENT_HOTFIX_VERSION = "v27-hf16";
         public const string DEFAULT_SERVER_HOST = "42.194.211.103";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_HOST = "moba.920xingke.com";
@@ -1464,10 +1464,10 @@ namespace WemobaLan
             if (!Socket.IsConnected || !IsOnlineRoom || CurrentRoom == null) return;
             int targetMap = WemobaLanDetRandom.ResolveCanonicalMapId(CurrentRoom.Mode, CurrentRoom.MapId > 0 ? CurrentRoom.MapId : GetPreferredMapIdForMode(CurrentRoom.Mode));
             JsonData req = new JsonData();
-            req["fill_ai"] = !CurrentRoom.Ranked && FillAiBots;
+            req["fill_ai"] = FillAiBots;
             req["map_id"] = targetMap;
             Socket.SendJson(MsgType.START_MATCH_REQ, req);
-            StatusMessage = "STARTING MATCH (BOTS: " + (!CurrentRoom.Ranked && FillAiBots ? "ON" : "OFF") + ")...";
+            StatusMessage = "STARTING MATCH (BOTS: " + (FillAiBots ? "ON" : "OFF") + ")...";
             WemobaLanNativeRoomUI.ShowToast("全员就绪，正在同步开局加载战场...", 1.5f);
         }
 
@@ -2452,13 +2452,7 @@ namespace WemobaLan
                                 2.6f);
                             return;
                         }
-                        if (code == "RANKED_NOT_FULL" && reqType == (int)MsgType.SELECT_HERO_REQ)
-                        {
-                            RoomHeroSelectSignal = 0;
-                            WemobaLanNativeRoomUI.ShowToast(msg);
-                            return;
-                        }
-                        if (code == "PLAYER_RECONNECTING" || code == "RANKED_NOT_FULL")
+                        if (code == "PLAYER_RECONNECTING")
                         {
                             if (IsOnlineRoom && !IsOnlineGame && IsHost() && IsLocalPlayerReadyInSnapshot())
                             {

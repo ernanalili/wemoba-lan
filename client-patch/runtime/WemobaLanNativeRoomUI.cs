@@ -436,7 +436,7 @@ namespace WemobaLan
         internal static void ConfigureRankedRoom(QualifyingSystemCtrl ctrl)
         {
             // OnShow has already wired the native map toggles and both single buttons.
-            ctrl.qualifyInfoCtrl.dateTimeDesc.text = "联机排位 · 5V5 十人房";
+            ctrl.qualifyInfoCtrl.dateTimeDesc.text = "联机排位 · 5V5 官方规则";
             BindRankedCreate(ctrl.singleSmallBtn, CreateSmallRanked);
             BindRankedCreate(ctrl.singleBigBtn, CreateBigRanked);
         }
@@ -1185,11 +1185,6 @@ namespace WemobaLan
             if (hostInHeroSelect && !WemobaLanSession.PickingHeroViaNativeUI && !WemobaLanSession.IsOnlineGame && snap.State == "LOBBY")
             {
                 WemobaLanSession.RoomHeroSelectSignal = 1;
-                if (snap.Ranked && WemobaLanSession.IsHost())
-                {
-                    EnterNative3DHeroSelect();
-                    return;
-                }
                 if (!WemobaSurrenderAndModeRules.IsAramMap(resolvedMapId))
                     WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
                 WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
@@ -2108,7 +2103,7 @@ namespace WemobaLan
                     string botLabel = isHost
                         ? (WemobaLanSession.FillAiBots ? " [补人机:开]" : " [补人机:关]")
                         : "";
-                    panel.mapTxt.text = snap.Ranked ? "排位 · " + mapLabel : mapLabel + botLabel;
+                    panel.mapTxt.text = (snap.Ranked ? "排位 · " : "") + mapLabel + botLabel;
                 }
 
                 if (panel.enterTxt != null)
@@ -2129,7 +2124,7 @@ namespace WemobaLan
 
                 if (panel.acvBtn != null)
                 {
-                    panel.acvBtn.SetActive(!snap.Ranked || !isHost);
+                    panel.acvBtn.SetActive(true);
                     Collider acvCol = panel.acvBtn.GetComponent(typeof(Collider)) as Collider;
                     if (acvCol != null) acvCol.enabled = true;
                     UILabel acvLbl = panel.acvBtn.GetComponentInChildren(typeof(UILabel)) as UILabel;
@@ -2444,7 +2439,6 @@ namespace WemobaLan
             }
             if (WemobaLanSession.IsHost())
             {
-                if (WemobaLanSession.CurrentRoom.Ranked) return true;
                 WemobaLanSession.FillAiBots = !WemobaLanSession.FillAiBots;
                 ShowToast("空位自动补人机: " + (WemobaLanSession.FillAiBots ? "已开启" : "已关闭") + "  (房间号 " + WemobaLanSession.RoomCode + ")");
                 if (ActiveTeamPanel != null) RefreshTeamPanel(ActiveTeamPanel);
@@ -2509,24 +2503,12 @@ namespace WemobaLan
                 return true;
             }
 
-            if (snap.Ranked)
-            {
-                int humans = 0;
-                for (int i = 0; i < snap.Players.Count; ++i)
-                    if (!snap.Players[i].IsAi && snap.Players[i].Connected) ++humans;
-                if (humans != 10)
-                {
-                    ShowToast("排位需 10 名玩家在线才能选人（" + humans + "/10）");
-                    return true;
-                }
-            }
             WemobaLanSession.RoomHeroSelectSignal = 1;
             WemobaLanSession.HostWaitingAutoStart = false;
             if (!WemobaSurrenderAndModeRules.IsAramMap(roomMapId))
                 WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
             WemobaLanSession.RequestSelectHero(WemobaLanSession.SelectedHeroId, WemobaLanSession.SelectedSkinId, false, 1);
-            // A player can disconnect between the local count and the server locking the roster.
-            if (!snap.Ranked) EnterNative3DHeroSelect();
+            EnterNative3DHeroSelect();
             return true;
         }
 

@@ -1693,7 +1693,7 @@ export class RoomManager {
       heroId: aram ? 0 : sanitizeValidHeroId(req.hero_id, 0),
       skinId: sanitizeSkinId(req.skin_id, 0),
       summonerSkillId: sanitizeNonNegInt(req.summoner_skill_id, 101),
-      summonerSkill2: ranked ? 0 : sanitizeNonNegInt(req.summoner_skill_2, 0),
+      summonerSkill2: sanitizeNonNegInt(req.summoner_skill_2, 0),
       stoneIds: normalizeStoneIds(req.stone_ids),
       ready: true,
       loaded: false,
@@ -2512,10 +2512,6 @@ export class RoomManager {
     this.broadcastRoomState(room);
   }
 
-  private rankedTeamsFull(room: Room): boolean {
-    return room.slots.size === 10 && Array.from(room.slots.values()).every(p => !p.isAi && p.connected);
-  }
-
   private handleSelectHero(session: ClientSession, payload: Buffer): void {
     const ctx = this.requireBoundPlayer(
       session,
@@ -2574,10 +2570,6 @@ export class RoomManager {
 
     const req = parseJsonPayload<SelectHeroReq>(payload);
     const isHost = player.playerId === room.hostPlayerId;
-    if (room.ranked && isHost && !room.heroSelectLocked && req.summoner_skill_2 === 1 && !this.rankedTeamsFull(room)) {
-      session.sendError('RANKED_NOT_FULL', '排位需 10 名玩家在线才能选人', MsgType.SELECT_HERO_REQ);
-      return;
-    }
     if (isHost && room.heroSelectLocked && req.summoner_skill_2 !== undefined && req.summoner_skill_2 !== 1) {
       session.sendError('HERO_SELECT_LOCKED', '选人阶段不可退回等待房间', MsgType.SELECT_HERO_REQ);
       return;
@@ -2935,10 +2927,6 @@ export class RoomManager {
     }
 
     const req = parseJsonPayload<StartMatchReq>(payload);
-    if (room.ranked && (!this.rankedTeamsFull(room) || !room.heroSelectLocked)) {
-      session.sendError('RANKED_NOT_FULL', '排位需 10 名玩家在线并进入选人', MsgType.START_MATCH_REQ);
-      return;
-    }
     if (req.map_id !== undefined) {
       const mapId = sanitizeMapIdForMode(room.mode, req.map_id, room.mapId);
       if (mapId !== room.mapId && (room.ranked || room.logicEngineVer === 2 || room.aram || isAramMap(mapId))) {
@@ -2949,7 +2937,7 @@ export class RoomManager {
     }
     room.mainlandPlayType = MODE_SPECS[room.mode].defaultMainlandPlayType;
 
-    const fillAi = !room.ranked && req.fill_ai !== false;
+    const fillAi = req.fill_ai !== false;
     const randomSeed =
       typeof req.random_seed === 'number' &&
       Number.isInteger(req.random_seed) &&

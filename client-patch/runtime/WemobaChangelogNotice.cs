@@ -6,6 +6,7 @@ namespace WemobaLan
     public static class WemobaChangelogNotice
     {
         private const string LegacyEntryBtnName = "__WemobaChangelogBtn__";
+        private const string NoticeIconName = "__WemobaNoticeIcon__";
         private const string PanelRootName = "__WemobaChangelogPanel__";
         private const string BottomBarSlotPath = "DiBianLanAnchor/DiBianLan_logic/DiBianLan/GameObject/YouXiang_lojic";
         private const float ViewCenterY = -24f;
@@ -16,10 +17,10 @@ namespace WemobaLan
 
         private const string NoticeTitle = "更新公告";
         private const string NoticeBody =
-            "v27-hf15（2027-01-01）\n" +
+            "v27-hf16（2027-01-01）\n" +
             "\n" +
             "【排位赛】\n" +
-            "· 单人匹配改为创建 5V5 十人联机房间（可选 1901 小地图 / 1902 大地图）\n" +
+            "· 单人匹配改为创建 5V5 联机房间（可选 1901 小地图 / 1902 大地图，支持补人机，与普通匹配房一致）\n" +
             "· 排位对局内全部采用官方数值与规则\n" +
             "\n" +
             "【大乱斗】\n" +
@@ -135,6 +136,8 @@ namespace WemobaLan
 
             EntryUI entryUi = slotGo.GetComponent(typeof(EntryUI)) as EntryUI;
             if (entryUi != null) entryUi.enabled = false;
+            UIToggle toggle = slotGo.GetComponent(typeof(UIToggle)) as UIToggle;
+            if (toggle != null) toggle.enabled = false;
 
             ClearUiButtonClicks(slotGo);
             UIEventListener.VoidDelegate onClick = new UIEventListener.VoidDelegate(OnEntryClicked);
@@ -154,8 +157,7 @@ namespace WemobaLan
                 UIEventListener.Get(contentTr.gameObject).onClick = onClick;
             }
 
-            UILabel refLabel = FindReferenceBottomBarLabel(ctrl);
-            // Disable every descendant UILabel except the single owned "Label" on contentTr.
+            // Disable every descendant UILabel except our single owned "Label" on contentTr.
             Component[] allLabels = slotGo.GetComponentsInChildren(typeof(UILabel), true);
             UILabel primaryLabel = null;
             Transform upperLbl = contentTr.Find("Label");
@@ -171,99 +173,91 @@ namespace WemobaLan
                 }
             }
 
-            // Keep only the main envelope icon UISprite; hide any badge, dot, or baked text sprite.
+            // Native "youxiang" sprite (35x52) bakes "邮箱" text into the PNG; disable it and render
+            // the clean textless envelope sprite "youxiang-" (34x23) from the exact same atlas instead.
+            UIAtlas iconAtlas = null;
+            int iconDepth = 12;
+            Color iconColor = Color.white;
             Component[] allSprites = slotGo.GetComponentsInChildren(typeof(UISprite), true);
-            UISprite iconSprite = null;
-            int bestScore = int.MinValue;
             if (allSprites != null)
             {
                 for (int i = 0; i < allSprites.Length; i++)
                 {
                     UISprite sp = allSprites[i] as UISprite;
-                    if (sp == null) continue;
-                    string lower = (sp.name ?? string.Empty).ToLower();
-                    if (lower.Contains("red") || lower.Contains("dot") || lower.Contains("hong") ||
-                        lower.Contains("tip") || lower.Contains("num") || lower.Contains("clip") ||
-                        lower.Contains("dian") || lower.Contains("zi") || lower.Contains("txt") ||
-                        lower.Contains("text") || lower.Contains("label"))
+                    if (sp == null || sp.name == NoticeIconName) continue;
+                    if (iconAtlas == null && sp.atlas != null && sp.atlas.GetSprite("youxiang-") != null)
+                    {
+                        iconAtlas = sp.atlas;
+                        iconDepth = sp.depth;
+                        iconColor = sp.color;
+                    }
+                    sp.enabled = false;
+                    if (sp.gameObject != slotGo && sp.gameObject != contentTr.gameObject)
                     {
                         sp.gameObject.SetActive(false);
-                        continue;
-                    }
-                    int score = sp.width * sp.height;
-                    if (sp.name == "Sprite") score += 100000;
-                    if (sp.transform.localPosition.y >= -6f) score += 50000;
-                    if (score > bestScore)
-                    {
-                        bestScore = score;
-                        iconSprite = sp;
                     }
                 }
-                for (int i = 0; i < allSprites.Length; i++)
+            }
+            if (iconAtlas == null) iconAtlas = FindAtlasInRoot(ctrl.gameObject, "youxiang-");
+
+            if (iconAtlas != null)
+            {
+                Transform iconTr = contentTr.Find(NoticeIconName);
+                GameObject iconGo;
+                UISprite iconSp;
+                if (iconTr != null)
                 {
-                    UISprite sp = allSprites[i] as UISprite;
-                    if (sp == null) continue;
-                    bool keep = (sp == iconSprite);
-                    sp.gameObject.SetActive(keep);
-                    if (keep && sp.GetComponent(typeof(Collider)) != null)
-                    {
-                        UIEventListener.Get(sp.gameObject).onClick = onClick;
-                    }
+                    iconGo = iconTr.gameObject;
+                    iconSp = iconGo.GetComponent(typeof(UISprite)) as UISprite;
+                    if (iconSp == null) iconSp = (UISprite)iconGo.AddComponent(typeof(UISprite));
                 }
+                else
+                {
+                    iconGo = new GameObject(NoticeIconName);
+                    iconGo.layer = contentTr.gameObject.layer;
+                    iconGo.transform.parent = contentTr;
+                    iconGo.transform.localRotation = Quaternion.identity;
+                    iconGo.transform.localScale = Vector3.one;
+                    iconSp = (UISprite)iconGo.AddComponent(typeof(UISprite));
+                }
+                iconGo.SetActive(true);
+                iconGo.transform.localPosition = new Vector3(0f, 11f, 0f);
+                iconSp.enabled = true;
+                iconSp.atlas = iconAtlas;
+                iconSp.spriteName = "youxiang-";
+                iconSp.type = UISprite.Type.Simple;
+                iconSp.width = 34;
+                iconSp.height = 24;
+                iconSp.depth = iconDepth;
+                iconSp.color = iconColor;
             }
 
             if (primaryLabel == null)
             {
                 primaryLabel = CreateLabel(
-                    contentTr, "Label", 0f, -20f, 56, 24, 18, "公告",
-                    new Color(0.86f, 0.90f, 0.96f, 1f), 20, contentTr.gameObject.layer,
+                    contentTr, "Label", 0f, -20f, 56, 24, 17, "公告",
+                    new Color(0.66f, 0.71f, 0.78f, 1f), 20, contentTr.gameObject.layer,
                     UIWidget.Pivot.Center, NGUIText.Alignment.Center);
             }
             primaryLabel.gameObject.SetActive(true);
-            ApplyBottomBarLabelStyle(primaryLabel, refLabel);
+            ApplyBottomBarLabelStyle(primaryLabel);
         }
 
-        private static UILabel FindReferenceBottomBarLabel(MainEntryCtrl ctrl)
-        {
-            Transform setTr = ctrl.transform.Find("DiBianLanAnchor/DiBianLan_logic/DiBianLan/GameObject/SetBG_lojic");
-            if (setTr == null) return null;
-            Component[] labels = setTr.gameObject.GetComponentsInChildren(typeof(UILabel), true);
-            if (labels == null) return null;
-            for (int i = 0; i < labels.Length; i++)
-            {
-                UILabel lb = labels[i] as UILabel;
-                if (lb != null && lb.gameObject.activeInHierarchy) return lb;
-            }
-            return null;
-        }
-
-        private static void ApplyBottomBarLabelStyle(UILabel dst, UILabel refLbl)
+        private static void ApplyBottomBarLabelStyle(UILabel dst)
         {
             dst.rawPivot = UIWidget.Pivot.Center;
             dst.alignment = NGUIText.Alignment.Center;
             dst.overflowMethod = UILabel.Overflow.ShrinkContent;
             dst.transform.localScale = Vector3.one;
-            if (refLbl != null)
-            {
-                dst.fontSize = refLbl.fontSize;
-                dst.color = refLbl.color;
-                dst.effectStyle = refLbl.effectStyle;
-                dst.effectColor = refLbl.effectColor;
-                dst.effectDistance = refLbl.effectDistance;
-                dst.width = Mathf.Max(56, refLbl.width);
-                dst.height = Mathf.Max(24, refLbl.height);
-                dst.depth = refLbl.depth;
-                Vector3 rp = refLbl.transform.localPosition;
-                dst.transform.localPosition = new Vector3(0f, rp.y, rp.z);
-            }
-            else
-            {
-                dst.fontSize = 18;
-                dst.color = new Color(0.86f, 0.90f, 0.96f, 1f);
-                dst.width = 56;
-                dst.height = 24;
-                dst.transform.localPosition = new Vector3(0f, -20f, 0f);
-            }
+            dst.fontSize = 17;
+            dst.color = new Color(0.66f, 0.71f, 0.78f, 1f);
+            dst.effectStyle = UILabel.Effect.Outline;
+            dst.effectColor = new Color(0f, 0f, 0f, 0.72f);
+            dst.effectDistance = new Vector2(1f, 1f);
+            dst.width = 56;
+            dst.height = 24;
+            dst.depth = 20;
+            dst.transform.localPosition = new Vector3(0f, -20f, 0f);
             dst.text = "公告";
         }
 
