@@ -313,7 +313,7 @@ namespace WemobaLan
         internal static void SetBalanceHash(int rev, string sha)
         {
             List<string> hashLines = new List<string>(baseHashLines);
-            hashLines.Add("combat|v26.3|ranked:1|purify:15000:89:1|hook:8500|buff-formulas:2|spawn-hp:120:20|aram:3:1400|hunt:4");
+            hashLines.Add("combat|v26.3|ranked:1|purify:15000:89:1|hook:8500|buff-formulas:2|spawn-hp:120:20|aram:3:1400|hunt:4|arm-recipes:1|fury:13490001|spear:90000|pick:1");
             if (rev > 0 && sha.Length > 0) hashLines.Add("balance_patch|" + rev + "|" + sha);
             SortStringsOrdinal(hashLines);
             StringBuilder sb = new StringBuilder(hashLines.Count * 80);
@@ -882,6 +882,29 @@ namespace WemobaLan
                 GameData<DataKey1, PVPArmDesc> armTbl = rawArm as GameData<DataKey1, PVPArmDesc>;
                 if (armTbl != null && armTbl.dataTable != null)
                 {
+                    Dictionary<DataKey1, PVPArmDesc> arms = armTbl.dataTable;
+                    foreach (int series in new int[] { 1000, 5000, 6000 })
+                    {
+                        // EditRow copies the buff records, but the original recipe and text arrays
+                        // still belong to the ranked snapshot. Replace them, once per arm.
+                        PVPArmDesc giant = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + 522);
+                        giant.ComposePartList = new ushort[] { (ushort)(series + 501), (ushort)(series + 305), 0 };
+                        PVPArmDesc magic = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + 523);
+                        magic.ComposePartList = new ushort[] { (ushort)(series + 501), (ushort)(series + 103), 0 };
+                        DescribeTotalAttack(magic.astBuffList[1]);
+                        PVPArmDesc trinity = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + 245);
+                        DescribeTotalAttack(trinity.astBuffList[2]);
+
+                        if (series == 1000) continue;
+                        PVPArmDesc fury = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + 349);
+                        fury.astBuffList[0].iBuffID = 13490001;
+                        if (series == 6000) fury.ComposePartList = new ushort[] { 6325, 6324, 0 };
+                        foreach (int id in new int[] { 122, 321 })
+                        {
+                            PVPArmDesc arm = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + id);
+                            arm.astBuffList[0].szDesc = (byte[])arms[DataKey1.Key(1000 + id)].astBuffList[0].szDesc.Clone();
+                        }
+                    }
                     foreach (int series in new int[] { 1300, 5300, 6300 })
                     {
                         ReassignArmPassiveGroup(armTbl.dataTable, series + 27, 13270003, 25, 125);
@@ -895,6 +918,13 @@ namespace WemobaLan
                     }
                 }
             }
+        }
+
+        private static void DescribeTotalAttack(PVPArmBuff buff)
+        {
+            string text = GameDataMgr.GetDBString(buff.szDesc).Replace("基础攻击力", "攻击力");
+            buff.szDesc = new byte[PVPArmBuff.LENGTH_szDesc];
+            GameDataMgr.StringToDBBytes(buff.szDesc, text);
         }
 
         private static void ReassignArmPassiveGroup(

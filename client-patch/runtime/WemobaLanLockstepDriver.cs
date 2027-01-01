@@ -623,6 +623,13 @@ namespace WemobaLan
             }
         }
 
+        internal static string SlotDisplayName(MatchRosterSlot rs)
+        {
+            return !string.IsNullOrEmpty(rs.Nickname)
+                ? rs.Nickname
+                : (rs.IsAi ? ("AI#" + (rs.Slot + 1)) : ("玩家#" + (rs.Slot + 1)));
+        }
+
         private static void ApplyInitialActorNameAndAI(BattleActor actor, MatchRosterSlot rs, int slot)
         {
             if (actor == null || rs == null) return;
@@ -636,9 +643,7 @@ namespace WemobaLan
 
             ulong roleId = WemobaLanSession.GetOnlineSlotRoleId(slot);
             actor.playerRoleID = roleId;
-            string displayName = !string.IsNullOrEmpty(rs.Nickname)
-                ? rs.Nickname
-                : (rs.IsAi ? ("AI#" + (slot + 1)) : ("玩家#" + (slot + 1)));
+            string displayName = SlotDisplayName(rs);
 
             if (BattleServerLogicCtrl.matchNameDict != null)
             {

@@ -1569,6 +1569,8 @@ namespace WemobaLan
         private static int _lastRequestedOnlineLockTargetId = 0;
         private static int _explicitUserLockedTargetId = 0;
         private static int _engagedTargetId;
+        // Online combat must only see accepted Pick commands, never a peer's pending UI choice.
+        private static readonly Dictionary<int, int> PickedHeroes = new Dictionary<int, int>();
         private static readonly List<int> _onlineVisitedHeroIds = new List<int>(16);
         private static readonly List<float> _onlineVisitedHeroTimes = new List<float>(16);
         private static readonly List<int> _onlineVisitedDogfaceIds = new List<int>(32);
@@ -2827,18 +2829,47 @@ namespace WemobaLan
             return ShouldIgnoreHideFadeInLogic(isFading);
         }
 
-        // C.11 + Stage B Offline Custom Red-Team: Guard GodxBotRoster::Result online & remap Red-team offline custom
+        // The evaluator writes Red first and always assigns the local identity to Blue[0].
+        // Bind before SetPVCBattleStatistic publishes either native or synthesized results.
         public static bool ShouldSkipOfflineBotRosterResult(PvpBattleStatistic stats)
         {
-            if (WemobaLanSession.IsOnlineGame)
+            if (!WemobaLanSession.IsOnlineGame) return WemobaOfflineCustomRoom.OverrideGodxBotResult(stats);
+            ulong local = WemobaLanNativeRoomUI.GetLocalRoleId();
+            Battle battle = BattleDriver.Instance.CurrentBattle;
+            for (int c = 0; c < stats.iCampNum; ++c)
             {
-                return true;
+                PvpCampStatistic camp = stats.astCampStatistic[c];
+                BattleTeam team = camp.iCampID == 1 ? battle.BlueTeam : battle.RedTeam;
+                List<BattleActor> heroes = null;
+                team.GetMembersByType(BattleActorType.BattleActorTypeHero, ref heroes);
+                for (int p = 0; p < camp.iPlayerNum; ++p)
+                {
+                    BattleActor hero = heroes[p];
+                    PvpPlayerStatistic row = camp.astPlayerStatistic[p];
+                    // Preserve the full damage counters in the evaluator's actual row order.
+                    row.StatisticData2[11] = (int)hero.actorInfo.Damage;
+                    row.StatisticData2[12] = (int)hero.actorInfo.BeDamaged;
+                    row.StatisticData2[21] = (int)hero.actorInfo.DamageToHero;
+                    row.StatisticData2[22] = (int)hero.actorInfo.BeDamagedToHero;
+                    MatchRosterSlot entry = WemobaLanSession.GetSlotForActor(hero);
+                    if (entry == null || entry.Team != camp.iCampID)
+                        throw new InvalidOperationException("Result roster mismatch for actor " + hero.ActorId);
+                    int slot = entry.Slot;
+                    ulong id = WemobaLanSession.GetOnlineSlotRoleId(slot);
+                    if (slot == WemobaLanSession.MySlot) id = local;
+                    else if (id == local) id = 910100UL + (ulong)slot;
+                    string name = WemobaLanLockstepDriver.SlotDisplayName(entry);
+                    row.ullRoleID = id;
+                    BattleServerLogicCtrl.matchNameDict[id] = name;
+                    WemobaSocialNative.Name(camp.aszRoleName[p], name);
+                }
             }
-            return WemobaOfflineCustomRoom.OverrideGodxBotResult(stats);
+            return true;
         }
 
         public static void ResetOnlineBattleHooksState()
         {
+            PickedHeroes.Clear();
             _lastShopBuyArmId = 0u;
             _lastShopBuyTime = -10f;
             _lastShopSellTime = -10f;
@@ -2996,17 +3027,46 @@ namespace WemobaLan
             return range > 0 && GetCenterDistanceD4(owner, aim) <= range;
         }
 
+        private static bool HasPickedHero(BattleActor owner)
+        {
+            BattleActor aim = owner.curAim;
+            if (aim == null || aim.ActorType != 0) return false;
+            if (WemobaLanSession.IsOnlineGame)
+            {
+                int id;
+                if (!WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame ||
+                    !PickedHeroes.TryGetValue(owner.ActorId, out id) || aim.ActorId != id) return false;
+            }
+            else if (aim.ActorId != _explicitUserLockedTargetId || owner.OwnerBattle.IsAutoBattle() ||
+                !WemobaWildRiftTargeting.InBattle) return false;
+            return IsHumanControlledOperationActor(owner) && WemobaLanLockstepDriver.CanPick(owner, aim);
+        }
+
+        private static bool KeepHeroForCast(PlayerOperation op)
+        {
+            if (op.owner == null || op.skill == null || op.skill.skillData == null || op.skill.IsNormalSkill()) return false;
+            Moba.Skill.MobaSkillData data = op.skill.skillData;
+            if (data.targetType != Moba.Skill.MobaSkillData.TargetType.Dir &&
+                data.targetType != Moba.Skill.MobaSkillData.TargetType.Area &&
+                data.targetType != Moba.Skill.MobaSkillData.TargetType.Enemy) return false;
+            return data.tartgetSubType != Moba.Skill.MobaSkillData.TargetSubType.BatMan &&
+                data.tartgetSubType != Moba.Skill.MobaSkillData.TargetSubType.Boss && HasPickedHero(op.owner);
+        }
+
         public static void NormalizeOnlinePlayerOperation(PlayerOperation op)
         {
             if (op == null) return;
+            // A tap must not replace a selected hero with a nearer enemy mid-approach.
+            // Manual Dir/Area casts still use the supplied point (singleClick == false).
+            bool keepHero = KeepHeroForCast(op);
             if (!WemobaLanSession.IsOnlineGame)
             {
                 // OperationMgr re-applies the local auto-cast preference after CmdSkill's
                 // prefix has already resolved our target. Don't let MultiSearch replace it.
-                if (op.owner != null && op.skill != null && op.skill.IsNormalSkill() &&
+                if (keepHero || (op.owner != null && op.skill != null && op.skill.IsNormalSkill() &&
                     op.owner.OwnerBattle != null && IsHumanControlledOperationActor(op.owner) &&
                     !IsOfflineNonPvpMode(op.owner.OwnerBattle) && !op.owner.OwnerBattle.IsAutoBattle() &&
-                    !BattleUitls.IsArenaMode() && CanBasicAttackSeek(op.owner, op.owner.curAim))
+                    !BattleUitls.IsArenaMode() && CanBasicAttackSeek(op.owner, op.owner.curAim)))
                 {
                     op.canSeekTarget = true;
                     op.isAutoCast = false;
@@ -3059,7 +3119,7 @@ namespace WemobaLan
                 }
                 else if (op.skill.skillData != null)
                 {
-                    keepLockedCurAim = IsValidInRangeForTargetedSkill(op.owner, op.skill, op.owner.curAim);
+                    keepLockedCurAim = keepHero || IsValidInRangeForTargetedSkill(op.owner, op.skill, op.owner.curAim);
                 }
             }
             // Bug #28 (online symmetric): If a non-normal TargetType.Enemy skill has no valid in-range curAim,
@@ -4427,6 +4487,7 @@ namespace WemobaLan
         {
             if (!WemobaLanLockstepDriver.CanUnlock(owner)) return null;
             if (CanBasicAttackSeek(owner, owner.curAim)) return owner.curAim;
+            if (HasPickedHero(owner)) return null;
             return FindNearestBasicTarget(owner);
         }
 
@@ -4579,7 +4640,7 @@ namespace WemobaLan
 
                 BattleActor locked = LocalTarget(offActor);
                 bool explicitLock = locked != null && locked.ActorId == _explicitUserLockedTargetId;
-                BattleActor offNext = explicitLock && CanBasicAttackSeek(offActor, locked) ? locked : FindNearestBasicTarget(offActor);
+                BattleActor offNext = explicitLock ? ResolveBasicAttackTarget(offActor) : FindNearestBasicTarget(offActor);
                 if (offNext == null)
                 {
                     if (WemobaLanLockstepDriver.IsRetainableAim(offActor, offActor.curAim))
@@ -4812,13 +4873,16 @@ namespace WemobaLan
             {
                 // Holding attack must not queue a second Pick for the previous aim.
                 pendingPick = WemobaLanLockstepDriver.HasInFlightExplicitPick(_lastRequestedOnlineLockTargetId);
-                if ((pendingPick || (active != null && anchorId == _explicitUserLockedTargetId)) &&
-                    CanBasicAttackSeek(myActor, active))
+                bool keepPick = active != null && (pendingPick || anchorId == _explicitUserLockedTargetId);
+                // The observation range exceeds the chase cap. Don't send a replacement
+                // Pick just because the selected hero cannot yet be chased.
+                if (keepPick && CanBasicAttackSeek(myActor, active))
                 {
                     chosen = active;
                 }
                 else
                 {
+                    if (keepPick && active.ActorType == 0) return true;
                     chosen = FindNearestBasicTarget(myActor);
                 }
 
@@ -6336,21 +6400,6 @@ namespace WemobaLan
                         }
                     }
 
-                    // Ensure online slot RoleIDs and names are aligned before stats generation
-                    if (WemobaLanSession.IsOnlineGame && BattleServerLogicCtrl.matchNameDict != null)
-                    {
-                        string[] names = WemobaLanSession.OnlineSlotNames;
-                        int maxNameSlots = (names != null && names.Length > 10) ? names.Length : 10;
-                        for (int s = 0; s < maxNameSlots; s++)
-                        {
-                            ulong rid = WemobaLanSession.GetOnlineSlotRoleId(s);
-                            if (rid != 0UL && names != null && s < names.Length && !string.IsNullOrEmpty(names[s]))
-                            {
-                                BattleServerLogicCtrl.matchNameDict[rid] = names[s];
-                            }
-                        }
-                    }
-
                     BattlePvcMobaResultEvaluator pvcEval = battle.mResultEvaluator as BattlePvcMobaResultEvaluator;
                     if (pvcEval != null)
                     {
@@ -6359,72 +6408,6 @@ namespace WemobaLan
                         pvcEval.CalcKDA();
                         pvcEval.SetMVP(ref heroSoul);
                         pvcEval.SetPVCBattleStatistic(heroSoul);
-                    }
-
-                    MOBAProtocol.PvpBattleStatistic stat = bInfo.GetPVCBattleStatistic();
-                    if (stat != null && stat.astCampStatistic != null)
-                    {
-                        int teamSize = (WemobaLanSession.OnlineTeamSize > 0) ? WemobaLanSession.OnlineTeamSize : 5;
-                        if (WemobaLanSession.CurrentMatchInit != null)
-                        {
-                            string mode = WemobaLanSession.CurrentMatchInit.Mode;
-                            if (mode == "1v1") teamSize = 1;
-                            else if (mode == "3v3") teamSize = 3;
-                            else if (mode == "5v5") teamSize = 5;
-                        }
-                        ulong localRid = WemobaLanNativeRoomUI.GetLocalRoleId();
-                        ulong myRoleId = (localRid != 0UL)
-                            ? localRid
-                            : WemobaLanSession.GetOnlineSlotRoleId(WemobaLanSession.MySlot);
-
-                        for (int c = 0; c < stat.astCampStatistic.Length; c++)
-                        {
-                            MOBAProtocol.PvpCampStatistic camp = stat.astCampStatistic[c];
-                            if (camp == null || camp.astPlayerStatistic == null) continue;
-                            if (camp.iCampID != 1 && camp.iCampID != 2) continue;
-                            int teamBase = (camp.iCampID == 1) ? 0 : teamSize;
-                            int[] sideSlots = (camp.iCampID == 1)
-                                ? WemobaLanSession.OnlineBlueSlots
-                                : WemobaLanSession.OnlineRedSlots;
-                            List<BattleActor> campHeroes = null;
-                            if (pvcBattle != null)
-                            {
-                                campHeroes = (camp.iCampID == 1) ? pvcBattle.mBlueTeamHeros : pvcBattle.mRedTeamHeros;
-                            }
-
-                            for (int p = 0; p < camp.astPlayerStatistic.Length; p++)
-                            {
-                                MOBAProtocol.PvpPlayerStatistic ps = camp.astPlayerStatistic[p];
-                                if (ps == null) continue;
-                                if (WemobaLanSession.IsOnlineGame)
-                                {
-                                    int slotIdx = (sideSlots != null && p < sideSlots.Length)
-                                        ? sideSlots[p]
-                                        : (teamBase + p);
-                                    if (slotIdx == WemobaLanSession.MySlot && myRoleId != 0UL)
-                                    {
-                                        ps.ullRoleID = myRoleId;
-                                    }
-                                    else
-                                    {
-                                        ulong slotRid = WemobaLanSession.GetOnlineSlotRoleId(slotIdx);
-                                        if (slotRid == myRoleId) slotRid = 910000UL + (ulong)(slotIdx + 100);
-                                        ps.ullRoleID = (slotRid != 0UL) ? slotRid : (910000UL + (ulong)(slotIdx + 1));
-                                    }
-                                }
-
-                                // P2-SETTLE-2: Overwrite 32-bit damage stats in StatisticData2 to fix ushort 65535 truncation
-                                BattleActor heroActor = (campHeroes != null && p < campHeroes.Count) ? campHeroes[p] : null;
-                                if (heroActor != null && heroActor.actorInfo != null &&
-                                    ps.StatisticData2 != null && ps.StatisticData2.Length > 22)
-                                {
-                                    ps.StatisticData2[11] = (int)heroActor.actorInfo.Damage;
-                                    ps.StatisticData2[12] = (int)heroActor.actorInfo.BeDamaged;
-                                    ps.StatisticData2[21] = (int)heroActor.actorInfo.DamageToHero;
-                                    ps.StatisticData2[22] = (int)heroActor.actorInfo.BeDamagedToHero;
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -10099,6 +10082,11 @@ namespace WemobaLan
                 // Native HandlePick enqueues the AI command before its SetTarget guard.
                 BattleActor selected = battle.ActorManager.GetActorById(pick.actorID);
                 if (ShouldRejectPickTarget(hero, selected)) return true;
+                if (WemobaLanSession.IsOnlineGame)
+                {
+                    if (selected.ActorType == 0) PickedHeroes[hero.ActorId] = selected.ActorId;
+                    else PickedHeroes.Remove(hero.ActorId);
+                }
                 // Pick by itself must never inherit a chase from the previous enemy.
                 // A following explicit normal command will arm pursuit again.
                 if (hero.ActorType == 0 && IsHumanControlledOperationActor(hero) && hero.m_AISystem != null &&
@@ -10706,13 +10694,14 @@ namespace WemobaLan
         public static void TickHoldNormalAttack()
         {
             if (WemobaCustomHudLayout.Editing) return;
-            // Only an observed combat exit ends a manual lock. A hero selected for
-            // observation can be idle. Online, use the same Pick(0) as a second tap.
+            // A hero's own combat timeout can expire while we are still approaching.
+            // Keep hero picks until explicit unlock, loss of visibility, range or life.
             if (_explicitUserLockedTargetId != 0 && !WemobaLanSession.IsReplayMode && WemobaWildRiftTargeting.InBattle)
             {
                 BattleActor owner = BattleUitls.GetOwnerControlledActor();
                 BattleActor locked = LocalTarget(owner);
-                if (locked == null || locked.ActorId != _explicitUserLockedTargetId || locked.m_AISystem == null)
+                if (locked == null || locked.ActorId != _explicitUserLockedTargetId || locked.ActorType == 0 ||
+                    locked.m_AISystem == null)
                     _engagedTargetId = 0;
                 else if (locked.m_AISystem.IsInBattle())
                     _engagedTargetId = locked.ActorId;
@@ -10996,6 +10985,7 @@ namespace WemobaLan
         {
             if (WemobaLanSession.IsOnlineGame && !WemobaLanLockstepDriver.IsInAuthoritativeLogicFrame) return;
             if (hero == null || hero.IsInvalid || hero.actorInfo == null) return;
+            if (WemobaLanSession.IsOnlineGame) PickedHeroes.Remove(hero.ActorId);
             bool human = hero.ActorType == 0 && IsHumanControlledOperationActor(hero);
             bool canSwitch = hero.mTomatoMgr == null || hero.mTomatoMgr.CanAISwitchTarget();
             if (human && (ownerDead || canSwitch))
@@ -12445,10 +12435,8 @@ namespace WemobaLan
 
         public static bool InterceptOnlinePVCSpawnFixedUpdate(Moba.PVCSpawnMgr mgr)
         {
-            if (!WemobaLanSession.IsOnlineGame)
-            {
-                return false;
-            }
+            bool freezeMinions = WemobaPracticeSandbox.ShouldBlockMinionSpawn();
+            if (!WemobaLanSession.IsOnlineGame && !freezeMinions) return false;
             if (mgr == null || mgr.m_Battle == null || mgr.m_CurGourpList == null)
             {
                 return true;
@@ -12475,6 +12463,7 @@ namespace WemobaLan
                 int gKey = _sortedSpawnGroupKeysScratch[i];
                 Moba.PVCSpawnMgr.SpawnGroupInfo value;
                 if (!mgr.m_CurGourpList.TryGetValue(gKey, out value) || value == null) continue;
+                if (freezeMinions && WemobaPracticeSandbox.IsMinionGroup(value)) continue;
                 if (!value.hasBirth)
                 {
                     if (accuTime >= value.birthTime && CoreEntry.gameContext.isGroupBattleActor)
@@ -12979,6 +12968,12 @@ namespace WemobaLan
 
         public static bool InterceptHeroUpdateVision(Moba.ActorAIHeroVisual visual)
         {
+            // Vision runs before the attack tree. Rebind a displaced command lock
+            // before OnCheckCmdTarget can publish an old target back to the HUD.
+            BattleActor owner = visual.m_Owner;
+            if (owner != null && (visual.GetTarget() != owner.curAim ||
+                visual.m_LockTargetType != AILockTargetType.LOCK_OUTVISUAL) && HasPickedHero(owner))
+                visual.LockTarget(owner.curAim, AILockTargetType.LOCK_OUTVISUAL, AITargetInputType.TARGET_INTPUT_CMD);
             return WemobaSmartAiV2.InterceptHeroUpdateVision(visual);
         }
 
@@ -13077,7 +13072,7 @@ namespace WemobaLan
 
         public static void OnBeforePlaySkillFlow(Moba.Skill.MobaSkill skill)
         {
-            WemobaHeroFixes.AlignHookWidth(skill);
+            WemobaHeroFixes.AlignSkillFlowGeometry(skill);
             WemobaHeroFixes.OnBeforeParseAndPlaySkillFlow(skill);
         }
 

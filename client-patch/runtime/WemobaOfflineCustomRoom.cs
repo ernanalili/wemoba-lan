@@ -200,7 +200,11 @@ namespace WemobaLan
                     {
                         CoreEntry.gameContext.blueHeroSeekPath = null;
                         CoreEntry.gameContext.redHeroSeekPath = null;
-                        CoreEntry.gameContext.battleTeamType = BattleTeamType.TeamType_Blue;
+                        // CleanBattle may precede ResultData.RefreshResult. Leave the saved
+                        // result's side intact until ResetAllState returns us to the lobby.
+                        if (CoreEntry.gameContext.battleInfo == null ||
+                            CoreEntry.gameContext.battleInfo.GetPVCBattleStatistic() == null)
+                            CoreEntry.gameContext.battleTeamType = BattleTeamType.TeamType_Blue;
                     }
                 }
                 catch

@@ -369,6 +369,11 @@ namespace WemobaLan
             _lastSuperWaveAccuMs[seekPathId] = accuMs;
         }
 
+        internal static void ClearPendingWaves()
+        {
+            Pending.Clear();
+        }
+
         internal static void RetryWaves(Battle battle)
         {
             if (battle == null || battle != _boundBattle) return;

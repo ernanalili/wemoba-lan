@@ -30,6 +30,7 @@ namespace WemobaLan
         private static bool _noCd = false;
         private static bool _godMode = false;
         private static bool _freezeMinions = false;
+        private static int _freezeStartedAt;
         private static bool _disableTowers = false;
         private static bool _drawerOpen = false;
         private static BattleActor _initialControlledActor = null;
@@ -495,9 +496,12 @@ namespace WemobaLan
             btnGo.transform.localScale = Vector3.one;
 
             CreateSolidRect(btnGo, "Border", 0f, 0f, width + 2, height + 2, borderColor, baseDepth, layer);
-            UITexture surface = CreateSolidRect(btnGo, "Bg", 0f, 0f, width, height, bgColor, baseDepth + 1, layer);
+            CreateSolidRect(btnGo, "Bg", 0f, 0f, width, height, bgColor, baseDepth + 1, layer);
 
-            if (name == "BtnPrevPage" || name == "BtnNextPage") btnGo = surface.gameObject;
+            // UICamera requires the same hit on press and release. Keep the named root
+            // above the HUD hit areas, independent of the child texture's visibility.
+            if (name == "BtnPrevPage" || name == "BtnNextPage")
+                ((UICustomDepth)btnGo.AddComponent(typeof(UICustomDepth))).mDepth = int.MaxValue - 1;
             BoxCollider bc = btnGo.AddComponent(typeof(BoxCollider)) as BoxCollider;
             if (bc != null)
             {
@@ -1194,16 +1198,40 @@ namespace WemobaLan
             RefreshDrawerLabels();
         }
 
+        internal static bool IsMinionGroup(PVCSpawnMgr.SpawnGroupInfo group)
+        {
+            GroupSpawnOne wave = group.groupSpawnOne;
+            return wave.iMonsterNum > 0 &&
+                ActorDataBase.GetMonsterType(wave.astMonsterList[0].iResId) == BattleObjType.EN_ACT_TYPE_DOGFACE;
+        }
+
         private static void OnBtnToggleMinionsClicked(GameObject go)
         {
             if (WemobaLanSession.IsOnlineGame) return;
+            Battle battle = GetActiveBattle();
+            if (battle == null) return;
             HasUsedCheatThisMatch = true;
             _freezeMinions = !_freezeMinions;
-            Battle battle = GetActiveBattle();
-            if (battle != null)
+            if (_freezeMinions)
             {
+                _freezeStartedAt = battle.AccuTime;
+                WemobaSuperCreepSystem.ClearPendingWaves();
                 ClearAllMinionsOnTeam(battle.mBlueTeam);
                 ClearAllMinionsOnTeam(battle.mRedTeam);
+            }
+            else
+            {
+                // FillSpawnGroupDesc keys the groups by spawn-list index. Move each
+                // absolute deadline by the paused duration, preserving staggered waves.
+                PVCSpawnMgr mgr = battle.GetPVCSpawnMgr();
+                int paused = battle.AccuTime - _freezeStartedAt;
+                for (int i = 0; i < battle.PVPSpawnDesc.iGroupCnt; ++i)
+                {
+                    PVCSpawnMgr.SpawnGroupInfo group;
+                    if (!mgr.m_CurGourpList.TryGetValue(i, out group) || !IsMinionGroup(group)) continue;
+                    if (group.hasBirth) group.lastRefreshTime += paused;
+                    else group.birthTime += paused;
+                }
             }
             RefreshDrawerLabels();
         }
@@ -1950,6 +1978,13 @@ namespace WemobaLan
                 BattleActor m = minions[i];
                 if (m != null)
                 {
+                    // ForceDeleteActor hides the unit without BattleActor.OnDead.
+                    // Release its spawn slot exactly once, even if death processing follows.
+                    if (!m.actorInfo.IsDead() && m.GetPvcGroupID() >= 0)
+                    {
+                        m.OwnerBattle.GetPVCSpawnMgr().OnBattleActorDead(m);
+                        m.SetPvcGroupID(-1);
+                    }
                     team.ForceDeleteActor(m);
                 }
             }

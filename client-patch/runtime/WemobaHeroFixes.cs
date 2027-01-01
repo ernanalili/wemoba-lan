@@ -242,18 +242,29 @@ namespace WemobaLan
         }
 
         // Skin RefPath loads the parent XML directly, bypassing OverrideSkillFlowXml.
-        internal static void AlignHookWidth(MobaSkill skill)
+        internal static void AlignSkillFlowGeometry(MobaSkill skill)
         {
             if (WemobaLanSession.IsOfficialRankedMatch()) return;
             if (skill == null || skill.owner == null || skill.skillData == null) return;
             int id = skill.skillData.iSkillId;
-            if (id < 1550100 || id > 1550104) return;
+            bool spear = id >= 1620100 && id <= 1620104;
+            if (!spear && (id < 1550100 || id > 1550104)) return;
             string path = skill.owner.GetReplaceSkillPath(id,skill.skillData.display);
             if (string.IsNullOrEmpty(path)) return;
             SkillFlowTemplate flow = SkillFlowMgr.ParseTemplateByLowerName(path);
             if (flow == null) return;
             for (int i = 0; i < flow.mSkillNodes.Count; ++i)
             {
+                if (spear)
+                {
+                    // Both RangeHits start at 2000. Sample Target for the spear on that
+                    // tick and orient the delayed fan with ActorFace's logic rotation.
+                    NormalAttack attack = flow.mSkillNodes[i] as NormalAttack;
+                    if (attack != null && attack.iId == 2) attack.mWaitTimeEffect = attack.mWaitTimeDamage;
+                    EffectOnActorNode fan = flow.mSkillNodes[i] as EffectOnActorNode;
+                    if (fan != null && fan.iId == 12) fan.mEffectDirVar = "Attacker";
+                    continue;
+                }
                 CreateFlyArrow arrow = flow.mSkillNodes[i] as CreateFlyArrow;
                 if (arrow != null && arrow.bExtDogface && arrow.mExtDogfaceRadius == 5000)
                     arrow.mExtDogfaceRadius = 8500;
@@ -2167,6 +2178,12 @@ namespace WemobaLan
                 WemobaBalanceTables.EditSkill(data);
                 data.damageType = MobaSkillData.DamageType.Phy;
                 DisableUnintendedPhysicalSkillCrit(data);
+                if (sid >= 1620100 && sid <= 1620104)
+                {
+                    // The cast circle reads iDist, the fan and both hits read iRange.
+                    data.iDist = data.skillPhase[0].iRange;
+                    data.fDist = data.skillPhase[0].fRange;
+                }
                 return;
             }
 
