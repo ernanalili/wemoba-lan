@@ -15,11 +15,8 @@ namespace WemobaLan
     /// - Pure integer/enum logic (0 float non-determinism in combat math / positions)
     /// - 0 generic MethodSpec calls (Mono 2.0 Gate 1c)
     /// </summary>
-    public static class WemobaHeroFixes
+    public static partial class WemobaHeroFixes
     {
-        // MobaResDBMeta.SkillEffectType.SET_HURT == 0 (verified from SkillPhase/DoHurtEffect)
-        private const int SKILL_EFFECT_SET_HURT = 0;
-
         // Ring buffer tracking LogicTransforms tagged with GetPositionRoleToward.rotToHit == true
         // so TeleportNode::DoTeleport only overrides facing when rotToHit was explicitly requested.
         private static readonly LogicTransform[] _rotToHitTransforms = new LogicTransform[16];
@@ -63,7 +60,7 @@ namespace WemobaLan
         /// their projectile/damage spawns (SNAttack::LogicEnterDamage), preventing cancel-after-damage
         /// multi-shot exploits while NEVER touching regular attack01 orb-walking.
         /// Exact audited whitelist:
-        ///   #27 皮奇 (1273000, 1273001), #50 精灵王子 (1503001), #86 核金弹头 (1863001),
+        ///   #50 精灵王子 (1503001), #86 核金弹头 (1863001),
         ///   #88 天猿首领 (1880002), #90 吞神童子 (1900105), #102 机械哥布林 (2023000, 2023001).
         /// </summary>
         public static void OnPostSNAttackLogicEnterDamage(SNAttack node)
@@ -85,6 +82,22 @@ namespace WemobaLan
                 }
             }
             if (WemobaLanSession.IsOfficialRankedMatch()) return;
+            int sid = node.owner.skillData.iSkillId;
+            if (sid == 1972002 || sid == 1972003 || (sid >= 1970300 && sid <= 1970302))
+            {
+                ReleaseBladeAttack(node.owner, sid);
+                if (sid != 1972002 && sid != 1972003) return;
+            }
+            if (sid >= 1850300 && sid <= 1850302)
+            {
+                // All three skins emit RangeHit on QiaoYao (1000), before LogicEnterDamage
+                // on the same tick. Release only this cast. Ending the node here would
+                // recycle its ring effect as soon as SNAttack loads it.
+                LogicState state = node.owner.actor.behavior.logicMovement.state;
+                if (WemobaCastContinuation.Source(state) == node.owner)
+                    state.GetSkillLSMethod().SetSkillFinished(node.owner.skillInfo);
+                return;
+            }
             // Bugfix #5B: Clown (#98) attack02/03 XML has mWaitTimeDamage(2000) < mWaitTimeQianYao(3000);
             // finish QianYao immediately upon projectile spawn so orb-walking / high-AS never stalls.
             if (node.owner.skillData.iCapIndex < 10 && node.mWaitTimeDamage < node.mWaitTimeQianYao)
@@ -106,9 +119,7 @@ namespace WemobaLan
                 node.LogicEnterQiaoYao();
                 return;
             }
-            int sid = node.owner.skillData.iSkillId;
-            if (sid == 1273000 || sid == 1273001 ||
-                sid == 1503001 ||
+            if (sid == 1503001 ||
                 sid == 1863001 ||
                 sid == 1880002 ||
                 sid == 1900105 ||
@@ -249,13 +260,34 @@ namespace WemobaLan
             if (skill == null || skill.owner == null || skill.skillData == null) return;
             int id = skill.skillData.iSkillId;
             bool spear = id >= 1620100 && id <= 1620104;
-            if (!spear && (id < 1550100 || id > 1550104)) return;
+            bool decoy = id >= 1380100 && id <= 1380104;
+            bool blade = (id >= 1970100 && id <= 1970104) || (id >= 1970200 && id <= 1970204) ||
+                (id >= 1970300 && id <= 1970302);
+            if (!blade && !decoy && !spear && (id < 1550100 || id > 1550104)) return;
             string path = skill.owner.GetReplaceSkillPath(id,skill.skillData.display);
             if (string.IsNullOrEmpty(path)) return;
             SkillFlowTemplate flow = SkillFlowMgr.ParseTemplateByLowerName(path);
             if (flow == null) return;
+            if (blade)
+            {
+                AlignBladeFlow(flow, id);
+                return;
+            }
             for (int i = 0; i < flow.mSkillNodes.Count; ++i)
             {
+                if (decoy)
+                {
+                    // Stock graph goes straight from Start to SetDirTransform and
+                    // SkillEffectWithPos. Resolve RefPath skins before zeroing any cast node.
+                    SNAttack cast = flow.mSkillNodes[i] as SNAttack;
+                    if (cast != null)
+                    {
+                        cast.mWaitTimeQianYao = 0;
+                        cast.mWaitTimeDamage = 0;
+                        cast.mWaitTimeFinish = 0;
+                    }
+                    continue;
+                }
                 if (spear)
                 {
                     // Both RangeHits start at 2000. Sample Target for the spear on that
@@ -270,6 +302,104 @@ namespace WemobaLan
                 if (arrow != null && arrow.bExtDogface && arrow.mExtDogfaceRadius == 5000)
                     arrow.mExtDogfaceRadius = 8500;
             }
+        }
+
+        private static SkillNode BladeNode(SkillFlowTemplate flow, int id)
+        {
+            for (int i = 0; i < flow.mSkillNodes.Count; ++i)
+                if (flow.mSkillNodes[i].iId == id) return flow.mSkillNodes[i];
+            throw new InvalidOperationException("Missing blade skill node " + id);
+        }
+
+        private static void AlignBladeFlow(SkillFlowTemplate flow, int id)
+        {
+            if (id >= 1970300)
+            {
+                // Repeat emits immediately, then at 3100 and 6200. Release the fourth
+                // sweep through the attack's damage event, even if the first three missed.
+                ((Repeat)BladeNode(flow, 35)).timeLen = 7000;
+                ((SNAttack)BladeNode(flow, 27)).mWaitTimeDamage = 9300;
+                return;
+            }
+            if (id >= 1970200)
+            {
+                RangeHit area = (RangeHit)BladeNode(flow, 7);
+                area.mSearchRangeType = 1;
+                area.mSearchRangeParam = 50000;
+                return;
+            }
+            SNAttack cast = (SNAttack)BladeNode(flow, 1);
+            if (cast.bDynamicQianyaoTouchFinish && cast.mWaitTimeDamage == 600) return;
+            cast.mWaitTimeDamage = cast.mWaitTimeEffect = 600;
+            cast.mWaitTimeQianYao = cast.mWaitTimeFinish = 7500;
+            cast.bDynamicQianyaoTouchFinish = true;
+            HeroTimeMove first = (HeroTimeMove)BladeNode(flow, 8);
+            HeroTimeMove bounce = (HeroTimeMove)BladeNode(flow, 9);
+            HeroTimeMove back = (HeroTimeMove)BladeNode(flow, 27);
+            // At 15 Hz allow one startup tick, two per strike, one to return.
+            first.movingTimeLen = bounce.movingTimeLen = 800;
+            back.movingTimeLen = 600;
+            // Skip the solo StopSkill precheck and all three inter-strike delays.
+            first.output.outConnections.Clear();
+            first.output.outConnections.Add(new SkillNodeConnection { nextNodeTemplate = BladeNode(flow, 13) });
+            bounce.output.outConnections.Clear();
+            bounce.output.outConnections.Add(new SkillNodeConnection { nextNodeTemplate = BladeNode(flow, 3) });
+            bounce.output.outConnections.Add(new SkillNodeConnection { nextNodeTemplate = BladeNode(flow, 5) });
+            RangeHit search = (RangeHit)BladeNode(flow, 6);
+            search.mSearchRangeParam = 50000;
+            search.isNetSync = search.isRandom = false;
+            search.isSortByDistance = true;
+            // Keep Target excluded and retain the native per-flow list of previous hits.
+            search.mNotTargetOutput.outConnections.Clear();
+            search.mNotTargetOutput.outConnections.Add(new SkillNodeConnection { nextNodeTemplate = first });
+        }
+
+        private static void BladeArrival(HeroTimeMove move)
+        {
+            SkillFlow flow = move.owner;
+            if (!LiveActor(flow.actor) || flow.skillInfo == null || flow.skillInfo.SkillVar3 < 0) return;
+            if (move.iId == 27)
+            {
+                flow.skillInfo.SkillVar3 = -1;
+                flow.actor.behavior.mBuffMgr.RemoveBuffByID(197211);
+                if (!flow.actor.IsDead()) flow.actor.behavior.mBuffMgr.AddBuffDirectly(197210, flow.actor, 1);
+                return;
+            }
+            if ((move.iId != 8 && move.iId != 9) || flow.skillInfo.SkillVar3 >= 4) return;
+            // Sibling domains keep a new RangeHit from overwriting the victim of
+            // the HurtNode about to fire. TargetPos stays at the first landing.
+            SkillVarDomain next = flow.RequestNewDomain(flow.globalDomain);
+            next.SetVar("TargetPos", SkillVar.New().Construct(move.GetVar("TargetPos").GetTransform()));
+            int strike = ++flow.skillInfo.SkillVar3;
+            // Re-entering #8 means the search found no new enemy. Finish on Target.
+            BattleActor first = flow.globalDomain.GetVar("Target").GetActor();
+            bool lost = first == null || first.actorInfo == null || first.actorInfo.IsCleanUP || first.actorInfo.IsDead();
+            int nextId = strike == 4 || lost ? 27 : (strike > 1 && move.iId == 8 ? 8 : 6);
+            flow.ExecuteTemplateNode(BladeNode(flow.template, nextId), next);
+        }
+
+        private static void ReleaseBladeAttack(SkillFlow flow, int id)
+        {
+            // LogicCheck may revisit LogicEnterDamage. SkillVar3 is unused in
+            // these graphs and reset by SkillInfoCarrier.Reset on every cast.
+            if (flow.skillInfo == null || flow.skillInfo.SkillVar3 != 0 || !LiveActor(flow.actor)) return;
+            ActorInfo owner = flow.actor;
+            if (id == 1972002 || id == 1972003)
+            {
+                flow.skillInfo.SkillVar3 = 1;
+                long max = owner.attrib.GetAttr(AttrType.EN_ATTR_MAX_HP);
+                long hp = owner.attrib.GetAttrBase(AttrType.EN_ATTR_HP);
+                owner.attrib.SetAttrBase(AttrType.EN_ATTR_HP, (int)Math.Min(max, hp + max * 8L / 100L));
+                for (int cap = 10; cap <= 30; cap += 10)
+                {
+                    MobaSkill active = owner.behavior.containerArray.FindSkillByCap(cap);
+                    if (active != null) active.iRestCoolDownFrames = (int)Math.Max(0L, (long)active.iRestCoolDownFrames - 15L);
+                }
+                return;
+            }
+            flow.skillInfo.SkillVar3 = 4;
+            owner.behavior.mBuffMgr.AddBuffDirectly(id == 1970302 ? 197209 : 197208, owner, 1);
+            flow.ExecuteTemplateNode(BladeNode(flow.template, 36), flow.globalDomain);
         }
 
         // Patch the resolved template, including skin templates whose RefPath is read
@@ -461,6 +591,24 @@ namespace WemobaLan
                 return;
             }
             int sid = node.owner.skillData.iSkillId;
+            if (sid >= 1670300 && sid <= 1670302 && node.posToVar == "TargetPos")
+            {
+                // SetDirTransform #62 copies Target including BeatUp height. This is
+                // its own transform, shared by the jump (#59) and wall request (#61).
+                LogicTransform target = node.GetVar(node.posToVar).GetTransform();
+                LogicVector3 point = target.position;
+                if (LanHooks.ShouldUseAuthoritativeNav()) point.y = LanHooks.Ground;
+                else
+                {
+                    int map = BattleUitls.CurrentBattle.CreationParams.stageParams.stageID;
+                    if (map <= 0) map = BattleServerLogicCtrl.iMapID;
+                    string name = LanHooks.GroundMapName(map);
+                    if (name == null) return;
+                    point.y = WemobaAuthNavData.GroundYD4(name);
+                }
+                target.position = point;
+                return;
+            }
             if (IsWallPushSkillId(sid))
             {
                 if (node.mWaitEndTime < 1000)
@@ -527,6 +675,11 @@ namespace WemobaLan
                 return;
             }
             int sid = node.owner.skillData.iSkillId;
+            if (sid >= 1970100 && sid <= 1970104)
+            {
+                BladeArrival(node);
+                return;
+            }
             if (!IsWallPushSkillId(sid))
             {
                 return;
@@ -849,7 +1002,7 @@ namespace WemobaLan
         /// </summary>
         public static void OnPreTransparentStart(Transparent node)
         {
-            if (node == null || node.timeLen > 0)
+            if (WemobaLanSession.IsOfficialRankedMatch() || node == null || node.timeLen > 0)
             {
                 return;
             }
@@ -1213,7 +1366,7 @@ namespace WemobaLan
 
         internal static void BindBattleEvents(bool enable)
         {
-            if (!enable) ClearHeroEvents();
+            ClearHeroEvents();
             rebornViews = enable;
             BindFirst("OnCollectRole", HeroResources, enable);
             BindFirst("OnHeroMode_PressUp", RebornRelease, enable);
@@ -1243,8 +1396,11 @@ namespace WemobaLan
         internal static void RegisterReborn(BattleHero hero)
         {
             if (WemobaLanSession.IsOfficialRankedMatch()) return;
+            EndHeroLife(hero);
+            RebornCasting.Remove(hero.ActorId);
+            if (hero.actorInfo.iRole == 38 || hero.actorInfo.iRole == 27) StateFor(hero);
             // Keep the optional offline sandbox multiplier outermost so it can still detach.
-            if (hero.actorInfo.iRole == 38 && !WemobaLanSession.IsOnlineGame)
+            if (hero.actorInfo.iRole == 38 || hero.actorInfo.iRole == 27 || hero.actorInfo.iRole == 97)
                 MonkeySpeedHook.Install(hero.actorInfo);
             if (hero.actorInfo.iRole != 46) return;
             ActorBehavior behavior = hero.actorInfo.behavior;
@@ -1324,8 +1480,13 @@ namespace WemobaLan
                 int speed = inner.GetAttr(type);
                 const int id = WemobaDataOverlay.MonkeySpeedBuff;
                 if (type != AttrType.EN_ATTR_MOVE_SPEED || WemobaLanSession.IsOfficialRankedMatch() ||
-                    owner.iRole != 38 || !ActiveMonkeyBuff(owner, id, id)) return speed;
-                return Math.Min(522, (int)((long)speed * 15000L / 10000L));
+                    owner.battleActor == null) return speed;
+                if (owner.iRole == 97 && ActiveMonkeyBuff(owner, 197210, 197210))
+                    return BoundedInt((long)speed * 130L / 100L);
+                if (owner.iRole == 27 && RapidStrike(owner.battleActor))
+                    return BoundedInt((long)speed * 120L / 100L);
+                if (owner.iRole != 38 || !ActiveMonkeyBuff(owner, id, id)) return speed;
+                return Math.Min(522, BoundedInt((long)speed * 15000L / 10000L));
             }
 
             public override void AddNode(Attr.Hook.HookNode node) { inner.AddNode(node); }
@@ -1336,11 +1497,11 @@ namespace WemobaLan
         private struct MonkeyCast
         {
             internal BattleActor Owner;
-            internal int Serial, CloneSerial, CloneId;
+            internal int OwnerId, Serial, CloneSerial, CloneId;
             internal ActorBehavior Clone;
             internal bool EnemyHit;
         }
-        private static readonly List<MonkeyCast> MonkeyCasts = new List<MonkeyCast>();
+        private static readonly List<MonkeyCast> MonkeyCasts = new List<MonkeyCast>(10);
 
         private static void ReleaseClone(MonkeyCast cast)
         {
@@ -1360,6 +1521,7 @@ namespace WemobaLan
             RestoreMonkeyRing();
             for (int i = 0; i < MonkeyCasts.Count; ++i) ReleaseClone(MonkeyCasts[i]);
             MonkeyCasts.Clear();
+            while (Passives.Count != 0) ReleasePassive(Passives.Count - 1);
             CurrentEffects.Clear();
             CurrentPlayers.Clear();
             CurrentRenderers.Clear();
@@ -1375,13 +1537,14 @@ namespace WemobaLan
             for (int i = 0; i < MonkeyCasts.Count; ++i)
             {
                 MonkeyCast cast = MonkeyCasts[i];
-                if (cast.Owner != self.battleActor) continue;
+                if (cast.Owner != self.battleActor || cast.OwnerId != self.battleActor.ActorId) continue;
                 ++cast.Serial;
                 MonkeyCasts[i] = cast;
                 return;
             }
             MonkeyCast first = new MonkeyCast();
             first.Owner = self.battleActor;
+            first.OwnerId = first.Owner.ActorId;
             first.Serial = 1;
             MonkeyCasts.Add(first);
         }
@@ -1394,14 +1557,15 @@ namespace WemobaLan
             for (int i = 0; i < MonkeyCasts.Count; ++i)
             {
                 MonkeyCast cast = MonkeyCasts[i];
-                if (cast.Owner != owner || cast.Serial == cast.CloneSerial) continue;
+                if (cast.Owner != owner || cast.OwnerId != owner.ActorId || cast.Serial == cast.CloneSerial) continue;
                 List<BattleActor> members = owner.Team.Members;
                 BattleClonerActor newest = null;
                 for (int j = 0; j < members.Count; ++j)
                 {
                     BattleClonerActor clone = members[j] as BattleClonerActor;
                     if (clone != null && clone.actorInfo != null && !clone.actorInfo.IsCleanUP && clone.GetCaller() == owner &&
-                        clone.actorInfo.iRole == 7100 + hide.buffId - 138015 && clone.ActorId > cast.CloneId &&
+                        clone.actorInfo.iRole == 7100 + hide.buffId - 138015 && !clone.IsInvalid && !clone.actorInfo.IsDead() &&
+                        !(clone.behavior == cast.Clone && clone.ActorId == cast.CloneId) &&
                         (newest == null || clone.ActorId > newest.ActorId)) newest = clone;
                 }
                 if (newest == null) return;
@@ -1414,6 +1578,7 @@ namespace WemobaLan
                 SetActorCallback(cast.Clone.OnBehit, CloneHit, true);
                 SetActorCallback(cast.Clone.OnFatalHit, FatalHit, true);
                 SetActorCallback(cast.Clone.OnDying, Dying, true);
+                RedirectToDecoy(owner, newest);
                 return;
             }
         }
@@ -1424,7 +1589,7 @@ namespace WemobaLan
             {
                 MonkeyCast cast = MonkeyCasts[i];
                 if (cast.Clone == clone.behavior && cast.CloneId == clone.battleActor.ActorId &&
-                    cast.Serial == cast.CloneSerial && clone.battleActor.GetCaller() == cast.Owner) return i;
+                    cast.Owner.ActorId == cast.OwnerId && cast.Serial == cast.CloneSerial && clone.battleActor.GetCaller() == cast.Owner) return i;
             }
             return -1;
         }
@@ -1508,6 +1673,12 @@ namespace WemobaLan
             }
         }
 
+        internal static int PlumStrikeBase(int level)
+        {
+            // 185010 is the PvE template, 185011..14 are ranks 1..4.
+            return 100 + 10 * (Math.Max(1, level) - 1);
+        }
+
         private static bool TryCalcDeterministicFormulaHurtInner(DoHurtEffect effect, out long finalDmg)
         {
             finalDmg = 0L;
@@ -1522,6 +1693,23 @@ namespace WemobaLan
             DamageCalculator dc = effect.damageCalculator;
             BattleActor attacker = effect.attacker.IsVaild() ? effect.attacker.battleActor : null;
             BattleActor target = effect.behit.IsVaild() ? effect.behit.battleActor : null;
+
+            // BETT_QianYao_OVER swaps in 1850002..6 only after attack two.
+            // Feed the original physical hit before armor and CriCoe, with one crit roll.
+            if ((sid == 1850000 || sid == 1850001) && effect.phase == 0 && !effect.carrier.bIsBuff &&
+                attacker != null && dc.input.dmgType == MobaSkillData.DamageType.Phy)
+            {
+                List<Buff> buffs = attacker.behavior.lstBuff;
+                for (int i = 0; i < buffs.Count; ++i)
+                {
+                    Buff buff = buffs[i];
+                    if (buff.buffId < 185010 || buff.buffId > 185014 || buff.bFinished || buff.IsInterrupt || buff.bIsStoped) continue;
+                    dc.input.iDmgAddition = BoundedInt((long)dc.input.iDmgAddition + PlumStrikeBase(buff.buffId - 185010));
+                    dc.input.AttackPercent_D4 = BoundedInt((long)dc.input.AttackPercent_D4 + 1000L);
+                    break;
+                }
+                return false;
+            }
 
             // P2 #41 凯文 大招 神圣斩杀 (1410301/1410302): Garen-style true damage execute (slightly lowered).
             // Lv1: 150 + 18% missing HP; Lv2: 260 + 25% missing HP (bypasses armor/MR).
@@ -1902,9 +2090,16 @@ namespace WemobaLan
             return true;
         }
 
-        // Retain the installed hook. Native seal duration and repeated triggers are intentional.
         public static void OnPostAddNewBuffOneShot(AddNewBuffOneShotLocal effect, ActorInfo target)
         {
+            if (WemobaLanSession.IsOfficialRankedMatch() || effect == null || !LiveActor(target) ||
+                effect.ownerBuff == null || effect.ownerBuff.buffId != 190200 || effect.ownerBuff.owner != target ||
+                effect.effectDesc.iIntParam1 != 190201 || effect.ownerBuff.IsFinished() ||
+                !target.behavior.lstBuff.Contains(effect.ownerBuff)) return;
+            // Native casting trigger just applied the stun. Consume this seal before any follow-up cast.
+            ActorInfo giver = effect.ownerBuff.giver;
+            target.behavior.RemoveBuff(effect.ownerBuff, false, true);
+            target.behavior.mBuffMgr.AddBuffDirectly(190202, giver, 1);
         }
 
         /// <summary>
@@ -2058,6 +2253,20 @@ namespace WemobaLan
             }
             int sid = data.iSkillId;
 
+            if (sid == 1720104)
+            {
+                MobaSkillData.SkillEffect hit = data.skillPhase[0].skillEffects[0];
+                const string broken = "/(tar.EN_ATTR_MAGIC_DEF+100>600)";
+                if (!string.IsNullOrEmpty(hit.szFormula) && hit.szFormula.IndexOf(broken, StringComparison.Ordinal) >= 0)
+                {
+                    WemobaBalanceTables.EditSkill(data);
+                    hit = data.skillPhase[0].skillEffects[0];
+                    hit.szFormula = hit.szFormula.Replace(broken, "/(tar.EN_ATTR_MAGIC_DEF+100)>600)");
+                    data.skillPhase[0].skillEffects[0] = hit;
+                }
+                return;
+            }
+
             if (sid == StasisId)
             {
                 WemobaBalanceTables.EditSkill(data);
@@ -2072,6 +2281,29 @@ namespace WemobaLan
                 return;
             }
 
+            // These table edits are staged for both load orders. SkillsReady/SyncMode
+            // swaps the untouched native rows into official ranked matches.
+            if (sid == 1900105 || (sid >= 1900300 && sid <= 1900302))
+            {
+                WemobaBalanceTables.EditSkill(data);
+                bool basic = sid == 1900105;
+                int index = basic ? 1 : 0; // The empowered attack applies 190001 first.
+                MobaSkillData.SkillEffect hit = data.skillPhase[0].skillEffects[index];
+                if (hit.effectType != SkillEffectType.SET_HURT)
+                    throw new InvalidOperationException("Unexpected flower damage phase for " + sid);
+                data.damageType = basic ? MobaSkillData.DamageType.Magic : MobaSkillData.DamageType.Phy;
+                hit.bDmgType = (byte)data.damageType;
+                hit.iPhyCoe = basic ? 17000 : 8000;
+                hit.iMagicCoe = hit.skillEffectCoe = 0;
+                if (!basic)
+                {
+                    hit.param[1] = sid == 1900302 ? 350 : 200;
+                    data.iCoolDown = 150000;
+                    data.fCoolDown = 15f;
+                }
+                data.skillPhase[0].skillEffects[index] = hit;
+                return;
+            }
             if (sid == 1902000 || sid == 1902001)
             {
                 WemobaBalanceTables.EditSkill(data);
@@ -2091,7 +2323,7 @@ namespace WemobaLan
                     for (int e = 0; e < effs.Count; e++)
                     {
                         MobaSkillData.SkillEffect ef = effs[e];
-                        if ((int)ef.effectType == SKILL_EFFECT_SET_HURT && ef.bDmgType == 0 && ef.iPhyCoe == 0 && ef.iMagicCoe > 0)
+                        if (ef.effectType == SkillEffectType.SET_HURT && ef.bDmgType == 0 && ef.iPhyCoe == 0 && ef.iMagicCoe > 0)
                         {
                             ef.iPhyCoe = ef.iMagicCoe;
                             ef.iMagicCoe = 0;
@@ -2188,6 +2420,30 @@ namespace WemobaLan
                 return;
             }
 
+            // EditSkill snapshots the original before publication, including ranked-first loads.
+            if (sid >= 1671100 && sid <= 1671104)
+            {
+                // ActorPosMark and CrossingRangeD4 both use iDist. The 30m/s dash
+                // already sweeps for 4000 D4 (12m). Keep its 4m collision box.
+                WemobaBalanceTables.EditSkill(data);
+                data.iDist = 120000;
+                data.fDist = 12;
+                return;
+            }
+            if (sid >= 1850300 && sid <= 1850302)
+            {
+                // RangeHit #6 inherits phase zero. Replace the 180-degree sector
+                // with the full 6m disk and use the same radius for the indicator.
+                WemobaBalanceTables.EditSkill(data);
+                MobaSkillData.SkillPhase sweep = data.skillPhase[0];
+                sweep.rangeType = MobaSkillData.RangeType.Circle;
+                sweep.rangeParam[0] = 0;
+                data.skillPhase[0] = sweep;
+                data.iDist = sweep.iRange;
+                data.fDist = sweep.fRange;
+                return;
+            }
+
             // P2 #67 吕布 S2 cooldown 12s -> 10s (shield bases doubled in WemobaDataOverlay).
             if (sid >= 1670200 && sid <= 1670204)
             {
@@ -2197,13 +2453,43 @@ namespace WemobaLan
                 return;
             }
 
-            if (!WemobaLanSession.IsOfficialRankedMatch())
+            // Stage both modes before SkillsReady publishes the selected rows.
             {
-                if (sid >= 1380201 && sid <= 1380204)
+                if ((sid >= 1270100 && sid <= 1270104) || (sid >= 1270200 && sid <= 1270204))
                 {
                     WemobaBalanceTables.EditSkill(data);
-                    data.iDist = 94500;
-                    data.fDist = 9.45f;
+                    data.iDist = 110000;
+                    data.fDist = 11f;
+                    if (sid <= 1270104)
+                    {
+                        data.iCoolDown = 50000;
+                        data.fCoolDown = 5f;
+                    }
+                    return;
+                }
+                if (sid >= 1270300 && sid <= 1270302)
+                {
+                    WemobaBalanceTables.EditSkill(data);
+                    List<MobaSkillData.SkillEffect> effects = data.skillPhase[0].skillEffects;
+                    MobaSkillData.SkillEffect umbrella = effects[0];
+                    if (umbrella.effectType != SkillEffectType.SET_HURT)
+                        throw new InvalidOperationException("Unexpected umbrella phase for " + sid);
+                    data.damageType = MobaSkillData.DamageType.Magic;
+                    umbrella.bDmgType = (byte)data.damageType;
+                    umbrella.param[1] = sid == 1270302 ? 240 : 180;
+                    umbrella.skillEffectCoe = 0;
+                    umbrella.iMagicCoe = 1200;
+                    umbrella.iPhyCoe = 2400;
+                    effects[0] = umbrella;
+                    return;
+                }
+                // HeroTimeMove uses Target, SpeedEffect follows its transform. Both
+                // GetIndicatorAttackDist and CrossingRangeD4 read the live iDist.
+                if (sid >= 1380200 && sid <= 1380204)
+                {
+                    WemobaBalanceTables.EditSkill(data);
+                    data.iDist = 104500;
+                    data.fDist = 10.45f;
                     AlignHeaderDamageTypeFromFirstHurt(data);
                     return;
                 }
@@ -2217,22 +2503,43 @@ namespace WemobaLan
                     clone.param[4] = 5000;
                     return;
                 }
+            }
 
+            // Stage the blade rows even if the tables are first loaded in ranked.
+            {
                 bool passive = sid == 1972002 || sid == 1972003;
-                bool dash = sid >= 1970101 && sid <= 1970104;
-                bool pull = sid >= 1970201 && sid <= 1970204;
+                bool dash = sid >= 1970100 && sid <= 1970104;
+                bool pull = sid >= 1970200 && sid <= 1970204;
                 if (passive || dash || pull || (sid >= 1970301 && sid <= 1970302))
                 {
                     WemobaBalanceTables.EditSkill(data);
                     MobaSkillData.SkillEffect hit = data.skillPhase[0].skillEffects[0];
-                    if ((int)hit.effectType != 15) throw new InvalidOperationException("Unexpected damage phase for " + sid);
+                    if (hit.effectType != SkillEffectType.SET_HURT) throw new InvalidOperationException("Unexpected damage phase for " + sid);
+                    if (pull)
+                    {
+                        data.iDist = data.enemyInRange = 50000;
+                        data.fDist = 5f;
+                        for (int p = 0; p < data.skillPhase.Count; ++p)
+                        {
+                            MobaSkillData.SkillPhase phase = data.skillPhase[p];
+                            phase.iRange = 50000;
+                            phase.fRange = 5f;
+                            data.skillPhase[p] = phase;
+                        }
+                    }
+                    if (dash)
+                    {
+                        MobaSkillData.SkillPhase phase = data.skillPhase[0];
+                        phase.iHitTargetMax = Math.Max(4, phase.iHitTargetMax);
+                        data.skillPhase[0] = phase;
+                    }
                     if (passive)
                     {
                         data.iDist = 70000;
                         data.fDist = 7.0f;
                         hit.iPhyCoe = 12000;
                     }
-                    else
+                    else if (sid % 10 != 0)
                     {
                         int rankIndex = sid % 10 - 1;
                         hit.param[1] = dash ? 80 + 40 * rankIndex : pull ? 60 + 35 * rankIndex : 105 + 70 * rankIndex;
@@ -2259,7 +2566,7 @@ namespace WemobaLan
             }
 
             // #46: active ally/self revive mark (5.0s window).
-            if (!WemobaLanSession.IsOfficialRankedMatch() && sid >= 1460300 && sid <= 1460302)
+            if (sid >= 1460300 && sid <= 1460302)
             {
                 WemobaBalanceTables.EditSkill(data);
                 data.skillType = MobaSkillData.SkillType.Normal;
@@ -2340,13 +2647,17 @@ namespace WemobaLan
                 return;
             }
 
-            // 3. #27 地精之神 被动强化普攻炸弹 & 溅射 (1273000, 1273001):
-            // Pure AP mage passive bomb had bDmgType=0 (Physical) instead of 1 (Magic).
+            // The old passive no longer grants a variant attack. Disable both
+            // its direct and splash phases even if a variant was already queued.
             if (sid == 1273000 || sid == 1273001)
             {
                 WemobaBalanceTables.EditSkill(data);
-                data.damageType = MobaSkillData.DamageType.Magic;
-                SetAllHurtDamageType(data, 1);
+                for (int i = 0; i < data.skillPhase.Count; ++i)
+                {
+                    MobaSkillData.SkillPhase phase = data.skillPhase[i];
+                    phase.effectNum = 0;
+                    data.skillPhase[i] = phase;
+                }
                 return;
             }
 
@@ -2365,7 +2676,7 @@ namespace WemobaLan
                         for (int e = 0; e < effs.Count; e++)
                         {
                             MobaSkillData.SkillEffect ef = effs[e];
-                            if ((int)ef.effectType == SKILL_EFFECT_SET_HURT && ef.bDmgType == 0 && ef.iPhyCoe == 0 && ef.iMagicCoe > 0)
+                            if (ef.effectType == SkillEffectType.SET_HURT && ef.bDmgType == 0 && ef.iPhyCoe == 0 && ef.iMagicCoe > 0)
                             {
                                 ef.iPhyCoe = ef.iMagicCoe;
                                 ef.iMagicCoe = 0;
@@ -2398,6 +2709,11 @@ namespace WemobaLan
                 WemobaBalanceTables.EditSkill(data);
                 data.damageType = MobaSkillData.DamageType.Phy;
                 DisableUnintendedPhysicalSkillCrit(data);
+                if (sid >= 1900200 && sid <= 1900204)
+                {
+                    data.iCoolDown = sid == 1900200 ? 100000 : 120000;
+                    data.fCoolDown = sid == 1900200 ? 10f : 12f;
+                }
                 if (sid >= 1620100 && sid <= 1620104)
                 {
                     // The cast circle reads iDist, the fan and both hits read iRange.
@@ -2431,7 +2747,7 @@ namespace WemobaLan
                     for (int e = 0; e < effs.Count; e++)
                     {
                         MobaSkillData.SkillEffect ef = effs[e];
-                        if ((int)ef.effectType == SKILL_EFFECT_SET_HURT && ef.param != null && ef.param.Length > 1 && ef.param[1] == 10)
+                        if (ef.effectType == SkillEffectType.SET_HURT && ef.param != null && ef.param.Length > 1 && ef.param[1] == 10)
                         {
                             ef.param[1] = targetBaseDmg;
                             effs[e] = ef;
@@ -2466,13 +2782,13 @@ namespace WemobaLan
                 sid == 1331001 || sid == 1331002 ||
                 sid == 1340300 || (sid >= 1340500 && sid <= 1340504) ||
                 (sid >= 1350100 && sid <= 1350104) || (sid >= 1350200 && sid <= 1350204) ||
-                (sid >= 1380200 && sid <= 1380204) || (sid >= 1381020 && sid <= 1381022) || (sid >= 1381100 && sid <= 1381104) ||
+                (sid >= 1381020 && sid <= 1381022) || (sid >= 1381100 && sid <= 1381104) ||
                 sid == 1711010 || sid == 1711011 ||
                 sid == 1750000 || sid == 1750001 ||
                 sid == 1800000 || sid == 1800001 || sid == 1802002 || sid == 1802003 ||
                 sid == 1910300 || (sid >= 1911300 && sid <= 1911302) ||
                 (sid >= 1950300 && sid <= 1950302) ||
-                (sid >= 1970200 && sid <= 1970204) || (sid >= 1970300 && sid <= 1970302) || sid == 1972002 || sid == 1972003)
+                sid == 1970300)
             {
                 WemobaBalanceTables.EditSkill(data);
                 AlignHeaderDamageTypeFromFirstHurt(data);
@@ -2488,7 +2804,7 @@ namespace WemobaLan
                 for (int e = 0; e < effs.Count; e++)
                 {
                     MobaSkillData.SkillEffect ef = effs[e];
-                    if ((int)ef.effectType == SKILL_EFFECT_SET_HURT)
+                    if (ef.effectType == SkillEffectType.SET_HURT)
                     {
                         ef.bDmgType = newDmgType;
                         effs[e] = ef;
@@ -2506,7 +2822,7 @@ namespace WemobaLan
                 for (int e = 0; e < effs.Count; e++)
                 {
                     MobaSkillData.SkillEffect ef = effs[e];
-                    if ((int)ef.effectType == SKILL_EFFECT_SET_HURT && ef.bDmgType == 0 && ef.iCriCoe == 0)
+                    if (ef.effectType == SkillEffectType.SET_HURT && ef.bDmgType == 0 && ef.iCriCoe == 0)
                     {
                         ef.iCriCoe = 1;
                         effs[e] = ef;
@@ -2524,7 +2840,7 @@ namespace WemobaLan
                 for (int e = 0; e < effs.Count; e++)
                 {
                     MobaSkillData.SkillEffect ef = effs[e];
-                    if ((int)ef.effectType == SKILL_EFFECT_SET_HURT)
+                    if (ef.effectType == SkillEffectType.SET_HURT)
                     {
                         if (ef.bDmgType == 0)
                         {
@@ -2544,7 +2860,7 @@ namespace WemobaLan
             }
         }
 
-        internal const string FlowerTip = "每4次普通攻击给目标添加1层印记，持续10秒，最多叠加3层。";
+        internal const string FlowerTip = "每4次普通攻击给目标添加1层印记，持续8秒，最多叠加4层。";
 
         private static System.Reflection.FieldInfo _doomHandlers;
         private static Delegate _doomBreak;
@@ -2603,16 +2919,20 @@ namespace WemobaLan
                 return;
             }
             int id = skill.skillData.iSkillId;
+            // 140034 is pure BET_ENDURE_EFFECT(1). Override only this instance's
+            // duration, keeping it independent of the longer Cleanse buff.
+            if (id >= 1850200 && id <= 1850204)
+                skill.owner.behavior.Addbuff(140034, skill.owner, 1, false, 0, 5000, skill.owner);
             // P2 #41 凯文 R (1410300..1410302): cancel S2 spin immediately on cast (modern Garen feel).
             if (id >= 1410300 && id <= 1410302)
             {
                 CancelGarenSpin(skill.owner);
             }
-            // P3 #97 叶晓晓 S1 (1970100..1970104, 1.0s) & R (1970300..1970302, 1.5s):
-            // reuse #23 剑魔's native BET_WUDI_EFFECT (123031, model-free invuln + untargetable).
+            // Give Shadow Raid its own BET_WUDI_EFFECT so return can end it independently.
             if (id >= 1970100 && id <= 1970104 && skill.owner.behavior != null)
             {
-                skill.owner.behavior.AddBuffWithPos(123031, skill.owner, 1, UnityEngine.Vector3.zero, false, 0, 10000, skill.owner, null);
+                MonkeySpeedHook.Install(skill.owner);
+                skill.owner.behavior.mBuffMgr.AddBuffDirectly(197211, skill.owner, 1);
             }
             if (id >= 1970300 && id <= 1970302 && skill.owner.behavior != null)
             {
@@ -2620,9 +2940,17 @@ namespace WemobaLan
             }
             if (id >= 1380100 && id <= 1380104)
             {
-                BeginMonkeyCast(skill.owner);
-                if (skill.owner.iRole == 38) MonkeySpeedHook.Install(skill.owner);
-                skill.owner.behavior.Addbuff(WemobaDataOverlay.MonkeySpeedBuff, skill.owner, 1, false, 0, 15000, skill.owner);
+                StartDecoy(skill.owner);
+                // No attack node is present to release the manual cast lock.
+                skill.owner.battleActor.OnFinishQianYao(id);
+                return;
+            }
+            if (id >= 1270300 && id <= 1270302 && skill.owner.iRole == 27)
+            {
+                MonkeySpeedHook.Install(skill.owner);
+                PassiveState state = StateFor(skill.owner.battleActor);
+                state.RapidReady = skill.owner.battleActor.OwnerBattle.FrameCount;
+                state.RapidEnd = state.RapidReady + 45L;
             }
             if (id == 1380000 || id == 1380001 || (id >= 1381000 && id <= 1381004))
                 EndMonkeyStealth(skill.owner);
@@ -2799,12 +3127,17 @@ namespace WemobaLan
                 }
             }
             if (info.sceneObj == null || !info.sceneObj.activeInHierarchy) return;
-            UnityEngine.Component[] renderers = info.sceneObj.GetComponentsInChildren(typeof(UnityEngine.Renderer), false);
-            for (int i = 0; i < renderers.Length; ++i)
-            {
-                UnityEngine.Renderer r = (UnityEngine.Renderer)renderers[i];
-                HideRenderer(r, null, view);
-            }
+            HideFieldTree(info.sceneObj.transform, view);
+        }
+
+        // Pooled effects can be reparented between frames. Walk live nodes
+        // without allocating a new Component[] or retaining detached children.
+        private static void HideFieldTree(UnityEngine.Transform root, HideController view)
+        {
+            if (!root.gameObject.activeSelf) return;
+            UnityEngine.Renderer renderer = root.GetComponent(typeof(UnityEngine.Renderer)) as UnityEngine.Renderer;
+            if (renderer != null) HideRenderer(renderer, null, view);
+            for (int i = 0; i < root.childCount; ++i) HideFieldTree(root.GetChild(i), view);
         }
 
         private static UnityEngine.Transform monkeyRing;
@@ -2873,9 +3206,11 @@ namespace WemobaLan
             BattleActor me = BattleUitls.GetOwnerControlledActor();
             bool ranked = WemobaLanSession.IsOfficialRankedMatch();
             SyncMonkeyRing(me, ranked);
+            SyncPassiveViews(battle, me, ranked);
             bool marks = rebornViews && !ranked;
-            bool fields = !ranked && WemobaLanSession.IsOnlineGame && !WemobaLanSession.MatchEndReported;
-            if ((marks || fields) && battle != null && battle.ActorManager != null && battle.ActorManager.Actors != null &&
+            bool flowers = !ranked && !WemobaLanSession.MatchEndReported;
+            bool fields = flowers && WemobaLanSession.IsOnlineGame;
+            if ((marks || flowers) && battle != null && battle.ActorManager != null && battle.ActorManager.Actors != null &&
                 me != null && !me.IsInvalid && me.Team != null && me.m_HideController != null)
             {
                 foreach (BattleActor actor in battle.ActorManager.Actors.Values)
@@ -2884,7 +3219,9 @@ namespace WemobaLan
                         HideField((MagicFieldActor)actor, me);
                     if (marks && actor is BattleHero && actor.hasRebornBuff > 0 && !actor.IsInvalid &&
                         !actor.actorInfo.IsCleanUP && !RebornCasting.Contains(actor.ActorId))
-                        WemobaHeroViews.SyncMark(actor, me);
+                        WemobaHeroViews.SyncMark(actor, me, false);
+                    if (flowers && !actor.IsInvalid && actor.actorInfo != null && !actor.actorInfo.IsCleanUP)
+                        WemobaHeroViews.SyncMark(actor, me, true);
                 }
             }
             RestoreFieldViews();
@@ -2963,6 +3300,20 @@ namespace WemobaLan
         {
             if (WemobaLanSession.IsOfficialRankedMatch()) return;
             if (battle == null) return;
+            for (int i = Passives.Count - 1; i >= 0; --i)
+            {
+                PassiveState s = Passives[i];
+                if (s.Actor.OwnerBattle != battle || s.Actor.ActorId != s.Id || s.Actor.actorInfo != s.Info ||
+                    !LiveActor(s.Info) || s.Info.iRole != s.Role) ReleasePassive(i);
+            }
+            for (int i = MonkeyCasts.Count - 1; i >= 0; --i)
+            {
+                MonkeyCast cast = MonkeyCasts[i];
+                if (cast.Owner.OwnerBattle == battle && cast.Owner.ActorId == cast.OwnerId &&
+                    LiveActor(cast.Owner.actorInfo) && cast.Owner.actorInfo.iRole == 38) continue;
+                ReleaseClone(cast);
+                MonkeyCasts.RemoveAt(i);
+            }
             TickCloneMaintenanceForTeam(battle.BlueTeam);
             TickCloneMaintenanceForTeam(battle.RedTeam);
         }
@@ -2973,6 +3324,10 @@ namespace WemobaLan
             List<BattleActor> members = team.Members;
             for (int i = 0; i < members.Count; i++)
             {
+                BattleHero hero = members[i] as BattleHero;
+                if (hero != null && !hero.IsInvalid && hero.actorInfo != null &&
+                    (hero.actorInfo.iRole == 38 || hero.actorInfo.iRole == 27))
+                    TickPassive(hero);
                 BattleClonerActor cloner = members[i] as BattleClonerActor;
                 if (cloner == null || cloner.IsInvalid || cloner.actorInfo == null ||
                     cloner.actorInfo.iRole != 7000 || cloner.actorInfo.IsDead())

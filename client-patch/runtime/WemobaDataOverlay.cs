@@ -54,20 +54,11 @@ namespace WemobaLan
             if (missing) roster.Add(row);
         }
 
-        // SkillDesc still owns its raw TDR byte arrays here, before MobaSkillData.AddPhase.
+        // Preserve the pre-decode hook. Repair only the detached, decoded
+        // effect so ranked retains the verbatim native SkillDesc formula.
         public static void RepairSkillFormula(SkillDesc row)
         {
-            if (row == null || row.iId != 1720104 || row.stDefaultPhase == null ||
-                row.stDefaultPhase.astEffect == null || row.stDefaultPhase.astEffect.Length == 0) return;
-            SkillEffectDesc effect = row.stDefaultPhase.astEffect[0];
-            if (effect == null || effect.szEffectFormula == null) return;
-            string formula = GameDataMgr.GetDBString(effect.szEffectFormula);
-            const string broken = "/(tar.EN_ATTR_MAGIC_DEF+100>600)";
-            if (string.IsNullOrEmpty(formula) || formula.IndexOf(broken, StringComparison.Ordinal) < 0) return;
-            byte[] bytes = Encoding.UTF8.GetBytes(formula.Replace(broken, "/(tar.EN_ATTR_MAGIC_DEF+100)>600)"));
-            byte[] fixedFormula = new byte[Math.Max(effect.szEffectFormula.Length, bytes.Length + 1)];
-            Buffer.BlockCopy(bytes, 0, fixedFormula, 0, bytes.Length);
-            effect.szEffectFormula = fixedFormula;
+            WemobaSkillDescriptions.Capture(row);
         }
 
         // EnergyBuffLocal reads the descriptor every tick and for UI messages,
@@ -101,14 +92,14 @@ namespace WemobaLan
         {
             // Retire an unfinished match before reading the global descriptors again.
             RestoreChargePeriods(chargeBattle);
-            if (!Moba.BattleUitls.IsUNLIMITED()) return;
+            if (WemobaLanSession.IsOfficialRankedMatch() || !Moba.BattleUitls.IsUNLIMITED()) return;
             chargeBattle = battle;
             chargeLocalDriver = Moba.BattleDriver.Instance as Moba.LocalBattleDriver;
             GameDataMgr dm = MAMI.CoreEntry.dataMgr;
             GameData<DataKey1, BaseConfig> configs =
                 (GameData<DataKey1, BaseConfig>)dm.gameTables[typeof(BaseConfig).GetHashCode()];
-            int rate = configs.dataTable[DataKey1.Key(182)].iValue;
-            int minimum = configs.dataTable[DataKey1.Key(183)].iValue;
+            int rate = Math.Max(0, Math.Min(10000, configs.dataTable[DataKey1.Key(182)].iValue));
+            int minimum = Math.Max(0, configs.dataTable[DataKey1.Key(183)].iValue);
             GameData<DataKey1, BuffDescCompress> buffs =
                 (GameData<DataKey1, BuffDescCompress>)dm.gameTables[typeof(BuffDescCompress).GetHashCode()];
             // Collect first. Every descriptor is scaled independently, exactly once.
@@ -155,6 +146,13 @@ namespace WemobaLan
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public static string ActiveDataHash
+        {
+            get { return WemobaLanSession.IsOfficialRankedMatch() ? string.Empty : CompatibilityHash; }
+        }
+
+        // Joining precedes mode selection. Room creation, join and reconnect
+        // must all advertise the same installed rules, including both modes.
+        internal static string CompatibilityHash
         {
             get
             {
@@ -314,8 +312,10 @@ namespace WemobaLan
         {
             List<string> hashLines = new List<string>(baseHashLines);
             hashLines.Add("combat|v26.4|ranked:1|purify:15000:89:1|hook:8500|buff-formulas:2|spawn-hp:120:20|aram:2:1000|gold-per-sec:2|heroes:38:46:54:90:97|hunt:4|arm-recipes:1|fury:13490001|spear:90000|pick:1");
-            // Join precedes mode selection and reconnect compares the same hash. Fingerprint both tables.
             hashLines.Add("combat|138025|total-move-speed:15000:522|stealth:138015-138019:138070-138074:25000:cast|ranked:original");
+            hashLines.Add("combat|hunt-xp:2:4|85:100:110:120:130:1000:crit:140034:5000:circle:60000:finish-on-hit|67:120000:ground-wall|ranked:original");
+            hashLines.Add("combat|hf19-life-refund-d4:38:104500:instant:decoy-locks:marks:25:450000:cdr:spin-refund|27:110000:50000:30000:180:240:1200:2400:25:2500:5000:7500:20000:80000:cdr:30000:3000:120|ranked:original");
+            hashLines.Add("combat|v27-hf19:90:4:80000:magic17000:100000:120000:30000:once:7500:3000:20000:200:350:8000:150000|97:4:7500:50000:130:20000:150:250:350:450:3000:500:80000:30000:7500:100:230:4500:1000:800:10000|ranked:original");
             if (rev > 0 && sha.Length > 0) hashLines.Add("balance_patch|" + rev + "|" + sha);
             SortStringsOrdinal(hashLines);
             StringBuilder sb = new StringBuilder(hashLines.Count * 80);
@@ -418,7 +418,7 @@ namespace WemobaLan
         {
             xmlText = null;
             EnsureInitialized();
-            if (_mapDictOverridePath.Length == 0)
+            if (WemobaLanSession.IsOfficialRankedMatch() || _mapDictOverridePath.Length == 0)
             {
                 return false;
             }
@@ -442,7 +442,7 @@ namespace WemobaLan
         public static string ResolveBevTreeXml(string origXml, int bevId)
         {
             EnsureInitialized();
-            if (_bevTreeCount == 0)
+            if (WemobaLanSession.IsOfficialRankedMatch() || _bevTreeCount == 0)
             {
                 return origXml;
             }
@@ -471,7 +471,7 @@ namespace WemobaLan
         public static byte[] ResolvePvpSpawnerBytes(byte[] origBytes, string mapName, int id)
         {
             EnsureInitialized();
-            if (_spawnerCount == 0 || string.IsNullOrEmpty(mapName))
+            if (WemobaLanSession.IsOfficialRankedMatch() || _spawnerCount == 0 || string.IsNullOrEmpty(mapName))
             {
                 return origBytes;
             }
@@ -516,7 +516,7 @@ namespace WemobaLan
         public static byte[] ResolveTdrBytes(string tableName, byte[] origBytes)
         {
             EnsureInitialized();
-            if (_tdrCount == 0 || string.IsNullOrEmpty(tableName))
+            if (WemobaLanSession.IsOfficialRankedMatch() || _tdrCount == 0 || string.IsNullOrEmpty(tableName))
             {
                 return origBytes;
             }
@@ -544,8 +544,14 @@ namespace WemobaLan
             return origBytes;
         }
 
+        internal static void ClearSkillFlowCache()
+        {
+            SkillFlowCache.Clear();
+        }
+
         public static string ResolveSkillFlowXml(string origXml, string path)
         {
+            if (WemobaLanSession.IsOfficialRankedMatch()) return origXml;
             EnsureInitialized();
             if (_skillFlowCount == 0 || string.IsNullOrEmpty(path))
             {
@@ -688,8 +694,8 @@ namespace WemobaLan
             tipRow.szSkillDesc = new byte[SummonerSkillDesc.LENGTH_szSkillDesc];
             GameDataMgr.StringToDBBytes(tipRow.szSkillDesc, CleanseDescription);
             ApplyBalanceBuffOverrides(buffs);
-            ReapplyArmGroups(dm);
-            // #90: keep the native AttackCount target, icon and 190001 lifetime.
+            ReapplyArmGroups(dm, buffs);
+            // #90: keep the native AttackCount target and icon.
             // Unequal thresholds fire twice, so change both ends of the cycle.
             object table;
             BuffDescCompress flower;
@@ -701,6 +707,11 @@ namespace WemobaLan
                 if (count.bTrigger == (byte)BuffEffectTriggerType.BETT_AttackCount && count.iIntParam1 == 190001)
                     count.iTriggerParam1 = count.iTriggerParam2 = 4;
             }
+            flower = (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, 190001);
+            flower.iBuffTime = 80000;
+            flower.astEffects[0].iIntParam3 = 4; // ModifyVarBuffEffectLocal upper bound
+            SetBuffTime(buffs, 190200, 30000);
+            SetBuffTime(buffs, 190201, 7500);
             // 190300 resets cap 30 first, then decrements tar.assassincoe.
             // Buff.OnExit special-cases type 67 and skips ReleaseHandler on
             // replacement. NEW runs the same trigger-7 RPN via normal OnExit.
@@ -868,7 +879,7 @@ namespace WemobaLan
             }
         }
 
-        private static void ReapplyArmGroups(GameDataMgr dm)
+        private static void ReapplyArmGroups(GameDataMgr dm, Dictionary<DataKey1, BuffDescCompress> buffs)
         {
             // Keep the four native hunt triggers (7160018/19/21/23). Only split unrelated passive groups.
             object rawArm;
@@ -882,10 +893,16 @@ namespace WemobaLan
                     {
                         // EditRow copies the buff records, but the original recipe and text arrays
                         // still belong to the ranked snapshot. Replace them, once per arm.
+                        PVPArmDesc knife = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + 501);
+                        PVPArmDesc blade = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + 521);
                         PVPArmDesc giant = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + 522);
                         giant.ComposePartList = new ushort[] { (ushort)(series + 501), (ushort)(series + 305), 0 };
                         PVPArmDesc magic = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + 523);
                         magic.ComposePartList = new ushort[] { (ushort)(series + 501), (ushort)(series + 103), 0 };
+                        DescribeHunting(knife, buffs);
+                        DescribeHunting(blade, buffs);
+                        DescribeHunting(giant, buffs);
+                        DescribeHunting(magic, buffs);
                         DescribeTotalAttack(magic.astBuffList[1]);
                         PVPArmDesc trinity = (PVPArmDesc)WemobaBalanceTables.EditRow(arms, series + 245);
                         DescribeTotalAttack(trinity.astBuffList[2]);
@@ -911,6 +928,27 @@ namespace WemobaLan
                         ReassignArmPassiveGroup(armTbl.dataTable, series + 9, 14090002, 33, 133);
                         ReassignArmPassiveGroup(armTbl.dataTable, series + 11, 14090002, 33, 133);
                     }
+                }
+            }
+        }
+
+        internal static void DescribeHunting(PVPArmDesc arm, System.Collections.IDictionary buffs)
+        {
+            for (int i = 0; i < arm.bBuffNum; ++i)
+            {
+                PVPArmBuff passive = arm.astBuffList[i];
+                if (passive.iID != 32 || passive.iBuffID == 0) continue;
+                BuffDescCompress buff = (BuffDescCompress)buffs[DataKey1.Key(passive.iBuffID)];
+                for (int j = 0; j < buff.astEffects.Length; ++j)
+                {
+                    BuffEffectDescCompress e = buff.astEffects[j];
+                    if (e.bType != (byte)BuffEffectType.BET_PVP_ADD_HERO_EXP || e.bTrigger != 22 || e.iTriggerParam1 != 2) continue;
+                    string text = GameDataMgr.GetDBString(passive.szDesc);
+                    string bonus = e.iIntParam1 + "额外经验";
+                    text = text.Replace("15额外经验", bonus).Replace("25额外经验", bonus);
+                    passive.szDesc = new byte[PVPArmBuff.LENGTH_szDesc];
+                    GameDataMgr.StringToDBBytes(passive.szDesc, text);
+                    break;
                 }
             }
         }
@@ -1067,6 +1105,20 @@ namespace WemobaLan
         }
 
         internal const int MonkeySpeedBuff = 138025;
+        internal const int DecoyIcon = 138026;
+        internal const int GoblinIcon = 127204;
+
+        // PVPBuff reads icon and tooltip from BuffDesc. Zero table duration
+        // disables the stock wall-clock mask, which cannot account for CDR.
+        private static void AddPassiveIcon(Dictionary<DataKey1, BuffDescCompress> buffs, int id, string icon, string tip)
+        {
+            if (WemobaBalanceTables.EditRow(buffs, id) != null)
+                throw new InvalidOperationException("Passive icon ID already in use: " + id);
+            buffs[DataKey1.Key(id)] = new BuffDescCompress {
+                iId = id, szIcon = GetCompressedStringId(icon), szDesc = GetCompressedStringId(tip),
+                astEffects = new BuffEffectDescCompress[0], astRemove = new BuffRemoveInfoCompress[0]
+            };
+        }
 
         private static void ApplyMonkeyBuffs(Dictionary<DataKey1, BuffDescCompress> buffs, BuffDescCompress speed)
         {
@@ -1109,12 +1161,51 @@ namespace WemobaLan
 
         private static void ApplyBalanceBuffOverrides(Dictionary<DataKey1, BuffDescCompress> buffs)
         {
+            // AddExpBuff pays once per monster including small camp members.
+            // All map variants and server-side clones share these four source rows.
+            foreach (int id in new int[] { 15010003, 15210003, 15220003, 15230003 })
+            {
+                BuffDescCompress hunt = (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, id);
+                BuffEffectDescCompress effect = hunt.astEffects[0];
+                if (effect.bType != (byte)BuffEffectType.BET_PVP_ADD_HERO_EXP || effect.bTrigger != 22 || effect.iTriggerParam1 != 2)
+                    throw new InvalidOperationException("Unexpected hunting effect " + id);
+                effect.iIntParam1 = id == 15010003 ? 2 : 4;
+            }
+
             // Both item procs are self buffs. Keep them out of the debuff category after reload too.
             BuffDescCompress speed = (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, 12450002);
             speed.bCategory = 0;
             ((BuffDescCompress)WemobaBalanceTables.EditRow(buffs, 12450004)).bCategory = 0;
             // Always stage the custom rows. FinishTdr detaches them during ranked reloads.
             ApplyMonkeyBuffs(buffs, speed);
+            // Separate IDs let the return remove only the dash immunity, leaving the ult intact.
+            WemobaBalanceTables.AddBuffCopy(buffs, 123031, 197211, 7500);
+            WemobaBalanceTables.AddBuffCopy(buffs, MonkeySpeedBuff, 197210, 20000).szAction = 0;
+
+            // Use the two native additive ChangeAttrEffect records, without slow, control or child buff.
+            BuffDescCompress exposed = WemobaBalanceTables.AddBuffCopy(buffs, 127021, 190202, 20000);
+            exposed.szAction = 0;
+            exposed.iIsControl = exposed.iContrlType = 0;
+            exposed.astEffects = new BuffEffectDescCompress[] { exposed.astEffects[0], exposed.astEffects[1] };
+            for (int i = 0; i < 2; ++i)
+            {
+                BuffEffectDescCompress rate = exposed.astEffects[i];
+                rate.iIntParam1 = (int)(i == 0 ? AttrType.EN_ATTR_ATK_GET_DMG_RATE : AttrType.EN_ATTR_AP_GET_DMG_RATE);
+                rate.szStringParam1 = GetCompressedStringId("3000");
+                rate.szStringParam2 = 0;
+            }
+            AddPassiveIcon(buffs, DecoyIcon, "h_douzhanshen_skill02", "救命毫毛：生命低于25%时自动施放悟空分身。");
+            AddPassiveIcon(buffs, GoblinIcon, "h_dijingzhishen_p01", "皮奇的玩笑：礼物或奇迹命中时追加真实伤害、眩晕和击退。");
+            for (int id = 127020; id <= 127029; ++id)
+                ((BuffDescCompress)WemobaBalanceTables.EditRow(buffs, id)).iBuffTime = 30000;
+            // Remove both periodic grants and the variant-attack trigger. The
+            // passive skills can still install their native, now inert, controllers.
+            for (int id = 127200; id <= 127203; ++id)
+            {
+                BuffDescCompress bomb = (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, id);
+                bomb.astEffects = new BuffEffectDescCompress[0];
+                bomb.szAction = 0;
+            }
 
             // P2 #72 雷神之锤 R: 10s total heal 30%/50% -> 55%/65% max HP.
             SetBuffFirstEffectFormula(buffs, 172031, "tar.EN_ATTR_MAX_HP*55/1000");
@@ -1131,7 +1222,7 @@ namespace WemobaLan
             SetBuffFirstEffectFormula(buffs, 167023, "410+att.EN_ATTR_MAX_HP/20+att.EN_ATTR_ATK/4");
             SetBuffFirstEffectFormula(buffs, 167024, "500+att.EN_ATTR_MAX_HP/20+att.EN_ATTR_ATK/4");
 
-            // P3 #97 叶晓晓 S2: snappier pull toward center (keep 5s shield duration to prevent near-permanent shield).
+            // #97 S2 pulls toward the center. S2 and the final slash each grant an 8s shield.
             BuffDescCompress pull97;
             if (buffs.TryGetValue(DataKey1.Key(197201), out pull97) && pull97 != null &&
                 pull97.astEffects != null && pull97.astEffects.Length > 0 && pull97.astEffects[0] != null)
@@ -1139,10 +1230,17 @@ namespace WemobaLan
                 pull97 = (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, 197201);
                 pull97.astEffects[0].iIntParam1 = 60000;
             }
-            SetBuffFirstEffectFormula(buffs, 197204, "att.EN_ATTR_ATK*25/100+80");
-            SetBuffFirstEffectFormula(buffs, 197205, "att.EN_ATTR_ATK*25/100+160");
-            SetBuffFirstEffectFormula(buffs, 197206, "att.EN_ATTR_ATK*25/100+280");
-            SetBuffFirstEffectFormula(buffs, 197207, "att.EN_ATTR_ATK*25/100+400");
+            for (int id = 197203; id <= 197209; ++id)
+            {
+                bool ult = id >= 197208;
+                BuffDescCompress shield = ult ? WemobaBalanceTables.AddBuffCopy(buffs, 197203, id, 80000)
+                    : (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, id);
+                shield.iBuffTime = 80000;
+                int basis = ult ? (id == 197209 ? 230 : 100) : 150 + 100 * Math.Max(0, id - 197204);
+                shield.astEffects[0].szStringParam1 = GetCompressedStringId(basis + (ult
+                    ? "+att.EN_ATTR_ATK*45/100+att.EN_ATTR_MAX_HP/10"
+                    : "+att.EN_ATTR_ATK*30/100+att.EN_ATTR_MAX_HP/20"));
+            }
 
             // #46: the active cast already pays mana and starts cooldown. RebornEffect must
             // never look up, charge or reset a second R on the recipient at death.

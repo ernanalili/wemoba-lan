@@ -2,12 +2,15 @@ using System;
 using System.Collections.Generic;
 using MAMI_Logic;
 using Moba;
+using Moba.Skill;
+using MobaResDBMeta;
+using System.Reflection;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
 namespace WemobaLan
 {
-    // Render-only. Geometry is shared until the last visible mark disappears.
+    // Render-only. Meshes are shared for the lifetime of one battle.
     internal static class WemobaHeroViews
     {
         internal const string GoldPrefab = "prefab/dldeffect/shuitianshi_skilla03_buff_gold";
@@ -18,12 +21,13 @@ namespace WemobaLan
             internal Transform Model, Outer, Inner, Glass, Sand;
             internal Material Gold;
             internal int Id;
-            internal bool Seen;
+            internal bool Seen, Flower;
+            internal Transform Top;
         }
 
         private static readonly List<Mark> Live = new List<Mark>();
         private static bool _shaderUnavailable;
-        private static Mesh outer, inner, glass, sand;
+        private static Mesh outer, inner, glass, sand, petals;
         private static readonly List<Vector3> Points = new List<Vector3>();
         private static readonly List<Color> Colors = new List<Color>();
         private static readonly List<int> Indices = new List<int>();
@@ -97,6 +101,29 @@ namespace WemobaLan
             Vector3 side = new Vector3(b.y-a.y, a.x-b.x, 0).normalized * width;
             Quad(a-side*2f, a+side*2f, b+side*2f, b-side*2f, Glow, Glow);
             Quad(a-side, a+side, b+side, b-side, Amber, Light);
+        }
+
+        private static Mesh FullBloom()
+        {
+            // Leave the centre clear for Lanyancike_biaoji_buff_L3.
+            Color blue = new Color(.15f, .36f, 1f, .8f);
+            Color ice = new Color(.69f, 1f, 1f, 1f);
+            for (int i = 0; i < 4; ++i)
+            {
+                float angle = (i + .5f) * Mathf.PI * .5f;
+                Vector3 axis = new Vector3(Mathf.Cos(angle), Mathf.Sin(angle), 0);
+                Vector3 side = new Vector3(axis.y, -axis.x, 0);
+                for (int j = 0; j < 8; ++j)
+                {
+                    float a = j / 8f, b = (j + 1) / 8f;
+                    Vector3 p = axis * (.34f + .42f*a), q = axis * (.34f + .42f*b);
+                    Vector3 u = side * (.125f*Mathf.Sin(a*Mathf.PI));
+                    Vector3 v = side * (.125f*Mathf.Sin(b*Mathf.PI));
+                    Quad(p-u, p+u, q+v, q-v, Color.Lerp(blue, ice, a), Color.Lerp(blue, ice, b));
+                    Quad(p-side*.014f, p+side*.014f, q+side*.014f, q-side*.014f, ice, ice);
+                }
+            }
+            return FinishMesh();
         }
 
         private static Mesh Hourglass()
@@ -184,6 +211,15 @@ namespace WemobaLan
             mark.Model = actor.actorInfo.sceneObj.transform;
             mark.Gold = GoldMaterial();
             if (mark.Gold == null) return;
+            if (mark.Flower)
+            {
+                if (petals == null) petals = FullBloom();
+                mark.Root = new GameObject("__WemobaFullBloom");
+                mark.Glass = Part("Petals", mark.Root.transform, petals, mark.Gold);
+                SubObjectCached bones = (SubObjectCached)mark.Model.GetComponent(typeof(SubObjectCached));
+                if (bones != null) mark.Top = bones.FindSubTransform("e_top");
+                return;
+            }
             if (outer == null)
             {
                 outer = Ring(1.25f, true);
@@ -212,15 +248,17 @@ namespace WemobaLan
             }
         }
 
-        internal static void SyncMark(BattleActor actor, BattleActor me)
+        internal static void SyncMark(BattleActor actor, BattleActor me, bool flower)
         {
             ActorInfo info = actor.actorInfo;
-            if (info.IsDead() || info.attrib.bIsReborn || info.behavior == null ||
+            if (info.behavior == null || info.behavior.mBuffMgr == null || info.behavior.lstBuff == null) return;
+            Buff buff = flower ? info.behavior.GetBuff(190001) : null;
+            if (flower && (buff == null || actor.varHelper == null || actor.varHelper.GetVar("assassincoe") != 4)) return;
+            if (info.IsDead() || info.attrib.bIsReborn ||
                 info.sceneObj == null || !info.sceneObj.activeInHierarchy || info.sceneObjTransform == null ||
                 (actor.m_HideController != null && actor.m_HideController.GetHideStateWithOutGrassDelay(me) == HiddinState.Hiddin))
                 return;
-            Buff buff = null;
-            for (int id = 146040; id <= 146042; ++id)
+            for (int id = 146040; !flower && id <= 146042; ++id)
             {
                 buff = info.behavior.GetBuff(id);
                 if (buff != null && !buff.IsFinished()) break;
@@ -229,12 +267,12 @@ namespace WemobaLan
             Camera cam = WemobaEffectSanitizer.FrameBattleCamera();
             if (cam == null) return;
             int index = 0;
-            while (index < Live.Count && (Live[index].Id != actor.ActorId || Live[index].Model != info.sceneObj.transform ||
+            while (index < Live.Count && (Live[index].Flower != flower || Live[index].Id != actor.ActorId || Live[index].Model != info.sceneObj.transform ||
                    Live[index].Root == null)) ++index;
             if (index == Live.Count)
             {
                 if (_shaderUnavailable) return;
-                Mark created = new Mark();
+                Mark created = new Mark { Flower = flower };
                 bool complete = false;
                 try
                 {
@@ -257,7 +295,6 @@ namespace WemobaLan
                         Points.Clear();
                         Colors.Clear();
                         Indices.Clear();
-                        ReleaseUnusedMeshes();
                     }
                 }
             }
@@ -265,6 +302,14 @@ namespace WemobaLan
             mark.Seen = true;
             Live[index] = mark;
             float t = Time.unscaledTime;
+            if (flower)
+            {
+                mark.Root.transform.position = mark.Top != null ? mark.Top.position + Vector3.up :
+                    info.sceneObjTransform.position + Vector3.up * 3f;
+                mark.Glass.rotation = cam.transform.rotation;
+                mark.Glass.localScale = Vector3.one * (1f + .045f * Mathf.Sin(t * 5f));
+                return;
+            }
             bool urgent = buff.iRestFrames <= 15;
             float pulse = .5f + .5f * Mathf.Sin(t * (urgent ? 24f : 5f));
             float size = 1f + (urgent ? .16f : .035f) * pulse;
@@ -315,12 +360,16 @@ namespace WemobaLan
                 mark.Seen = false;
                 Live[i] = mark;
             }
-            ReleaseUnusedMeshes();
         }
 
-        private static void ReleaseUnusedMeshes()
+        private static void ReleaseMeshes()
         {
-            if (Live.Count == 0 && outer != null)
+            if (petals != null)
+            {
+                Object.Destroy(petals);
+                petals = null;
+            }
+            if (outer != null)
             {
                 Object.Destroy(outer);
                 Object.Destroy(inner);
@@ -330,11 +379,198 @@ namespace WemobaLan
             }
         }
 
+        private const BindingFlags ViewFields = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        private static readonly FieldInfo HeadBar = typeof(UnitHeadInfo).GetField("progressBar", ViewFields);
+        private static readonly FieldInfo NativeSlots = typeof(BuffListCtrl).GetField("buffs", ViewFields);
+        private static readonly FieldInfo EffectObject = typeof(EffectOnActorNode).GetField("effObject", ViewFields);
+        private static readonly Color Ready = new Color(1f, .82f, .22f, .97f);
+
+        private struct Attachment
+        {
+            internal EffectOnActorNode Node;
+            internal SkillFlowHandle Flow;
+            internal BattleActorHandle Target;
+        }
+
+        private static readonly List<Attachment> Attachments = new List<Attachment>();
+
+        internal static void QueueAttachment(EffectOnActorNode node, BattleActor clone)
+        {
+            if (node.graphicObjParent == "Target")
+                Attachments.Add(new Attachment { Node = node, Flow = node.owner.GetHandle(), Target = BattleActorHandle.CreateHandle(clone) });
+        }
+
+        private static void MoveAttachment(Attachment item)
+        {
+            EffectOnActorNode node = item.Node;
+            if (!item.Flow.IsValid() || node.owner != item.Flow.flow || node.bIsEnd ||
+                !item.Target.IsVaild()) return;
+            SkillVar target = node.GetVar("Target");
+            if (target == null || target.GetActor() != item.Target.battleActor) return;
+            GameObject effect = (GameObject)EffectObject.GetValue(node);
+            if (effect == null || ResPoolForNc.instanse == null) return;
+            PoolResItem pool = ResPoolForNc.GetItem(effect);
+            if (pool == null || !pool.bUsing || pool.effectPlayer == null) return;
+            GameObject parent = node.GetFirstPosRot().parent;
+            if (parent != null) pool.effectPlayer.rootBind.bindPointTransform = parent.transform;
+        }
+
+        private sealed class Border
+        {
+            internal GameObject Root;
+            internal bool Seen;
+        }
+
+        private static readonly List<Border> Borders = new List<Border>();
+
+        private static void Edge(GameObject parent, int w, int h, float x, float y)
+        {
+            UITexture edge = (UITexture)NGUITools.AddChild(parent).AddComponent(typeof(UITexture));
+            edge.mainTexture = Texture2D.whiteTexture;
+            edge.depth = 30;
+            edge.color = Ready;
+            edge.width = w;
+            edge.height = h;
+            edge.transform.localPosition = new Vector3(x, y, 0f);
+        }
+
+        // A separate outline leaves the pooled bar's fill, grid and team color intact.
+        internal static void Highlight(ActorInfo actor)
+        {
+            UnitHeadInfo head = actor.headInfo;
+            if (head == null || head.attachedActor != actor) return;
+            UIProgress3 bar = (UIProgress3)HeadBar.GetValue(head);
+            if (bar == null || !bar.gameObject.activeInHierarchy || bar.progressBars.Length == 0) return;
+            AnimProgress3 hp = bar.progressBars[0];
+            DynamicSprite dynamicBar = hp.dynamicBg != null ? hp.dynamicBg : hp.dynamicFore;
+            UIWidget sprite = hp.b;
+            if (sprite == null && hp.progressBar != null) sprite = hp.progressBar.backgroundWidget;
+            if (sprite == null) sprite = hp.f;
+            if (dynamicBar == null && sprite == null) return;
+            Transform anchor = dynamicBar != null ? dynamicBar.transform : sprite.transform;
+            for (int i = 0; i < Borders.Count; ++i)
+            {
+                Border old = Borders[i];
+                if (old.Root == null || old.Root.transform.parent != anchor) continue;
+                old.Seen = true;
+                return;
+            }
+            int w = dynamicBar != null ? Mathf.RoundToInt(dynamicBar.fWidth) : sprite.width;
+            int h = dynamicBar != null ? Mathf.RoundToInt(dynamicBar.fHeight) : sprite.height;
+            if (w <= 0 || h <= 0) return;
+            GameObject root = NGUITools.AddChild(anchor.gameObject);
+            root.name = "PassiveReady";
+            if (dynamicBar == null)
+                root.transform.localPosition = (sprite.localCorners[0] + sprite.localCorners[2]) * .5f;
+            Edge(root, w + 4, 2, 0, h * .5f + 1);
+            Edge(root, w + 4, 2, 0, -h * .5f - 1);
+            Edge(root, 2, h, -w * .5f - 1, 0);
+            Edge(root, 2, h, w * .5f + 1, 0);
+            Borders.Add(new Border { Root = root, Seen = true });
+        }
+
+        private sealed class PassiveSlot
+        {
+            internal PVPBuff Item;
+            internal UITexture Art;
+            internal int Seconds = -1;
+            internal void TextureLoaded(Texture texture) { if (Art != null) Art.mainTexture = texture; }
+            internal void MaterialLoaded(Material material) { if (Art != null) Art.material = material; }
+        }
+
+        private static BuffListCtrl barList;
+        private static PassiveSlot slot;
+        private static List<PVPBuff> native;
+        private static float nextBarScan;
+
+        private static void RemoveSlot()
+        {
+            if (slot != null && slot.Item != null)
+            {
+                slot.Item.gameObject.SetActive(false);
+                Object.Destroy(slot.Item.gameObject);
+            }
+            slot = null;
+        }
+
+        internal static void PassiveIcon(int role, bool rapid, int left, int duration)
+        {
+            if (barList == null || !barList.gameObject.activeInHierarchy)
+            {
+                RemoveSlot();
+                native = null;
+                float now = Time.realtimeSinceStartup;
+                if (now < nextBarScan) return;
+                nextBarScan = now + .5f;
+                barList = Object.FindObjectOfType(typeof(BuffListCtrl)) as BuffListCtrl;
+            }
+            if (barList == null || barList.BuffItemRoot == null || barList.BuffItemPrefab == null) return;
+            int id = role == 27 ? WemobaDataOverlay.GoblinIcon : WemobaDataOverlay.DecoyIcon;
+            if (slot == null || slot.Item == null || slot.Item.id != id)
+            {
+                RemoveSlot();
+                // BuffListCtrl only accepts whitelisted objective buffs. Keep a
+                // sibling native slot so a passive never evicts one of those.
+                GameObject go = NGUITools.AddChild(barList.BuffItemRoot, barList.BuffItemPrefab);
+                PVPBuff widget = (PVPBuff)go.GetComponent(typeof(PVPBuff));
+                widget.SetBuff(id);
+                widget.ResetCD();
+                widget.icon.enabled = false;
+                UITexture icon = (UITexture)NGUITools.AddChild(go).AddComponent(typeof(UITexture));
+                icon.width = widget.icon.width;
+                icon.height = widget.icon.height;
+                icon.depth = widget.icon.depth;
+                slot = new PassiveSlot { Item = widget, Art = icon };
+                BuffDescCompress desc = ActorDataBase.GetBuffDesc(id);
+                HeroResMgr.LoadSkillIcon(desc.GetString(desc.szIcon), slot.TextureLoaded, slot.MaterialLoaded, true);
+            }
+            if (native == null) native = (List<PVPBuff>)NativeSlots.GetValue(barList);
+            int count = 0;
+            for (int i = 0; i < native.Count; ++i)
+                if (native[i] != null && !native[i].IsFree()) ++count;
+            PVPBuff item = slot.Item;
+            item.transform.localPosition = new Vector3(100 - 59 * count, -165f, 0f);
+            item.m_CDMask.fillAmount = left > 0 && duration > 0 ? (float)left / duration : 0f;
+            item.m_CDMask.color = rapid ? Glow : Color.white;
+            int seconds = (int)(((long)left + 14) / 15);
+            if (slot.Seconds != seconds)
+            {
+                slot.Seconds = seconds;
+                item.skillTriggerPointLbl.enabled = true;
+                item.skillTriggerPointLbl.text = seconds == 0 ? "就绪" : seconds.ToString();
+            }
+            item.skillTriggerPointLbl.color = rapid || left == 0 ? Ready : Color.white;
+        }
+
+        internal static void FinishPassives(bool hud, bool ranked)
+        {
+            if (!ranked)
+                for (int i = 0; i < Attachments.Count; ++i) MoveAttachment(Attachments[i]);
+            Attachments.Clear();
+            if (!hud) RemoveSlot();
+            for (int i = Borders.Count - 1; i >= 0; --i)
+            {
+                Border border = Borders[i];
+                if (border.Seen && !ranked) { border.Seen = false; continue; }
+                if (border.Root != null)
+                {
+                    border.Root.SetActive(false);
+                    Object.Destroy(border.Root);
+                }
+                Borders.RemoveAt(i);
+            }
+        }
+
         internal static void Clear()
         {
+            FinishPassives(false, true);
+            barList = null;
+            native = null;
+            nextBarScan = 0;
+            _shaderUnavailable = false;
             for (int i = 0; i < Live.Count; ++i) DestroyMark(Live[i]);
             Live.Clear();
-            EndFrame();
+            ReleaseMeshes();
         }
     }
 }

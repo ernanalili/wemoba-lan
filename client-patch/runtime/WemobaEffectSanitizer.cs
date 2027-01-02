@@ -75,8 +75,9 @@ namespace WemobaLan
             internal TrailRenderer[] Trails;
             internal Renderer[] Renderers;
             internal bool Fog, Guarded;
-            internal bool SpinPrefab;
-            internal BattleActor SpinCaster;
+            internal string PrefabName;
+            internal bool SpinPrefab, BladeGuard;
+            internal BattleActorHandle SpinCaster;
             internal List<SpinNode> SpinNodes;
             internal bool SpinScaled;
         }
@@ -90,7 +91,9 @@ namespace WemobaLan
             {
                 state = new PlayerState();
                 state.Owner = ep;
-                state.SpinPrefab = IsSpinPrefab(ep.gameObject.name);
+                state.PrefabName = ep.gameObject.name;
+                state.SpinPrefab = IsSpinPrefab(state.PrefabName);
+                state.BladeGuard = state.PrefabName.StartsWith("daofengshaonv_skilla02_fire", StringComparison.OrdinalIgnoreCase);
                 state.Systems = ep.sysNeedActive;
                 state.PendingTrails = ep.trailNeedActive;
                 Players[key] = state;
@@ -175,10 +178,11 @@ namespace WemobaLan
         private static void ScaleSpinNodes(PlayerState state, bool enhanced)
         {
             state.SpinScaled = enhanced;
+            float factor = state.BladeGuard ? 1.25f : 1.15f;
             for (int i = 0; i < state.SpinNodes.Count; ++i)
             {
                 SpinNode part = state.SpinNodes[i];
-                if (part.Node != null) part.Node.localScale = enhanced ? part.Original * 1.15f : part.Original;
+                if (part.Node != null) part.Node.localScale = enhanced ? part.Original * factor : part.Original;
             }
         }
 
@@ -200,17 +204,17 @@ namespace WemobaLan
 
         private static void UnbindSpin(PlayerState state)
         {
-            if (state.SpinCaster == null) return;
-            state.SpinCaster = null;
+            if (state.SpinCaster.battleActor == null && !(state.BladeGuard && state.SpinScaled)) return;
+            state.SpinCaster.Clear();
             ResetSpinScale(state);
             state.SpinNodes.Clear();
         }
 
         private static void SyncSpin(PlayerState state)
         {
-            BattleActor caster = state.SpinCaster;
+            BattleActor caster = state.SpinCaster.battleActor;
             if (caster == null) return;
-            if (WemobaLanSession.IsOfficialRankedMatch() || caster.IsInvalid || caster.actorInfo == null ||
+            if (WemobaLanSession.IsOfficialRankedMatch() || !state.SpinCaster.IsVaild() || caster.actorInfo == null ||
                 caster.actorInfo.IsCleanUP || caster.actorInfo.iRole != 38 || caster.actorInfo.IsDead())
             {
                 UnbindSpin(state);
@@ -225,13 +229,18 @@ namespace WemobaLan
             }
             if (state.SpinScaled && ep.bScale && ep.fScaleSize == 1.15f) return;
             ScaleSpinNodes(state, true);
+            ScaleEffect(ep, 1.15f);
+        }
+
+        private static void ScaleEffect(EffectPlayer ep, float scale)
+        {
             // CacheMats instantiated renderer.materials in Awake. Reuse those per-player
             // instances instead of letting OpenScale populate the list from sharedMaterials.
             ep.allMats.Clear();
             for (int i = 0; i < ep.mats.Count; ++i)
                 if (ep.mats[i].mat != null && ep.mats[i].mat.HasProperty("_ScaleSize")) ep.allMats.Add(ep.mats[i].mat);
             ep.selfTrans.localScale = Vector3.one;
-            ep.SetParam(1f, 1.15f);
+            ep.SetParam(1f, scale);
             SyncScaleMaterialsNow(ep);
         }
 
@@ -247,7 +256,7 @@ namespace WemobaLan
             BattleActor actor = movement.OwnerActor;
             if (actor == null || actor.actorInfo == null || actor.actorInfo.iRole != 38) return;
             CacheSpinNodes(state);
-            state.SpinCaster = actor;
+            state.SpinCaster = BattleActorHandle.CreateHandle(actor);
             SyncSpin(state);
         }
 
@@ -422,6 +431,14 @@ namespace WemobaLan
             {
             }
             if (state.SpinPrefab) BindSpin(state, parent);
+            if (state.BladeGuard)
+            {
+                UnbindSpin(state);
+                if (WemobaLanSession.IsOfficialRankedMatch()) return;
+                CacheSpinNodes(state);
+                ScaleSpinNodes(state, true);
+                ScaleEffect(ep, 1.25f);
+            }
         }
 
         /// <summary>
@@ -564,7 +581,7 @@ namespace WemobaLan
             if (ep == null || ep.selfTrans == null || ep.renders == null) return;
             if (BattleUitls.CurrentBattle == null) return;
             PlayerState state = Cached(ep);
-            if (state.SpinCaster != null) SyncSpin(state);
+            if (state.SpinCaster.battleActor != null) SyncSpin(state);
 
             try
             {
@@ -610,7 +627,7 @@ namespace WemobaLan
                         {
                             r.enabled = false;
                             _hiddenByPosition[rid] = true;
-                            LogGuardOnce(ep.gameObject.name, pos, -1f, ls.x, 0, "badPos");
+                            LogGuardOnce(state.PrefabName, pos, -1f, ls.x, 0, "badPos");
                         }
                         continue;
                     }
@@ -645,7 +662,7 @@ namespace WemobaLan
                             psr.enabled = false;
                             _hiddenByNearClip[rid] = true;
                             if (_loggedPrefabs.Count < 32)
-                                LogGuardOnce(ep.gameObject.name, center, zDist, ls.x, mat.renderQueue, "near-clip");
+                                LogGuardOnce(state.PrefabName, center, zDist, ls.x, mat.renderQueue, "near-clip");
                         }
                     }
                     else if (zDist >= NearClipRestoreZ && _hiddenByNearClip.Remove(rid))

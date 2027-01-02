@@ -86,11 +86,6 @@ namespace WemobaLan
 
         private static readonly Dictionary<int, int> InjectedHunt = new Dictionary<int, int>();
 
-        internal static void ResetHuntSkills()
-        {
-            InjectedHunt.Clear();
-        }
-
         // Release only our hidden skill before the item manager can restore a suppressed
         // virtual role (selling a higher priority burn or spellblade, for example).
         internal static void BeforeArmChange(ActorInfo actor)
@@ -398,7 +393,8 @@ namespace WemobaLan
 
         // Native loadouts store six map-independent IDs. Only the local HUD and
         // shop expand these into map goods; AI calls GetRecommendDescList directly.
-        private const int Slots = 6;
+        private const int NativeSlots = 6;
+        private const int Slots = 10;
         private const string UserKey = "wemoba.custom_arm.user.";
         private const string SchemeKey = "wemoba.custom_arm.scheme.";
         private const string SaveEvent = "UI_HeroDefineEquipInfoSave";
@@ -450,12 +446,13 @@ namespace WemobaLan
             BattleActor owner = BattleUitls.GetOwnerControlledActor();
             if (owner == null || owner.IsInvalid || owner.roleID <= 0 || !owner.IsHero()) return null;
             // A pooled BattleActor can change ID. Compare with the ID captured before the switch.
-            bool actorChanged = owner.ActorId != _localActorId;
-            bool changed = actorChanged || owner != _localActor || owner.roleID != _localRole;
+            bool changed = owner.ActorId != _localActorId || owner != _localActor || owner.roleID != _localRole;
             if (!changed && CoreEntry.gameContext.OwnerPlayerID == owner.roleID) return owner;
             CoreEntry.gameContext.OwnerPlayerID = owner.roleID;
-            if (actorChanged)
+            if (changed)
             {
+                if (_editing != null && _shop != null) CloseEditor();
+                _shopActorId = 0;
                 _ownerRefreshPending = _localActor != null;
                 _localActorId = owner.ActorId;
                 _inBattlePreOrderArmId = 0u;
@@ -520,20 +517,43 @@ namespace WemobaLan
             return null;
         }
 
-        private static void SaveUserSlots(int hero, List<uint> slots)
+        // RestoreLocalBuild and the native expert callback write indices 0..5
+        // directly, before notifying our save listener.
+        private static void EnsureNativeSlots(DefineEquipMgr mgr, int hero)
+        {
+            DefineEquipMgr.HeroEquipDetail detail;
+            if (!mgr.HeroDefienEquipDic.TryGetValue(hero, out detail)) return;
+            while (detail.HeroEquipList.Count < NativeSlots) detail.HeroEquipList.Add(0u);
+        }
+
+        private static void SaveUserSlots(int hero, List<uint> slots, int count)
         {
             string prefix = UserKey + hero + ".";
             for (int i = 0; i < Slots; i++)
             {
                 string key = prefix + i;
-                if (PlayerPrefs.GetInt(key, -1) != (int)slots[i]) PlayerPrefs.SetInt(key, (int)slots[i]);
+                // A six-item native echo must not erase an existing tail.
+                if (i >= count && PlayerPrefs.HasKey(key)) continue;
+                int id = i < count && i < slots.Count ? (int)slots[i] : 0;
+                if (PlayerPrefs.GetInt(key, -1) != id) PlayerPrefs.SetInt(key, id);
             }
         }
 
         private static List<uint> UserSlots(int hero)
         {
             string prefix = UserKey + hero + ".";
-            if (!PlayerPrefs.HasKey(prefix + 0)) return DefaultSlots(hero);
+            if (!PlayerPrefs.HasKey(prefix + 0))
+            {
+                DaShenArmDesc expert;
+                if (ActiveScheme(hero, out expert) == 0) return DefaultSlots(hero);
+                if (expert != null)
+                {
+                    List<uint> copy = new List<uint>(Slots);
+                    for (int i = 0; i < Slots; i++)
+                        copy.Add(i < NativeSlots && i < expert.ArmList.Length ? expert.ArmList[i] : 0u);
+                    return copy;
+                }
+            }
             List<uint> slots = new List<uint>(Slots);
             for (int i = 0; i < Slots; i++) slots.Add((uint)PlayerPrefs.GetInt(prefix + i));
             return slots;
@@ -543,7 +563,11 @@ namespace WemobaLan
         {
             List<uint> slots = new List<uint>(Slots);
             CoreEntry.gameContext.DefineEquipMgr.GetRecommendEquipList(1, hero, ref slots);
-            while (slots.Count < Slots) slots.Add(0);
+            while (slots.Count < NativeSlots) slots.Add(0);
+            if (slots.Count > NativeSlots) slots.RemoveRange(NativeSlots, slots.Count - NativeSlots);
+            List<PVPShopRecommendDesc> defaults = ArmDataBase.GetRecommendDescList(hero, 1, 1);
+            for (int i = NativeSlots; i < Slots; i++)
+                slots.Add(defaults != null && i < defaults.Count ? defaults[i].wCustomArmID : 0u);
             return slots;
         }
 
@@ -553,19 +577,33 @@ namespace WemobaLan
         {
             Delegate chain;
             Messenger.eventTable.TryGetValue(SaveEvent, out chain);
-            if (object.ReferenceEquals(chain, _saveListeners)) return;
-            _saveListeners = null;
-            if (chain == null) return;
-            _saveListeners = Delegate.Combine(Delegate.Remove(chain, NativeSave), NativeSave);
-            Messenger.eventTable[SaveEvent] = _saveListeners;
+            if (WemobaLanSession.IsOfficialRankedMatch()) return;
+            if (!object.ReferenceEquals(chain, _saveListeners))
+            {
+                _saveListeners = null;
+                if (chain == null) { ReleaseLobby(); return; }
+                _saveListeners = Delegate.Combine(Delegate.Remove(chain, NativeSave), NativeSave);
+                Messenger.eventTable[SaveEvent] = _saveListeners;
+                BottomHeroDefineEquipCtrl active = null;
+                Delegate[] handlers = chain.GetInvocationList();
+                for (int i = 0; i < handlers.Length; i++)
+                {
+                    BottomHeroDefineEquipCtrl bar = handlers[i].Target as BottomHeroDefineEquipCtrl;
+                    if (bar != null) active = bar;
+                }
+                if (_lobby != null && (active == null || _lobby.Bar != active)) ReleaseLobby();
+                if (_lobby == null && active != null) _lobby = new LobbyBuild(active);
+            }
+            if (_lobby != null && _lobby.Bar != null) _lobby.Tick();
         }
 
         private static void OnNativeBuildSaved(CSCustomArmSaveRes res)
         {
-            if (_writingBuild) return;
+            if (_writingBuild || WemobaLanSession.IsOfficialRankedMatch()) return;
+            if (_lobby != null) _lobby.Hero = 0;
             int hero = res.iHeroID;
             DefineEquipMgr.HeroEquipDetail detail = CoreEntry.gameContext.DefineEquipMgr.HeroDefienEquipDic[hero];
-            if (res.iIsDefaultArm == 1) SaveUserSlots(hero, detail.HeroEquipList);
+            if (res.iIsDefaultArm == 1) SaveUserSlots(hero, detail.HeroEquipList, NativeSlots);
             PlayerPrefs.SetInt(SchemeKey + hero, res.iIsDefaultArm);
             if (res.iIsDefaultArm > 1) detail.IsDefaultArm = 1;
             PlayerPrefs.Save();
@@ -574,6 +612,8 @@ namespace WemobaLan
         public static void EnsureExtraHeroLocalBuildsRestored(DefineEquipMgr mgr)
         {
             if (mgr == null) return;
+            EnsureNativeSlots(mgr, 101);
+            EnsureNativeSlots(mgr, 102);
             mgr.RestoreLocalBuild(101);
             mgr.RestoreLocalBuild(102);
             _expertHero = 0;
@@ -581,11 +621,12 @@ namespace WemobaLan
             foreach (KeyValuePair<int, DefineEquipMgr.HeroEquipDetail> pair in mgr.HeroDefienEquipDic)
             {
                 int hero = pair.Key;
+                EnsureNativeSlots(mgr, hero);
                 DefineEquipMgr.HeroEquipDetail detail = pair.Value;
                 int mark = detail.IsDefaultArm;
                 int stored = PlayerPrefs.GetInt(SchemeKey + hero, -1);
                 if (mark == 1 && stored > 1) continue; // verify six IDs when the tables are available
-                if (mark == 1) SaveUserSlots(hero, detail.HeroEquipList);
+                if (mark == 1) SaveUserSlots(hero, detail.HeroEquipList, NativeSlots);
                 if (stored != mark) PlayerPrefs.SetInt(SchemeKey + hero, mark);
                 if (mark > 1) detail.IsDefaultArm = 1;
             }
@@ -608,6 +649,7 @@ namespace WemobaLan
             DefineEquipMgr mgr = CoreEntry.gameContext.DefineEquipMgr;
             DefineEquipMgr.HeroEquipDetail detail;
             if (!mgr.HeroDefienEquipDic.TryGetValue(hero, out detail)) return 0;
+            EnsureNativeSlots(mgr, hero);
             int mark = detail.IsDefaultArm;
             string key = SchemeKey + hero;
             int stored = PlayerPrefs.GetInt(key, -1);
@@ -620,8 +662,9 @@ namespace WemobaLan
                     DaShenArmDesc option = options[i];
                     if (option.iID != scheme) continue;
                     int j = 0;
-                    while (j < Slots && detail.HeroEquipList[j] == option.ArmList[j]) j++;
-                    if (j == Slots) expert = option;
+                    while (j < NativeSlots && j < detail.HeroEquipList.Count && j < option.ArmList.Length &&
+                        detail.HeroEquipList[j] == option.ArmList[j]) j++;
+                    if (j == NativeSlots) expert = option;
                     break;
                 }
                 detail.IsDefaultArm = 1; // PVPHeroDetailPanelCtrl only recognizes 0 and 1.
@@ -629,29 +672,33 @@ namespace WemobaLan
             }
             if (stored != scheme) PlayerPrefs.SetInt(key, scheme);
             if (scheme == 1 && (stored != 1 || !PlayerPrefs.HasKey(UserKey + hero + ".0")))
-                SaveUserSlots(hero, detail.HeroEquipList);
+                SaveUserSlots(hero, detail.HeroEquipList, NativeSlots);
             return scheme;
         }
 
         private static void SaveBuild(int hero, int scheme, List<uint> slots)
         {
             DefineEquipMgr mgr = CoreEntry.gameContext.DefineEquipMgr;
+            EnsureNativeSlots(mgr, hero);
             // Snapshot the live list before replacing it, including changes made
             // in the native editor while the same scheme stayed selected.
-            if (scheme == 1) SaveUserSlots(hero, slots);
+            if (scheme == 1) SaveUserSlots(hero, slots, Slots);
             else
             {
                 DaShenArmDesc expert;
                 if (ActiveScheme(hero, out expert) == 1)
-                    SaveUserSlots(hero, mgr.HeroDefienEquipDic[hero].HeroEquipList);
+                    SaveUserSlots(hero, mgr.HeroDefienEquipDic[hero].HeroEquipList, NativeSlots);
             }
             PlayerPrefs.SetInt(SchemeKey + hero, scheme);
             _writingBuild = true;
             try
             {
-                mgr.SendSaveDefineHeroEquip(hero, slots, scheme == 0 ? 0 : 1);
+                List<uint> native = new List<uint>(NativeSlots);
+                for (int i = 0; i < NativeSlots; i++) native.Add(i < slots.Count ? slots[i] : 0u);
+                mgr.SendSaveDefineHeroEquip(hero, native, scheme == 0 ? 0 : 1);
                 // A cached, hidden native editor may have echoed its old slots in the synchronous broadcast.
                 mgr.RestoreLocalBuild(hero);
+                PlayerPrefs.Save();
             }
             finally { _writingBuild = false; }
         }
@@ -689,13 +736,12 @@ namespace WemobaLan
             DaShenArmDesc expert;
             int scheme = ActiveScheme(hero, out expert);
             List<PVPShopRecommendDesc> defaults = scheme == 0 ? ArmDataBase.GetRecommendDescList(hero, map, 1) : null;
-            List<uint> custom = scheme == 1 ?
-                CoreEntry.gameContext.DefineEquipMgr.HeroDefienEquipDic[hero].HeroEquipList : null;
+            List<uint> custom = scheme == 1 ? UserSlots(hero) : null;
             List<PVPShopRecommendDesc> targets = new List<PVPShopRecommendDesc>(Slots);
             for (int i = 0; i < Slots; i++)
             {
                 uint id;
-                if (expert != null) id = expert.ArmList[i];
+                if (expert != null && i < NativeSlots && i < expert.ArmList.Length) id = expert.ArmList[i];
                 else if (custom != null) id = custom[i];
                 else if (defaults != null && i < defaults.Count) id = defaults[i].wArmID;
                 else break;
@@ -750,60 +796,286 @@ namespace WemobaLan
             return label;
         }
 
-        private static PVPHeroSelectCtrl _selection;
-        private static UILabel _selectLabel;
-        private static int _selectHero;
+        private static LobbyBuild _lobby;
 
-        internal static void HideSelectBuild()
+        private static void ReleaseLobby()
         {
-            if (_selectLabel != null) _selectLabel.transform.parent.gameObject.SetActive(false);
-            _selectHero = 0;
+            if (_lobby != null) _lobby.Unmount();
+            _lobby = null;
         }
 
-        internal static void UpdateSelectBuild(PVPHeroSelectCtrl ctrl)
+        // The native controller owns the first six IDs and their delete callbacks.
+        // Keep the four extra widgets out of both native lists, including during save echoes.
+        private sealed class LobbyBuild
         {
-            if (WemobaLanSession.IsOfficialRankedMatch())
-            {
-                if (_selectHero != 0) HideSelectBuild();
-                return;
-            }
-            if (ctrl == null || ctrl.stoneCtrl == null || CoreEntry.gameContext == null ||
-                CoreEntry.gameContext.DefineEquipMgr == null) return;
-            int hero = ctrl.heroModel != null ? ctrl.heroModel.heroId : 0;
-            if (hero <= 0)
-            {
-                if (_selectHero != 0) HideSelectBuild();
-                return;
-            }
-            if (_selection != ctrl || _selectLabel == null)
-            {
-                HideSelectBuild();
-                _selection = ctrl;
-                Transform info = ctrl.stoneCtrl.transform.parent;
-                // Right-anchored, just left of SchemeSelectItem and above the two chat rows.
-                Vector3 stone = ctrl.stoneCtrl.transform.localPosition + ctrl.stoneCtrl.curScheme.transform.localPosition;
-                _selectLabel = BuildButton(info.gameObject, info.Find("button").gameObject,
-                    "WemobaBuildSchemeBtn", "", Mathf.RoundToInt(stone.x) - 218,
-                    Mathf.RoundToInt(stone.y) + 26, 174, OnSelectBuild);
-            }
-            bool visible = !ctrl.stoneCtrl.stoneClip.activeInHierarchy;
-            GameObject button = _selectLabel.transform.parent.gameObject;
-            if (button.activeSelf != visible) button.SetActive(visible);
-            if (_selectHero == hero) return;
-            _selectHero = hero;
-            RememberHero(hero);
-            int scheme;
-            _selectLabel.text = "出装：" + SchemeTitle(hero, out scheme);
-        }
+            internal readonly BottomHeroDefineEquipCtrl Bar;
+            internal int Hero;
+            private readonly HeroDefineEquipItemCtrl[] items = new HeroDefineEquipItemCtrl[Slots];
+            private Transform center;
+            private UIEventListener.VoidDelegate nativeClick, nativeSave;
+            private readonly Vector3[] positions = new Vector3[NativeSlots], scales = new Vector3[NativeSlots];
+            private readonly List<UIEventListener> listeners = new List<UIEventListener>();
+            private readonly List<UIEventListener.VoidDelegate> doubleClicks = new List<UIEventListener.VoidDelegate>();
+            private int bound, pending = -1, shownCount = -1;
+            private string counter;
+            private bool editing;
+            private GameObject filledByClick;
+            private float fillTime;
+            private CenterDefineEquipItemCtrl choice;
+            private uint chosenId;
 
-        private static void OnSelectBuild(GameObject go)
-        {
-            if (WemobaLanSession.IsOfficialRankedMatch()) return;
-            UpdateSelectBuild(_selection);
-            if (_selectHero == 0) return;
-            CycleBuild(_selectHero);
-            int scheme;
-            _selectLabel.text = "出装：" + SchemeTitle(_selectHero, out scheme);
+            internal LobbyBuild(BottomHeroDefineEquipCtrl bar) { Bar = bar; }
+
+            private bool Mount()
+            {
+                Transform parent = Bar.transform;
+                PlayerDefineEquipPanelCtrl panel = null;
+                while (panel == null && parent != null)
+                {
+                    panel = parent.GetComponent(typeof(PlayerDefineEquipPanelCtrl)) as PlayerDefineEquipPanelCtrl;
+                    parent = parent.parent;
+                }
+                if (panel == null || panel.CenterRootObj == null) return false;
+                List<GameObject> roots = Bar.HeroEquipRootObjList;
+                Transform first = roots[0].transform;
+                Transform last = roots[NativeSlots - 1].transform;
+                parent = first.parent;
+                // Measure the instantiated prefab including its inactive delete icon.
+                // Use the same coordinate space for both mutually exclusive button groups.
+                Vector3 origin = first.localPosition;
+                Vector3 scale = first.localScale;
+                Bounds cell = NGUIMath.CalculateRelativeWidgetBounds(parent, first, true);
+                Bounds end = NGUIMath.CalculateRelativeWidgetBounds(parent, last, true);
+                float left = Mathf.Min(cell.min.x, end.min.x);
+                float right = Mathf.Max(cell.max.x, end.max.x);
+                Transform[] neighbors = { Bar.HeroIcon.transform, Bar.GroupBtnFirstObj.transform, Bar.GroupBtnSecondObj.transform };
+                for (int i = 0; i < neighbors.Length; i++)
+                {
+                    Bounds b = NGUIMath.CalculateRelativeWidgetBounds(parent, neighbors[i], true);
+                    if (b.max.y <= cell.min.y || b.min.y >= cell.max.y) continue;
+                    if (b.max.x <= cell.center.x && b.max.x <= end.center.x) left = Mathf.Max(left, b.max.x);
+                    if (b.min.x >= cell.center.x && b.min.x >= end.center.x) right = Mathf.Min(right, b.min.x);
+                }
+                float pitch = (right - left) / Slots;
+                if (pitch <= 2f || cell.size.x <= 0f) return false;
+                center = panel.CenterRootObj.transform;
+                float ratio = Mathf.Min(1f, (pitch - 2f) / cell.size.x);
+                nativeClick = UIEventListener.Get(Bar.heroDefineEquipItemCtrlList[0].gameObject).onClick;
+                for (int i = 0; i < Slots; i++)
+                {
+                    Transform root;
+                    if (i < NativeSlots)
+                    {
+                        root = roots[i].transform;
+                        positions[i] = root.localPosition;
+                        scales[i] = root.localScale;
+                        items[i] = Bar.heroDefineEquipItemCtrlList[i];
+                    }
+                    else
+                    {
+                        root = NGUITools.AddChild(parent.gameObject).transform;
+                        GameObject go = NGUITools.AddChild(root.gameObject, Bar.HeroEquipPrefab);
+                        items[i] = (HeroDefineEquipItemCtrl)go.GetComponent(typeof(HeroDefineEquipItemCtrl));
+                    }
+                    float x = cell.center.x < end.center.x ? left + (i + .5f) * pitch : right - (i + .5f) * pitch;
+                    root.localPosition = new Vector3(x - (cell.center.x - origin.x) * ratio, origin.y, origin.z);
+                    root.localScale = scale * ratio;
+                    UIEventListener.Get(items[i].gameObject).onClick = Select;
+                }
+                nativeSave = UIEventListener.Get(Bar.SaveBtnObj).onClick;
+                UIEventListener.Get(Bar.SaveBtnObj).onClick = Save;
+                return true;
+            }
+
+            internal void Unmount()
+            {
+                for (int i = 0; i < listeners.Count; ++i)
+                {
+                    UIEventListener listener = listeners[i];
+                    if (listener == null) continue;
+                    listener.onClick -= Choose;
+                    listener.onDoubleClick = doubleClicks[i];
+                }
+                if (Bar == null || items[0] == null) return;
+                UIEventListener.Get(Bar.SaveBtnObj).onClick = nativeSave;
+                for (int i = 0; i < NativeSlots; ++i)
+                {
+                    Transform root = Bar.HeroEquipRootObjList[i].transform;
+                    root.localPosition = positions[i];
+                    root.localScale = scales[i];
+                    UIEventListener.Get(items[i].gameObject).onClick = nativeClick;
+                }
+                for (int i = NativeSlots; i < Slots; ++i)
+                {
+                    GameObject root = items[i].transform.parent.gameObject;
+                    root.SetActive(false);
+                    UnityEngine.Object.Destroy(root);
+                }
+                if (Bar.HeroID > 0 && Bar.gameObject.activeInHierarchy) Bar.ShowContent(Bar.HeroID);
+            }
+
+            internal void Tick()
+            {
+                if (!Bar.gameObject.activeInHierarchy || Bar.HeroID <= 0) { Hero = 0; return; }
+                if (center == null)
+                {
+                    if (Bar.HeroEquipRootObjList.Count < NativeSlots || Bar.heroDefineEquipItemCtrlList.Count < NativeSlots) return;
+                    if (!Mount()) return;
+                }
+                // New category pages can grow the native pool.
+                while (bound < center.childCount)
+                {
+                    GameObject go = center.GetChild(bound++).gameObject;
+                    if (go.GetComponent(typeof(CenterDefineEquipItemCtrl)) == null) continue;
+                    UIEventListener listener = UIEventListener.Get(go);
+                    listeners.Add(listener);
+                    doubleClicks.Add(listener.onDoubleClick);
+                    listener.onClick += Choose;
+                    listener.onDoubleClick = FillFirstEmpty;
+                }
+                bool modify = Bar.CurOperState == BottomHeroDefineEquipCtrl.OperState.Modify;
+                if (Hero != Bar.HeroID || editing != modify)
+                {
+                    Hero = Bar.HeroID;
+                    editing = modify;
+                    filledByClick = null;
+                    choice = null;
+                    pending = -1;
+                    DaShenArmDesc expert;
+                    int scheme = ActiveScheme(Hero, out expert);
+                    List<uint> user = scheme == 1 || editing ? UserSlots(Hero) : scheme == 0 ? DefaultSlots(Hero) : null;
+                    if (editing && scheme != 1 && PlayerPrefs.HasKey(UserKey + Hero + ".0"))
+                    {
+                        for (int i = 0; i < NativeSlots; i++)
+                        {
+                            if (user[i] == items[i].EquipID) continue;
+                            FillSlot(i, user[i]);
+                        }
+                    }
+                    for (int i = NativeSlots; i < Slots; i++)
+                    {
+                        items[i].ShowContent(i, user == null ? 0u : user[i], Delete);
+                        if (editing) items[i].ShowModifyState();
+                    }
+                    bool custom = editing || scheme == 1;
+                    Bar.EquipEffectNumLb.gameObject.SetActive(custom);
+                    Bar.EquipStateLb.text = custom ? "自定义出装" : scheme == 0 ? "默认出装" : "大神出装";
+                    if (!custom) return;
+                }
+                if (Bar.EquipEffectNumLb.gameObject.activeSelf) Count();
+            }
+
+            private int Count()
+            {
+                int n = 0;
+                for (int i = 0; i < Slots; i++) if (items[i].EquipID != 0) n++;
+                if (n != shownCount)
+                {
+                    shownCount = n;
+                    counter = "(" + n + "/10)";
+                }
+                if (Bar.EquipEffectNumLb.text != counter)
+                {
+                    Bar.EquipEffectNumLb.text = counter;
+                    PauseEffect.MakeGray(Bar.SaveBtnObj, n == 0);
+                }
+                return n;
+            }
+
+            private bool Current()
+            {
+                return _lobby == this && Bar != null && Hero > 0 && Hero == Bar.HeroID &&
+                    editing == (Bar.CurOperState == BottomHeroDefineEquipCtrl.OperState.Modify) &&
+                    !WemobaLanSession.IsOfficialRankedMatch();
+            }
+
+            private void Select(GameObject go)
+            {
+                if (!Current()) return;
+                HeroDefineEquipItemCtrl item = (HeroDefineEquipItemCtrl)go.GetComponent(typeof(HeroDefineEquipItemCtrl));
+                if (item.EquipID != 0)
+                {
+                    nativeClick(go);
+                    choice = null;
+                }
+                else if (!editing) return;
+                else if (choice != null && choice.gameObject.activeInHierarchy && choice.EquipID == chosenId)
+                {
+                    Fill(item.Index, chosenId);
+                    return;
+                }
+                pending = editing ? item.Index : -1;
+                for (int i = 0; i < Slots; i++) items[i].SelectedFlag = i == item.Index;
+            }
+
+            private void Choose(GameObject go)
+            {
+                if (!editing || !Current()) return;
+                choice = (CenterDefineEquipItemCtrl)go.GetComponent(typeof(CenterDefineEquipItemCtrl));
+                if (choice.EquipID == 0 || choice.EquipDesc == null) { choice = null; return; }
+                chosenId = choice.EquipDesc.wArmID;
+                if (pending >= 0)
+                {
+                    filledByClick = go;
+                    fillTime = Time.realtimeSinceStartup;
+                    Fill(pending, chosenId);
+                }
+            }
+
+            private void FillFirstEmpty(GameObject go)
+            {
+                if (!editing || !Current()) return;
+                // NGUI dispatches OnClick before OnDoubleClick.
+                if (go == filledByClick && Time.realtimeSinceStartup - fillTime < .35f)
+                {
+                    filledByClick = null;
+                    choice = null;
+                    return;
+                }
+                CenterDefineEquipItemCtrl item = (CenterDefineEquipItemCtrl)go.GetComponent(typeof(CenterDefineEquipItemCtrl));
+                if (item.EquipID == 0 || item.EquipDesc == null) return;
+                for (int i = 0; i < Slots; i++)
+                    if (items[i].EquipID == 0) { Fill(i, item.EquipDesc.wArmID); break; }
+            }
+
+            private void FillSlot(int i, uint id)
+            {
+                // ChangeEquipFromCenter ignores occupied cells. Update the
+                // widget if the native list write left its visible ID stale.
+                if (i < NativeSlots) Bar.CenterClickChangeHeroEquip(id, i);
+                if (items[i].EquipID != id) items[i].ShowContent(i, id);
+                items[i].ShowModifyState();
+            }
+
+            private void Fill(int i, uint id)
+            {
+                FillSlot(i, id);
+                for (int j = 0; j < Slots; j++) items[j].SelectedFlag = false;
+                pending = -1;
+                choice = null;
+                Count();
+            }
+
+            private void Delete(int i, uint id)
+            {
+                if (!editing || !Current()) return;
+                if (i < NativeSlots || i >= Slots || items[i].EquipID != id) return;
+                items[i].SetDeleteState(0u);
+                if (items[i].SelectedFlag) Messenger.Broadcast("UI_BottomItemDelete");
+                items[i].SelectedFlag = false;
+                if (pending == i) pending = -1;
+                Count();
+            }
+
+            private void Save(GameObject go)
+            {
+                if (!editing || !Current() || Count() == 0) return;
+                List<uint> slots = new List<uint>(Slots);
+                for (int i = 0; i < Slots; i++) slots.Add(items[i].EquipID);
+                SaveBuild(Hero, 1, slots);
+                Hero = 0;
+                Tick();
+            }
         }
 
         private static GameShopingPanelCtrl _shop;
@@ -924,16 +1196,17 @@ namespace WemobaLan
             {
                 GameObject hit = NGUITools.AddChild(_editor);
                 hit.name = "Slot" + (i + 1);
-                hit.transform.localPosition = new Vector3(-316 + i * 76, 0, 0);
+                hit.transform.localPosition = new Vector3(-330 + i * 44, 0, 0);
                 UIWidget widget = (UIWidget)hit.AddComponent(typeof(UIWidget));
-                widget.SetDimensions(72, 76);
+                widget.SetDimensions(44, 76);
                 widget.depth = 34;
                 NGUITools.AddWidgetCollider(hit);
                 UIEventListener.Get(hit).onClick = SelectSlot;
                 _slotButtons[i] = hit;
-                GameObject icon = NGUITools.AddChild(hit, _shop.armShowList[i].gameObject);
+                GameObject icon = NGUITools.AddChild(hit, _shop.armShowList[0].gameObject);
                 icon.name = "Icon";
-                icon.transform.localScale = new Vector3(.76f, .76f, 1f);
+                icon.transform.localPosition = new Vector3(0, 8, 0);
+                icon.transform.localScale = new Vector3(.43f, .43f, 1f);
                 Collider originalHit = (Collider)icon.GetComponent(typeof(Collider));
                 if (originalHit != null) originalHit.enabled = false;
                 Moba.ArmItem item = (Moba.ArmItem)icon.GetComponent(typeof(Moba.ArmItem));
@@ -945,7 +1218,7 @@ namespace WemobaLan
                 ((UISprite)icon.transform.Find("di").GetComponent(typeof(UISprite))).depth = 24;
                 icon.SetActive(true);
                 _slotIcons[i] = item;
-                EditorText(hit, (i + 1).ToString(), -24, -22, 22);
+                EditorText(hit, (i + 1).ToString(), 0, -27, 30);
             }
         }
 
@@ -979,11 +1252,9 @@ namespace WemobaLan
             if (SyncLocalOwnerHeroId() == null || _shopHero != _localRole || _shopActorId != _localActorId) return;
             if (OnAttributePage())
                 _shop.SelectTab(GameShopingPanelCtrl.TabType.Recommend, GameShopingPanelCtrl.SelectTabReason.ChangePage);
+            if (_shop.armShowList == null || _shop.armShowList.Length == 0 || _shop.armShowList[0] == null) return;
             if (_editor == null) CreateEditor();
-            DaShenArmDesc expert;
-            _editing = ActiveScheme(_shopHero, out expert) == 1
-                ? new List<uint>(CoreEntry.gameContext.DefineEquipMgr.HeroDefienEquipDic[_shopHero].HeroEquipList)
-                : UserSlots(_shopHero);
+            _editing = UserSlots(_shopHero);
             _slot = 0;
             for (int i = 0; i < Slots; i++)
             {
@@ -1089,7 +1360,7 @@ namespace WemobaLan
         private static void PutArm(GameObject go)
         {
             if (WemobaLanSession.IsOfficialRankedMatch()) return;
-            if (_editing == null || !SelectedGood() || SyncLocalOwnerHeroId() == null ||
+            if (SyncLocalOwnerHeroId() == null || _editing == null || !SelectedGood() ||
                 _localRole != _shopHero || _shopActorId != _localActorId) return;
             PVPShopDesc item = FindGood(ShopMap(), _lastSelectedDetailArmId, false);
             if (item == null) return;
@@ -1169,10 +1440,17 @@ namespace WemobaLan
         public static void ResetInBattlePreOrder()
         {
             ReleaseShop();
-            HideSelectBuild();
-            _selection = null;
-            _selectLabel = null;
+            ReleaseLobby();
+            Delegate chain;
+            if (_saveListeners != null && Messenger.eventTable.TryGetValue(SaveEvent, out chain))
+            {
+                Messenger.eventTable[SaveEvent] = Delegate.Remove(chain, NativeSave);
+                Messenger.OnListenerRemoved(SaveEvent);
+            }
             _saveListeners = null;
+            _experts.Clear();
+            _expertHero = 0;
+            InjectedHunt.Clear();
             _localActor = null;
             _localActorId = 0;
             _ownerRefreshPending = false;

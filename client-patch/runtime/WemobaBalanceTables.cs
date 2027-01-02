@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using LitJson;
+using Moba;
 using Moba.Skill;
 using MobaResDBMeta;
 
@@ -31,6 +32,14 @@ namespace WemobaLan
             IDictionary table = (IDictionary)change[0];
             if (change[2] == null) table.Remove(change[1]);
             else table[change[1]] = change[2];
+        }
+
+        private static PVPArmBuff[] CopyPassives(PVPArmBuff[] source)
+        {
+            PVPArmBuff[] result = (PVPArmBuff[])CopyRecords(source);
+            for (int i = 0; i < result.Length; ++i)
+                if (result[i] != null) result[i].szDesc = (byte[])result[i].szDesc.Clone();
+            return result;
         }
 
         private static Array CopyRecords(Array source)
@@ -127,6 +136,7 @@ namespace WemobaLan
             }
             pendingSkills.Clear();
             if (official) Swap(skillRows);
+            SyncMode();
         }
 
         internal static bool BeginTdr(IDictionary buffs)
@@ -148,9 +158,21 @@ namespace WemobaLan
             BuffDescCompress buff = work as BuffDescCompress;
             if (buff != null) buff.astEffects = (BuffEffectDescCompress[])CopyRecords(buff.astEffects);
             PVPArmDesc arm = work as PVPArmDesc;
-            if (arm != null) arm.astBuffList = (PVPArmBuff[])CopyRecords(arm.astBuffList);
+            if (arm != null) arm.astBuffList = CopyPassives(arm.astBuffList);
             table[key] = work;
             return work;
+        }
+
+        // Preserve the native string pool on each effect and detach the new ID in ranked.
+        internal static BuffDescCompress AddBuffCopy(Dictionary<DataKey1, BuffDescCompress> table, int source, int id, int duration)
+        {
+            if (EditRow(table, id) != null) throw new InvalidOperationException("Buff ID already in use: " + id);
+            BuffDescCompress buff = (BuffDescCompress)Copy.Invoke(table[DataKey1.Key(source)], null);
+            buff.iId = id;
+            buff.iBuffTime = duration;
+            buff.astEffects = (BuffEffectDescCompress[])CopyRecords(buff.astEffects);
+            table[DataKey1.Key(id)] = buff;
+            return buff;
         }
 
         private static void Swap(ArrayList rows)
@@ -182,7 +204,14 @@ namespace WemobaLan
             if (!ranked) Swap(snapshots);
             official = ranked;
             SkillHandlerMgr.Instance.Reset();
+            // CreateSkill consults the per-driver pool before the static template index.
+            BattleDriver driver = BattleDriver.Instance;
+            if (driver != null && driver.skillFlowMgr != null && driver.skillFlowMgr.GetSkillFlowNum() == 0)
+                driver.skillFlowMgr.Clean();
             SkillFlowMgr.ClearTemplate();
+            WemobaDataOverlay.ClearSkillFlowCache();
+            WemobaShopAndGems.ResetInBattlePreOrder();
+            WemobaSkillTipUi.Reset();
             GameDataMgr dm = MAMI.CoreEntry.dataMgr;
             if (buffTable != null)
             {
@@ -294,9 +323,7 @@ namespace WemobaLan
                 arm = (PVPArmDesc)Copy.Invoke(table[key], null);
                 arm.szDescription = (byte[])arm.szDescription.Clone();
                 arm.ComposePartList = (ushort[])arm.ComposePartList.Clone();
-                arm.astBuffList = (PVPArmBuff[])CopyRecords(arm.astBuffList);
-                for (int i = 0; i < arm.astBuffList.Length; i++)
-                    arm.astBuffList[i].szDesc = (byte[])arm.astBuffList[i].szDesc.Clone();
+                arm.astBuffList = CopyPassives(arm.astBuffList);
                 arm.stSkillInfo = (PVPArmSkill)Copy.Invoke(arm.stSkillInfo, null);
             }
             if (name)
@@ -407,6 +434,10 @@ namespace WemobaLan
                 for (int i = 0; i < staged.Count; i++)
                 {
                     object[] item = (object[])staged[i];
+                    // Buff clones are staged before arms. Use their live values for
+                    // custom hunting passives too, including 9001..9003.
+                    PVPArmDesc arm = item[2] as PVPArmDesc;
+                    if (arm != null) WemobaDataOverlay.DescribeHunting(arm, buffTable);
                     previous.Add(new object[] { item[0], item[1], ((IDictionary)item[0])[item[1]] });
                     Put(item);
                 }

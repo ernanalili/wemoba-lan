@@ -162,6 +162,8 @@ const MAX_CHAT_UTF8_BYTES = 360;
 const CHAT_RATE_WINDOW_MS = 5000;
 const CHAT_RATE_LIMIT = 5;
 
+const CLONE_VOTE_MS = 60_000;
+const CLONE_ADJUST_MS = 15_000;
 const HERO_SELECT_TTL_MS = 10 * 60 * 1000;
 const LOBBY_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes max idle for zombie LOBBY rooms
 const DETACHED_IDLE_TTL_MS = 10 * 60 * 1000; // 10 minutes max idle for detached keep-alive sessions
@@ -580,7 +582,16 @@ function createAramState(): AramRuntimeState {
   return { benches: { 1: [], 2: [] }, byPlayer: new Map() };
 }
 
+interface CloneSelection {
+  phase: 1 | 2;
+  deadlineMs: number;
+  timer: NodeJS.Timeout;
+  fillAi: boolean;
+  randomSeed: number;
+}
+
 export interface Room {
+  clone: CloneSelection | null;
   readonly roomCode: string;
   readonly mode: MatchMode;
   readonly teamSize: number;
@@ -1233,7 +1244,7 @@ export class RoomManager {
       this.electNewHost(room, 'host_disconnected_in_match');
     }
 
-    if (this.tryLaunchReadyBp(room)) return;
+    if (this.tryAdvanceClone(room) || this.tryLaunchReadyBp(room)) return;
     this.broadcastRoomState(room);
 
     if (connectedHumans === 0) {
@@ -1720,6 +1731,7 @@ export class RoomManager {
       createdAtMs: nowMs,
       lastActivityAtMs: nowMs,
       state: 'LOBBY',
+      clone: null,
       heroSelectLocked: hostPlayer.summonerSkill2 === 1,
       heroSelectLockedAtMs: hostPlayer.summonerSkill2 === 1 ? nowMs : null,
       hostPlayerId: playerId,
@@ -1774,6 +1786,7 @@ export class RoomManager {
 
     this.ensureAramPlayer(room, hostPlayer);
     this.rooms.set(roomCode, room);
+    if (room.mapId === 1914 && room.heroSelectLocked) this.beginCloneVote(room, true);
     session.roomCode = roomCode;
     session.playerId = playerId;
 
@@ -1965,7 +1978,7 @@ export class RoomManager {
           room: this.buildRoomSnapshot(room),
         };
         session.sendJson(MsgType.JOIN_ROOM_RESP, resp);
-        this.broadcastRoomState(room);
+        if (!this.tryAdvanceClone(room)) this.broadcastRoomState(room);
         return;
       }
     }
@@ -2283,6 +2296,10 @@ export class RoomManager {
       return;
     }
 
+    if (room.clone?.phase === 2) {
+      session.sendError('HERO_SELECT_LOCKED', '克隆阵容已锁定', MsgType.KICK_PLAYER_REQ);
+      return;
+    }
     const req = parseJsonPayload<KickPlayerReq>(payload);
     const hasTargetSlot = req.target_slot !== undefined;
     const rawTargetPlayerId =
@@ -2406,7 +2423,7 @@ export class RoomManager {
       remainingHumans: this.countHumans(room),
     });
 
-    this.broadcastRoomState(room);
+    if (!this.tryAdvanceClone(room)) this.broadcastRoomState(room);
   }
 
   private drawAramHero(room: Room, aram: AramRuntimeState, state: AramPlayerState): VerifiedBotHeroEntry {
@@ -2574,8 +2591,16 @@ export class RoomManager {
       session.sendError('HERO_SELECT_LOCKED', '选人阶段不可退回等待房间', MsgType.SELECT_HERO_REQ);
       return;
     }
+    const adjusting = room.clone?.phase === 2;
+    // An in-flight vote or cosmetic echo must never confirm the second barrier.
+    if (req.clone_phase === 2 && !adjusting) return;
+    if (adjusting && (req.clone_phase !== 2 || req.hero_id !== player.heroId)) return;
+    if (room.clone && Date.now() >= room.clone.deadlineMs) {
+      this.tryAdvanceClone(room, true);
+      return;
+    }
     let candidateHeroId = player.heroId;
-    if (!room.aram && req.hero_id !== undefined) {
+    if (!adjusting && !room.aram && req.hero_id !== undefined) {
       candidateHeroId = sanitizeNonNegInt(req.hero_id, player.heroId);
       if (candidateHeroId > 0 && !REAL_BOT_HERO_BY_ID.has(candidateHeroId)) {
         this.rejectWithLog(
@@ -2616,7 +2641,7 @@ export class RoomManager {
     if (req.skin_id !== undefined) {
       const skin = sanitizeSkinId(req.skin_id, player.skinId);
       const hero = REAL_BOT_HERO_BY_ID.get(player.heroId);
-      if (!room.aram || skin === 0 || skin === hero?.defaultSkinId || hero?.nonDefaultSkins.includes(skin)) {
+      if ((!room.aram && !adjusting) || skin === 0 || skin === hero?.defaultSkinId || hero?.nonDefaultSkins.includes(skin)) {
         player.skinId = skin;
       }
     }
@@ -2630,7 +2655,7 @@ export class RoomManager {
         player.summonerSkillId,
       );
     }
-    if (req.summoner_skill_2 !== undefined) {
+    if (!adjusting && req.summoner_skill_2 !== undefined) {
       player.summonerSkill2 = sanitizeNonNegInt(
         req.summoner_skill_2,
         player.summonerSkill2,
@@ -2639,6 +2664,7 @@ export class RoomManager {
         room.heroSelectLocked = true;
         room.heroSelectLockedAtMs = Date.now();
         for (const slot of room.slots.values()) this.clearPlayerLobbyGraceTimer(slot);
+        if (room.mapId === 1914) this.beginCloneVote(room, req.fill_ai !== false);
       }
     }
     if (req.stone_ids !== undefined) {
@@ -2647,7 +2673,7 @@ export class RoomManager {
     if (req.nickname !== undefined) {
       player.nickname = sanitizeNickname(req.nickname, player.nickname);
     }
-    if (typeof req.ready === 'boolean') {
+    if (typeof req.ready === 'boolean' && (!room.clone || player.summonerSkill2 === 1)) {
       player.ready = req.ready;
     }
 
@@ -2700,7 +2726,47 @@ export class RoomManager {
       });
     }
 
-    this.broadcastRoomState(room);
+    if (!this.tryAdvanceClone(room)) this.broadcastRoomState(room);
+  }
+
+  private beginCloneVote(room: Room, fillAi: boolean, seed = crypto.randomInt(1, 0x100000000)): void {
+    // Lobby readiness (including the host's implicit ready) is not a vote.
+    for (const p of room.slots.values()) p.ready = false;
+    this.armClonePhase(room, 1, fillAi, seed);
+  }
+
+  private armClonePhase(room: Room, phase: 1 | 2, fillAi: boolean, randomSeed: number): void {
+    this.clearClonePhase(room);
+    const duration = phase === 1 ? CLONE_VOTE_MS : CLONE_ADJUST_MS;
+    const deadlineMs = Date.now() + duration;
+    const timer = setTimeout(() => {
+      if (room.clone?.timer === timer) this.tryAdvanceClone(room, true);
+    }, duration);
+    timer.unref();
+    room.clone = { phase, deadlineMs, timer, fillAi, randomSeed };
+  }
+
+  private clearClonePhase(room: Room): void {
+    if (room.clone) clearTimeout(room.clone.timer);
+    room.clone = null;
+  }
+
+  private tryAdvanceClone(room: Room, expired = false): boolean {
+    const clone = room.clone;
+    if (!clone || this.shuttingDown || room.state !== 'LOBBY') return false;
+    // An expired barrier waits for rejoin or the existing abandonment TTL.
+    // Both rejoin paths acknowledge the socket before advancing the phase.
+    if (this.countConnectedHumans(room) === 0) return false;
+    if (!expired && Date.now() < clone.deadlineMs) {
+      for (const p of room.slots.values()) {
+        if (p.isAi || p.leftExplicitly || !p.connected) continue;
+        if (!p.ready) return false;
+      }
+    }
+    this.clearClonePhase(room);
+    if (clone.phase === 1) this.prepareMatch(room, clone.fillAi, clone.randomSeed);
+    else this.launchPreparedMatch(room, clone.fillAi, clone.randomSeed);
+    return true;
   }
 
   private handleRoomChat(session: ClientSession, payload: Buffer): void {
@@ -2890,6 +2956,8 @@ export class RoomManager {
       return;
     }
 
+    // Neither a host force-start nor an old automatic start can skip a barrier.
+    if (room.clone) return;
     const checkNowMs = Date.now();
     let maxReconnectRemainMs = 0;
     let reconnectingSlot = -1;
@@ -2946,19 +3014,61 @@ export class RoomManager {
         ? req.random_seed >>> 0
         : crypto.randomInt(1, 0x100000000);
 
-    const nowMs = Date.now();
-    room.lastActivityAtMs = nowMs;
+    if (room.mapId === 1914) {
+      room.heroSelectLocked = true;
+      room.heroSelectLockedAtMs = Date.now();
+      player.summonerSkill2 = 1;
+      for (const slot of room.slots.values()) this.clearPlayerLobbyGraceTimer(slot);
+      this.beginCloneVote(room, fillAi, randomSeed);
+      this.broadcastRoomState(room);
+      return;
+    }
+    this.prepareMatch(room, fillAi, randomSeed);
+  }
+
+  private botSlot(slot: number, team: TeamId, heroId: number, skinId: number, summonerSkillId: number): RoomPlayer {
+    return {
+      slot,
+      team,
+      playerId: `ai_slot_${slot}`,
+      account: null,
+      nickname: `超神人机${slot + 1}号`,
+      isAi: true,
+      aiDifficulty: 2,
+      heroId,
+      skinId,
+      summonerSkillId,
+      summonerSkill2: 0,
+      stoneIds: [0, 0, 0, 0, 0, 0],
+      ready: true,
+      loaded: true,
+      connected: true,
+      leftExplicitly: false,
+      joinedOrder: 1000 + slot,
+      disconnectedAtMs: null,
+      disconnectGraceDeadlineMs: null,
+      lobbyGraceTimer: null,
+      lastClientIp: '',
+      autoAiHosted: false,
+      pendingAutoAiRestore: false,
+      voteExcluded: false,
+      pendingVoteActiveRestore: false,
+      session: null,
+    };
+  }
+
+  private prepareMatch(room: Room, fillAi: boolean, randomSeed: number): void {
+    room.lastActivityAtMs = Date.now();
 
     // Clear all lobby disconnect grace timers before transitioning to LOADING;
     // Disconnected participants already in selection keep their slot into loading.
     for (const [slot, p] of Array.from(room.slots.entries())) {
       this.clearPlayerLobbyGraceTimer(p);
-      if (!room.heroSelectLocked && !p.isAi && !p.connected) {
+      if (p.leftExplicitly || (!room.heroSelectLocked && !p.isAi && !p.connected)) {
         room.slots.delete(slot);
       }
     }
 
-    const matchId = `m_${nowMs}_${room.roomCode}_${crypto.randomBytes(4).toString('hex')}`;
     const rng = mulberry32(randomSeed);
 
     // Track used heroes globally across the entire match AND per team so AI bots avoid duplicates globally first.
@@ -3034,34 +3144,7 @@ export class RoomManager {
 
     const createAiSlotPlayer = (slot: number, team: TeamId): RoomPlayer => {
       const picked = pickDeterministicBotHeroAndSkin(team);
-      return {
-        slot,
-        team,
-        playerId: `ai_slot_${slot}`,
-        account: null,
-        nickname: `超神人机${slot + 1}号`,
-        isAi: true,
-        aiDifficulty: 2,
-        heroId: picked.heroId,
-        skinId: picked.skinId,
-        summonerSkillId: pickAiSummonerSkill(rng),
-        summonerSkill2: 0,
-        stoneIds: [0, 0, 0, 0, 0, 0],
-        ready: true,
-        loaded: true,
-        connected: true,
-        leftExplicitly: false,
-        joinedOrder: 1000 + slot,
-        disconnectedAtMs: null,
-        disconnectGraceDeadlineMs: null,
-        lobbyGraceTimer: null,
-        lastClientIp: '',
-        autoAiHosted: false,
-        pendingAutoAiRestore: false,
-        voteExcluded: false,
-        pendingVoteActiveRestore: false,
-        session: null,
-      };
+      return this.botSlot(slot, team, picked.heroId, picked.skinId, pickAiSummonerSkill(rng));
     };
 
     // Preserve human selections (hero_id, skin_id, stone_ids) verbatim.
@@ -3151,13 +3234,27 @@ export class RoomManager {
       const team2Clone = resolveTeamCloneHero(2);
       for (const p of room.slots.values()) {
         const cloneHero = p.team === 1 ? team1Clone : team2Clone;
-        if (cloneHero > 0 && p.heroId !== cloneHero) {
-          p.heroId = cloneHero;
-          p.skinId = 0;
+        const hero = REAL_BOT_HERO_BY_ID.get(cloneHero)!;
+        p.heroId = cloneHero;
+        if (p.skinId !== hero.defaultSkinId && !hero.nonDefaultSkins.includes(p.skinId)) {
+          p.skinId = hero.defaultSkinId;
+        }
+        if (!p.isAi) {
+          p.ready = false;
+          p.summonerSkill2 = 1;
         }
       }
+      this.armClonePhase(room, 2, fillAi, randomSeed);
+      this.broadcastRoomState(room);
+      return;
     }
+    this.launchPreparedMatch(room, fillAi, randomSeed);
+  }
 
+  private launchPreparedMatch(room: Room, fillAi: boolean, randomSeed: number): void {
+    const nowMs = Date.now();
+    room.lastActivityAtMs = nowMs;
+    const matchId = `m_${nowMs}_${room.roomCode}_${crypto.randomBytes(4).toString('hex')}`;
     const roster: MatchRosterEntry[] = [];
     const humanSummaries: string[] = [];
     let humanCount = 0;
@@ -3590,7 +3687,7 @@ export class RoomManager {
       room: this.buildRoomSnapshot(room),
     };
     session.sendJson(MsgType.RECONNECT_RESP, resp);
-    this.broadcastRoomState(room);
+    if (!this.tryAdvanceClone(room)) this.broadcastRoomState(room);
   }
 
   private handleFrameInput(session: ClientSession, payload: Buffer): void {
@@ -4329,7 +4426,7 @@ export class RoomManager {
         p.loaded = false;
         p.summonerSkill2 = 0;
         p.resumeBlocked = false;
-        if (room.aram || room.draftMode) {
+        if (room.aram || room.draftMode || room.mapId === 1914) {
           p.heroId = 0;
           p.skinId = 0;
         }
@@ -4677,7 +4774,13 @@ export class RoomManager {
     if (room.state === 'BP_DRAFT') {
       this.maybeShortenBpTimerForOfflineActiveSlot(room, player.slot);
     }
-    if (this.tryLaunchReadyBp(room)) return;
+    if (room.clone?.phase === 2) {
+      // An explicit detach forfeits this seat. Keep its resolved team hero and
+      // never carry a departed account or a phantom loader into the roster.
+      room.slots.set(player.slot, this.botSlot(player.slot, player.team, player.heroId, player.skinId,
+        pickAiSummonerSkill(mulberry32(room.clone.randomSeed ^ player.slot))));
+    }
+    if (this.tryAdvanceClone(room) || this.tryLaunchReadyBp(room)) return;
     this.broadcastRoomState(room);
 
     if (
@@ -5007,6 +5110,9 @@ export class RoomManager {
       tick_ms: this.config.tickMs,
       match_id: room.matchId,
       current_frame: room.currentFrame,
+      clone_phase: room.clone?.phase,
+      clone_deadline_ms: room.clone?.deadlineMs,
+      server_time_ms: room.clone ? Date.now() : undefined,
       draft_mode: room.draftMode,
       bp: this.buildBpStateView(room),
       aram: room.aram ? this.buildAramStateView(room, room.aram) : undefined,
@@ -5182,6 +5288,7 @@ export class RoomManager {
   }
 
   private clearRoomTimers(room: Room): void {
+    this.clearClonePhase(room);
     this.clearLoadTimer(room);
     this.clearPendingEndMatchTimer(room);
     this.clearBpTimers(room);

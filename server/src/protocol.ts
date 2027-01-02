@@ -276,6 +276,9 @@ export interface RoomSnapshot {
   tick_ms: number;
   match_id: string | null;
   current_frame: number;
+  clone_phase?: 1 | 2;
+  clone_deadline_ms?: number;
+  server_time_ms?: number;
   draft_mode?: boolean;
   bp?: BpStateView | null;
   aram?: AramStateView | null;
@@ -388,6 +391,8 @@ export interface KickPlayerReq {
 }
 
 export interface SelectHeroReq {
+  clone_phase?: 1 | 2;
+  fill_ai?: boolean;
   hero_id?: number;
   skin_id?: number;
   summoner_skill_id?: number;

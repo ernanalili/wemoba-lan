@@ -25,6 +25,18 @@ namespace WemobaLan
             geometry = data;
         }
 
+        internal static string GroundMapName(int id)
+        {
+            switch (id)
+            {
+                case 1902: case 1913: case 1914: return "bigmap";
+                case 1901: return "classicmap";
+                case 1908: case 1915: return "moba4";
+                case 1: return "map1";
+                default: return null;
+            }
+        }
+
         // OnBattleInit clears both geometry and engine, even when consecutive
         // matches use the same WMAP. Never use a previous PvP ID for a PvE stage.
         private static bool TryEnsurePullNav()
@@ -37,7 +49,7 @@ namespace WemobaLan
             Battle battle = BattleUitls.CurrentBattle;
             int id = battle.CreationParams.stageParams.stageID;
             if (id <= 0) id = BattleServerLogicCtrl.iMapID;
-            string map = WemobaAuthNavData.Resolve(id.ToString());
+            string map = GroundMapName(id);
             if (map == null) return false;
             if (geometry == null || geometry.Name != map) BindGeometry(map);
             // Snapshot live buildings and walls without touching native carving.
@@ -212,11 +224,25 @@ namespace WemobaLan
             return FindFreePoint(aim.x,aim.z,-radius,-radius,radius,radius,false,ref limit,ref best,region) || found;
         }
 
+        internal static void RadialKnockback(BattleActor caster, BattleActor target, int distance)
+        {
+            if (!TryEnsurePullNav()) return;
+            LogicVector3 start = target.actorInfo.Transform.position;
+            LogicVector3 origin = caster.actorInfo.Transform.position;
+            long dx = (long)start.x - origin.x, dz = (long)start.z - origin.z;
+            while (Math.Abs(dx) > int.MaxValue || Math.Abs(dz) > int.MaxValue) { dx /= 2; dz /= 2; }
+            LogicVector3 direction = new LogicVector3((int)dx, 0, (int)dz);
+            if (direction.x == 0 && direction.z == 0) direction = caster.actorInfo.Transform.faceToD4;
+            LogicVector3 offset = HorizontalOffsetD4(direction, distance);
+            LogicVector3 goal = new LogicVector3(checked(start.x + offset.x), start.y, checked(start.z + offset.z));
+            target.SetActorPosition(SkillLandingD4(start, goal, distance, false));
+        }
+
         internal static LogicVector3 SkillLandingD4(LogicVector3 src, LogicVector3 dst, int range = 0,
             bool crossTerrain = true)
         {
             // Keep the budget centered on the actual cast origin, even during overlapping moves.
-            long dx = dst.x-src.x, dz = dst.z-src.z;
+            long dx = (long)dst.x-src.x, dz = (long)dst.z-src.z;
             long sq = dx*dx+dz*dz;
             if (sq == 0) return src;
             int length = (int)ISqrt64Hooks(sq);

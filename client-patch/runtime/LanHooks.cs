@@ -3035,6 +3035,16 @@ namespace WemobaLan
             return range > 0 && GetCenterDistanceD4(owner, aim) <= range;
         }
 
+        internal static void RedirectDecoyAim(BattleActor enemy, BattleActor owner, BattleActor clone)
+        {
+            enemy.curAim = clone;
+            int picked;
+            if (PickedHeroes.TryGetValue(enemy.ActorId, out picked) && picked == owner.ActorId)
+                PickedHeroes[enemy.ActorId] = clone.ActorId;
+            if (!WemobaLanSession.IsOnlineGame && _explicitUserLockedTargetId == owner.ActorId)
+                _explicitUserLockedTargetId = clone.ActorId;
+        }
+
         private static bool HasPickedHero(BattleActor owner)
         {
             BattleActor aim = owner.curAim;
@@ -3614,7 +3624,6 @@ namespace WemobaLan
 
         public static void RepairSkillFormula(SkillDesc row)
         {
-            WemobaSkillDescriptions.Capture(row);
             WemobaDataOverlay.RepairSkillFormula(row);
         }
 
@@ -3808,7 +3817,11 @@ namespace WemobaLan
 
         public static void OnDoHurtAfterTriggerActorBehit(Moba.Skill.DoHurtEffect effect)
         {
-            if (!WemobaLanSession.IsOfficialRankedMatch()) TryTriggerEquipmentBurnForSummonChildSkill(effect);
+            if (!WemobaLanSession.IsOfficialRankedMatch())
+            {
+                TryTriggerEquipmentBurnForSummonChildSkill(effect);
+                WemobaHeroFixes.OnRadialHit(effect);
+            }
             if (effect.dmg != 0L || effect.absorbHurt <= 0 || effect.effectType == SkillEffectType.SET_CURESKILL ||
                 !effect.behit.IsVaild() || !effect.attacker.IsVaild()) return;
             BattleHero victim = effect.behit.battleActor as BattleHero;
@@ -4622,16 +4635,10 @@ namespace WemobaLan
 
         public static bool InterceptOnlineCreateLockInput(Mediator mediator, BattleInputArgs_Lock.LockType lockType)
         {
-            return WemobaCustomHudLayout.Editing || CreateBasicLock(mediator, lockType, 0);
+            return WemobaCustomHudLayout.Editing || CreateBasicLock(mediator, lockType);
         }
 
-        internal static void AttackGroup(int group)
-        {
-            if (WemobaWildRiftTargeting.InBattle && !WemobaCustomHudLayout.Editing)
-                CreateBasicLock(V.M, BattleInputArgs_Lock.LockType.LockDogFace, group);
-        }
-
-        private static bool CreateBasicLock(Mediator mediator, BattleInputArgs_Lock.LockType lockType, int group)
+        private static bool CreateBasicLock(Mediator mediator, BattleInputArgs_Lock.LockType lockType)
         {
             bool online = WemobaLanSession.IsOnlineGame;
             if (!online && lockType != BattleInputArgs_Lock.LockType.LockAny &&
@@ -4735,9 +4742,9 @@ namespace WemobaLan
             int lt = (int)lockType;
             BattleActor chosen = null;
             bool pendingPick = false;
-            bool isThreeBtnStyle = group != 0 || (SkillHandlerMgr.Instance != null &&
+            bool isThreeBtnStyle = SkillHandlerMgr.Instance != null &&
                                     SkillHandlerMgr.Instance.isBtnSwitch &&
-                                    SkillHandlerMgr.Instance.btnSwitchStyle == 1);
+                                    SkillHandlerMgr.Instance.btnSwitchStyle == 1;
             int atkRangeTolGlobal = atkRange + 5000;
 
             BattleActor active = LocalTarget(myActor);
@@ -4860,24 +4867,7 @@ namespace WemobaLan
                         AddUniqueCandidate(_lockCandidateScratch, _lockBuildingScratch[i]);
                 }
 
-                if (group == 0)
-                    chosen = PickNextUnvisitedTarget(_lockCandidateScratch, _onlineVisitedDogfaceIds, _onlineVisitedDogfaceTimes, anchorId);
-                else
-                {
-                    List<BattleActor> pool = group == 1 ? _lockMinionScratch : _lockBuildingScratch;
-                    int nearest = int.MaxValue;
-                    for (int i = 0; i < pool.Count; i++)
-                    {
-                        BattleActor candidate = pool[i];
-                        if (!CanBasicAttackSeek(myActor, candidate)) continue;
-                        int distance = ActorAIUtils.GetTargetDistance(myActor, candidate);
-                        if (chosen == null || distance < nearest || (distance == nearest && candidate.ActorId < chosen.ActorId))
-                        {
-                            chosen = candidate;
-                            nearest = distance;
-                        }
-                    }
-                }
+                chosen = PickNextUnvisitedTarget(_lockCandidateScratch, _onlineVisitedDogfaceIds, _onlineVisitedDogfaceTimes, anchorId);
             }
             else if (lt == 0)
             {
@@ -4908,8 +4898,7 @@ namespace WemobaLan
 
             if (chosen == null)
             {
-                string message = group == 2 ? "附近没有可攻击的防御塔或基地" :
-                    group == 1 ? "附近没有可攻击的小兵或野怪" : CoreEntry.dataMgr.GetString("1016");
+                string message = CoreEntry.dataMgr.GetString("1016");
                 if (string.IsNullOrEmpty(message))
                     message = lt == 1 ? "附近没有可攻击的敌方英雄" : "附近没有可攻击的小兵或防御塔";
                 TipsMgr.ShowTransParentTips(message, new Color(0.99607843f, 0.99607843f, 0.99607843f),
@@ -5043,6 +5032,7 @@ namespace WemobaLan
         {
             WemobaBalanceTables.SyncMode();
             WemobaHeroFixes.BindBattleEvents(!WemobaLanSession.IsOfficialRankedMatch());
+            WemobaSkillTipUi.Reset();
             WemobaCameraSwipe.BeginBattle();
             WemobaDataOverlay.BeginChargePeriods(battle);
             _isHoldingAllyAvatar = false;
@@ -5058,7 +5048,6 @@ namespace WemobaLan
             WemobaSkillCancelFix.ResetMatchState();
             WemobaShopAndGems.ResetInBattlePreOrder();
             WemobaSurrenderAndModeRules.OnBattleReset();
-            WemobaShopAndGems.ResetHuntSkills();
             ResetOnlineBattleHooksState();
             EnsureBattleEffectPoolCaps();
             WemobaBattleMapTheme.CleanupBattleTheme();
@@ -6081,7 +6070,8 @@ namespace WemobaLan
 
         public static void OnBattleComplete(Battle battle)
         {
-            WemobaHeroFixes.BindBattleEvents(false);
+            WemobaHeroFixes.ResetMatchTransientState();
+            WemobaSkillTipUi.Reset();
             WemobaCameraSwipe.EndBattle();
             WemobaDataOverlay.RestoreChargePeriods(battle);
             WemobaInputBuffer.ResetForBattle();
@@ -11083,6 +11073,7 @@ namespace WemobaLan
             {
                 return WemobaLanSession.IsOnlineGame;
             }
+            if (deadActor is BattleHero) WemobaHeroFixes.EndHeroLife(deadActor);
             if (!WemobaLanSession.IsOnlineGame &&
                 (IsOfflineNonPvpMode(deadActor.OwnerBattle) || BattleUitls.IsArenaMode()))
             {
@@ -12784,6 +12775,9 @@ namespace WemobaLan
         {
             long x = dir.x, z = dir.z;
             if (x == 0 && z == 0) return default(LogicVector3);
+            // The diagonal (MinValue, MinValue) is the sole Int32 pair whose
+            // squared length exceeds Int64. Halving preserves its direction.
+            if (x == int.MinValue && z == int.MinValue) { x /= 2; z /= 2; }
             // Keep sub-centimetre aim vectors precise without exceeding Int64.
             if (x*x + z*z < 10000L * 10000L) { x *= 10000; z *= 10000; }
             long square = x*x + z*z;
@@ -13161,6 +13155,8 @@ namespace WemobaLan
         {
             if (WemobaLanSession.IsOfficialRankedMatch()) return origXml;
             string xml = WemobaDataOverlay.ResolveSkillFlowXml(origXml, path);
+            if (xml != null && path != null && path.IndexOf("gelumen_buff01", StringComparison.OrdinalIgnoreCase) >= 0)
+                return xml.Replace("att.assassincoe == 3", "att.assassincoe &gt;= 3");
             if (xml != null && path != null &&
                 path.IndexOf("h_douzhanshen_skilla03_fire1", StringComparison.OrdinalIgnoreCase) >= 0)
                 return WemobaDataOverlay.MonkeySpinXml(xml, path);
@@ -13905,7 +13901,8 @@ namespace WemobaLan
         public static void OnLocalDriverDeInit()
         {
             WemobaCameraSwipe.EndBattle();
-            WemobaHeroFixes.BindBattleEvents(false);
+            WemobaHeroFixes.ResetMatchTransientState();
+            WemobaShopAndGems.ResetInBattlePreOrder();
             WemobaDataOverlay.EndLocalChargePeriods();
             WemobaSuperCreepSystem.Reset();
             WemobaInputBuffer.ResetForBattle();

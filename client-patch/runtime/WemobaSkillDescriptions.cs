@@ -267,7 +267,7 @@ namespace WemobaLan
         static bool IsHeroSkill(int id)
         {
             int slot = id % 10000;
-            return id == 9000006 || (id >= 1000000 && id < 2000000 &&
+            return Reworked(id) || id == 9000006 || (id >= 1671100 && id <= 1671104) || (id >= 1000000 && id < 2000000 &&
                 ((slot >= 101 && slot <= 104) || (slot >= 201 && slot <= 204) ||
                  slot == 301 || slot == 302 || slot == 2001));
         }
@@ -282,9 +282,18 @@ namespace WemobaLan
             return serverText.ContainsKey(id);
         }
 
+        static bool Reworked(int id)
+        {
+            int group = id / 10;
+            return group == 127010 || group == 127020 || group == 127030 || group == 127200 ||
+                group == 127300 || group == 138010 || group == 138020 || group == 138030 ||
+                group == 190010 || group == 190020 || group == 190030 || group == 190200 ||
+                group == 197010 || group == 197020 || group == 197030 || group == 197200;
+        }
+
         static string Summary(int id)
         {
-            if (HasServerTip(id)) return serverText[id];
+            if (HasServerTip(id) && !Reworked(id)) return serverText[id];
             string text;
             if (!originals.TryGetValue(id, out text) || string.IsNullOrEmpty(text)) nativeTips.TryGetValue(id, out text);
             switch (id / 10)
@@ -293,24 +302,42 @@ namespace WemobaLan
                 case 146030: return "轻点标记自身，拖至头像标记友方英雄。" + Seconds(146040 + id % 10) + "内死亡原地复活，恢复" +
                     (id == 1460302 ? "60%" : "40%") + "最大生命及100%法力，降低周围敌人50%移动速度和30%攻击速度，持续5秒。自身死亡时若大招未处于冷却且蓝量充足，自动消耗法力并进入冷却复活自身。";
                 case 146200: return "提升附近友方部队攻速和移速。自身死亡时若大招未处于冷却且蓝量充足，自动消耗法力并进入冷却复活自身。";
-                case 197010: return "突袭最多4个不同目标并沉默，最后回到首个目标处。期间无敌1秒。";
-                case 197020: return "强力拉扯周围敌人并获得护盾。";
-                case 197030: return "对周围敌人连斩4段，期间无敌1.5秒。";
-                case 197200: return "每命中4次触发拔刀斩，攻击前方" + F.D4(skills[DataKey1.Key(1972002)].iDist) + "米扇形区域。";
+                case 197010: return "突袭首个目标，再优先攻击其落点周围5米内的其他不同敌人。敌人不足时，剩余攻击回到首个目标。共4击，每击沉默敌人。0.75秒内返回首次落点，突袭期间无敌，返回后总移速提高30%，持续2秒。";
+                case 197020: return "将周围5米内的敌人拉向自己，并获得护盾。";
+                case 197030: return "对周围敌人连斩4段，自身无敌1.5秒。最后一击获得护盾，并将命中的敌人向外击退3米、眩晕0.75秒。野怪和建筑免疫击退。";
+                case 197200: return "每命中4次触发拔刀斩，攻击前方" + F.D4(skills[DataKey1.Key(1972002)].iDist) +
+                    "米扇形区域。每次出刀回复8%最大生命，并使三个主动技能的剩余冷却各缩短1秒。命中多人只触发一次。";
                 case 154030: return "锁定目标，1.7秒后射出箭矢并晕眩目标。";
-                case 190200: return "每4次普攻叠加一层印记，最多3层，持续" + Seconds(190001) + "。";
-                case 190020: return "造成伤害并叠加一层印记，封印" + Seconds(190200) + "，期间目标施法会晕眩" + Seconds(190201) + "。";
-                case 138020: return "筋斗云突进至目标处，伤害周围敌人并提升自身攻速。";
+                case 190200: return WemobaHeroFixes.FlowerTip + "满层时显示四瓣花。";
+                case 190010: return id == 1900105 ? "强化普攻，给目标添加1层印记。" :
+                    "冲刺并隐身，" + Seconds(190101) + "内的下一次普攻获得强化，并给目标添加1层印记。";
+                case 190020: return "造成伤害并添加1层印记，封印目标" + Seconds(190200) + "。目标首次施放技能时消耗封印，眩晕" +
+                    Seconds(190201) + "，同时使其受到的物理和法术伤害提高30%，持续" + Seconds(190202) + "。";
+                case 190030: return "冲向目标造成物理伤害。若目标有印记，消耗1层并立即重置往生花的冷却。";
+                case 127010: return "向目标发射炸弹，命中时可触发皮奇的玩笑。";
+                case 127020: return "使目标周围的敌人虚化3秒，无法普攻但可以施法，移动速度降低，受到的法术伤害增加。";
+                case 127030: return "向目标投掷在敌人之间弹跳的伞弹，每次命中都可触发皮奇的玩笑。施放后3秒内总移速提高20%，被动立即就绪，冷却固定为0.3秒。";
+                case 127200:
+                case 127300: return "每8秒（受冷却缩减影响），皮奇的礼物或皮奇的奇迹下一次命中额外造成25 + 25%法术强度 + 50%攻击力的真实伤害，眩晕0.75秒并向外击退2米。野怪和建筑免疫击退。";
+                case 138020: return "向10.45米内的目标突进，伤害周围敌人并提升自身攻速。";
                 case 138010:
                     if (!buffs.ContainsKey(DataKey1.Key(WemobaDataOverlay.MonkeySpeedBuff))) return text;
-                    return "隐身并留下假身，持续" + Seconds(138015 + id % 10) + "，假身承伤减半（50%）。移速变为（基础移速+额外移速）×150%，上限522，持续" + Seconds(WemobaDataOverlay.MonkeySpeedBuff) + "。闪现不破隐。到期、假身空血爆炸、主动普攻或施放筋斗云、棍影千叠时破隐。";
-                case 138030: return text + "。分身强化使金箍棒变大期间，范围增加15%至5.75米。";
+                    return "立即隐身，留下假身承接敌方锁定、追踪弹道和可转移的负面印记，持续" + Seconds(138015 + id % 10) + "，假身承伤减半（50%）。移速变为（基础移速+额外移速）×150%，上限522，持续" + Seconds(WemobaDataOverlay.MonkeySpeedBuff) + "。闪现不破隐。到期、假身空血爆炸、主动普攻或施放筋斗云、棍影千叠时破隐。被动·救命毫毛：生命低于25%时自动施放，不耗蓝且独立冷却45秒（受冷却缩减影响）。";
+                case 138030: return text + "。分身强化使金箍棒变大期间，范围增加15%至5.75米。救命毫毛触发时中断旋转，按未完成的时长比例返还当前大招冷却。";
                 case 123020: return "召唤分身，优先攻击刃闪的目标。";
                 case 141030: return "立即中断二技能旋转，斩杀目标。";
                 case 139020:
                 case 139030: return text + "。使现有分身剩余时间至少为6秒。";
                 case 172030: return "持续治疗自身并提升移速。";
+                case 167010: return "投出方天画戟。再次施放可冲向" + F.D4(skills[DataKey1.Key(id + 1000)].iDist) +
+                    "米内的画戟，击飞沿途敌人并降低其护甲。";
+                case 167110: return "冲向方天画戟，击飞沿途敌人并降低其护甲。";
                 case 167020: return "被动提升攻速。主动使攻速加成翻倍，获得护盾并减速周围敌人。";
+                case 167030: return "跃向敌方英雄，在目标脚下形成持续3.5秒的环形障碍。目标被击飞时，障碍仍在地面生成。再次施放可撤销障碍。";
+                case 185010: return "接下来三次普攻加速。第三击造成额外伤害并击飞敌人，回复自身生命并缩短其他技能冷却。";
+                case 185020: return "施放时获得0.5秒强霸体。冲向目标并减速周围敌人，提升自身攻击力。";
+                case 185030: return "横扫周围" + F.D4(skills[DataKey1.Key(id)].iDist) +
+                    "米内的敌人并击飞，提升自身护甲和魔抗。命中后可立即移动、普攻或施法。";
             }
             return text;
         }
@@ -359,7 +386,7 @@ namespace WemobaLan
             return (basis == 0 ? "" : basis + " + ") + "（" + formula + (live.Length == 0 ? "" : " = " + live) + "）";
         }
 
-        static readonly A[] variables = { A.EN_ATTR_MAX_HP, A.EN_ATTR_HP, A.EN_ATTR_ATK, A.EN_ATTR_MAGIC_DEF,
+        internal static readonly A[] variables = { A.EN_ATTR_MAX_HP, A.EN_ATTR_HP, A.EN_ATTR_ATK, A.EN_ATTR_MAGIC_DEF,
             A.EN_ATTR_MAGIC, A.EN_ATTR_ARMOR, A.EN_ATTR_MOVE_SPEED, A.EN_ATTR_MAX_MP, A.EN_ATTR_SKILL_EFFECT };
 
         // Parse the linear terms only. Never evaluate combat RPN, assignments or target state.
@@ -491,8 +518,9 @@ namespace WemobaLan
             string value = Sum(basis, formula, live);
             if (missing != 0) value += " + 目标已损生命" + F.Percent(missing);
             else if (live.Length != 0) note += (e.bDmgType == 2 ? "（约" : "（减伤前约") + total + "）";
+            if (id / 10 == 197010) return "每击 " + value + kind + note;
             if (id / 10 == 197030)
-                return "每段 " + value + kind + note + "，4段共" + basis * 4 + " + " + Color(A.EN_ATTR_ATK, F.Percent(e.iPhyCoe * 4) + "物理加成");
+                return "每段 " + value + kind + note + "，4段共" + basis * 4L + " + " + Color(A.EN_ATTR_ATK, F.Percent(e.iPhyCoe * 4L) + "物理加成");
             return "造成 " + value + kind + note;
         }
 
@@ -663,20 +691,35 @@ namespace WemobaLan
             int id = data.iSkillId;
             if (WemobaLanSession.IsOfficialRankedMatch() || tips == null ||
                 (!nativeTips.ContainsKey(id) && !IsHeroSkill(id))) return data.description;
+            if (id / 10 == 127300) return Summary(id);
             List<string> lines = new List<string>();
             Line(lines, Summary(id));
             int summaryCount = lines.Count;
             if (id / 10 == 141030)
                 Line(lines, "造成 " + (id == 1410302 ? "260 + 目标已损生命25%" : "150 + 目标已损生命18%") + "真实伤害");
-            else if (id == 1972001)
+            else if (id / 10 == 197200)
             {
                 MobaSkillData.SkillEffect slash = skills[DataKey1.Key(1972002)].skillPhase[0].skillEffects[0];
                 Line(lines, "造成 " + Formula("60+8*att.level+att.EN_ATTR_ATK*" + slash.iPhyCoe + "/10000", actor) + "物理伤害");
             }
-            else if (id != 9000006)
+            else if (id != 9000006 && id / 10 != 127200)
             {
                 List<int> visited = new List<int>();
+                if (id / 10 == 185010)
+                    Line(lines, "前两击每次额外造成 " + Formula(WemobaHeroFixes.PlumStrikeBase(id % 10) +
+                        "+att.EN_ATTR_ATK/10", actor) + "物理伤害，随普攻全额暴击");
                 Effects(lines, data, actor, visited);
+                if (id / 10 == 190010 && id != 1900105)
+                {
+                    Line(lines, "强化普攻");
+                    Effects(lines, skills[DataKey1.Key(1900105)], actor, visited);
+                }
+                if (id / 10 == 197030) Buff(lines, id == 1970302 ? 197209 : 197208, actor, visited);
+                if (id / 10 == 167010)
+                {
+                    Line(lines, "悍马冲撞");
+                    Effects(lines, skills[DataKey1.Key(id + 1000)], actor, visited);
+                }
                 if (id / 10 == 138010)
                 {
                     Line(lines, "假身爆炸");
@@ -686,9 +729,9 @@ namespace WemobaLan
                 }
             }
             string original;
-            if (id != 1902001 && lines.Count == summaryCount && nativeTips.TryGetValue(id, out original) &&
+            if (!Reworked(id) && lines.Count == summaryCount && nativeTips.TryGetValue(id, out original) &&
                 !HasServerTip(id) && id / 10 != 146030 && id / 10 != 146200 &&
-                id / 10 != 139020 && id / 10 != 139030 && id / 10 != 138010 && id / 10 != 138030)
+                id / 10 != 139020 && id / 10 != 139030)
             {
                 lines.Clear();
                 Line(lines, original);
@@ -696,7 +739,7 @@ namespace WemobaLan
             string costs = "";
             if (data.iCoolDown > 0) costs = "冷却 " + F.D4(data.iCoolDown) + "秒";
             if (data.iConsume > 0) costs += (data.consumeType == SkillConsumeType.SCT_ENERGE ? "  能量 " : "  蓝耗 ") + data.iConsume;
-            if (data.iDist > 0) costs += (id / 10 == 138030 ? "  基础范围 " : "  距离 ") + F.D4(data.iDist) + "米";
+            if (data.iDist > 0) costs += (id / 10 == 138030 ? "  基础范围 " : id / 10 == 167010 ? "  投掷距离 " : "  距离 ") + F.D4(data.iDist) + "米";
             Line(lines, costs.Trim());
             return string.Join("\n", lines.ToArray());
         }

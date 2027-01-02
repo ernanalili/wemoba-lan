@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v27-hf18";
+        public const string CLIENT_HOTFIX_VERSION = "v27-hf19";
         public const string DEFAULT_SERVER_HOST = "42.194.211.103";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_HOST = "moba.920xingke.com";
@@ -828,7 +828,7 @@ namespace WemobaLan
             AddGeometry(req, targetMap);
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             req["hotfix_version"] = CLIENT_HOTFIX_VERSION;
-            req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
+            req["data_hash"] = WemobaDataOverlay.CompatibilityHash;
             req["capabilities"] = BuildCapabilitiesArray();
             if (!string.IsNullOrEmpty(CreateRoomSecret))
             {
@@ -931,7 +931,7 @@ namespace WemobaLan
             req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
             req["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
             req["hotfix_version"] = CLIENT_HOTFIX_VERSION;
-            req["data_hash"] = WemobaDataOverlay.ActiveDataHash;
+            req["data_hash"] = WemobaDataOverlay.CompatibilityHash;
             req["capabilities"] = BuildCapabilitiesArray();
             _awaitingRoomJoinResp = true;
             AddGeometry(req, 0);
@@ -1138,6 +1138,7 @@ namespace WemobaLan
             ClearResultContext();
             IsOnlineRoom = false;
             CurrentRoom = null;
+            WemobaBalanceTables.SyncMode();
             RoomCode = "";
             RecordLastValidRoomCode("");
             WemobaVoiceClient.ClearSession(true);
@@ -1327,6 +1328,11 @@ namespace WemobaLan
             req["stone_ids"] = BuildJsonIntArray(GetLocalClampedStoneIds());
             req["nickname"] = Nickname;
             req["ready"] = ready;
+            if (CurrentRoom != null && CurrentRoom.MapId == 1914 && !IsOfficialRankedMatch())
+            {
+                req["clone_phase"] = CurrentRoom.ClonePhase == 2 ? 2 : 1;
+                if (IsHost()) req["fill_ai"] = FillAiBots;
+            }
             Socket.SendJson(MsgType.SELECT_HERO_REQ, req);
         }
 
@@ -2058,7 +2064,7 @@ namespace WemobaLan
             JsonData rec = LanProtocol.ReconnectRequest(code, lastFrame, CLIENT_HOTFIX_VERSION);
             if (!AttachAccount(rec)) return;
             rec["client_build"] = LanBuildInfo.CLIENT_BUILD_VERSION;
-            rec["data_hash"] = WemobaDataOverlay.ActiveDataHash;
+            rec["data_hash"] = WemobaDataOverlay.CompatibilityHash;
             rec["capabilities"] = BuildCapabilitiesArray();
             AddGeometry(rec, 0);
             Socket.SendJson(MsgType.RECONNECT_REQ, rec);
@@ -2858,7 +2864,7 @@ namespace WemobaLan
                             WemobaVoiceClient.UpdatePhase(IsOnlineGame, MySlot);
                             WemobaLanNativeRoomUI.OnRoomStateUpdated(snap);
 
-                            if (IsHost() && HostWaitingAutoStart && snap.State == "LOBBY" && AreAllConnectedHumansReady(snap))
+                            if (IsHost() && HostWaitingAutoStart && snap.ClonePhase == 0 && snap.State == "LOBBY" && AreAllConnectedHumansReady(snap))
                             {
                                 HostWaitingAutoStart = false;
                                 RequestStartMatch();
@@ -2968,6 +2974,7 @@ namespace WemobaLan
                             IsBattleStarted = false;
                             RoomCode = "";
                             CurrentRoom = null;
+                            WemobaBalanceTables.SyncMode();
                             StatusMessage = "MATCH SETTLED";
                             break;
                         }
@@ -3153,7 +3160,7 @@ namespace WemobaLan
                                         RequestSelectHero(wantHero, wantSkin, keepReady, localPhase);
                                     }
                                 }
-                                if (IsHost() && HostWaitingAutoStart && AreAllConnectedHumansReady(CurrentRoom))
+                                if (IsHost() && HostWaitingAutoStart && CurrentRoom.ClonePhase == 0 && AreAllConnectedHumansReady(CurrentRoom))
                                 {
                                     HostWaitingAutoStart = false;
                                     RequestStartMatch();
@@ -3733,6 +3740,10 @@ namespace WemobaLan
                 MobaGameType.mainLandType = (MainlandPlayType)resolvedPlayType;
                 MobaGameType.gameType = (GameType)0;
                 BattleServerLogicCtrl.Default = false;
+                // MapSpec, the minimap texture and both zoom scales must use the
+                // same physical stage. Keep the clone ID for mode rules and the wire.
+                int stageId = canonicalMapId == 1914 && !IsOfficialRankedMatch()
+                    ? 1902 : WemobaSurrenderAndModeRules.StageId(canonicalMapId);
                 if (WemobaSurrenderAndModeRules.IsAramMap(canonicalMapId))
                 {
                     BattleServerLogicCtrl.matchType = (MATCH_TYPE)7;
@@ -3743,7 +3754,7 @@ namespace WemobaLan
                 {
                     BattleServerLogicCtrl.matchType = (MATCH_TYPE)8;
                     BattleServerLogicCtrl.iMapID = 1914;
-                    ChapterDataCache.CurEnterMainlandID = 1914;
+                    ChapterDataCache.CurEnterMainlandID = stageId;
                 }
                 else if (canonicalMapId == 1913)
                 {
@@ -3829,8 +3840,8 @@ namespace WemobaLan
                 {
                     ctx.OwnerPlayerID = localResolvedHeroId;
                 }
-                // InitMap writes iMapID as well as stageID. Only the physical stage aliases 1908.
-                ctx.InitMap(WemobaSurrenderAndModeRules.StageId(canonicalMapId));
+                // InitMap writes iMapID as well as stageID.
+                ctx.InitMap(stageId);
                 BattleServerLogicCtrl.iMapID = SelectedMapId = canonicalMapId;
                 RoleInfoCache.PlayerBattleInfo.stPVPInfo.iMatchType = (int)BattleServerLogicCtrl.matchType;
                 ctx.bcparams.randSeed = (int)init.RandomSeed;

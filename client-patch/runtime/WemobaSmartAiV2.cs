@@ -166,6 +166,13 @@ namespace WemobaLan
             }
         }
 
+        internal static void RedirectFocus(BattleActor enemy, BattleActor owner, BattleActor clone)
+        {
+            for (int i = 0; i < _slots.Length; ++i)
+                if (_slots[i].ActorId == enemy.ActorId && _slots[i].LastTargetActorId == owner.ActorId)
+                    _slots[i].LastTargetActorId = clone.ActorId;
+        }
+
         private static int GetSlotIndex(BattleActor actor)
         {
             int id = actor.ActorId;

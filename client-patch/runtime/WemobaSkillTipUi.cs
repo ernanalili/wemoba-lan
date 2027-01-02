@@ -11,7 +11,7 @@ namespace WemobaLan
     {
         static SkillListCtrl list;
         static BattleActor owner;
-        static int ownerId;
+        static int ownerId, ownerRole;
         static readonly List<PlaySkill> buttons = new List<PlaySkill>();
         static readonly List<PlaySkill> scanned = new List<PlaySkill>();
         const int WideBgW = 520, PadX = 18;
@@ -23,8 +23,13 @@ namespace WemobaLan
         {
             internal readonly SkillTipInfo Tip;
             readonly UISprite bg;
-            readonly Vector3 origin, bodyScale;
-            string measuredText;
+            readonly Vector3 origin, bodyScale, bodyPosition, namePosition;
+            readonly int bgWidth, bodyWidth, nameWidth, fontSize, spacing;
+            string measuredText, rendered, originalText;
+            Camera cam;
+            MobaSkillData lastData;
+            int lastLevel;
+            readonly int[] values = new int[WemobaSkillDescriptions.variables.Length];
             int measuredWidth, generation;
             float unitHeight, nextUpdate;
 
@@ -36,28 +41,64 @@ namespace WemobaLan
                 if (bg != null) bg.ResetAnchors();
                 origin = tip.transform.localPosition;
                 bodyScale = tip.decTxt1.transform.localScale;
+                bodyPosition = tip.decTxt1.transform.localPosition;
+                bodyWidth = tip.decTxt1.width;
+                fontSize = tip.decTxt1.fontSize;
+                spacing = tip.decTxt1.spacingY;
+                if (bg != null) bgWidth = bg.width;
+                if (tip.nameTxt != null)
+                {
+                    namePosition = tip.nameTxt.transform.localPosition;
+                    nameWidth = tip.nameTxt.width;
+                }
             }
 
             internal void Restore()
             {
                 if (Tip == null) return;
                 Tip.transform.localPosition = origin;
-                if (Tip.decTxt1 != null) Tip.decTxt1.transform.localScale = bodyScale;
+                if (bg != null) bg.width = bgWidth;
+                if (Tip.nameTxt != null)
+                {
+                    Tip.nameTxt.width = nameWidth;
+                    Tip.nameTxt.transform.localPosition = namePosition;
+                }
+                if (Tip.decTxt1 == null) return;
+                Tip.decTxt1.width = bodyWidth;
+                Tip.decTxt1.fontSize = fontSize;
+                Tip.decTxt1.spacingY = spacing;
+                Tip.decTxt1.transform.localPosition = bodyPosition;
+                Tip.decTxt1.transform.localScale = bodyScale;
+                if (rendered != null && Tip.decTxt1.text == rendered) Tip.decTxt1.text = originalText;
             }
 
             internal void UpdateDescription(PlaySkill button, float now)
             {
                 if (generation == WemobaSkillDescriptions.Generation && now < nextUpdate) return;
-                BattleActor actor = BattleUitls.GetOwnerControlledActor();
+                BattleActor actor = owner;
                 if (actor == null || actor.actorInfo == null || actor.actorInfo.attrib == null || actor.actorInfo.RoleData == null || button.SkillParam == null) return;
                 int cap = button.SkillParam.iCapIndex;
                 MobaSkill skill = PlaySkill.GetHeroSkillByCapIndex(cap);
                 MobaSkillData data = skill == null ? ActorDataBase.GetRoleSkill(actor.roleID, cap) : skill.skillData;
                 if (data == null) return;
                 nextUpdate = now + 0.25f;
-                generation = WemobaSkillDescriptions.Generation;
-                string text = "[F4D7A5]" + WemobaSkillDescriptions.Render(data, actor.actorInfo) + "[-]";
-                if (Tip.decTxt1.text != text) Tip.decTxt1.text = text;
+                int level = (int)actor.actorInfo.RoleData.Level;
+                bool changed = lastData != data || lastLevel != level || generation != WemobaSkillDescriptions.Generation;
+                for (int i = 0; i < values.Length; ++i)
+                {
+                    int value = actor.actorInfo.attrib.GetAttr(WemobaSkillDescriptions.variables[i]);
+                    if (values[i] != value) changed = true;
+                    values[i] = value;
+                }
+                if (Tip.decTxt1.text != rendered) originalText = Tip.decTxt1.text;
+                if (changed)
+                {
+                    generation = WemobaSkillDescriptions.Generation;
+                    lastData = data;
+                    lastLevel = level;
+                    rendered = "[F4D7A5]" + WemobaSkillDescriptions.Render(data, actor.actorInfo) + "[-]";
+                }
+                if (Tip.decTxt1.text != rendered) Tip.decTxt1.text = rendered;
             }
 
             static void Align(UILabel label, int width)
@@ -82,8 +123,8 @@ namespace WemobaLan
 
             internal void Layout()
             {
-                if (bg == null || Screen.height <= 0) return;
-                Camera cam = NGUITools.FindCameraForLayer(bg.gameObject.layer);
+                if (bg == null || bg.width <= 0 || bg.height <= 0 || Screen.height <= 0) return;
+                if (cam == null || !cam.enabled) cam = NGUITools.FindCameraForLayer(bg.gameObject.layer);
                 if (cam == null || cam.pixelWidth <= 0 || cam.pixelHeight <= 0) return;
                 Transform root = bg.transform;
                 root.localPosition = origin;
@@ -111,7 +152,7 @@ namespace WemobaLan
                     {
                         float height = Measure(18, 3);
                         // With oversized controls even the smallest tier can exceed the entire safe area.
-                        if (height > MaxY - MinY - 2f / cam.pixelHeight)
+                        if (body.height > 0 && bodyScale.y > 0f && height > MaxY - MinY - 2f / cam.pixelHeight)
                         {
                             float excess = (height - (MaxY - MinY) + 2f / cam.pixelHeight) / dy;
                             float fit = 1f - Mathf.Ceil(excess) / (body.height * bodyScale.y);
@@ -147,7 +188,7 @@ namespace WemobaLan
             RestoreTips();
             list = null;
             owner = null;
-            ownerId = 0;
+            ownerId = ownerRole = 0;
             buttons.Clear();
             scanned.Clear();
             nextScan = 0;
@@ -163,11 +204,12 @@ namespace WemobaLan
             }
         }
 
-        // Walk inactive slots too. PVE retains the previous hero's hidden skill buttons.
+        // PVE retains the previous hero's buttons under inactive containers.
         static void CollectTree(Transform root)
         {
+            if (!root.gameObject.activeInHierarchy) return;
             PlaySkill button = root.GetComponent(typeof(PlaySkill)) as PlaySkill;
-            if (button != null && !scanned.Contains(button)) scanned.Add(button);
+            if (button != null && button.enabled && !scanned.Contains(button)) scanned.Add(button);
             for (int i = 0; i < root.childCount; ++i) CollectTree(root.GetChild(i));
         }
 
@@ -181,7 +223,7 @@ namespace WemobaLan
 
         internal static void Tick()
         {
-            if (BattleUitls.CurrentBattle == null)
+            if (BattleUitls.CurrentBattle == null || WemobaLanSession.IsOfficialRankedMatch())
             {
                 if (nextScan != 0) Reset();
                 return;
@@ -189,12 +231,14 @@ namespace WemobaLan
             float now = Time.realtimeSinceStartup;
             BattleActor current = BattleUitls.GetOwnerControlledActor();
             int currentId = current != null ? current.ActorId : 0;
-            bool switched = current != owner || currentId != ownerId;
-            if (switched || (list == null && tips != null)) Reset();
+            int role = current != null ? current.roleID : 0;
+            bool switched = current != owner || currentId != ownerId || role != ownerRole;
+            if (switched || (list == null && tips != null) || (list != null && !list.gameObject.activeInHierarchy)) Reset();
             if (now >= nextScan)
             {
                 owner = current;
                 ownerId = currentId;
+                ownerRole = role;
                 nextScan = now + 0.5f;
                 if (list == null) list = Object.FindObjectOfType(typeof(SkillListCtrl)) as SkillListCtrl;
                 if (list == null) return;
@@ -213,7 +257,7 @@ namespace WemobaLan
             for (int i = 0; i < buttons.Count; ++i)
             {
                 PlaySkill button = buttons[i];
-                if (button == null) { Reset(); return; }
+                if (button == null || !button.enabled || !button.gameObject.activeInHierarchy) { Reset(); return; }
                 TipView view = tips[i];
                 bool visible = button.isSkillTipShow && button.skillTip != null && button.skillTip.activeInHierarchy;
                 if (view != null && (!visible || view.Tip == null || view.Tip.gameObject != button.skillTip))
@@ -225,7 +269,7 @@ namespace WemobaLan
                 SkillTipInfo tip = view != null ? view.Tip : (SkillTipInfo)button.skillTip.GetComponent(typeof(SkillTipInfo));
                 if (tip == null || tip.decTxt1 == null || !tip.decTxt1.enabled || !tip.decTxt1.gameObject.activeInHierarchy) continue;
                 if (view == null) view = tips[i] = new TipView(tip);
-                if (!WemobaLanSession.IsOfficialRankedMatch()) view.UpdateDescription(button, now);
+                view.UpdateDescription(button, now);
                 view.Layout();
             }
         }

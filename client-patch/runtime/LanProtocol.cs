@@ -190,6 +190,8 @@ namespace WemobaLan
         }
 
         public AramView Aram;
+        internal int ClonePhase;
+        internal long CloneDeadlineMs, CloneServerOffsetMs;
         public bool DraftMode;
         public BpStateViewData Bp;
         public List<RoomPlayerView> Players = new List<RoomPlayerView>();
@@ -732,6 +734,13 @@ namespace WemobaLan
                     snap.Aram.RerollsLeftBySlot[slot] = (int)aram["rerolls_left_by_slot"][key];
                     snap.Aram.RerollsGrantedBySlot[slot] = (int)aram["rerolls_granted_by_slot"][key];
                 }
+            }
+            if (snap.MapId == 1914 && !snap.Ranked && snap.State == "LOBBY")
+            {
+                snap.ClonePhase = GetInt(roomObj, "clone_phase", 0);
+                snap.CloneDeadlineMs = GetLong(roomObj, "clone_deadline_ms", 0L);
+                long server = GetLong(roomObj, "server_time_ms", 0L);
+                if (server > 0) snap.CloneServerOffsetMs = server - NowUnixMs();
             }
             snap.DraftMode = GetBool(roomObj, "draft_mode", false);
             if (HasKey(roomObj, "bp"))
