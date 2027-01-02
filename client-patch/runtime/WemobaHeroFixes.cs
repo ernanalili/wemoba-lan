@@ -53,6 +53,7 @@ namespace WemobaLan
             _rotToHitWriteIdx = 0;
             Array.Clear(crystalHits, 0, crystalHits.Length);
             SmiteReports.Clear();
+            BindBattleEvents(false);
         }
 
         // ==================== Batch H2: Whitelisted Skill-Node Fixes ====================
@@ -1191,16 +1192,228 @@ namespace WemobaLan
             return true;
         }
 
-        // PvpBattleTest and LocalBattleTest both construct PVCMobaCreator. Its record system
-        // broadcasts this once after kill attribution, including kills without a gold bonus.
-        private static readonly Callback<ActorInfo, ActorInfo> KillRefund = OnHeroKillRefundUlt;
-
         private static readonly Callback<int, SkillHandlerArg> RebornRelease = OnRebornRelease;
+
+        private static readonly Callback<Moba.ResPool.ResPoolNodeMgr, ResCollector> HeroResources = CollectHeroResources;
+        private static bool rebornViews;
+
+        private static void CollectHeroResources(Moba.ResPool.ResPoolNodeMgr mgr, ResCollector collector)
+        {
+            if (WemobaLanSession.IsOfficialRankedMatch()) return;
+            bool monkey = false, reborn = false;
+            for (int i = 0; i < collector.resList.Count; ++i)
+            {
+                string path = collector.resList[i].strResPath;
+                if (path.IndexOf("douzhanshen", StringComparison.OrdinalIgnoreCase) >= 0) monkey = true;
+                if (path.IndexOf("niutourenzhishen", StringComparison.OrdinalIgnoreCase) >= 0) reborn = true;
+            }
+            if (monkey) collector.AddResource(WemobaDataOverlay.SprintFlow, ResCollector.ResType.SkillFlow);
+            if (reborn) collector.AddResource(WemobaHeroViews.GoldPrefab, ResCollector.ResType.Effect);
+        }
 
         internal static void BindBattleEvents(bool enable)
         {
-            BindFirst("HeroKillEvent", KillRefund, enable);
+            if (!enable) ClearHeroEvents();
+            rebornViews = enable;
+            BindFirst("OnCollectRole", HeroResources, enable);
             BindFirst("OnHeroMode_PressUp", RebornRelease, enable);
+        }
+
+        // The native Action<T1,T2> is in System.Core. Use the event's own delegate type.
+        private static readonly System.Reflection.FieldInfo ActorHandlers =
+            typeof(MobaDelegateHandler<ActorInfo, ActorEventArgs>).GetField("m_Handlers");
+        private static readonly Delegate Dying = ActorCallback(OnDying);
+        private static readonly Delegate CloneHit = ActorCallback(OnCloneHit);
+        private static readonly Delegate FatalHit = ActorCallback(OnCloneFatalHit);
+        private static readonly List<ActorBehavior> RebornOwners = new List<ActorBehavior>();
+        private static readonly List<int> RebornCasting = new List<int>();
+
+        private static Delegate ActorCallback(Callback<ActorInfo, ActorEventArgs> handler)
+        {
+            return Delegate.CreateDelegate(ActorHandlers.FieldType.GetGenericArguments()[0], null, handler.Method);
+        }
+
+        private static void SetActorCallback(object evt, Delegate callback, bool enable)
+        {
+            System.Collections.IList handlers = (System.Collections.IList)ActorHandlers.GetValue(evt);
+            handlers.Remove(callback);
+            if (enable) handlers.Add(callback);
+        }
+
+        internal static void RegisterReborn(BattleHero hero)
+        {
+            if (WemobaLanSession.IsOfficialRankedMatch() || hero.actorInfo.iRole != 46) return;
+            ActorBehavior behavior = hero.actorInfo.behavior;
+            if (!RebornOwners.Contains(behavior)) RebornOwners.Add(behavior);
+            SetActorCallback(behavior.OnDying, Dying, true);
+        }
+
+        private static void OnDying(ActorInfo self, ActorEventArgs args)
+        {
+            if (WemobaLanSession.IsOfficialRankedMatch()) return;
+            BattleActor actor = self.battleActor;
+            if (actor is BattleClonerActor)
+            {
+                OnCloneDying(self);
+                return;
+            }
+            if (!(actor is BattleHero) || self.iRole != 46 || self.IsCleanUP || self.IsDead() ||
+                self.attrib.bIsReborn || self.attrib.bIsDyingSkill || args.bIsDyingSkill ||
+                actor.hasRebornBuff > 0 || RebornCasting.Contains(actor.ActorId)) return;
+            ActorBehavior behavior = self.behavior;
+            for (int id = 146040; id <= 146042; ++id)
+                if (behavior.HasBuff(id)) return;
+            int level = behavior.GetMobaSkillLevel(30);
+            if (level != 1 && level != 2) return;
+            MobaSkill ult = behavior.containerArray.FindMobaSkillById(1460300 + level);
+            if (ult == null || ult.skillData.iSkillId != 1460300 + level ||
+                ult.iRestCoolDownFrames > 0 || !ult.mConsume.IsEnough()) return;
+
+            // DealWithDie calls SetDead immediately after this event. A queued Addbuff is too late.
+            // SyncDisableDuration -> ArmRebornMark runs inside OnEnter, before SetDead reads the mark.
+            behavior.mBuffMgr.AddBuffDirectly(146040 + level, self, level);
+            if (actor.hasRebornBuff <= 0) throw new InvalidOperationException("Rebirth mark failed to arm");
+            ult.DoSkillCD();
+            ult.mConsume.DoConsume();
+        }
+
+        private struct MonkeyCast
+        {
+            internal BattleActor Owner;
+            internal int Serial, CloneSerial, CloneId;
+            internal ActorBehavior Clone;
+            internal bool EnemyHit;
+        }
+        private static readonly List<MonkeyCast> MonkeyCasts = new List<MonkeyCast>();
+
+        private static void ReleaseClone(MonkeyCast cast)
+        {
+            if (cast.Clone == null) return;
+            SetActorCallback(cast.Clone.OnDying, Dying, false);
+            SetActorCallback(cast.Clone.OnBehit, CloneHit, false);
+            SetActorCallback(cast.Clone.OnFatalHit, FatalHit, false);
+        }
+
+        private static void ClearHeroEvents()
+        {
+            for (int i = 0; i < RebornOwners.Count; ++i)
+                SetActorCallback(RebornOwners[i].OnDying, Dying, false);
+            rebornViews = false;
+            RebornOwners.Clear();
+            RebornCasting.Clear();
+            for (int i = 0; i < MonkeyCasts.Count; ++i) ReleaseClone(MonkeyCasts[i]);
+            MonkeyCasts.Clear();
+            CurrentEffects.Clear();
+            CurrentPlayers.Clear();
+            CurrentRenderers.Clear();
+            RestoreFieldViews();
+            EffectViews.Clear();
+            PlayerViews.Clear();
+            WemobaHeroViews.Clear();
+        }
+
+        private static void BeginMonkeyCast(ActorInfo self)
+        {
+            if (!(self.battleActor is BattleHero)) return;
+            for (int i = 0; i < MonkeyCasts.Count; ++i)
+            {
+                MonkeyCast cast = MonkeyCasts[i];
+                if (cast.Owner != self.battleActor) continue;
+                ++cast.Serial;
+                MonkeyCasts[i] = cast;
+                return;
+            }
+            MonkeyCast first = new MonkeyCast();
+            first.Owner = self.battleActor;
+            first.Serial = 1;
+            MonkeyCasts.Add(first);
+        }
+
+        // Phase 0 creates and registers 710x before the matching 13801x enters.
+        internal static void TrackMonkeyClone(Buff hide)
+        {
+            if (WemobaLanSession.IsOfficialRankedMatch()) return;
+            BattleActor owner = hide.owner.battleActor;
+            for (int i = 0; i < MonkeyCasts.Count; ++i)
+            {
+                MonkeyCast cast = MonkeyCasts[i];
+                if (cast.Owner != owner || cast.Serial == cast.CloneSerial) continue;
+                List<BattleActor> members = owner.Team.Members;
+                BattleClonerActor newest = null;
+                for (int j = 0; j < members.Count; ++j)
+                {
+                    BattleClonerActor clone = members[j] as BattleClonerActor;
+                    if (clone != null && clone.actorInfo != null && !clone.actorInfo.IsCleanUP && clone.GetCaller() == owner &&
+                        clone.actorInfo.iRole == 7100 + hide.buffId - 138015 && clone.ActorId > cast.CloneId &&
+                        (newest == null || clone.ActorId > newest.ActorId)) newest = clone;
+                }
+                if (newest == null) return;
+                ReleaseClone(cast);
+                cast.Clone = newest.behavior;
+                cast.CloneId = newest.ActorId;
+                cast.CloneSerial = cast.Serial;
+                cast.EnemyHit = false;
+                MonkeyCasts[i] = cast;
+                SetActorCallback(cast.Clone.OnBehit, CloneHit, true);
+                SetActorCallback(cast.Clone.OnFatalHit, FatalHit, true);
+                SetActorCallback(cast.Clone.OnDying, Dying, true);
+                return;
+            }
+        }
+
+        private static int CloneIndex(ActorInfo clone)
+        {
+            for (int i = 0; i < MonkeyCasts.Count; ++i)
+            {
+                MonkeyCast cast = MonkeyCasts[i];
+                if (cast.Clone == clone.behavior && cast.CloneId == clone.battleActor.ActorId &&
+                    cast.Serial == cast.CloneSerial && clone.battleActor.GetCaller() == cast.Owner) return i;
+            }
+            return -1;
+        }
+
+        private static void OnCloneHit(ActorInfo clone, ActorEventArgs args)
+        {
+            if (args.iHitValue > 0 && clone.attrib.GetAttrValue(AttrType.EN_ATTR_HP) <= 0)
+                RecordCloneAttacker(clone, args.relatedActor2);
+        }
+
+        private static void OnCloneFatalHit(ActorInfo clone, ActorEventArgs args)
+        {
+            if (args.mobaSkill != null) RecordCloneAttacker(clone, args.mobaSkill.owner);
+        }
+
+        private static void RecordCloneAttacker(ActorInfo clone, ActorInfo attacker)
+        {
+            if (attacker == null || WemobaLanSession.IsOfficialRankedMatch()) return;
+            int i = CloneIndex(clone);
+            if (i < 0) return;
+            MonkeyCast cast = MonkeyCasts[i];
+            cast.EnemyHit = attacker.battleActor.Team != cast.Owner.Team;
+            MonkeyCasts[i] = cast;
+        }
+
+        private static void OnCloneDying(ActorInfo clone)
+        {
+            int i = CloneIndex(clone);
+            if (i < 0) return;
+            MonkeyCast cast = MonkeyCasts[i];
+            ReleaseClone(cast);
+            cast.Clone = null;
+            MonkeyCasts[i] = cast;
+            // Expiry and replacement both set bKillSelf, including expiry at zero HP.
+            ActorInfo owner = cast.Owner.actorInfo;
+            if (cast.EnemyHit && !clone.behavior.bKillSelf && clone.attrib.GetAttrValue(AttrType.EN_ATTR_HP) <= 0 &&
+                owner != null && !owner.IsCleanUP && !owner.IsDead()) EndMonkeyStealth(owner);
+        }
+
+        private static void EndMonkeyStealth(ActorInfo owner)
+        {
+            for (int level = 0; level <= 4; ++level)
+            {
+                owner.behavior.mBuffMgr.RemoveBuffByID(138015 + level);
+                owner.behavior.mBuffMgr.RemoveBuffByID(138070 + level);
+            }
         }
 
         // Same signature check as Messenger.AddListener, without a generic MethodSpec.
@@ -1235,29 +1448,6 @@ namespace WemobaLan
                 BattleDriver.Instance.CurrentInputCollection.Append(input);
                 BattleDriver.Instance.ControllerFramTick();
                 return;
-            }
-        }
-
-        public static void OnHeroKillRefundUlt(ActorInfo killer, ActorInfo victim)
-        {
-            if (WemobaLanSession.IsOfficialRankedMatch() || killer == null || victim == null || killer.iRole != 54 ||
-                !(victim.battleActor is BattleHero) || killer.behavior == null ||
-                killer.behavior.containerArray == null)
-            {
-                return;
-            }
-            SkillContainer common = killer.behavior.containerArray.GetCommon();
-            if (common == null || common.skillGroups == null) return;
-            List<SkillGroup> groups = common.skillGroups;
-            for (int i = 0; i < groups.Count; i++)
-            {
-                SkillGroup grp = groups[i];
-                if (grp == null || grp.currSkill == null || grp.currSkill.skillData == null) continue;
-                MobaSkill sk = grp.currSkill;
-                if (sk.skillData.iSkillId >= 1540300 && sk.skillData.iSkillId <= 1540302 && sk.iRestCoolDownFrames > 0)
-                {
-                    sk.iRestCoolDownFrames = sk.iRestCoolDownFrames / 2;
-                }
             }
         }
 
@@ -1655,27 +1845,9 @@ namespace WemobaLan
             return true;
         }
 
-        /// <summary>
-        /// Batch H1 [P0 #90 吞神童子] + Audit #5 [P1-6]:
-        /// When Buff 190200 (5s seal) triggers AddNewBuffOneShotLocal -> Buff 190201 (2s stun),
-        /// mark Buff 190200 finished without re-entrantly mutating ActorBuffMgr.mBuffList / OnSkillCasting
-        /// mid-dispatch; ActorBuffMgr::FrameTick reaps it cleanly and ApplyNewBuff skips finished buffs.
-        /// </summary>
+        // Retain the installed hook. Native seal duration and repeated triggers are intentional.
         public static void OnPostAddNewBuffOneShot(AddNewBuffOneShotLocal effect, ActorInfo target)
         {
-            if (WemobaLanSession.IsOfficialRankedMatch()) return;
-            if (effect == null || target == null || effect.ownerBuff == null || effect.effectDesc == null)
-            {
-                return;
-            }
-            if (effect.ownerBuff.buffId == 190200 && effect.effectDesc.iIntParam1 == 190201)
-            {
-                Buff sealBuff = effect.ownerBuff;
-                if (!sealBuff.bFinished)
-                {
-                    sealBuff.bFinished = true;
-                }
-            }
         }
 
         /// <summary>
@@ -1926,28 +2098,6 @@ namespace WemobaLan
                 return;
             }
 
-            // P2 #54 灵狐公主 R: remove 1s stun buff (154030); kill refunds 50% CD in OnHeroKillRefundUlt.
-            if (sid >= 1540300 && sid <= 1540302)
-            {
-                WemobaBalanceTables.EditSkill(data);
-                if (data.skillPhase.Count > 0 && data.skillPhase[0].skillEffects != null)
-                {
-                    List<MobaSkillData.SkillEffect> effs = data.skillPhase[0].skillEffects;
-                    for (int e = effs.Count - 1; e >= 0; e--)
-                    {
-                        MobaSkillData.SkillEffect ef = effs[e];
-                        if ((int)ef.effectType == 4 && ef.param != null && ef.param.Length > 0 && ef.param[0] == 154030)
-                        {
-                            effs.RemoveAt(e);
-                            MobaSkillData.SkillPhase phase = data.skillPhase[0];
-                            phase.effectNum--;
-                            data.skillPhase[0] = phase;
-                        }
-                    }
-                }
-                return;
-            }
-
             // P2 #66 光速小子 S1: boost AD scaling 106% -> 148%.
             if (sid >= 1660100 && sid <= 1660104)
             {
@@ -1990,38 +2140,51 @@ namespace WemobaLan
                 return;
             }
 
-            // P3 #38 孙悟空 S1 假身: halve incoming damage multiplier (param[4]: 10000 -> 5000).
-            if (sid >= 1380100 && sid <= 1380104)
+            if (!WemobaLanSession.IsOfficialRankedMatch())
             {
-                WemobaBalanceTables.EditSkill(data);
-                if (data.skillPhase.Count > 0 && data.skillPhase[0].skillEffects != null && data.skillPhase[0].skillEffects.Count > 0)
+                if (sid >= 1380201 && sid <= 1380204)
                 {
-                    MobaSkillData.SkillEffect ef = data.skillPhase[0].skillEffects[0];
-                    if ((int)ef.effectType == 25 && ef.param != null && ef.param.Length >= 5)
-                    {
-                        ef.param[4] = 5000;
-                        data.skillPhase[0].skillEffects[0] = ef;
-                    }
+                    WemobaBalanceTables.EditSkill(data);
+                    data.iDist = 94500;
+                    data.fDist = 9.45f;
+                    AlignHeaderDamageTypeFromFirstHurt(data);
+                    return;
                 }
-                return;
-            }
+                if (sid >= 1380100 && sid <= 1380104)
+                {
+                    WemobaBalanceTables.EditSkill(data);
+                    MobaSkillData.SkillEffect clone = data.skillPhase[0].skillEffects[0];
+                    if ((int)clone.effectType != 25 || clone.param[0] != 7100 + sid - 1380100)
+                        throw new InvalidOperationException("Unexpected clone phase for " + sid);
+                    clone.param[1] = 25000;
+                    clone.param[4] = 5000;
+                    return;
+                }
 
-            // P3 #97 叶晓晓 被动强化普攻 (1972002/1972003): extend range 5.1m -> 8.5m, rebalance AD 150% -> 110%.
-            if (sid == 1972002 || sid == 1972003)
-            {
-                WemobaBalanceTables.EditSkill(data);
-                data.iDist = 85000;
-                data.fDist = 8.5f;
-                if (data.skillPhase.Count > 0 && data.skillPhase[0].skillEffects != null && data.skillPhase[0].skillEffects.Count > 0)
+                bool passive = sid == 1972002 || sid == 1972003;
+                bool dash = sid >= 1970101 && sid <= 1970104;
+                bool pull = sid >= 1970201 && sid <= 1970204;
+                if (passive || dash || pull || (sid >= 1970301 && sid <= 1970302))
                 {
-                    MobaSkillData.SkillEffect ef = data.skillPhase[0].skillEffects[0];
-                    if ((int)ef.effectType == 15)
+                    WemobaBalanceTables.EditSkill(data);
+                    MobaSkillData.SkillEffect hit = data.skillPhase[0].skillEffects[0];
+                    if ((int)hit.effectType != 15) throw new InvalidOperationException("Unexpected damage phase for " + sid);
+                    if (passive)
                     {
-                        ef.iPhyCoe = 11000;
-                        data.skillPhase[0].skillEffects[0] = ef;
+                        data.iDist = 70000;
+                        data.fDist = 7.0f;
+                        hit.iPhyCoe = 12000;
                     }
+                    else
+                    {
+                        int rankIndex = sid % 10 - 1;
+                        hit.param[1] = dash ? 80 + 40 * rankIndex : pull ? 60 + 35 * rankIndex : 105 + 70 * rankIndex;
+                        hit.iPhyCoe = dash ? 4800 : pull ? 3500 : 4200;
+                    }
+                    data.skillPhase[0].skillEffects[0] = hit;
+                    if (!dash && !passive) AlignHeaderDamageTypeFromFirstHurt(data);
+                    return;
                 }
-                return;
             }
 
             // #96: filter only the PvP pull phase, before AddBuff and the OnEnter stun.
@@ -2039,7 +2202,7 @@ namespace WemobaLan
             }
 
             // #46: active ally/self revive mark (5.0s window).
-            if (sid >= 1460300 && sid <= 1460302)
+            if (!WemobaLanSession.IsOfficialRankedMatch() && sid >= 1460300 && sid <= 1460302)
             {
                 WemobaBalanceTables.EditSkill(data);
                 data.skillType = MobaSkillData.SkillType.Normal;
@@ -2048,7 +2211,7 @@ namespace WemobaLan
                 data.tartgetSubType = MobaSkillData.TargetSubType.Hero;
                 data.targetType = MobaSkillData.TargetType.Friend; // STT_BY_FRIEND (4), like 1840101
                 data.display = "skillflow/skilla/h_default_skilla"; // HurtNode uses Target
-                data.description = "轻点标记自身，拖至头像标记友方英雄。5秒内死亡时原地复活，并减速周围敌人。";
+                data.description = "轻点标记自身，拖至头像标记友方英雄。5秒内死亡时原地复活并减速周围敌人。自身死亡时若大招未处于冷却且蓝量充足，自动消耗法力并进入冷却复活自身。";
                 data.iDist = 75000;
                 data.fDist = 7.5f;
                 MobaSkillData.SkillPhase mark = data.skillPhase[0];
@@ -2398,11 +2561,13 @@ namespace WemobaLan
             {
                 skill.owner.behavior.AddBuffWithPos(123031, skill.owner, 1, UnityEngine.Vector3.zero, false, 0, 15000, skill.owner, null);
             }
-            // P3 #38 孙悟空 S2 (1380200..1380204): independent +20 move speed for 2.5s.
-            if (id >= 1380200 && id <= 1380204 && skill.owner.behavior != null)
+            if (id >= 1380100 && id <= 1380104)
             {
-                skill.owner.behavior.AddBuffWithPos(WemobaDataOverlay.MonkeySpeedBuff, skill.owner, 1, UnityEngine.Vector3.zero, false, 0, 25000, skill.owner, null);
+                BeginMonkeyCast(skill.owner);
+                skill.owner.behavior.Addbuff(WemobaDataOverlay.MonkeySpeedBuff, skill.owner, 1, false, 0, 15000, skill.owner);
             }
+            if (id == 1380000 || id == 1380001 || (id >= 1381000 && id <= 1381004))
+                EndMonkeyStealth(skill.owner);
             // P3 #39 风暴天使: keep active clones alive (>= 6.0s left) when casting S2 heal or R pull.
             if (((id >= 1390200 && id <= 1390204) || (id >= 1390300 && id <= 1390302)) &&
                 skill.owner.battleActor.Team != null && skill.owner.battleActor.Team.Members != null)
@@ -2445,6 +2610,166 @@ namespace WemobaLan
             }
             AlignGeminiCone(skill);
             skill.owner.battleActor.mCommCD.SetCD(skill.skillData.iCapIndex);
+        }
+
+        // Presentation only. A magic field can have zero HP throughout its lifetime.
+        private static readonly List<MtlEffEntry> HiddenEffects = new List<MtlEffEntry>();
+        private static readonly List<MtlEffEntry> CurrentEffects = new List<MtlEffEntry>();
+        private struct HiddenRenderer
+        {
+            internal int Id;
+            internal UnityEngine.Renderer Renderer;
+            internal EffectPlayer Player;
+            internal HideController View;
+        }
+        private static readonly List<HiddenRenderer> HiddenRenderers = new List<HiddenRenderer>();
+        private static readonly Dictionary<EffectPlayer, HideController> PlayerViews = new Dictionary<EffectPlayer, HideController>();
+        private static readonly Dictionary<MtlEffEntry, HideController> EffectViews = new Dictionary<MtlEffEntry, HideController>();
+        private static readonly List<EffectPlayer> HiddenPlayers = new List<EffectPlayer>();
+        private static readonly List<EffectPlayer> CurrentPlayers = new List<EffectPlayer>();
+        private static readonly List<UnityEngine.Renderer> CurrentRenderers = new List<UnityEngine.Renderer>();
+
+        private static float FieldAlpha(HideController view)
+        {
+            if (view.state == HiddinState.HalfHiddin) return .5f;
+            return view.state == HiddinState.Displayed ? 1f : 0f;
+        }
+
+        private static void HideRenderer(UnityEngine.Renderer r, EffectPlayer player, HideController view)
+        {
+            if (r == null || r.gameObject.layer == 5 || r.gameObject.layer == 8) return;
+            if (!CurrentRenderers.Contains(r)) CurrentRenderers.Add(r);
+            if (!r.enabled) return;
+            int id = r.GetInstanceID();
+            for (int i = HiddenRenderers.Count - 1; i >= 0; --i)
+                if (HiddenRenderers[i].Id == id) HiddenRenderers.RemoveAt(i);
+            HiddenRenderers.Add(new HiddenRenderer { Id = id, Renderer = r, Player = player, View = view });
+            r.enabled = false;
+        }
+
+        internal static void HideLateFieldPlayer(EffectPlayer player)
+        {
+            HideController view;
+            if (player == null || player.renders == null || !PlayerViews.TryGetValue(player, out view)) return;
+            for (int i = 0; i < player.renders.Length; ++i)
+                HideRenderer(player.renders[i], player, view);
+        }
+
+        // Native SetEffectAlpha also toggles the entire renders array. Keep
+        // material alpha independent from the enabled state of pooled children.
+        private static void FieldPlayerAlpha(EffectPlayer player, float alpha)
+        {
+            UnityEngine.Renderer[] renders = player.renders;
+            player.renders = null;
+            try { player.SetEffectAlpha(alpha); }
+            finally { player.renders = renders; }
+        }
+
+        private static void RestoreRenderer(int index)
+        {
+            HiddenRenderer entry = HiddenRenderers[index];
+            UnityEngine.Renderer r = entry.Renderer;
+            if (r != null && r.GetInstanceID() == entry.Id) r.enabled = true;
+            HiddenRenderers.RemoveAt(index);
+        }
+
+        internal static void ReleaseFieldPlayer(EffectPlayer player)
+        {
+            if (HiddenPlayers.Count == 0 || !HiddenPlayers.Remove(player)) return;
+            HideController view = PlayerViews[player];
+            PlayerViews.Remove(player);
+            if (player != null) FieldPlayerAlpha(player, FieldAlpha(view));
+            for (int i = HiddenRenderers.Count - 1; i >= 0; --i)
+                if (object.ReferenceEquals(HiddenRenderers[i].Player, player) &&
+                    HiddenRenderers[i].View == view) RestoreRenderer(i);
+        }
+
+        private static void RestoreFieldViews()
+        {
+            // Native SetHide skips the alpha write when CloseHideEffect is active.
+            // Release only forced zeroes, preserving native half-visible transitions.
+            for (int i = HiddenEffects.Count - 1; i >= 0; --i)
+            {
+                MtlEffEntry effects = HiddenEffects[i];
+                if (effects != null && CurrentEffects.Contains(effects)) continue;
+                if (effects != null && effects.EffectPlayerAlpha == 0f) effects.EffectPlayerAlpha = FieldAlpha(EffectViews[effects]);
+                EffectViews.Remove(effects);
+                HiddenEffects.RemoveAt(i);
+            }
+            CurrentEffects.Clear();
+            for (int i = HiddenPlayers.Count - 1; i >= 0; --i)
+                if (!CurrentPlayers.Contains(HiddenPlayers[i])) ReleaseFieldPlayer(HiddenPlayers[i]);
+            for (int i = HiddenRenderers.Count - 1; i >= 0; --i)
+            {
+                HiddenRenderer entry = HiddenRenderers[i];
+                if (entry.Renderer != null && CurrentRenderers.Contains(entry.Renderer)) continue;
+                RestoreRenderer(i);
+            }
+            CurrentPlayers.Clear();
+            CurrentRenderers.Clear();
+        }
+
+        private static void HideField(MagicFieldActor field, BattleActor me)
+        {
+            HideController view = field.m_HideController;
+            if (field.bMFIsFinished || view == null || field.Team == null || field.Team.m_TeamType == me.Team.m_TeamType ||
+                view.GetHideStateWithOutGrassDelay(me) != HiddinState.Hiddin) return;
+            ActorInfo info = field.actorInfo;
+            if (view.state != HiddinState.Hiddin && info.behavior != null && info.behavior.actorMovement != null &&
+                info.behavior.actorMovement.ActorEff != null)
+            {
+                view.state = HiddinState.Hiddin;
+                view.FreshView();
+            }
+            MtlEffEntry effects = info.mtlEff;
+            if (effects != null)
+            {
+                CurrentEffects.Add(effects);
+                if (!HiddenEffects.Contains(effects)) HiddenEffects.Add(effects);
+                EffectViews[effects] = view;
+                effects.EffectPlayerAlpha = 0f;
+                List<EffectPlayer> players = effects.effectPlayerList;
+                for (int i = 0; players != null && i < players.Count; ++i)
+                {
+                    EffectPlayer player = players[i];
+                    if (player == null) continue;
+                    CurrentPlayers.Add(player);
+                    if (!HiddenPlayers.Contains(player)) HiddenPlayers.Add(player);
+                    PlayerViews[player] = view;
+                    HideLateFieldPlayer(player);
+                    FieldPlayerAlpha(player, 0f);
+                }
+            }
+            if (info.sceneObj == null || !info.sceneObj.activeInHierarchy) return;
+            UnityEngine.Component[] renderers = info.sceneObj.GetComponentsInChildren(typeof(UnityEngine.Renderer), false);
+            for (int i = 0; i < renderers.Length; ++i)
+            {
+                UnityEngine.Renderer r = (UnityEngine.Renderer)renderers[i];
+                HideRenderer(r, null, view);
+            }
+        }
+
+        internal static void SyncHeroViews()
+        {
+            Battle battle = BattleUitls.CurrentBattle;
+            BattleActor me = BattleUitls.GetOwnerControlledActor();
+            bool ranked = WemobaLanSession.IsOfficialRankedMatch();
+            bool marks = rebornViews && !ranked;
+            bool fields = !ranked && WemobaLanSession.IsOnlineGame && !WemobaLanSession.MatchEndReported;
+            if ((marks || fields) && battle != null && battle.ActorManager != null && battle.ActorManager.Actors != null &&
+                me != null && !me.IsInvalid && me.Team != null && me.m_HideController != null)
+            {
+                foreach (BattleActor actor in battle.ActorManager.Actors.Values)
+                {
+                    if (fields && actor is MagicFieldActor && !actor.IsInvalid && !actor.actorInfo.IsCleanUP)
+                        HideField((MagicFieldActor)actor, me);
+                    if (marks && actor is BattleHero && actor.hasRebornBuff > 0 && !actor.IsInvalid &&
+                        !actor.actorInfo.IsCleanUP && !RebornCasting.Contains(actor.ActorId))
+                        WemobaHeroViews.SyncMark(actor, me);
+                }
+            }
+            RestoreFieldViews();
+            WemobaHeroViews.EndFrame();
         }
 
         // RefPath skin templates parse the parent XML directly. Retarget the resolved
@@ -2492,6 +2817,9 @@ namespace WemobaLan
         internal static void UpdateRebornMark(ActorBehavior behavior, bool stoodUp)
         {
             if (WemobaLanSession.IsOfficialRankedMatch()) return;
+            int actorId = behavior.actorInfo.battleActor.ActorId;
+            if (stoodUp) RebornCasting.Remove(actorId);
+            else if (!RebornCasting.Contains(actorId)) RebornCasting.Add(actorId);
             for (int id = 146040; id <= 146042; ++id)
             {
                 Buff mark = behavior.GetBuff(id);

@@ -25,10 +25,10 @@ namespace WemobaLan
     {
         private const int LEGACY_HIJACK_SKIN_ID = 65500;
 
-        // Stage B [Batch H1]: Exclude skins missing H_R_/H_T_ portrait assets in APK (#28:10283, #39:10391, 1101, 10521)
+        // Stage B [Batch H1]: Exclude skins missing H_R_/H_T_ portrait assets in APK (#28:10283, 1101, 10521)
         public static bool IsBlacklistedSkinId(int skinId)
         {
-            return skinId == LEGACY_HIJACK_SKIN_ID || skinId == 10283 || skinId == 10391 || skinId == 1101 || skinId == 10521;
+            return skinId == LEGACY_HIJACK_SKIN_ID || skinId == 10283 || skinId == 1101 || skinId == 10521;
         }
 
         private const ulong FNV_OFFSET_BASIS_64 = 14695981039346656037UL;

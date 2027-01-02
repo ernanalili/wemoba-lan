@@ -2,10 +2,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import path from 'node:path';
 import { logger } from './logger.ts';
 import type { Room } from './room_manager.ts';
-import type { EndMatchReq, SettlementSummary } from './protocol.ts';
+import type { EndMatchReq, ScoreDetails, SettlementSummary } from './protocol.ts';
 import { isPlaceholderNickname } from './word_filter.ts';
 
-type Score = { kills: number; deaths: number; assists: number; mvp: boolean };
+type Score = ScoreDetails & { kills: number; deaths: number; assists: number; mvp: boolean };
 type Participant = Score & { account:string; name:string; hero:number; team:number; is_ai?:boolean };
 type Result = Score & { players:Participant[]; match: string; at: number; mode: string; map: number; seconds: number;
   hero: number; win: boolean; team: number; delta: number };
@@ -115,25 +115,43 @@ export class SocialStore {
     const round=this.rounds.get(room);
     const rows=req.scoreboard;
     if (!round || req.match_id!==round.id || round.players.get(slot)!==account ||
-        round.reports.has(account) || !Array.isArray(rows) || rows.length>room.maxPlayers ||
+        round.reports.has(account) || !Array.isArray(rows) || !room.matchInit ||
         (req.winning_team!==1 && req.winning_team!==2) ||
         (req.reason!=='BASE_DESTROYED' && req.reason!=='SURRENDER' &&
          req.reason!=='TIME_OVER' && req.reason!=='KILL_HEROCNT')) return;
     let mvp=false;
     const scores=new Map<number,Score>();
     const limit=Math.min(65535,Math.floor(room.currentFrame / 15)+10);
+    const dropped:string[]=[];
     for (const row of rows) {
-      if (!row || !Number.isInteger(row.slot) || scores.has(row.slot) ||
-          !room.matchInit?.roster.some(p=>p.slot===row.slot) ||
-          typeof row.mvp!=='boolean' ||
-          ![row.kills,row.deaths,row.assists].every(v=>Number.isInteger(v) && v>=0 && v<=limit)) return;
-      if (row.mvp) {
-        const rosterMember = room.matchInit.roster.find(p=>p.slot===row.slot);
-        if (mvp || rosterMember?.team!==req.winning_team) return;
+      if (!row || !Number.isInteger(row.slot)) continue;
+      const human=round.players.has(row.slot);
+      const member=room.matchInit.roster.find(p=>p.slot===row.slot);
+      if (!member || (!human && !member.is_ai)) continue;
+      if (scores.has(row.slot) || typeof row.mvp!=='boolean' ||
+          ![row.kills,row.deaths,row.assists].every(v=>Number.isInteger(v) && v>=0 && v<=limit) ||
+          (row.mvp && member.team!==req.winning_team)) {
+        if (human) return;
+        continue;
+      }
+      if (human && row.mvp) {
+        if (mvp) return;
         mvp=true;
       }
-      scores.set(row.slot,{kills:row.kills,deaths:row.deaths,assists:row.assists,mvp:row.mvp});
+      const score:Score = {kills:row.kills,deaths:row.deaths,assists:row.assists,mvp:row.mvp};
+      if (Array.isArray(row.arms) && row.arms.length<=6 &&
+          row.arms.every(id=>Number.isInteger(id) && id>=0 && id<=0x7fffffff))
+        score.arms = row.arms.slice();
+      else dropped.push(row.slot+'.arms');
+      for (const key of ['money','level','damage','taken','hero_damage','hero_taken'] as const) {
+        const value = row[key];
+        if (value===undefined || !Number.isInteger(value) || value<0 || value>(key==='level' ? 65535 : 0x7fffffff))
+          dropped.push(row.slot+'.'+key);
+        else score[key] = value;
+      }
+      scores.set(row.slot,score);
     }
+    if (dropped.length) logger.warn('MATCH','score_details_dropped',{match:round.id,slot,fields:dropped.join(',')});
     for (const s of round.players.keys()) if (!scores.has(s)) return;
     this.seenAt(account,this.nickname(account) ?? account);
     round.reports.set(account,{slot,reason:req.reason,winner:req.winning_team,team:room.slots.get(slot)!.team,rows:scores});
@@ -179,9 +197,19 @@ export class SocialStore {
       rated = seconds>=60 && room.currentFrame>=900 && new Set(votes.map(v=>v.team)).size===2;
     }
 
+    // The roster owns hero/team identity. Optional counters are absent on older clients.
+    const merged = new Map<number,Score>();
+    for (const vote of votes) {
+      for (const [slot,row] of vote.rows) {
+        const first = merged.get(slot);
+        if (round.players.has(slot) && first && (first.kills!==row.kills || first.deaths!==row.deaths ||
+            first.assists!==row.assists || first.mvp!==row.mvp)) return;
+        merged.set(slot,{...row,...first});
+      }
+    }
     const players:Participant[]=[];
     for (const member of room.matchInit.roster) {
-      const score = votes[0].rows.get(member.slot);
+      const score = merged.get(member.slot);
       if (!score) continue;
       const account = round.players.get(member.slot);
       if (account) {
@@ -196,8 +224,7 @@ export class SocialStore {
     for (const [slot,account] of round.players) {
       const member=room.matchInit.roster.find(p=>p.slot===slot && !p.is_ai && p.player_id===account);
       if (!member || member.hero_id<=0) continue;
-      const score=votes[0].rows.get(slot)!;
-      if (!votes.every(v=>JSON.stringify(v.rows.get(slot))===JSON.stringify(score))) return;
+      const score=merged.get(slot)!;
       const p=structuredClone(next.get(account) ?? empty());
       if (p.history.some(h=>h.match===round.id)) return;
       const win=member.team===winner;

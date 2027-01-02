@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using LitJson;
 using MAMI;
 using Moba;
+using MOBAProtocol;
 using UnityEngine;
 
 namespace WemobaLan
@@ -438,6 +439,19 @@ namespace WemobaLan
                 row["deaths"] = (int)actor.actorInfo.RoleData.DeathNum;
                 row["assists"] = (int)actor.actorInfo.RoleData.AssistNum;
                 row["mvp"] = actor.actorInfo.MVP;
+                MAMI_Logic.ActorInfo info = actor.actorInfo;
+                List<CSArmDataOne> items = CoreEntry.gameContext.battleInfo.GetArmDataByObjectID(actor.ActorId);
+                JsonData arms = new JsonData();
+                arms.SetJsonType(JsonType.Array);
+                for (int j = 0; items != null && j < items.Count && j < 6; ++j)
+                    arms.Add((int)items[j].dwArmID);
+                row["arms"] = arms;
+                row["money"] = info.AllMoney;
+                row["level"] = (int)info.RoleData.Level;
+                row["damage"] = (int)info.Damage;
+                row["taken"] = (int)info.BeDamaged;
+                row["hero_damage"] = (int)info.DamageToHero;
+                row["hero_taken"] = (int)info.BeDamagedToHero;
                 if (slot.IsAi) row["is_ai"] = true;
                 pending.Add(row);
             }

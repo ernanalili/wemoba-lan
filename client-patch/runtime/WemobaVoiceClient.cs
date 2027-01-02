@@ -210,13 +210,18 @@ namespace WemobaLan
         {
             Session s = current;
             if (s != null && (s.Room != WemobaLanSession.RoomCode ||
-                WemobaLanSession.MatchEndReported || WemobaLanSession.IsReplayMode))
+                WemobaLanSession.IsReplayMode))
                 ClearSession(true);
             else if (s != null && !WemobaLanSession.Socket.IsConnected)
                 SuspendTransportOnly();
             if (paused || unfocused) return;
             if (current != null) Drive(current, Environment.TickCount);
             WemobaVoiceUi.Tick();
+        }
+
+        internal static void PauseCaptureForSpeech()
+        {
+            if (current != null) WemobaVoiceAndroidAudio.Stop(current, true);
         }
 
         static void Drive(Session s, int now)
@@ -236,9 +241,12 @@ namespace WemobaLan
                 }
                 WemobaLanNativeRoomUI.ShowToast("语音设备不可用，请检查权限或音频设备");
             }
-            bool active = MicEnabled || SpeakerEnabled;
+            bool capture = MicEnabled && !WemobaSpeechToText.UsingMic &&
+                !WemobaLanSession.MatchEndReported && !WemobaLanSession.HasResultRoom;
+            if (s.Capture && !capture) WemobaVoiceAndroidAudio.Stop(s, true);
+            bool active = capture || SpeakerEnabled;
             if (!active || !(s.Capture || s.Play)) s.WaitSince = now;
-            s.Capture = MicEnabled;
+            s.Capture = capture;
             s.Play = SpeakerEnabled;
             if (!active) return;
             if (!s.Running)

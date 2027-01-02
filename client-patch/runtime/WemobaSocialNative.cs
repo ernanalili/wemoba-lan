@@ -610,11 +610,13 @@ namespace WemobaLan
                     a.ullRoleID = acc.Length > 0 ? Uid(acc) : (910001UL + (ulong)i);
                     a.iTeamID = camp.iCampID;
                     a.iHeroID = LanProtocol.GetInt(p, "hero", 0);
-                    a.iStatisticNum = 18;
+                    a.iStatisticNum = 20;
                     a.StatisticData[17] = (ushort)(LanProtocol.GetBool(p, "mvp", false) ? 1 : 0);
                     a.StatisticData[1] = (ushort)LanProtocol.GetInt(p, "kills", 0);
                     a.StatisticData[2] = (ushort)LanProtocol.GetInt(p, "assists", 0);
                     a.StatisticData[4] = (ushort)LanProtocol.GetInt(p, "deaths", 0);
+                    for (int k = 0; k < 20; k++) a.StatisticData2[k] = a.StatisticData[k];
+                    LanProtocol.ReadScoreDetails(p, a);
                 }
             }
             return record;

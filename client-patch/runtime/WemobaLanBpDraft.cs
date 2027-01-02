@@ -253,6 +253,7 @@ namespace WemobaLan
         internal static void HideBanDetails(PVPHeroSelectCtrl ctrl)
         {
             if (ctrl.skinList != null && ctrl.skinList.gameObject.activeSelf) ctrl.skinList.gameObject.SetActive(false);
+            WemobaLanNativeRoomUI.LayoutHeroListButton(ctrl);
             if (ctrl.heroInfoObj != null && ctrl.heroInfoObj.activeSelf) ctrl.heroInfoObj.SetActive(false);
             if (ctrl.heroPBtn != null && ctrl.heroPBtn.activeSelf) ctrl.heroPBtn.SetActive(false);
             if (ctrl.pvpPro != null && ctrl.pvpPro.gameObject.activeSelf) ctrl.pvpPro.gameObject.SetActive(false);

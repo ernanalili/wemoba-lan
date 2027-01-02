@@ -579,6 +579,7 @@ namespace WemobaLan
 
         public static void EnsureOfflineModeClean()
         {
+            if (WemobaLanNativeRoomUI.BlockRoomSwitch()) return;
             WemobaSuperCreepSystem.Reset();
             ClearHoldNormalAttackState();
             ClearOnlineLocalTargetSwitchCaches(true);
@@ -684,6 +685,8 @@ namespace WemobaLan
 
                 public static void OnGamePlayAwake(GamePlay gp)
                 {
+                    WemobaHeroAttrPanel.Reset();
+                    WemobaSkillTipUi.Reset();
                     if (gp == null)
                     {
                         return;
@@ -1417,6 +1420,7 @@ namespace WemobaLan
 
         public static bool InterceptSendTeamQuit()
         {
+            if (WemobaLanNativeRoomUI.RoomHidden || WemobaLanSession.HasResultRoom) return true;
             if (WemobaOfflineCustomRoom.IsActive)
             {
                 return WemobaOfflineCustomRoom.InterceptSendTeamQuit();
@@ -1468,6 +1472,7 @@ namespace WemobaLan
             Transform edge = ctrl != null ? ctrl.transform.Find("UI_N/UI_Select/UI_R/detail/bg/Sprite") : null;
             _heroDetailEdge = edge != null ? edge.GetComponent(typeof(UISprite)) as UISprite : null;
             FitHeroDetailEdge();
+            WemobaLanNativeRoomUI.TrackHeroListButton(ctrl);
             WemobaHiddenSkinsAndAudio.BindSelectionVoice(ctrl);
             if (WemobaOfflineCustomRoom.IsActive && WemobaOfflineCustomRoom.IsPickingHero)
             {
@@ -1484,6 +1489,7 @@ namespace WemobaLan
 
         public static void OnHeroSelectHide(PVPHeroSelectCtrl ctrl)
         {
+            WemobaLanNativeRoomUI.UntrackHeroListButton(ctrl);
             WemobaLanAramBenchUI.Hide(ctrl);
             WemobaHiddenSkinsAndAudio.UnbindSelectionVoice(ctrl);
             WemobaOfflineCustomRoom.OnHeroSelectHidden(ctrl);
@@ -2118,12 +2124,14 @@ namespace WemobaLan
 
         public static void OnPostEffectPlayerRecycle(Moba.EffectPlayer ep)
         {
+            WemobaHeroFixes.ReleaseFieldPlayer(ep);
             WemobaEffectSanitizer.OnPostEffectPlayerRecycle(ep);
         }
 
         public static void OnPostEffectPlayerLateUpdate(Moba.EffectPlayer ep)
         {
             WemobaEffectSanitizer.OnPostEffectPlayerLateUpdate(ep);
+            WemobaHeroFixes.HideLateFieldPlayer(ep);
         }
 
         // A.1: BattleAIGankGroupSystem::CheckGankGroupStatus symmetric local-owner & human-member checks
@@ -2833,8 +2841,7 @@ namespace WemobaLan
         // Bind before SetPVCBattleStatistic publishes either native or synthesized results.
         public static bool ShouldSkipOfflineBotRosterResult(PvpBattleStatistic stats)
         {
-            if (!WemobaLanSession.IsOnlineGame) return WemobaOfflineCustomRoom.OverrideGodxBotResult(stats);
-            ulong local = WemobaLanNativeRoomUI.GetLocalRoleId();
+            ulong local = WemobaLanSession.IsOnlineGame ? WemobaLanNativeRoomUI.GetLocalRoleId() : 0UL;
             Battle battle = BattleDriver.Instance.CurrentBattle;
             for (int c = 0; c < stats.iCampNum; ++c)
             {
@@ -2847,10 +2854,10 @@ namespace WemobaLan
                     BattleActor hero = heroes[p];
                     PvpPlayerStatistic row = camp.astPlayerStatistic[p];
                     // Preserve the full damage counters in the evaluator's actual row order.
-                    row.StatisticData2[11] = (int)hero.actorInfo.Damage;
-                    row.StatisticData2[12] = (int)hero.actorInfo.BeDamaged;
-                    row.StatisticData2[21] = (int)hero.actorInfo.DamageToHero;
-                    row.StatisticData2[22] = (int)hero.actorInfo.BeDamagedToHero;
+                    ActorInfo info = hero.actorInfo;
+                    WemobaOfflineCustomRoom.FillFullStatistics(row, info.AllMoney, (int)info.Damage,
+                        (int)info.BeDamaged, (int)info.DamageToHero, (int)info.BeDamagedToHero);
+                    if (!WemobaLanSession.IsOnlineGame) continue;
                     MatchRosterSlot entry = WemobaLanSession.GetSlotForActor(hero);
                     if (entry == null || entry.Team != camp.iCampID)
                         throw new InvalidOperationException("Result roster mismatch for actor " + hero.ActorId);
@@ -2864,7 +2871,7 @@ namespace WemobaLan
                     WemobaSocialNative.Name(camp.aszRoleName[p], name);
                 }
             }
-            return true;
+            return WemobaLanSession.IsOnlineGame || WemobaOfflineCustomRoom.OverrideGodxBotResult(stats);
         }
 
         public static void ResetOnlineBattleHooksState()
@@ -3401,7 +3408,8 @@ namespace WemobaLan
 
             if (timer.lasttsec < tsec && battle.RedTeam != null && battle.BlueTeam != null)
             {
-                PVPNatureGrowthDesc growthDesc = GetNatureGrowthDescNoGeneric(timer.mainlandID);
+                bool aram = IsBrawlMap() || WemobaSurrenderAndModeRules.IsAramMap(timer.mainlandID);
+                PVPNatureGrowthDesc growthDesc = aram ? null : GetNatureGrowthDescNoGeneric(timer.mainlandID);
                 while (timer.lasttsec < tsec)
                 {
                     int curSec = timer.lasttsec + 1;
@@ -3412,8 +3420,7 @@ namespace WemobaLan
                     {
                         int baseGold = 2;
                         int goldIncr = 0;
-                        if (BattleServerLogicCtrl.iMapID != WemobaSurrenderAndModeRules.FIRE_ARAM_MAP_ID &&
-                            growthDesc != null && growthDesc.astNatureGoldGrowthList != null)
+                        if (growthDesc != null && growthDesc.astNatureGoldGrowthList != null)
                         {
                             int prevLastTime = 0;
                             int elapsedMs = curElapsedSec * 1000;
@@ -3606,6 +3613,7 @@ namespace WemobaLan
 
         public static void RepairSkillFormula(SkillDesc row)
         {
+            WemobaSkillDescriptions.Capture(row);
             WemobaDataOverlay.RepairSkillFormula(row);
         }
 
@@ -3964,6 +3972,7 @@ namespace WemobaLan
                     if (pull != null && pull.mMoveNode != null) CapturePullD4(pull);
                 }
             }
+            if (buff.buffId >= 138015 && buff.buffId <= 138019) WemobaHeroFixes.TrackMonkeyClone(buff);
             if (buff.buffId >= 146040 && buff.buffId <= 146042)
                 WemobaHeroFixes.ArmRebornMark(buff);
             if (!overlay && buff.buffId == 30000017) WemobaHeroFixes.PreserveStasisCast(buff);
@@ -5609,6 +5618,7 @@ namespace WemobaLan
 
         public static void OnBattleCameraPreLateUpdate(BattleCamera cam)
         {
+            WemobaSkillTipUi.Tick();
             try { WemobaHdTouchProxy.Tick(); }
             catch (Exception ex) { CameraModuleError(10, "touch", ex); }
             try { WemobaBattleRenderGuard.Tick(cam); }
@@ -5629,6 +5639,7 @@ namespace WemobaLan
                 WemobaTargetRingOverlay.Tick(owner, LocalTarget(owner));
             }
             catch (Exception ex) { CameraModuleError(6, "ring", ex); }
+            WemobaHeroFixes.SyncHeroViews();
             if (cam == null) return;
             try { EnsureWideBattleCameraViewRange(); }
             catch (Exception ex) { CameraModuleError(7, "view", ex); }
@@ -6276,6 +6287,7 @@ namespace WemobaLan
         public static void OnResultFrameShown()
         {
             _resultFrameShown = true;
+            RefreshResultRoomButton();
             _resultFrameRequestedAt = -1f;
             if (_pendingResultEfx != null) _pendingResultEfx.m_bResultFrameShow = true;
             _pendingResultEfx = null;
@@ -6472,8 +6484,20 @@ namespace WemobaLan
             return PrepareAuthoritativeBattleResultAndStats(BattleUitls.CurrentBattle, wt, isSurr);
         }
 
+        private static ResultFrameCtrl ResultController()
+        {
+            UIInterface frame = GetResultFrame();
+            return frame == null || frame.go == null ? null : frame.go.GetComponent(typeof(ResultFrameCtrl)) as ResultFrameCtrl;
+        }
+
         public static object EnsureValidResultFrameParam(object param)
         {
+            ResultFrameCtrl ctrl = ResultController();
+            if (ctrl != null)
+            {
+                ctrl.MyTeamInfo = new TeamStatisticInfo();
+                ctrl.EnemyTeamInfo = new TeamStatisticInfo();
+            }
             try
             {
                 if (CoreEntry.uiMgr != null && CoreEntry.uiMgr.DataRoot != null && CoreEntry.uiMgr.DataRoot.ResultData != null)
@@ -6581,11 +6605,54 @@ namespace WemobaLan
             _mainmenuLoadingStuckSince = -1f;
         }
 
+        private static GameObject _resultRoomButton;
+
+        internal static void RefreshResultRoomButton()
+        {
+            if (!_resultFrameShown || _postBattleExitArmed || !WemobaLanSession.HasResultRoom)
+            {
+                if (_resultRoomButton != null && _resultRoomButton.activeSelf) _resultRoomButton.SetActive(false);
+                return;
+            }
+            ResultFrameCtrl ctrl = ResultController();
+            if (ctrl == null) return;
+            GameObject native = ctrl.ContinueBtnWin != null && ctrl.ContinueBtnWin.activeInHierarchy
+                ? ctrl.ContinueBtnWin : ctrl.ContinueBtnLose;
+            if (native == null || !native.activeInHierarchy)
+            {
+                if (_resultRoomButton != null) _resultRoomButton.SetActive(false);
+                return;
+            }
+            if (_resultRoomButton != null)
+            {
+                if (_resultRoomButton.activeSelf && _resultRoomButton.transform.parent == native.transform.parent) return;
+                _resultRoomButton.SetActive(false);
+            }
+            _resultRoomButton = WemobaLanNativeRoomUI.ActionButton(native.transform.parent.gameObject,
+                "WemobaResultRoom", "返回房间", 104, 52, 21, ClickResultRoom);
+            Vector3 pos = native.transform.localPosition;
+            // The native share and continue buttons sit at -150 and +150 (width 182).
+            pos.x = 0f;
+            _resultRoomButton.transform.localPosition = pos;
+            _resultRoomButton.SetActive(true);
+        }
+
+        private static void ClickResultRoom(GameObject go)
+        {
+            if (WemobaLanSession.HasResultRoom) ExitResult(ResultController(), true);
+        }
+
         public static bool GuardResultClickContinue(ResultFrameCtrl ctrl)
+        {
+            return ExitResult(ctrl, false);
+        }
+
+        private static bool ExitResult(ResultFrameCtrl ctrl, bool toRoom)
         {
             if (ctrl == null) return false;
             if (_postBattleExitArmed) return true;
 
+            WemobaLanSession.ChooseResultExit(toRoom);
             // LAN and local PVC both use ResultFrame. Let the persistent overlay own
             // the transition, and BeginLoadScene alone create the persistent Loading UI.
             ArmPostBattleExitWatchdog(false);
@@ -6660,6 +6727,7 @@ namespace WemobaLan
                 {
                     _lateMenuPoster = hasPoster && poster.bIsLoadWaiting ? poster : null;
                     DisarmPostBattleExitWatchdog();
+                    WemobaLanSession.RestoreResultRoom();
                     return;
                 }
             }
@@ -8971,6 +9039,8 @@ namespace WemobaLan
 
                 public static void OnChatPanelShowPre(FChatPanel panel)
                 {
+                    if (panel != null && panel.chatSender != null && WemobaLanSession.IsOnlineRoom)
+                        WemobaSpeechToText.Attach(panel.chatSender.inputField);
                     EnsureCleanLobbyWorldChatNotice(null);
                 }
 
@@ -9677,6 +9747,7 @@ namespace WemobaLan
 
         public static void OnPostLoadSkillDataPhases(Moba.Skill.MobaSkillData data)
         {
+            WemobaSkillDescriptions.Register(data);
             // SkillDesc is transient. GameDataMgr retains only the decoded MobaSkillData.
             if (data.iSkillId == 9000006)
             {
@@ -13077,6 +13148,9 @@ namespace WemobaLan
             if (WemobaLanSession.IsOfficialRankedMatch()) return origXml;
             string xml = WemobaDataOverlay.ResolveSkillFlowXml(origXml, path);
             if (xml != null && path != null &&
+                path.IndexOf("h_douzhanshen_skilla03_fire1", StringComparison.OrdinalIgnoreCase) >= 0)
+                return WemobaDataOverlay.MonkeySpinXml(xml, path);
+            if (xml != null && path != null &&
                 (path.EndsWith("h_haidaoshen_skill01_fire", StringComparison.OrdinalIgnoreCase) ||
                  path.EndsWith("h_haidaoshen_skill01_fire.xml", StringComparison.OrdinalIgnoreCase)))
             {
@@ -13581,7 +13655,7 @@ namespace WemobaLan
             // BattleTimer.OnInit also calls this offline. Stage 1908 is shared by both modes.
             if (BattleServerLogicCtrl.iMapID == WemobaSurrenderAndModeRules.FIRE_ARAM_MAP_ID ||
                 mainlandId == WemobaSurrenderAndModeRules.FIRE_ARAM_MAP_ID) return 1915;
-            return mainlandId == WemobaSurrenderAndModeRules.ARAM_MAP_ID ? 1901 : ResolveRebornMainlandId(mainlandId);
+            return ResolveRebornMainlandId(mainlandId);
         }
 
         public static int ResolveRebornMainlandId(int mainlandId)
@@ -13795,6 +13869,7 @@ namespace WemobaLan
 
         public static void OnPostBattleHeroInit(Moba.BattleHero hero)
         {
+            WemobaHeroFixes.RegisterReborn(hero);
             WemobaAiSkillAndSummoner.EnsureBotSummonerSkills(hero);
             WemobaOfflineCustomRoom.ApplyBossRaidMultiplierIfEnabled(hero);
         }
@@ -13826,6 +13901,8 @@ namespace WemobaLan
             WemobaGraphicsQuality.ClearBattleSceneSelection();
             WemobaBattleChatGuard.ResetInputStateCleanly();
             WemobaPracticeSandbox.ResetOnBattleExit();
+            WemobaHeroAttrPanel.Reset();
+            WemobaSkillTipUi.Reset();
             WemobaPveSandbox.OnBattleExit();
             WemobaSingleplayerCampaign.ResetOfflineAllyAfkMatchState();
             try
@@ -13848,6 +13925,7 @@ namespace WemobaLan
 
         public static void OnGamePlayUpdate()
         {
+            WemobaHeroAttrPanel.Tick();
             WemobaHeroFixes.FlushSmiteReports();
             WemobaSuperCreepSystem.FlushCannonVisuals();
             WemobaPracticeSandbox.TickUi();
@@ -13869,6 +13947,7 @@ namespace WemobaLan
         {
             WemobaSingleplayerCampaign.CleanQualifyingDeadButtons(ctrl);
             WemobaLanNativeRoomUI.ConfigureRankedRoom(ctrl);
+            if (ctrl != null) WemobaLanNativeRoomUI.GuardModeButtons(ctrl.singleSmallBtn, ctrl.singleBigBtn);
         }
 
         public static void OnChallengePanelShow(ChallengePanelCtrl ctrl)
@@ -13945,7 +14024,7 @@ namespace WemobaLan
 
         public static bool InterceptOpenNewLearn()
         {
-            return WemobaSingleplayerCampaign.InterceptSchoolEntryClick();
+            return WemobaLanNativeRoomUI.BlockRoomSwitch() || WemobaSingleplayerCampaign.InterceptSchoolEntryClick();
         }
 
         public static void OnLocalMiniMapSignal(int signalId, int posX_D4, int posZ_D4)
@@ -14381,11 +14460,15 @@ namespace WemobaLan
 
         public static void OnPostGamePlayPveHeroChange(GamePlayPVE gp, Moba.BattlePlayer player)
         {
+            WemobaHeroAttrPanel.Reset();
+            WemobaSkillTipUi.Reset();
             WemobaPveSandbox.OnPostGamePlayPveHeroChange(gp, player);
         }
 
         public static void OnPostMobaGamePlayDataHeroChange(MAMI.MobaGamePlayData data, Moba.BattlePlayer player)
         {
+            WemobaHeroAttrPanel.Reset();
+            WemobaSkillTipUi.Reset();
             WemobaPveSandbox.OnPostMobaGamePlayDataHeroChange(data, player);
         }
 

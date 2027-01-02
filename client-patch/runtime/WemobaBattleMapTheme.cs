@@ -82,8 +82,15 @@ namespace WemobaLan
             if (normal != "moba2" && normal != "moba3_new" && normal != "moba5" && normal != "moba4") return;
             scene = visual;
             ground = normal == "moba2" ? .109f : normal == "moba4" ? .019f : 8.052f;
-            // Standard SD and the festival share moba2. Classic never inherits the big-map filter.
-            filter = normal == "moba2" ? (visual == "moba2" && Read(0) == 1 ? 2 : 0) : Read(2);
+            filter = Read(2);
+            if (normal == "moba2")
+            {
+                int classic = Read(0);
+                // The streamed night scene already contains its own lighting.
+                if (visual == "moba2_y") filter = 0;
+                else if (classic == 1) filter = 2;
+                else if (classic == 2) filter = 1;
+            }
             miniFilter = visual == "moba2_y" ? 1 : filter;
         }
 

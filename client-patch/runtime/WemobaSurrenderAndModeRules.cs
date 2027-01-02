@@ -19,8 +19,8 @@ namespace WemobaLan
         public const uint SURRENDER_COOLDOWN_FRAMES = 1818u; // 120s
         public const int ARAM_MAP_ID = 1908;
         public const int FIRE_ARAM_MAP_ID = 1915;
-        public const int ARAM_INITIAL_LEVEL = 3;
-        public const int ARAM_INITIAL_GOLD = 1400;
+        public const int ARAM_INITIAL_LEVEL = 2;
+        public const int ARAM_INITIAL_GOLD = 1000;
         private const int FIRE_ARAM_INITIAL_LEVEL = 2;
         private const int FIRE_ARAM_INITIAL_GOLD = 1000;
         private const int FIRE_ARAM_CD_RATE_PCT = 60; // -40% skill cooldown in 1915

@@ -14,9 +14,9 @@ namespace WemobaLan
         static readonly IntPtr None = IntPtr.Zero;
         static Thread recorder, player;
 
-        sealed class JniFailure : Exception { }
+        internal sealed class JniFailure : Exception { }
 
-        static bool ClearException()
+        internal static bool ClearException()
         {
             IntPtr error = J.ExceptionOccurred();
             if (error == None) return false;
@@ -25,23 +25,23 @@ namespace WemobaLan
             return true;
         }
 
-        static IntPtr Check(IntPtr p)
+        internal static IntPtr Check(IntPtr p)
         {
             if (ClearException() || p == None) throw new JniFailure();
             return p;
         }
 
-        static void CheckCall()
+        internal static void CheckCall()
         {
             if (ClearException()) throw new JniFailure();
         }
 
-        static IntPtr Method(IntPtr cls, string name, string sig)
+        internal static IntPtr Method(IntPtr cls, string name, string sig)
         {
             return Check(J.GetMethodID(cls, name, sig));
         }
 
-        static IntPtr Activity()
+        internal static IntPtr Activity()
         {
             IntPtr unity = Check(J.FindClass("com/unity3d/player/UnityPlayer"));
             IntPtr field = Check(J.GetStaticFieldID(unity, "currentActivity", "Landroid/app/Activity;"));
@@ -105,6 +105,8 @@ namespace WemobaLan
                 get { return Record ? Owner.Capture && Owner.Recorder == this : Owner.Play && Owner.Player == this; }
             }
         }
+
+        internal static bool RecorderIdle { get { return recorder == null || !recorder.IsAlive; } }
 
         internal static void Tick(Session s)
         {

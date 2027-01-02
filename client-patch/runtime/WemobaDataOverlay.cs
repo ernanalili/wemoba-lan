@@ -20,7 +20,7 @@ namespace WemobaLan
     /// </summary>
     public static class WemobaDataOverlay
     {
-        internal const string CleanseDescription = "立即解除可驱散的控制效果，并获得1.5秒霸体，期间免疫控制效果。";
+        internal const string CleanseDescription = "立即解除可驱散的控制效果，获得1.5秒强霸体与控制免疫。冷却105秒。";
 
         internal static void EnsurePoseidonInRoster()
         {
@@ -313,7 +313,7 @@ namespace WemobaLan
         internal static void SetBalanceHash(int rev, string sha)
         {
             List<string> hashLines = new List<string>(baseHashLines);
-            hashLines.Add("combat|v26.3|ranked:1|purify:15000:89:1|hook:8500|buff-formulas:2|spawn-hp:120:20|aram:3:1400|hunt:4|arm-recipes:1|fury:13490001|spear:90000|pick:1");
+            hashLines.Add("combat|v26.4|ranked:1|purify:15000:89:1|hook:8500|buff-formulas:2|spawn-hp:120:20|aram:2:1000|gold-per-sec:2|heroes:38:46:54:90:97|hunt:4|arm-recipes:1|fury:13490001|spear:90000|pick:1");
             if (rev > 0 && sha.Length > 0) hashLines.Add("balance_patch|" + rev + "|" + sha);
             SortStringsOrdinal(hashLines);
             StringBuilder sb = new StringBuilder(hashLines.Count * 80);
@@ -710,16 +710,9 @@ namespace WemobaLan
                 if (consume.bType == 67 && consume.bTrigger == 7 && consume.iTriggerParam2 == 30)
                     consume.bType = (byte)BuffEffectType.BET_SET_VAR_EFFECT_NEW;
             }
-            SkillTipsDesc tip;
-            if (dm.gameTables.TryGetValue(typeof(SkillTipsDesc).GetHashCode(), out table) &&
-                ((GameData<DataKey1, SkillTipsDesc>)table).dataTable.TryGetValue(DataKey1.Key(1902001), out tip))
-            {
-                tip = (SkillTipsDesc)WemobaBalanceTables.EditRow(((GameData<DataKey1, SkillTipsDesc>)table).dataTable, 1902001);
-                tip.szSkillTips = new byte[tip.szSkillTips.Length];
-                GameDataMgr.StringToDBBytes(tip.szSkillTips, WemobaHeroFixes.FlowerTip);
-            }
             ApplyBuildingMagicResistancePlanB(dm);
             WemobaBalanceTables.FinishTdr();
+            WemobaSkillDescriptions.RebuildAll(dm);
             if (_backportedTdrInjected) return;
             _backportedTdrInjected = true;
 
@@ -984,28 +977,140 @@ namespace WemobaLan
                 effect.szStringParam1 = GetCompressedStringId(formula);
         }
 
+        internal const string SprintFlow = "skillflow/summonerskill/summonerskill_jipao_buff";
+        private const string SpinFlow = "skillflow/hero/douzhanshen/h_douzhanshen_skilla03_fire1";
+
+        private static string ReplaceFlowValue(string xml, string name, string value)
+        {
+            int field = xml.IndexOf("<var name=\"" + name + "\"", StringComparison.Ordinal);
+            int start = xml.IndexOf("val=\"", field, StringComparison.Ordinal) + 5;
+            int end = xml.IndexOf('"', start);
+            return xml.Substring(0, start) + value + xml.Substring(end);
+        }
+
+        private static string SpinRange(string xml, string id, string copy)
+        {
+            int pos = xml.IndexOf(" ID=\"" + id + "\"", StringComparison.Ordinal);
+            int start = xml.LastIndexOf("<RangeHit ", pos, StringComparison.Ordinal);
+            int end = xml.IndexOf("</RangeHit>", start, StringComparison.Ordinal) + "</RangeHit>".Length;
+            string node = xml.Substring(start, end - start);
+            if (node.IndexOf(" ID=\"" + id + "\"", StringComparison.Ordinal) < 0)
+                throw new InvalidOperationException("Unexpected spin search node " + id);
+            node = node.Replace(" ID=\"" + id + "\"", " ID=\"" + copy + "\"");
+            node = ReplaceFlowValue(node, "bSearchPercent", "True");
+            return ReplaceFlowValue(node, "mSearchPercentValue", "11500");
+        }
+
+        private static string SpinLink(string src, string output, string dst, string input)
+        {
+            return "<conn><src node_id=\"" + src + "\" name=\"" + output +
+                "\" /><dst node_id=\"" + dst + "\" name=\"" + input + "\" /></conn>";
+        }
+
+        internal static string MonkeySpinXml(string xml, string path)
+        {
+            if (WemobaLanSession.IsOfficialRankedMatch()) return xml;
+            string key = path.ToLowerInvariant().Replace('\\', '/');
+            if (key.EndsWith(".xml", StringComparison.Ordinal)) key = key.Substring(0, key.Length - 4);
+            if (key == SpinFlow + "_pifu01" || key == SpinFlow + "_pifu02")
+            {
+                // ParseTemplatePath first collects RefPath dependencies. ParseTemplate then reads the
+                // parent directly without the XML hook, so expand the skin after that dependency loads.
+                TextAsset parent = MAMI.CoreEntry.resourceMgr.GetResPrefabByLowerName(SpinFlow) as TextAsset;
+                if (parent == null) return xml;
+                return BuildSpinXml(ResolveSkillFlowXml(parent.text, SpinFlow), xml);
+            }
+            return key == SpinFlow || key == "h_douzhanshen_skilla03_fire1" ? BuildSpinXml(xml, null) : xml;
+        }
+
+        private static string SpinExport(string skin, string export)
+        {
+            int field = skin.IndexOf("export_name=\"" + export + "\"", StringComparison.Ordinal);
+            int start = skin.IndexOf("val=\"", field, StringComparison.Ordinal) + 5;
+            return skin.Substring(start, skin.IndexOf('"', start) - start);
+        }
+
+        private static string BuildSpinXml(string xml, string skin)
+        {
+            if (skin != null)
+            {
+                // The two skins override the cast and hit effects. Only pifu02 also changes Sound3.
+                const string prefix = "Prefab/DLDEffect/H_douzhanshen_skilla03_";
+                xml = xml.Replace(prefix + "fire\"", SpinExport(skin, "effect02") + "\"")
+                         .Replace(prefix + "hit\"", SpinExport(skin, "effect03") + "\"");
+                if (skin.IndexOf("export_name=\"Sound3\"", StringComparison.Ordinal) >= 0)
+                    xml = ReplaceFlowValue(xml, "AudioPath", SpinExport(skin, "Sound3"));
+            }
+
+            const string check = "<IsHaveBuff ID=\"27\"><var name=\"mActorName\" val=\"Attacker\" />" +
+                "<var name=\"mBuffId\" val=\"138050\" /><var name=\"mBuffId2\" val=\"138051\" />" +
+                "<var name=\"mBuffId3\" val=\"138052\" /><var name=\"mBuffId4\" val=\"138053\" />" +
+                "<var name=\"mBuffId5\" val=\"138054\" /></IsHaveBuff>";
+            string nodes = check + SpinRange(xml, "6", "28") + SpinRange(xml, "16", "29");
+            // Replace only the two Repeat outputs. The two search paths share BatchHurt and ActorUnique.
+            int startLink = xml.IndexOf("<src node_id=\"13\" name=\"output\"", StringComparison.Ordinal);
+            int endLink = xml.IndexOf("<dst node_id=\"16\" name=\"input\"", startLink, StringComparison.Ordinal);
+            int from = xml.LastIndexOf("<conn>", startLink, StringComparison.Ordinal);
+            int to = xml.IndexOf("</conn>", endLink, StringComparison.Ordinal) + "</conn>".Length;
+            string outputs = xml.Substring(from, to - from).Replace("\r", "").Replace("\n", "").Replace(" ", "").Replace("\t", "");
+            if (outputs != (SpinLink("13", "output", "6", "input") + SpinLink("13", "output", "16", "input")).Replace(" ", ""))
+                throw new InvalidOperationException("Unexpected spin Repeat connections");
+            string links = SpinLink("13", "output", "27", "mInput") +
+                SpinLink("27", "mOnOutNo", "6", "input") + SpinLink("27", "mOnOutNo", "16", "input") +
+                SpinLink("27", "mOnOutYes", "28", "input") + SpinLink("27", "mOnOutYes", "29", "input") +
+                SpinLink("28", "mAllOutput", "12", "mInput") + SpinLink("29", "output", "14", "mInput");
+            xml = xml.Substring(0, from) + links + xml.Substring(to);
+            return xml.Replace("<CurrentFreeID val=\"27\"", "<CurrentFreeID val=\"30\"")
+                      .Replace("</Nodes>", nodes + "</Nodes>");
+        }
+
         internal const int MonkeySpeedBuff = 138025;
+
+        private static void ApplyMonkeyBuffs(Dictionary<DataKey1, BuffDescCompress> buffs, BuffDescCompress speed)
+        {
+            if (WemobaBalanceTables.EditRow(buffs, MonkeySpeedBuff) != null)
+                throw new InvalidOperationException("Monkey speed buff ID already in use");
+            // Clone the effect record with its native string pool, leaving the item proc untouched.
+            BuffEffectDescCompress move = (BuffEffectDescCompress)typeof(object).GetMethod("MemberwiseClone",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(speed.astEffects[0], null);
+            move.bType = 6;
+            move.iIntParam1 = 34;
+            move.szStringParam1 = 0;
+            move.szStringParam2 = GetCompressedStringId("5000");
+            BuffDescCompress monkey = new BuffDescCompress();
+            monkey.iId = MonkeySpeedBuff;
+            monkey.bCategory = 0;
+            monkey.iBuffTime = 15000;
+            monkey.iTargetType = speed.iTargetType;
+            // Buff.PlayBuffFlow uses ParseAndPlaySkillFlowByLowerName, like the original TDR loader.
+            monkey.szAction = GetCompressedStringId(SprintFlow);
+            monkey.astEffects = new BuffEffectDescCompress[] { move };
+            monkey.astRemove = new BuffRemoveInfoCompress[0];
+            buffs[DataKey1.Key(MonkeySpeedBuff)] = monkey;
+
+            for (int level = 0; level <= 4; ++level)
+            {
+                for (int row = 0; row < 2; ++row)
+                {
+                    int id = (row == 0 ? 138015 : 138070) + level;
+                    BuffDescCompress hide = (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, id);
+                    hide.iBuffTime = 25000;
+                    BuffEffectDescCompress remove = hide.astEffects[1];
+                    if (remove.bType != 13 || remove.bTrigger != 6 || remove.iIntParam1 != id)
+                        throw new InvalidOperationException("Unexpected stealth trigger " + id);
+                    remove.bTrigger = (byte)BuffEffectTriggerType.BETT_OnlySkillCasting;
+                    if (row == 1) hide.astEffects[0].szStringParam2 = GetCompressedStringId("0");
+                }
+            }
+        }
 
         private static void ApplyBalanceBuffOverrides(Dictionary<DataKey1, BuffDescCompress> buffs)
         {
-            // #38: a separate lifetime for the same flat +20 effect, independent of item 1245.
-            BuffDescCompress speed = (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, 12450002);
             // Both item procs are self buffs. Keep them out of the debuff category after reload too.
+            BuffDescCompress speed = (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, 12450002);
             speed.bCategory = 0;
             ((BuffDescCompress)WemobaBalanceTables.EditRow(buffs, 12450004)).bCategory = 0;
-            if (WemobaBalanceTables.EditRow(buffs, MonkeySpeedBuff) != null)
-                throw new InvalidOperationException("Monkey speed buff ID already in use");
-            BuffDescCompress monkey = new BuffDescCompress();
-            monkey.iId = MonkeySpeedBuff;
-            monkey.iBuffTime = 25000;
-            monkey.iTargetType = speed.iTargetType;
-            monkey.astEffects = speed.astEffects;
-            monkey.astRemove = speed.astRemove;
-            buffs[DataKey1.Key(MonkeySpeedBuff)] = monkey;
-
-            // P1 #90 吞神童子 S2: mark 5.0s -> 3.0s, stun 2.0s -> 0.5s (single-trigger clear already in WemobaHeroFixes.cs).
-            SetBuffTime(buffs, 190200, 30000);
-            SetBuffTime(buffs, 190201, 5000);
+            if (!WemobaLanSession.IsOfficialRankedMatch()) ApplyMonkeyBuffs(buffs, speed);
 
             // P2 #72 雷神之锤 R: 10s total heal 30%/50% -> 55%/65% max HP.
             SetBuffFirstEffectFormula(buffs, 172031, "tar.EN_ATTR_MAX_HP*55/1000");

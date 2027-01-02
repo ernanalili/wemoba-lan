@@ -93,6 +93,8 @@ namespace WemobaLan
             }
 
             FitChatLayers(panel);
+            if (WemobaLanSession.IsOnlineGame || WemobaLanSession.IsOnlineRoom)
+                WemobaSpeechToText.Attach(panel.chatSender);
 
             // Messenger.Cleanup can discard the whole chain between scenes.
             // Preserve the native listeners' order when the panel is already bound.
@@ -148,6 +150,14 @@ namespace WemobaLan
             {
                 ArmKeyboardHijack();
             }
+        }
+
+        internal static void FocusSender(BattleChatSender sender)
+        {
+            if (_panel == null || _panel.chatSender != sender) return;
+            sender.enabled = true;
+            sender.OnSelectInput(true);
+            ArmKeyboardHijack();
         }
 
         private static void ArmKeyboardHijack()
@@ -215,6 +225,7 @@ namespace WemobaLan
             int frame = Time.frameCount;
             if (frame == _lastTickFrame) return;
             _lastTickFrame = frame;
+            WemobaSpeechToText.Tick();
 
             Delegate listeners;
             if (_panel == null)
@@ -246,7 +257,7 @@ namespace WemobaLan
                 _menuVisible != (_panel.inputChnMenu != null && _panel.inputChnMenu.gameObject.activeSelf))
                 FitChatLayers(_panel);
 
-            if (!_trackingKeyboard) return;
+            if (!_trackingKeyboard || WemobaSpeechToText.ListeningTo(_sessionSender)) return;
             if (_sessionSender == null || !object.ReferenceEquals(UIInput.selection, _sessionSender) ||
                 !object.ReferenceEquals(GetUiInputKeyboard(), _sessionKeyboard))
             {

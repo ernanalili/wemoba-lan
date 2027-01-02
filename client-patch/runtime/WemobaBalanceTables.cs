@@ -41,6 +41,43 @@ namespace WemobaLan
             return result;
         }
 
+        internal static SkillTipsDesc CopyTip(SkillTipsDesc source, bool includePhases)
+        {
+            SkillTipsDesc row = (SkillTipsDesc)Copy.Invoke(source, null);
+            row.szSkillName = (byte[])source.szSkillName.Clone();
+            row.szSkillTips = (byte[])source.szSkillTips.Clone();
+            row.szCoolDownParam = (byte[])source.szCoolDownParam.Clone();
+            row.szConsumeParam = (byte[])source.szConsumeParam.Clone();
+            row.szCastDistParam = (byte[])source.szCastDistParam.Clone();
+            if (!includePhases)
+            {
+                row.iPhasesCount = 0;
+                row.astPhaseList = new PhaseParam[0];
+                return row;
+            }
+            row.astPhaseList = (PhaseParam[])CopyRecords(source.astPhaseList);
+            for (int i = 0; i < row.astPhaseList.Length; ++i)
+            {
+                PhaseParam phase = row.astPhaseList[i];
+                if (phase == null) continue;
+                phase.szPhaseName = (byte[])phase.szPhaseName.Clone();
+                phase.szParam = (byte[])phase.szParam.Clone();
+                phase.szDamageType = (byte[])phase.szDamageType.Clone();
+                phase.astAdditionList = (PhaseAddtionParam[])CopyRecords(phase.astAdditionList);
+                for (int j = 0; j < phase.astAdditionList.Length; ++j)
+                {
+                    PhaseAddtionParam add = phase.astAdditionList[j];
+                    if (add != null) add.szAdditionType = (byte[])add.szAdditionType.Clone();
+                }
+            }
+            return row;
+        }
+
+        internal static MobaSkillData CopySkill(MobaSkillData source)
+        {
+            return (MobaSkillData)Copy.Invoke(source, null);
+        }
+
         private static void CopyPhases(MobaSkillData data)
         {
             data.skillPhase = new List<MobaSkillData.SkillPhase>(data.skillPhase);
@@ -68,7 +105,7 @@ namespace WemobaLan
 
         internal static void EditSkill(MobaSkillData data)
         {
-            pendingSkills.Add((MobaSkillData)Copy.Invoke(data, null));
+            pendingSkills.Add(CopySkill(data));
             CopyPhases(data);
         }
 
@@ -150,6 +187,7 @@ namespace WemobaLan
                 ArmCache.SetValue(dm, null);
                 Populate.Invoke(dm, null);
             }
+            WemobaSkillDescriptions.RebuildAll(dm);
         }
 
         private static int Count(JsonData row, string name)
@@ -157,12 +195,12 @@ namespace WemobaLan
             return LanProtocol.HasKey(row, name) ? row[name].Count : 0;
         }
 
-        private static void Skill(GameDataMgr dm, JsonData s)
+        private static void Skill(GameDataMgr dm, JsonData s, Dictionary<int, string> templates)
         {
             DataKey1 key = DataKey1.Key((int)s["iId"]);
             Dictionary<DataKey1, MobaSkillData> table =
                 ((GameData<DataKey1, MobaSkillData>)dm.gameTables[typeof(MobaSkillData).GetHashCode()]).dataTable;
-            MobaSkillData data = (MobaSkillData)Copy.Invoke(table[key], null);
+            MobaSkillData data = CopySkill(table[key]);
             if (LanProtocol.HasKey(s, "iCoolDown"))
             {
                 data.iCoolDown = (int)s["iCoolDown"];
@@ -206,14 +244,7 @@ namespace WemobaLan
             }
             Stage(table, key, data);
             if (LanProtocol.HasKey(s, "szSkillTips"))
-            {
-                Dictionary<DataKey1, SkillTipsDesc> tips =
-                    ((GameData<DataKey1, SkillTipsDesc>)dm.gameTables[typeof(SkillTipsDesc).GetHashCode()]).dataTable;
-                SkillTipsDesc tip = (SkillTipsDesc)Copy.Invoke(tips[key], null);
-                tip.szSkillTips = new byte[1024];
-                GameDataMgr.StringToDBBytes(tip.szSkillTips, (string)s["szSkillTips"]);
-                Stage(tips, key, tip);
-            }
+                templates[data.iSkillId] = (string)s["szSkillTips"];
         }
 
         private static void Arm(GameDataMgr dm, JsonData a)
@@ -366,7 +397,8 @@ namespace WemobaLan
             bool prepared = false;
             try
             {
-                for (int i = 0; i < Count(patch,"skills"); i++) Skill(dm,patch["skills"][i]);
+                Dictionary<int, string> templates = new Dictionary<int, string>();
+                for (int i = 0; i < Count(patch,"skills"); i++) Skill(dm,patch["skills"][i],templates);
                 for (int i = 0; i < Count(patch,"buffs"); i++) Buff(dm,patch["buffs"][i]);
                 for (int i = 0; i < Count(patch,"arms"); i++) Arm(dm,patch["arms"][i]);
                 for (int i = 0; i < Count(patch,"shops"); i++) Shop(dm,patch["shops"][i]);
@@ -380,6 +412,7 @@ namespace WemobaLan
                 Populate.Invoke(dm, null);
                 snapshots.Clear();
                 snapshots.AddRange(previous);
+                WemobaSkillDescriptions.SetServerTips(dm, templates);
                 prepared = true;
             }
             finally

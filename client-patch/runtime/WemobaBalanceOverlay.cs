@@ -75,6 +75,7 @@ namespace WemobaLan
         public static void SkillsReady(GameDataMgr dm)
         {
             skills = dm;
+            if (tdr == dm) WemobaSkillDescriptions.RebuildAll(dm);
             ColdStart();
         }
 
@@ -133,6 +134,7 @@ namespace WemobaLan
             if (version != rev || activeSha != sha)
             {
                 WemobaBalanceTables.Apply(tdr, msg["patch"]);
+                WemobaSkillDescriptions.RebuildAll(tdr);
                 rev = version;
                 activeSha = sha;
                 WemobaDataOverlay.SetBalanceHash(rev, sha);
@@ -180,7 +182,11 @@ namespace WemobaLan
                 string owner = WemobaLanSession.ServerHost + ":" + WemobaLanSession.ServerPort + "/" + WemobaAccountAuth.CurrentAccount;
                 if (scope != owner)
                 {
-                    if (activeSha != "") WemobaBalanceTables.Apply(tdr, null);
+                    if (activeSha != "")
+                    {
+                        WemobaBalanceTables.Apply(tdr, null);
+                        WemobaSkillDescriptions.RebuildAll(tdr);
+                    }
                     WemobaDataOverlay.SetBalanceHash(0, "");
                     rev = 0;
                     activeSha = "";

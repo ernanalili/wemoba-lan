@@ -466,6 +466,7 @@ namespace WemobaLan
 
         public static void StartCreateRoomFlow(string mode, int mapId, bool ranked = false)
         {
+            if (BlockRoomSwitch()) return;
             WemobaOfflineCustomRoom.ResetAllState(true);
             WaitingForCreateSecret = false;
             _postExitVerifyDeadline = 0f;
@@ -476,6 +477,7 @@ namespace WemobaLan
 
         public static void OpenNativeJoinRoomDialog()
         {
+            if (BlockRoomSwitch()) return;
             WemobaOfflineCustomRoom.ResetAllState(true);
             WaitingForCreateSecret = false;
             _postExitVerifyDeadline = 0f;
@@ -1113,12 +1115,157 @@ namespace WemobaLan
             RefreshHeroSelectStage(ctrl);
         }
 
+        private enum RoomTransition { None, Enter, Select, Back, ShowTeam, ShowSelect }
+        private static RoomTransition _queuedTransition;
+
+        internal static bool RoomUiReady()
+        {
+            return UIEntryMgr.Instance != null && UIShowMgr.Instance != null && !UICamera.ProhibitUI &&
+                WemobaLanSession.PendingUiTransitions.Count == 0;
+        }
+
+        private static bool DeferTransition(RoomTransition target)
+        {
+            if (RoomUiReady())
+            {
+                _queuedTransition = RoomTransition.None;
+                return false;
+            }
+            _queuedTransition = target;
+            return true;
+        }
+
+        private static bool _roomHiddenInLobby;
+        private static GameObject _lobbyReturn;
+        internal static bool RoomHidden { get { return _roomHiddenInLobby; } }
+
+        internal static bool BlockRoomSwitch()
+        {
+            if (WemobaLanSession.ResultLeavePending || WemobaLanSession.HasResultRoom)
+            {
+                ShowToast("正在处理结算后的房间状态，请稍候");
+                return true;
+            }
+            if (!_roomHiddenInLobby) return false;
+            ShowToast("当前仍在联机房间中，请先返回或退出房间");
+            return true;
+        }
+
+        private static readonly Dictionary<UIEventListener, UIEventListener.VoidDelegate> _modeClicks =
+            new Dictionary<UIEventListener, UIEventListener.VoidDelegate>();
+
+        private static readonly UIEventListener.VoidDelegate _blockMode = BlockModeClick;
+        private static void BlockModeClick(GameObject go) { BlockRoomSwitch(); }
+
+        internal static void GuardModeButtons(params GameObject[] buttons)
+        {
+            if (!_roomHiddenInLobby) return;
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                if (buttons[i] == null) continue;
+                UIEventListener listener = UIEventListener.Get(buttons[i]);
+                if (object.ReferenceEquals(listener.onClick, _blockMode)) continue;
+                _modeClicks[listener] = listener.onClick;
+                listener.onClick = _blockMode;
+            }
+        }
+
+        internal static GameObject ActionButton(GameObject parent, string key, string text, int width,
+            int height, int size, UIEventListener.VoidDelegate click, int depth = 150)
+        {
+            Transform existing = parent.transform.Find(key);
+            if (existing != null) return existing.gameObject;
+            WemobaHomeThemeDrawer.HarvestFont(parent);
+            UIWidget bg;
+            UILabel label;
+            WemobaHomeThemeDrawer.CreateDrawerButton(parent, key, 0, 0, width, height,
+                new Color(.12f, .32f, .53f, .98f), text, size, depth, parent.layer, click, out bg, out label);
+            label.color = Color.white;
+            return label.transform.parent.gameObject;
+        }
+
+        private static bool CanHideRoom(RoomSnapshotData snap)
+        {
+            return snap != null && snap.State == "LOBBY" && !IsSelecting(snap) && !SelectionLocked &&
+                WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame &&
+                !WemobaLanSession.HostWaitingAutoStart && !WemobaLanSession.HasResultRoom;
+        }
+
+        private static void HideRoom(GameObject go)
+        {
+            if (!CanHideRoom(WemobaLanSession.CurrentRoom)) return;
+            _roomHiddenInLobby = true;
+            _originEntryFun = UIEntryFun.START_ENTRY;
+            ExitRoomToOriginLobby();
+            CancelPostExitVerification();
+        }
+
+        private static void ClearLobbyReturn()
+        {
+            _roomHiddenInLobby = false;
+            foreach (KeyValuePair<UIEventListener, UIEventListener.VoidDelegate> pair in _modeClicks)
+                if (pair.Key != null && object.ReferenceEquals(pair.Key.onClick, _blockMode)) pair.Key.onClick = pair.Value;
+            _modeClicks.Clear();
+            if (_lobbyReturn != null)
+            {
+                _lobbyReturn.SetActive(false);
+                UnityEngine.Object.Destroy(_lobbyReturn);
+                _lobbyReturn = null;
+            }
+        }
+
+        private static void ShowLobbyReturn()
+        {
+            GameObject main = UIManager.Instance.GetInterface("MainUI");
+            if (main == null || !main.activeInHierarchy || Screen.height <= 0) return;
+            if (_lobbyReturn == null)
+            {
+                Component[] entries = main.GetComponentsInChildren(typeof(EntryUI), true);
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    EntryUI entry = (EntryUI)entries[i];
+                    if (entry.MainEntry == UIEntryFun.PVE_ENTRY || entry.MainEntry == UIEntryFun.PVE_CHAPTER_ENTRY ||
+                        entry.MainEntry == UIEntryFun.CHALLENGE_MODE_ENTRY || entry.MainEntry == UIEntryFun.OffLineArena)
+                        GuardModeButtons(entry.gameObject);
+                }
+                _lobbyReturn = ActionButton(main, "WemobaReturnRoom", "返回房间 (" + WemobaLanSession.RoomCode + ")",
+                    192, 46, 20, ReturnToRoom);
+            }
+            UIRoot root = FindParentUIRoot(main.transform);
+            if (root == null) return;
+            float h = root.activeHeight;
+            float edge = h * Screen.width / Screen.height * (.5f - WidescreenSafe55.GetSafeInsetRatio());
+            _lobbyReturn.transform.position = root.transform.TransformPoint(new Vector3(edge - 230f, h * .5f - 104f, 0));
+        }
+
+        private static void ReturnToRoom(GameObject go)
+        {
+            if (!_roomHiddenInLobby || WemobaLanSession.CurrentRoom == null || !WemobaLanSession.Socket.IsConnected) return;
+            ResumeFromLobby(false);
+            OnEnteredRoom(WemobaLanSession.CurrentRoom);
+        }
+
+        internal static void ResumeFromLobby(bool autoStart)
+        {
+            if (!_roomHiddenInLobby) return;
+            ClearLobbyReturn();
+            if (autoStart) HideUnderlyingLobbyPanelsBeforeRoom();
+            int hero = WemobaLanSession.SelectedHeroId;
+            if (hero <= 0) return;
+            WemobaLanSession.SelectedSkinId = HeroSkinMgr.GetUseSkinId(hero);
+            WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(hero);
+            ArmDataBase.GetCustomRecommendDescList(hero, WemobaLanSession.CurrentRoom.MapId);
+            if (!autoStart && !WemobaLanSession.CurrentRoom.DraftMode && !WemobaLanSession.CurrentRoom.Aram.Active)
+                WemobaLanSession.RequestSelectHero(hero, WemobaLanSession.SelectedSkinId,
+                    WemobaLanSession.IsLocalPlayerReadyInSnapshot(), 0);
+        }
+
         public static void OnEnteredRoom(RoomSnapshotData snap)
         {
+            CancelPostExitVerification();
+            if (snap == null || DeferTransition(RoomTransition.Enter)) return;
             WemobaLanSession.ClearOfflineGodxStateForOnline();
-            _postExitVerifyDeadline = 0f;
             CloseJoinDialogsIfOpen();
-            if (snap == null) return;
 
             int resolvedMapId = ResolveRoomDisplayMapId(snap);
             if (!_hasCapturedOriginForSession)
@@ -1146,17 +1293,19 @@ namespace WemobaLan
                 return;
             }
 
+            HideUnderlyingLobbyPanelsBeforeRoom();
+            ShowTeamPanel();
+        }
+
+        private static void ShowTeamPanel()
+        {
+            // Hiding the previous entry may itself have queued a native tween.
+            if (DeferTransition(RoomTransition.ShowTeam)) return;
             try
             {
-                HideUnderlyingLobbyPanelsBeforeRoom();
-                if (UIEntryMgr.Instance != null)
-                {
-                    // UIEntryFun.PVPTEAM_ENTRY = 0x1d (29) -> opens ["Money", "UI_PVPTeamPanel"] (PVPType01)
-                    UIEntryMgr.Instance.Entry((UIEntryFun)0x1d, null);
-                    EnsureNonNullCurrentEntryLogic((UIEntryFun)0x1d);
-                    // Re-assert top-left BackCtrl callback AFTER UIEntryMgr::Entry broadcasts ("UI_RegBackImp", null)!
-                    BroadcastRegBackImp(_roomBackCallback);
-                }
+                UIEntryMgr.Instance.Entry(UIEntryFun.PVPTEAM_ENTRY, null);
+                EnsureNonNullCurrentEntryLogic(UIEntryFun.PVPTEAM_ENTRY);
+                BroadcastRegBackImp(_roomBackCallback);
             }
             catch (Exception ex)
             {
@@ -1167,6 +1316,17 @@ namespace WemobaLan
         public static void OnRoomStateUpdated(RoomSnapshotData snap)
         {
             if (snap == null || !WemobaLanSession.IsOnlineRoom) return;
+            if (_roomHiddenInLobby)
+            {
+                if (snap.State == "LOADING" || snap.State == "IN_BATTLE")
+                {
+                    ResumeFromLobby(true);
+                    return;
+                }
+                if (!IsSelecting(snap)) return;
+                ResumeFromLobby(true);
+            }
+            if (_queuedTransition == RoomTransition.Enter) return;
 
             int resolvedMapId = ResolveRoomDisplayMapId(snap);
             BattleServerLogicCtrl.teamInfoData = BuildNativeTeamInfo(snap);
@@ -1273,6 +1433,7 @@ namespace WemobaLan
 
         private static void ReturnFromHeroSelectToRoomPanel()
         {
+            if (DeferTransition(RoomTransition.Back)) return;
             RestoreSelectionBar();
             try
             {
@@ -1286,10 +1447,7 @@ namespace WemobaLan
                     HideInterfaceIfActiveOnly("MainUI");
                     EnsureUiBgBackdropHostAlive();
                     UIEntryMgr.Instance.CurrentEntryLogic = null;
-                    UIEntryMgr.Instance.Entry((UIEntryFun)0x1d, null); // Re-show PVPTEAM_ENTRY (29)
-                    EnsureNonNullCurrentEntryLogic((UIEntryFun)0x1d);
-                    // Re-assert top-left BackCtrl callback AFTER UIEntryMgr::Entry broadcasts ("UI_RegBackImp", null)!
-                    BroadcastRegBackImp(_roomBackCallback);
+                    ShowTeamPanel();
                 }
             }
             catch
@@ -1299,6 +1457,9 @@ namespace WemobaLan
 
         public static void OnLeftRoom()
         {
+            CancelPostExitVerification();
+            _queuedTransition = RoomTransition.None;
+            ClearLobbyReturn();
             RestoreSelectionBar();
             BroadcastRegBackImp(null);
             RestoreHeroSelectVisuals(ActiveHeroSelectPanel);
@@ -2048,7 +2209,7 @@ namespace WemobaLan
 
         public static void RefreshTeamPanel(PVPTeamPanelCtrl panel)
         {
-            if (panel == null || !WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
+            if (_roomHiddenInLobby || panel == null || !WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
             {
                 return;
             }
@@ -2070,6 +2231,14 @@ namespace WemobaLan
                 EnsureRoomBackdropAndCleanForeground(panel);
                 ClearTeamPanelDragState(panel);
                 ApplyTeamPanelLayoutAndTypography(panel);
+                if (panel.chatSender != null)
+                {
+                    Transform field = panel.chatSender.transform.Find("InputField");
+                    if (field != null) WemobaSpeechToText.AttachRoom(field.GetComponent(typeof(UIInput)) as UIInput, true);
+                }
+                GameObject lobby = ActionButton(panel.gameObject, "WemobaHideRoom", "返回大厅", 112, 38, 20, HideRoom);
+                lobby.transform.localPosition = new Vector3(-304f, 252f, 0f);
+                lobby.SetActive(CanHideRoom(snap));
                 _teamLayoutReassertFrames = 2;
 
                 // 2. Single non-overlapping centered top header: clear/hide titleTxt and render unified Room Code + Mode + Ping in playerId
@@ -2676,6 +2845,7 @@ namespace WemobaLan
 
                 if (WemobaLanBpDraft.HandleHeroIconClick(ctrl, go, clickedHeroId))
                 {
+                    LayoutHeroListButton(ctrl);
                     return;
                 }
 
@@ -2689,6 +2859,7 @@ namespace WemobaLan
             if (ctrl != null)
             {
                 ctrl.SelectHeroFuc(go);
+                LayoutHeroListButton(ctrl);
                 if (WemobaLanSession.PickingHeroViaNativeUI && ctrl.heroModel != null)
                     WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(ctrl.heroModel.heroId);
             }
@@ -3093,10 +3264,16 @@ namespace WemobaLan
 
         public static void EnterNative3DHeroSelect()
         {
+            OpenHeroSelect(false);
+        }
+
+        private static void OpenHeroSelect(bool panelsHidden)
+        {
             if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.CurrentRoom == null)
             {
                 return;
             }
+            if (DeferTransition(RoomTransition.Select)) return;
             UIEntryMgr entries = UIEntryMgr.Instance;
             if (entries == null || entries.GetEntryLogic(UIEntryFun.PVT_HEROSELECT) == null ||
                 entries.GetEntryLogic(UIEntryFun.PVPTEAM_ENTRY) == null)
@@ -3134,18 +3311,22 @@ namespace WemobaLan
                 _nextHeroForbidRefreshTime = 0f;
 
                 switching = true;
-                // Explicitly hide PVPTEAM_ENTRY (0x1d) and UI_PVPTeamPanel even if CurrentEntryLogic changed
-                // (e.g. after viewing FriendDetailNewCtrl inside the room), preventing room/hero-select overlap.
-                UIEntryLogic team = entries.GetEntryLogic(UIEntryFun.PVPTEAM_ENTRY);
-                UIEntryLogic current = entries.CurrentEntryLogic;
-                if (team != null && team != current && team.IsEntryed) team.Hide();
-                if (current != null && current.IsEntryed) current.Hide();
-                HideInterfaceIfActiveOnly("UI_PVPTeamPanel");
-                HideInterfaceIfActiveOnly("FriendDetailNew");
-                HideInterfaceIfActiveOnly("FriendDetail");
-                if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeSelf)
+                if (!panelsHidden)
                 {
-                    ActiveTeamPanel.gameObject.SetActive(false);
+                    // Explicitly hide PVPTEAM_ENTRY (0x1d) and UI_PVPTeamPanel even if CurrentEntryLogic changed
+                    // (e.g. after viewing FriendDetailNewCtrl inside the room), preventing room/hero-select overlap.
+                    UIEntryLogic team = entries.GetEntryLogic(UIEntryFun.PVPTEAM_ENTRY);
+                    UIEntryLogic current = entries.CurrentEntryLogic;
+                    if (team != null && team != current && team.IsEntryed) team.Hide();
+                    if (current != null && current.IsEntryed) current.Hide();
+                    HideInterfaceIfActiveOnly("UI_PVPTeamPanel");
+                    HideInterfaceIfActiveOnly("FriendDetailNew");
+                    HideInterfaceIfActiveOnly("FriendDetail");
+                    if (ActiveTeamPanel != null && ActiveTeamPanel.gameObject != null && ActiveTeamPanel.gameObject.activeSelf)
+                    {
+                        ActiveTeamPanel.gameObject.SetActive(false);
+                    }
+                    if (DeferTransition(RoomTransition.ShowSelect)) return;
                 }
                 // Only an empty queue executes the new MultyShow synchronously inside Entry.
                 synchronousSelect = WemobaLanSession.PendingUiTransitions.Count == 0;
@@ -3196,7 +3377,7 @@ namespace WemobaLan
             UIShowMgr.Instance.GotoNext();
         }
 
-        private static RoomPlayerView FindLocalPlayerInSnapshot(RoomSnapshotData snap)
+        internal static RoomPlayerView FindLocalPlayerInSnapshot(RoomSnapshotData snap)
         {
             if (snap == null || snap.Players == null) return null;
             for (int i = 0; i < snap.Players.Count; i++)
@@ -3210,8 +3391,104 @@ namespace WemobaLan
             return null;
         }
 
+        private static PVPHeroSelectCtrl _layoutOwner;
+        private static UIPanel _buttonPanel, _skinClip;
+        private static Vector3 _buttonOrigin;
+        private static int _buttonDepth;
+        private static bool _buttonRaised;
+        private static BoxCollider _buttonHit;
+        private static Vector3 _hitSize;
+
+        private static void OnHeroListToggled(GameObject button)
+        {
+            LayoutHeroListButton(_layoutOwner);
+        }
+
+        internal static void TrackHeroListButton(PVPHeroSelectCtrl ctrl)
+        {
+            UntrackHeroListButton(_layoutOwner);
+            _layoutOwner = ctrl;
+            if (ctrl != null && ctrl.heroListBtn != null)
+                UIEventListener.Get(ctrl.heroListBtn).onClick += OnHeroListToggled;
+            LayoutHeroListButton(ctrl);
+        }
+
+        internal static void UntrackHeroListButton(PVPHeroSelectCtrl ctrl)
+        {
+            if (ctrl != _layoutOwner) return;
+            if (ctrl != null)
+            {
+                if (ctrl.heroListBtn != null) UIEventListener.Get(ctrl.heroListBtn).onClick -= OnHeroListToggled;
+                ClearHeadNicknames(ctrl.myTeam);
+                ClearHeadNicknames(ctrl.enemyTeam);
+            }
+            RestoreHeroListButton();
+            _layoutOwner = null;
+            _skinClip = null;
+        }
+
+        private static void RestoreHeroListButton()
+        {
+            if (!_buttonRaised) return;
+            if (_buttonPanel != null)
+            {
+                _buttonPanel.transform.localPosition = _buttonOrigin;
+                _buttonPanel.depth = _buttonDepth;
+            }
+            if (_buttonHit != null) _buttonHit.size = _hitSize;
+            _buttonHit = null;
+            _buttonRaised = false;
+            _buttonPanel = null;
+        }
+
+        internal static void LayoutHeroListButton(PVPHeroSelectCtrl ctrl)
+        {
+            if (ctrl == null || ctrl != _layoutOwner) return;
+            GameObject button = ctrl.heroListBtn;
+            if (button == null || ctrl.heroListisShow || ctrl.skinList == null ||
+                !ctrl.skinList.gameObject.activeInHierarchy || ctrl.skinList.scrollView == null)
+            {
+                RestoreHeroListButton();
+                return;
+            }
+            if (_skinClip == null) _skinClip = ctrl.skinList.scrollView.GetComponent(typeof(UIPanel)) as UIPanel;
+            if (_skinClip == null) return;
+            Transform parent = button.transform.parent;
+            Vector4 clip = _skinClip.finalClipRegion;
+            if (clip.z <= 0f) return;
+            if (!_buttonRaised)
+            {
+                _buttonOrigin = button.transform.localPosition;
+                _buttonPanel = button.GetComponent(typeof(UIPanel)) as UIPanel;
+                UIWidget widget = button.GetComponentInChildren(typeof(UIWidget)) as UIWidget;
+                if (_buttonPanel == null && (widget == null || widget.panel == null)) return;
+                _buttonDepth = _buttonPanel != null ? _buttonPanel.depth : widget.panel.depth;
+                _buttonHit = button.GetComponent(typeof(BoxCollider)) as BoxCollider;
+                if (_buttonHit != null)
+                {
+                    _hitSize = _buttonHit.size;
+                    _buttonHit.size = new Vector3(48f, 110f, _hitSize.z);
+                }
+                if (_buttonPanel == null)
+                {
+                    _buttonPanel = button.AddComponent(typeof(UIPanel)) as UIPanel;
+                    Component[] widgets = button.GetComponentsInChildren(typeof(UIWidget), true);
+                    for (int i = 0; i < widgets.Length; i++) ((UIWidget)widgets[i]).ParentHasChanged();
+                }
+                _buttonPanel.depth = Math.Min(2999, Math.Max(2450, _skinClip.depth + 1));
+                _buttonRaised = true;
+            }
+            // PanelRight moves during the native tween, so compare in its current space.
+            float right = parent.InverseTransformPoint(_skinClip.transform.TransformPoint(
+                new Vector3(clip.x + clip.z * .5f, clip.y, 0f))).x;
+            Vector3 target = _buttonOrigin;
+            target.x = right + 34f;
+            if (button.transform.localPosition != target) button.transform.localPosition = target;
+        }
+
         public static void EnsureHeroSelectBackBtnAboveSkinList(PVPHeroSelectCtrl ctrl)
         {
+            LayoutHeroListButton(ctrl);
             if (ctrl == null)
             {
                 return;
@@ -3865,6 +4142,37 @@ namespace WemobaLan
             head.ReadyHero(readyFlag);
         }
 
+        private static void ClearHeadNicknames(PVPHeroHeadCtrl[] heads)
+        {
+            if (heads == null) return;
+            for (int i = 0; i < heads.Length; i++)
+                if (heads[i] != null) RefreshHeadNickname(heads[i], null);
+        }
+
+        private static void RefreshHeadNickname(PVPHeroHeadCtrl head, RoomPlayerView player)
+        {
+            const string key = "WemobaNickname";
+            Transform child = head.transform.Find(key);
+            string name = player == null ? "" : player.Nickname;
+            if (string.IsNullOrEmpty(name))
+            {
+                if (child != null) ((UILabel)child.GetComponent(typeof(UILabel))).text = "";
+                return;
+            }
+            UILabel label;
+            if (child != null) label = (UILabel)child.GetComponent(typeof(UILabel));
+            else
+            {
+                WemobaHomeThemeDrawer.HarvestFont(head.transform.root.gameObject);
+                label = WemobaHomeThemeDrawer.CreateLabel(head.gameObject, key, 0, -94, 86, 20, 16,
+                    "", Color.white, NGUIText.Alignment.Center, 90, head.gameObject.layer);
+                label.supportEncoding = false;
+                label.maxLineCount = 1;
+            }
+            if (name.Length > 8) name = name.Substring(0, name[6] >= 0xd800 && name[6] <= 0xdbff ? 6 : 7) + "…";
+            label.text = name;
+        }
+
         private static void UpdateHeroSelectSideHeads(PVPHeroHeadCtrl[] heads, RoomSnapshotData snap, int serverTeam, int teamSize)
         {
             if (heads == null) return;
@@ -3876,6 +4184,7 @@ namespace WemobaLan
 
                 int serverSlot = (serverTeam == 1) ? idx : (teamSize + idx);
                 RoomPlayerView pv = FindPlayerByServerSlot(snap, serverSlot);
+                RefreshHeadNickname(head, idx < teamSize && serverTeam == WemobaLanSession.MyTeam ? pv : null);
                 if (idx >= teamSize || (pv == null && WemobaLanBpDraft.IsActiveBpRoom(snap)))
                 {
                     if (head.cancelIcon != null) UnbindKickSlotClick(head.cancelIcon);
@@ -4141,7 +4450,7 @@ namespace WemobaLan
                 }
 
                 // 5. Sync online room selection state & notify room if inside an active online room
-                if (WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame)
+                if (!_roomHiddenInLobby && WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame)
                 {
                     _lastObserved3DHeroId = item.heroId;
                     _lastObserved3DSkinId = item.skinId;
@@ -4183,7 +4492,36 @@ namespace WemobaLan
 
         public static void Tick()
         {
+            LayoutHeroListButton(_layoutOwner);
             WemobaBattleChatGuard.Tick();
+            LanHooks.RefreshResultRoomButton();
+            if (WemobaLanSession.ResultLeavePending) return;
+            if (WemobaLanSession.HasResultRoom)
+            {
+                WemobaLanSession.RestoreResultRoom();
+                return;
+            }
+            if (_queuedTransition != RoomTransition.None)
+            {
+                if (!WemobaLanSession.IsOnlineRoom || WemobaLanSession.IsOnlineGame)
+                    _queuedTransition = RoomTransition.None;
+                else if (RoomUiReady() && WemobaLanSession.Socket.IsConnected)
+                {
+                    RoomTransition target = _queuedTransition;
+                    _queuedTransition = RoomTransition.None;
+                    if (target == RoomTransition.Select) EnterNative3DHeroSelect();
+                    else if (target == RoomTransition.Back) ReturnFromHeroSelectToRoomPanel();
+                    else if (target == RoomTransition.ShowSelect) OpenHeroSelect(true);
+                    else if (target == RoomTransition.ShowTeam) ShowTeamPanel();
+                    else OnEnteredRoom(WemobaLanSession.CurrentRoom);
+                }
+                return;
+            }
+            if (_roomHiddenInLobby)
+            {
+                if (UIManager.Instance != null) ShowLobbyReturn();
+                return;
+            }
             if (WemobaOfflineCustomRoom.IsActive) return;
             float now = Time.realtimeSinceStartup;
 
@@ -4236,7 +4574,7 @@ namespace WemobaLan
             if (SelectionLocked)
             {
                 if (Input.GetKeyDown(KeyCode.Escape)) HandleHeroSelectBackOut();
-                if (_reopenHeroSelect)
+                if (_reopenHeroSelect && RoomUiReady())
                 {
                     _reopenHeroSelect = false;
                     UIEntryLogic current = UIEntryMgr.Instance.CurrentEntryLogic;

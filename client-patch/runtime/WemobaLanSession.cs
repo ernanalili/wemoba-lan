@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v27-hf16";
+        public const string CLIENT_HOTFIX_VERSION = "v27-hf17";
         public const string DEFAULT_SERVER_HOST = "42.194.211.103";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_HOST = "moba.920xingke.com";
@@ -729,6 +729,7 @@ namespace WemobaLan
 
         public static void RequestCreateRoom(string mode, int mapId, bool ranked)
         {
+            if (WemobaLanNativeRoomUI.BlockRoomSwitch()) return;
             if (WemobaLanNativeRoomUI.HandleHeroSelectBackOut() || _activeRoomDeadline != 0 || _pendingActiveRoom != null) return;
             if (ranked && WemobaDataOverlay.HasExternalTdr)
             {
@@ -846,6 +847,7 @@ namespace WemobaLan
 
         internal static void JoinWithInvite(string code, string token)
         {
+            if (WemobaLanNativeRoomUI.BlockRoomSwitch()) return;
             if (WemobaLanNativeRoomUI.HandleHeroSelectBackOut() || _activeRoomDeadline != 0 || _pendingActiveRoom != null) return;
             if (!RequireAccount()) return;
             _pendingIdleDisconnectAt = 0f;
@@ -1092,7 +1094,7 @@ namespace WemobaLan
             _pendingPrefetchSetTime = 0f;
         }
 
-        private static void SendEndMatchAndLeavePackets(string matchId, int winningTeam, string reason)
+        private static void SendEndMatch(string matchId, int winningTeam, string reason)
         {
             if (!Socket.IsConnected) return;
             JsonData req = new JsonData();
@@ -1101,15 +1103,114 @@ namespace WemobaLan
             req["reason"] = string.IsNullOrEmpty(reason) ? "MATCH_SETTLED" : reason;
             WemobaSocial.AttachResult(req, matchId);
             Socket.SendJson(MsgType.END_MATCH_REQ, req);
+        }
 
-            JsonData leaveReq = new JsonData();
-            leaveReq.SetJsonType(JsonType.Object);
-            Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
-            ScheduleIdleDisconnect(0.35f);
+        private static bool _settledRoom, _returnAfterResult;
+        internal static bool ResultLeavePending { get; private set; }
+        private static string _resultMatchId = "";
+        private static MatchInitData _nextMatch;
+        private static bool _nextBattleStarted;
+        private static uint _nextBattleFrame;
+
+        private static void ClearNextMatch()
+        {
+            _nextMatch = null;
+            _nextBattleStarted = false;
+            _nextBattleFrame = 0u;
+        }
+
+        private static void ClearResultContext()
+        {
+            _settledRoom = _returnAfterResult = ResultLeavePending = false;
+            _resultMatchId = "";
+            ClearNextMatch();
+        }
+
+        internal static bool HasResultRoom
+        {
+            get { return _settledRoom && IsOnlineRoom && Socket.IsConnected && !IsReplayMode &&
+                CurrentRoom != null && CurrentRoom.RoomCode == RoomCode && !string.IsNullOrEmpty(RoomCode); }
+        }
+
+        private static void DropResultRoom()
+        {
+            _ignoringRoomCode = RoomCode;
+            ClearResultContext();
+            IsOnlineRoom = false;
+            CurrentRoom = null;
+            RoomCode = "";
+            RecordLastValidRoomCode("");
+            WemobaVoiceClient.ClearSession(true);
+        }
+
+        internal static void ChooseResultExit(bool returnToRoom)
+        {
+            if (ResultLeavePending) return;
+            if (returnToRoom && HasResultRoom)
+            {
+                _returnAfterResult = true;
+                return;
+            }
+            if (!IsOnlineRoom || (!MatchEndReported && !_settledRoom)) return;
+            if (_hasPendingEndMatch) return;
+            if (!Socket.IsConnected) { EndRoomSession("DISCONNECTED"); return; }
+            // The host can lock selection between the last snapshot and this click.
+            // Keep the room and its updates alive until the server decides.
+            if (CurrentMatchInit != null) _resultMatchId = CurrentMatchInit.MatchId;
+            ResultLeavePending = true;
+            _returnAfterResult = false;
+            SendLeavePacket();
+        }
+
+        private static void SendLeavePacket()
+        {
+            JsonData req = new JsonData();
+            req.SetJsonType(JsonType.Object);
+            Socket.SendJson(MsgType.LEAVE_ROOM_REQ, req);
+        }
+
+        internal static void RestoreResultRoom()
+        {
+            if (ResultLeavePending || !HasResultRoom || (!_returnAfterResult && _nextMatch == null) ||
+                LanHooks.IsPostBattleExitArmed() || Application.isLoadingLevel ||
+                !string.Equals(Application.loadedLevelName, "mainmenu", StringComparison.OrdinalIgnoreCase) ||
+                WemobaLanLockstepDriver.HasActiveDriver || CoreEntry.gameContext == null ||
+                CoreEntry.transActionMgr == null || !WemobaLanNativeRoomUI.RoomUiReady()) return;
+            if (IsOnlineGame) ResetBattleState(false);
+            if (CurrentRoom.MapId > 0) SelectedMapId = CurrentRoom.MapId;
+            SyncMySlotFromSnapshot(CurrentRoom);
+            if (_nextMatch != null)
+            {
+                MatchInitData init = _nextMatch;
+                bool started = _nextBattleStarted;
+                uint frame = _nextBattleFrame;
+                HandleMatchInit(init);
+                if (CurrentMatchInit != init)
+                {
+                    ClearResultContext();
+                    RequestLeaveRoom();
+                    WemobaLanNativeRoomUI.ShowToast("地图资源不可用，已退出房间");
+                    return;
+                }
+                ClearResultContext();
+                if (started)
+                {
+                    IsBattleStarted = true;
+                    HighestReceivedFrame = frame;
+                    ReconnectViewFrame = frame > 0u ? frame : 1u;
+                    _reconnectAckBarrierFrame = frame;
+                    _pendingReplayAfterSceneReady = true;
+                }
+                return;
+            }
+            _returnAfterResult = _settledRoom = false;
+            WemobaVoiceClient.UpdatePhase(false, MySlot);
+            WemobaLanNativeRoomUI.OnEnteredRoom(CurrentRoom);
         }
 
         internal static void EnterOfflineMode()
         {
+            if (WemobaLanNativeRoomUI.BlockRoomSwitch()) return;
             WemobaLanNativeRoomUI.CancelPostExitVerification();
             // A mode switch must disarm the selection guard before RequestLeaveRoom.
             bool wasPicking = PickingHeroViaNativeUI;
@@ -1132,6 +1233,8 @@ namespace WemobaLan
 
         public static void RequestLeaveRoom()
         {
+            if (ResultLeavePending) return;
+            if (_settledRoom) { ChooseResultExit(false); return; }
             if (WemobaLanNativeRoomUI.HandleHeroSelectBackOut()) return;
             _pendingActionAfterConnect = "";
             ClearPendingEndMatch();
@@ -1139,9 +1242,7 @@ namespace WemobaLan
             bool sentLeave = false;
             if (Socket.IsConnected && IsOnlineRoom)
             {
-                JsonData req = new JsonData();
-                req.SetJsonType(JsonType.Object);
-                Socket.SendJson(MsgType.LEAVE_ROOM_REQ, req);
+                SendLeavePacket();
                 sentLeave = true;
             }
             ResetOnlineState("LEFT ROOM");
@@ -1392,6 +1493,29 @@ namespace WemobaLan
             return SelectedHeroId;
         }
 
+        internal static string LimitChatText(string cleaned)
+        {
+            if (cleaned.Length > 120)
+            {
+                cleaned = cleaned.Substring(0, 120);
+                if (cleaned.Length > 0 && cleaned[cleaned.Length - 1] >= '\uD800' && cleaned[cleaned.Length - 1] <= '\uDBFF')
+                {
+                    cleaned = cleaned.Substring(0, cleaned.Length - 1);
+                }
+                cleaned = cleaned.TrimEnd();
+            }
+            while (cleaned.Length > 0 && Encoding.UTF8.GetByteCount(cleaned) > 360)
+            {
+                cleaned = cleaned.Substring(0, cleaned.Length - 1);
+                if (cleaned.Length > 0 && cleaned[cleaned.Length - 1] >= '\uD800' && cleaned[cleaned.Length - 1] <= '\uDBFF')
+                {
+                    cleaned = cleaned.Substring(0, cleaned.Length - 1);
+                }
+                cleaned = cleaned.TrimEnd();
+            }
+            return cleaned;
+        }
+
         public static void RequestSendRoomChat(string text)
         {
             RequestSendRoomChat(text, "room", 0, 0);
@@ -1421,24 +1545,7 @@ namespace WemobaLan
             }
             string cleaned = sb.ToString().Trim();
             if (cleaned.Length == 0) return;
-            if (cleaned.Length > 120)
-            {
-                cleaned = cleaned.Substring(0, 120);
-                if (cleaned.Length > 0 && cleaned[cleaned.Length - 1] >= '\uD800' && cleaned[cleaned.Length - 1] <= '\uDBFF')
-                {
-                    cleaned = cleaned.Substring(0, cleaned.Length - 1);
-                }
-                cleaned = cleaned.TrimEnd();
-            }
-            while (cleaned.Length > 0 && Encoding.UTF8.GetByteCount(cleaned) > 360)
-            {
-                cleaned = cleaned.Substring(0, cleaned.Length - 1);
-                if (cleaned.Length > 0 && cleaned[cleaned.Length - 1] >= '\uD800' && cleaned[cleaned.Length - 1] <= '\uDBFF')
-                {
-                    cleaned = cleaned.Substring(0, cleaned.Length - 1);
-                }
-                cleaned = cleaned.TrimEnd();
-            }
+            cleaned = LimitChatText(cleaned);
             if (cleaned.Length == 0) return;
 
             string normScope = (scope == "battle_team" || scope == "battle_all" || scope == "room")
@@ -1664,8 +1771,6 @@ namespace WemobaLan
             int resolvedWinTeam;
             string resolvedReason;
             ResolveAuthoritativeBattleOutcome(winningTeam, reason, out resolvedWinTeam, out resolvedReason);
-            WemobaVoiceClient.ClearSession(true);
-
             MatchEndReported = true;
             SetBattleReconnectSpinner(false, null);
             LastMatchWinningTeam = resolvedWinTeam;
@@ -1681,8 +1786,7 @@ namespace WemobaLan
             {
                 ClearPendingEndMatch();
                 _nextAutoReconnectTime = 0f;
-                SendEndMatchAndLeavePackets(CurrentMatchInit.MatchId, resolvedWinTeam, resolvedReason);
-                IsOnlineRoom = false;
+                SendEndMatch(CurrentMatchInit.MatchId, resolvedWinTeam, resolvedReason);
                 IsBattleStarted = false;
                 StatusMessage = "MATCH SETTLED";
             }
@@ -1725,9 +1829,6 @@ namespace WemobaLan
         {
             ClearActiveRoom();
             WemobaVoiceClient.ClearSession(true);
-            LanHooks.ClearHoldNormalAttackState();
-            Socket.SetFastBattleWatchdog(false);
-            SetBattleReconnectSpinner(false, null);
             bool keepPendingEnd = _hasPendingEndMatch &&
                                   !string.IsNullOrEmpty(_pendingEndMatchRoomCode) &&
                                   Time.realtimeSinceStartup < _pendingEndMatchDeadline;
@@ -1746,10 +1847,25 @@ namespace WemobaLan
                     ScheduleIdleDisconnect(0.25f);
                 }
             }
+            ClearResultContext();
+            IsOnlineRoom = false;
+            RoomCode = "";
+            CurrentRoom = null;
+            ResetBattleState(keepPendingEnd);
+            ClearTeamChat();
+            WemobaLanNativeRoomUI.OnLeftRoom();
+            if (!string.IsNullOrEmpty(msg)) StatusMessage = msg;
+        }
+
+        internal static void ResetBattleState(bool keepPendingEnd)
+        {
+            WemobaLanBpDraft.ResetSessionState();
+            LanHooks.ClearHoldNormalAttackState();
+            Socket.SetFastBattleWatchdog(false);
+            SetBattleReconnectSpinner(false, null);
             ResetReplayTracking();
             _desyncDiagSentThisMatch = false;
             ActiveReplayCtrl = null;
-            IsOnlineRoom = false;
             IsOnlineGame = false;
             IsBattleStarted = false;
             IsExecutingFrameCmd = false;
@@ -1757,8 +1873,6 @@ namespace WemobaLan
             PickingHeroViaNativeUI = false;
             RoomHeroSelectSignal = 0;
             HostWaitingAutoStart = false;
-            RoomCode = "";
-            CurrentRoom = null;
             CurrentMatchInit = null;
             WemobaBalanceTables.SyncMode();
             OnlineSlotNames = null;
@@ -1802,6 +1916,10 @@ namespace WemobaLan
             catch
             {
             }
+        }
+
+        private static void ClearTeamChat()
+        {
             try
             {
                 FChatMgr mgr = (CoreEntry.gameContext != null) ? CoreEntry.gameContext.chatMgr : null;
@@ -1823,11 +1941,6 @@ namespace WemobaLan
             }
             catch
             {
-            }
-            WemobaLanNativeRoomUI.OnLeftRoom();
-            if (!string.IsNullOrEmpty(msg))
-            {
-                StatusMessage = msg;
             }
         }
 
@@ -1904,7 +2017,13 @@ namespace WemobaLan
                 !string.IsNullOrEmpty(_pendingActionAfterConnect) || !WemobaAccountAuth.IsLoggedIn ||
                 RoleInfoCache.playerID == 0 || BattleUitls.CurrentBattle != null) return false;
             UIEntryLogic entry = UIEntryMgr.Instance != null ? UIEntryMgr.Instance.CurrentEntryLogic : null;
-            if (entry == null || entry.EntryFun != UIEntryFun.START_ENTRY || entry.IsHide) return false;
+            if (entry == null || entry.IsHide) return false;
+            // MenuGotoPVP returns completed accounts directly to the mode picker.
+            if (!string.IsNullOrEmpty(PendingAutoRejoinRoomCode) &&
+                (entry.EntryFun == UIEntryFun.PVP_BATTLE_ENTRY || entry.EntryFun == UIEntryFun.FUNMODE_ENTRY ||
+                 entry.EntryFun == UIEntryFun.QUALIFYING_ENTRY))
+                return WemobaLanNativeRoomUI.RoomUiReady();
+            if (entry.EntryFun != UIEntryFun.START_ENTRY) return false;
             GameObject main = UIManager.Instance != null ? UIManager.Instance.GetInterface("MainUI") : null;
             if (main == null || !main.activeInHierarchy) return false;
             UITweenPosAnimation tween = main.GetComponent(typeof(UITweenPosAnimation)) as UITweenPosAnimation;
@@ -2068,6 +2187,13 @@ namespace WemobaLan
                 {
                     WemobaVoiceClient.SuspendTransportOnly();
                     StatusMessage = "DISCONNECTED";
+                    WemobaLanNativeRoomUI.CancelPostExitVerification();
+                    if (_settledRoom || ResultLeavePending || (MatchEndReported && !_hasPendingEndMatch))
+                    {
+                        EndRoomSession("DISCONNECTED");
+                        WemobaLanNativeRoomUI.ShowToast("与房间连接已断开");
+                        return;
+                    }
                     if (shouldAutoReconnectInBattle)
                     {
                         if (_autoReconnectStartTime <= 0f)
@@ -2118,8 +2244,7 @@ namespace WemobaLan
                         if ((nowRec - _autoReconnectStartTime) >= MAX_LOBBY_RECONNECT_DURATION_SEC)
                         {
                             string expiredRoom = RoomCode;
-                            ResetOnlineState("DISCONNECTED");
-                            WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
+                            EndRoomSession("DISCONNECTED");
                             WemobaLanNativeRoomUI.ShowToast("与服务器连接中断超过45秒（原房间 " + expiredRoom + "），已退回大厅", 2.8f);
                         }
                         else
@@ -2299,17 +2424,33 @@ namespace WemobaLan
         {
             ClearPendingEndMatch();
             RecordLastValidRoomCode("");
-            PendingAutoRejoinRoomCode = "";
+            WemobaLanNativeRoomUI.CancelPostExitVerification();
             _ignoringRoomCode = RoomCode;
             _pendingActionAfterConnect = "";
             _awaitingRoomJoinResp = false;
+            if (_settledRoom || ResultLeavePending || (IsOnlineGame && MatchEndReported))
+            {
+                DropResultRoom();
+                if (!IsOnlineGame)
+                {
+                    ClearTeamChat();
+                    WemobaLanNativeRoomUI.OnLeftRoom();
+                    WemobaBalanceTables.SyncMode();
+                }
+                ScheduleIdleDisconnect(.35f);
+                return;
+            }
             if (IsOnlineGame) RequestAbortOnlineBattleToLobby(reason);
             else
             {
-                bool exitPanel = IsOnlineRoom || PickingHeroViaNativeUI;
+                bool exitPanel = !WemobaLanNativeRoomUI.RoomHidden && (IsOnlineRoom || PickingHeroViaNativeUI);
                 ResetOnlineState(reason);
                 Socket.Disconnect();
-                if (exitPanel) WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
+                if (exitPanel)
+                {
+                    WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
+                    WemobaLanNativeRoomUI.CancelPostExitVerification();
+                }
             }
         }
 
@@ -2489,6 +2630,20 @@ namespace WemobaLan
                             WemobaLanNativeRoomUI.ShowToast(startedMsg, 2.4f);
                             return;
                         }
+                        if (reqType == MsgType.LEAVE_ROOM_REQ && ResultLeavePending)
+                        {
+                            if (LanProtocol.GetString(jd, "room_code", RoomCode) != RoomCode) return;
+                            if (code == "ROOM_NOT_FOUND" || code == "NOT_IN_ROOM")
+                            {
+                                EndRoomSession("LEFT ROOM");
+                                return;
+                            }
+                            ResultLeavePending = false;
+                            _settledRoom = _returnAfterResult = true;
+                            WemobaLanNativeRoomUI.ShowToast(code == "HERO_SELECT_LOCKED"
+                                ? "房主已开始选人，无法离房" : msg, 2.6f);
+                            return;
+                        }
                         if ((reqType == (int)MsgType.END_MATCH_REQ || reqType == (int)MsgType.LEAVE_ROOM_REQ) &&
                             (code == "ROOM_NOT_FOUND" || code == "NOT_IN_ROOM" || code == "INVALID_ROOM_STATE"))
                         {
@@ -2528,15 +2683,19 @@ namespace WemobaLan
                                 }
                                 else if (IsOnlineRoom)
                                 {
-                                    ResetOnlineState("RECONNECT EXPIRED");
-                                    Socket.Disconnect();
-                                    WemobaLanNativeRoomUI.ExitRoomToOriginLobby();
+                                    EndRoomSession("RECONNECT EXPIRED");
                                     WemobaLanNativeRoomUI.ShowToast("重连超时或已被移出房间，已退回大厅", 2.6f);
                                 }
                                 else
                                 {
                                     Socket.Disconnect();
                                 }
+                                return;
+                            }
+                            if (WemobaLanNativeRoomUI.RoomHidden && IsOnlineRoom && !IsOnlineGame)
+                            {
+                                Socket.Disconnect();
+                                _nextAutoReconnectTime = Time.realtimeSinceStartup + LOBBY_RECONNECT_INTERVAL_SEC;
                                 return;
                             }
                             if (code != "RATE_LIMITED" && code != "SERVER_BUSY")
@@ -2646,14 +2805,9 @@ namespace WemobaLan
                     {
                         string left = LanProtocol.GetString(LanProtocol.ParseJson(pkt.Payload), "room_code", "");
                         if (left.Length == 0 || left != RoomCode) break;
-                        if (MatchEndReported)
-                        {
-                            ClearPendingEndMatch();
-                            IsOnlineRoom = false;
-                            RoomCode = "";
-                            CurrentRoom = null;
-                        }
-                        else EndRoomSession("LEFT ROOM");
+                        if (WemobaLanNativeRoomUI.RoomHidden || _settledRoom)
+                            WemobaLanNativeRoomUI.ShowToast("原房间已关闭或已退出");
+                        EndRoomSession("LEFT ROOM");
                         break;
                     }
                     case MsgType.ROOM_CHAT_BROADCAST:
@@ -2673,7 +2827,7 @@ namespace WemobaLan
                     }
                     case MsgType.ROOM_STATE:
                     {
-                        if (MatchEndReported) break;
+                        if (MatchEndReported && !_settledRoom && !ResultLeavePending) break;
                         JsonData jd = LanProtocol.ParseJson(pkt.Payload);
                         RoomSnapshotData snap = LanProtocol.ParseRoomSnapshot(jd);
                         if (snap != null)
@@ -2689,6 +2843,23 @@ namespace WemobaLan
                             if (!string.IsNullOrEmpty(RoomCode) && !string.IsNullOrEmpty(snap.RoomCode) && snap.RoomCode != RoomCode)
                             {
                                 break;
+                            }
+                            if (_settledRoom || ResultLeavePending || WemobaLanNativeRoomUI.RoomHidden)
+                            {
+                                if (snap.RoomCode != RoomCode) break;
+                                RoomPlayerView self = WemobaLanNativeRoomUI.FindLocalPlayerInSnapshot(snap);
+                                if (self == null || snap.State == "ENDED")
+                                {
+                                    EndRoomSession("ROOM CLOSED");
+                                    WemobaLanNativeRoomUI.ShowToast("已离开原房间");
+                                    break;
+                                }
+                                if (!self.Connected && WemobaLanNativeRoomUI.RoomHidden) break;
+                                if (_settledRoom || ResultLeavePending)
+                                {
+                                    CurrentRoom = snap;
+                                    break;
+                                }
                             }
                             CurrentRoom = snap;
                             if (!string.IsNullOrEmpty(snap.RoomCode)) RoomCode = snap.RoomCode;
@@ -2709,18 +2880,43 @@ namespace WemobaLan
                     }
                     case MsgType.MATCH_INIT:
                     {
-                        if (MatchEndReported) break;
                         JsonData jd = LanProtocol.ParseJson(pkt.Payload);
                         MatchInitData init = LanProtocol.ParseMatchInit(jd);
                         if (init != null)
                         {
+                            if (!IsOnlineRoom || init.RoomCode != RoomCode || string.IsNullOrEmpty(init.MatchId) ||
+                                init.MatchId == _resultMatchId) break;
+                            if (_settledRoom || ResultLeavePending || MatchEndReported)
+                            {
+                                if (CurrentMatchInit != null)
+                                {
+                                    if (init.MatchId == CurrentMatchInit.MatchId) break;
+                                    _resultMatchId = CurrentMatchInit.MatchId;
+                                }
+                                _settledRoom = true;
+                                if (_nextMatch == null || _nextMatch.MatchId != init.MatchId)
+                                {
+                                    ClearNextMatch();
+                                    _nextMatch = init;
+                                }
+                                break;
+                            }
+                            if (WemobaLanNativeRoomUI.RoomHidden) WemobaLanNativeRoomUI.ResumeFromLobby(true);
                             HandleMatchInit(init);
                         }
                         break;
                     }
                     case MsgType.BATTLE_START:
                     {
-                        if (MatchEndReported) break;
+                        JsonData start = LanProtocol.ParseJson(pkt.Payload);
+                        if (LanProtocol.GetString(start, "room_code", "") != RoomCode) break;
+                        string id = LanProtocol.GetString(start, "match_id", "");
+                        if (_nextMatch != null && id == _nextMatch.MatchId)
+                        {
+                            _nextBattleStarted = true;
+                            break;
+                        }
+                        if (MatchEndReported || CurrentMatchInit == null || id != CurrentMatchInit.MatchId) break;
                         IsBattleStarted = true;
                         SetBattleReconnectSpinner(false, null);
                         StatusMessage = "BATTLE STARTED!";
@@ -2765,7 +2961,14 @@ namespace WemobaLan
                                              (string.IsNullOrEmpty(srvMatchId) || srvMatchId == pendingId);
                             if (st == "IN_BATTLE" && sameMatch)
                             {
-                                SendEndMatchAndLeavePackets(pendingId, pendingWinTeam, pendingReason);
+                                SendEndMatch(pendingId, pendingWinTeam, pendingReason);
+                                if (IsOnlineGame && RoomCode == pendingRoom)
+                                {
+                                    _ignoringRoomCode = "";
+                                    break;
+                                }
+                                SendLeavePacket();
+                                ScheduleIdleDisconnect(.35f);
                             }
                             else if (Socket.IsConnected)
                             {
@@ -2782,6 +2985,7 @@ namespace WemobaLan
                         }
 
                         string recRoomCode = LanProtocol.GetString(jd, "room_code", RoomCode);
+                        if (WemobaLanNativeRoomUI.RoomHidden && recRoomCode != RoomCode) break;
                         bool enteringRoom = !IsOnlineRoom && !IsOnlineGame;
                         if (enteringRoom)
                         {
@@ -2805,6 +3009,19 @@ namespace WemobaLan
                             {
                                 SyncMySlotFromSnapshot(CurrentRoom);
                             }
+                        }
+
+                        if (WemobaLanNativeRoomUI.RoomHidden)
+                        {
+                            if (st == "ENDED" || CurrentRoom == null || CurrentRoom.RoomCode != RoomCode ||
+                                WemobaLanNativeRoomUI.FindLocalPlayerInSnapshot(CurrentRoom) == null)
+                            {
+                                EndRoomSession("ROOM CLOSED");
+                                WemobaLanNativeRoomUI.ShowToast("原房间已关闭或已退出");
+                                break;
+                            }
+                            if (st == "LOADING" || st == "IN_BATTLE" || WemobaLanNativeRoomUI.IsSelecting(CurrentRoom))
+                                WemobaLanNativeRoomUI.ResumeFromLobby(true);
                         }
 
                         if (st != "ENDED" && !(IsOnlineGame && st == "LOBBY"))
@@ -2961,59 +3178,58 @@ namespace WemobaLan
                     }
                     case MsgType.MATCH_ENDED:
                     {
-                        WemobaVoiceClient.ClearSession(true);
-                        SetBattleReconnectSpinner(false, null);
-                        bool hadPendingEnd = _hasPendingEndMatch;
-                        ClearPendingEndMatch();
-                        RecordLastValidRoomCode("");
-                        if (MatchEndReported || (!IsOnlineGame && !IsOnlineRoom))
+                        JsonData jd = LanProtocol.ParseJson(pkt.Payload);
+                        string id = LanProtocol.GetString(jd, "match_id", "");
+                        if (string.IsNullOrEmpty(RoomCode) || LanProtocol.GetString(jd, "room_code", "") != RoomCode ||
+                            string.IsNullOrEmpty(id)) break;
+                        if (_nextMatch != null && _nextMatch.MatchId == id)
                         {
-                            if (hadPendingEnd)
-                            {
-                                _nextAutoReconnectTime = 0f;
-                                if (Socket.IsConnected)
-                                {
-                                    JsonData leaveReqPending = new JsonData();
-                                    leaveReqPending.SetJsonType(JsonType.Object);
-                                    Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReqPending);
-                                    ScheduleIdleDisconnect(0.35f);
-                                }
-                                IsOnlineRoom = false;
-                                IsBattleStarted = false;
-                                StatusMessage = "MATCH ENDED";
-                            }
+                            ClearNextMatch();
+                            _resultMatchId = id;
+                            RoomSnapshotData latest = LanProtocol.HasKey(jd, "room") ? LanProtocol.ParseRoomSnapshot(jd["room"]) : null;
+                            if (latest != null && latest.RoomCode == RoomCode &&
+                                WemobaLanNativeRoomUI.FindLocalPlayerInSnapshot(latest) != null)
+                                CurrentRoom = latest;
+                            else EndRoomSession("ROOM CLOSED");
                             break;
                         }
+                        if (!IsOnlineGame || CurrentMatchInit == null || _settledRoom ||
+                            id != CurrentMatchInit.MatchId) break;
+                        SetBattleReconnectSpinner(false, null);
+                        ClearPendingEndMatch();
                         MatchEndReported = true;
-                        try
+                        LastMatchWinningTeam = LanProtocol.GetInt(jd, "winning_team", 0);
+                        LastMatchEndReason = LanProtocol.GetString(jd, "reason", "");
+                        RoomSnapshotData room = LanProtocol.HasKey(jd, "room") ? LanProtocol.ParseRoomSnapshot(jd["room"]) : null;
+                        RoomPlayerView self = WemobaLanNativeRoomUI.FindLocalPlayerInSnapshot(room);
+                        if (IsReplayMode)
                         {
-                            JsonData jd = LanProtocol.ParseJson(pkt.Payload);
-                            LastMatchWinningTeam = LanProtocol.GetInt(jd, "winning_team", 0);
-                            LastMatchEndReason = LanProtocol.GetString(jd, "reason", "");
-                            string autoRejoin = LanProtocol.GetString(jd, "auto_rejoin_room_code", "");
-                            if (!string.IsNullOrEmpty(autoRejoin))
-                            {
-                                PendingAutoRejoinRoomCode = autoRejoin;
-                                _pendingAutoRejoinDeadline = 0f;
-                                _pendingAutoRejoinReadyAt = Time.realtimeSinceStartup + 1.5f;
-                            }
-                            ShowOnlineSettlementSyncToast(jd);
+                            // The replay runner has already detached this virtual seat.
+                            string next = LanProtocol.GetString(jd, "auto_rejoin_room_code", "");
+                            DropResultRoom();
+                            PendingAutoRejoinRoomCode = next;
+                            _pendingAutoRejoinReadyAt = next.Length == 0 ? 0f : Time.realtimeSinceStartup + 1.5f;
+                            _pendingAutoRejoinDeadline = 0f;
+                            if (next.Length != 0 && !LanHooks.IsPostBattleExitArmed())
+                                LanHooks.ArmPostBattleExitWatchdog(false);
                         }
-                        catch
+                        else if (room != null && room.RoomCode == RoomCode &&
+                            room.State == "LOBBY" && self != null && self.Connected)
                         {
-                            LastMatchWinningTeam = 0;
-                            LastMatchEndReason = "";
+                            CurrentRoom = room;
+                            _resultMatchId = id;
+                            _settledRoom = IsOnlineRoom = true;
+                            RecordLastValidRoomCode(RoomCode);
+                            WemobaVoiceClient.UpdatePhase(false, MySlot);
                         }
+                        else
+                        {
+                            if (!ResultLeavePending && Socket.IsConnected && IsOnlineRoom) SendLeavePacket();
+                            DropResultRoom();
+                        }
+                        ShowOnlineSettlementSyncToast(jd);
                         WemobaSocial.ForceSync();
                         _nextAutoReconnectTime = 0f;
-                        if (Socket.IsConnected)
-                        {
-                            JsonData leaveReq = new JsonData();
-                            leaveReq.SetJsonType(JsonType.Object);
-                            Socket.SendJson(MsgType.LEAVE_ROOM_REQ, leaveReq);
-                            ScheduleIdleDisconnect(0.35f);
-                        }
-                        IsOnlineRoom = false;
                         IsBattleStarted = false;
                         StatusMessage = "MATCH ENDED";
                         break;
@@ -3022,6 +3238,12 @@ namespace WemobaLan
                     {
                         int readBytes;
                         ServerFrameBroadcast fb = LanProtocol.DecodeFrameBroadcastPayload(pkt.Payload, 0, out readBytes);
+                        if (_nextMatch != null)
+                        {
+                            if (_nextBattleStarted && fb != null && fb.FrameNo > _nextBattleFrame)
+                                _nextBattleFrame = fb.FrameNo;
+                            break;
+                        }
                         BufferServerFrame(fb);
                         break;
                     }

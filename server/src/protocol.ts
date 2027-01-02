@@ -502,8 +502,18 @@ export interface ReconnectResp extends VoiceCredentials {
   room: RoomSnapshot;
 }
 
+export interface ScoreDetails {
+  arms?: number[];
+  money?: number;
+  level?: number;
+  damage?: number;
+  taken?: number;
+  hero_damage?: number;
+  hero_taken?: number;
+}
+
 export interface EndMatchReq {
-  scoreboard?: Array<{slot:number; kills:number; deaths:number; assists:number; mvp:boolean; is_ai?:boolean}>;
+  scoreboard?: Array<ScoreDetails & {slot:number; kills:number; deaths:number; assists:number; mvp:boolean; is_ai?:boolean}>;
   match_id?: string;
   winning_team?: number;
   reason?: string;

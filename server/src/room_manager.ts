@@ -264,7 +264,7 @@ function sanitizePositiveInt(
 }
 
 const BLACKLISTED_SKIN_IDS = new Set<number>([
-  65500, 1101, 10283, 10391, 10521,
+  65500, 1101, 10283, 10521,
 ]);
 
 const VALID_MAP_IDS_BY_MODE: Record<MatchMode, ReadonlySet<number>> = {

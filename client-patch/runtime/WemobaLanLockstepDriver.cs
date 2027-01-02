@@ -16,6 +16,7 @@ namespace WemobaLan
 
         private static int _authoritativeLogicFrameDepth = 0;
         private static WemobaLanLockstepDriver _activeInstance = null;
+        internal static bool HasActiveDriver { get { return _activeInstance != null; } }
 
         public static bool IsInAuthoritativeLogicFrame
         {
@@ -335,6 +336,9 @@ namespace WemobaLan
 
             if (!isStaleMatchDriver)
             {
+                WemobaHeroFixes.ResetMatchTransientState(); // also clears field renderers and WemobaHeroViews
+                WemobaHeroAttrPanel.Reset();
+                WemobaSkillTipUi.Reset();
                 WemobaDataOverlay.RestoreChargePeriods(mBattle);
                 WemobaSmartAiV2.ResetMatchState();
                 try { WemobaGraphicsQuality.EndBattleVisuals(); }
@@ -357,7 +361,12 @@ namespace WemobaLan
             {
                 // A reconnect can finish between ReportEndMatch and OnDestroy.
                 // RequestLeaveRoom clears the queued settlement before RECONNECT_RESP.
-                if (!WemobaLanSession.MatchEndReported && WemobaLanSession.IsOnlineRoom && WemobaLanSession.Socket.IsConnected)
+                if (WemobaLanSession.HasResultRoom || WemobaLanSession.ResultLeavePending)
+                {
+                    WemobaLanSession.ResetBattleState(false);
+                    WemobaLanSession.RestoreResultRoom();
+                }
+                else if (!WemobaLanSession.MatchEndReported && WemobaLanSession.IsOnlineRoom && WemobaLanSession.Socket.IsConnected)
                     WemobaLanSession.RequestLeaveRoom();
                 else
                     WemobaLanSession.ResetOnlineState("OFFLINE (READY)");
@@ -847,15 +856,16 @@ namespace WemobaLan
             {
                 if (a == null || a.actorInfo == null) continue;
                 ActorInfo info = a.actorInfo;
-                if (!IsAliveForTargeting(a) || info.behavior == null ||
+                MagicFieldActor field = a as MagicFieldActor;
+                if ((field != null ? field.bMFIsFinished || a.IsInvalid : !IsAliveForTargeting(a)) || info.behavior == null ||
                     info.behavior.actorMovement == null || info.sceneObjTransform == null) continue;
                 // Re-evaluate native visibility without ticking grass timers or AI.
                 HideController view = a.m_HideController;
                 ActorEffectCtrl eff = info.behavior.actorMovement.ActorEff;
-                if (view != null && view.enable && !view.isFading && eff != null)
+                if (view != null && eff != null && (field != null || (view.enable && !view.isFading)))
                 {
                     view.state = view.GetHideStateWithOutGrassDelay(me);
-                    if (view.state == HiddinState.Displayed) RestoreRespawnedModel(a, eff);
+                    if (field == null && view.state == HiddinState.Displayed) RestoreRespawnedModel(a, eff);
                     view.FreshView();
                 }
                 info.IsCameraVisable = BattleCamera.IsCameraVisiable(info.sceneObjTransform.position);
@@ -1804,6 +1814,7 @@ namespace WemobaLan
             catch
             {
             }
+            WemobaLanSession.ChooseResultExit(false);
             LanHooks.ArmPostBattleExitWatchdog(false);
         }
 

@@ -6,9 +6,10 @@
  *
  * Exact verified totals:
  *   - 73 playable heroes (bHeroState == 0)
- *   - 182 physical skins (73 default skins + 109 non-default skins)
- *   - Excluded 4 unshipped skins missing physical H_R_<hero>_<skin>.bytes:
- *     1101 (#36 睡眠之神), 10283 (#28 精灵女神), 10391 (#39 风暴天使), 10521 (#52 血刀酋长)
+ *   - 183 selectable skins (73 default skins + 110 non-default skins)
+ *   - 10391 (#39 风暴天使) uses the default 1039 portraits
+ *   - Excluded 3 unshipped skins missing physical H_R_<hero>_<skin>.bytes:
+ *     1101 (#36 睡眠之神), 10283 (#28 精灵女神), 10521 (#52 血刀酋长)
  */
 export interface VerifiedBotHeroEntry {
   readonly heroId: number;
@@ -30,7 +31,7 @@ export const REAL_BOT_HERO_ROSTER: readonly VerifiedBotHeroEntry[] = [
   { heroId: 36, name: '睡眠之神', defaultSkinId: 1036, nonDefaultSkins: [10361, 10362, 10363] },
   { heroId: 37, name: '众神之王', defaultSkinId: 1037, nonDefaultSkins: [10371, 10372, 10373] },
   { heroId: 38, name: '斗战神', defaultSkinId: 1038, nonDefaultSkins: [10381, 10382] },
-  { heroId: 39, name: '风暴天使', defaultSkinId: 1039, nonDefaultSkins: [10392, 10393] },
+  { heroId: 39, name: '风暴天使', defaultSkinId: 1039, nonDefaultSkins: [10391, 10392, 10393] },
   { heroId: 40, name: '功夫之神', defaultSkinId: 1040, nonDefaultSkins: [10401] },
   { heroId: 41, name: '圣战神', defaultSkinId: 1041, nonDefaultSkins: [10411, 10412, 10413, 10414] },
   { heroId: 42, name: '小爱神', defaultSkinId: 1042, nonDefaultSkins: [10421] },

@@ -269,6 +269,20 @@ namespace WemobaLan
 
     public static class LanProtocol
     {
+        internal static void ReadScoreDetails(JsonData p, MOBAProtocol.PvpPlayerStatistic a)
+        {
+            JsonData arms = HasKey(p, "arms") ? p["arms"] : null;
+            if (arms != null && arms.IsArray)
+            {
+                a.dwArmNum = (uint)Math.Min(6, arms.Count);
+                for (int i = 0; i < a.dwArmNum; i++) a.ArmList[i] = (uint)(int)arms[i];
+            }
+            a.wHeroLevel = (ushort)GetInt(p, "level", 0);
+            WemobaOfflineCustomRoom.FillFullStatistics(a, GetInt(p, "money", 0),
+                GetInt(p, "damage", 0), GetInt(p, "taken", 0),
+                GetInt(p, "hero_damage", 0), GetInt(p, "hero_taken", 0));
+        }
+
         internal const string SocialPresence = "presence";
         internal const string Dnd = "dnd";
 

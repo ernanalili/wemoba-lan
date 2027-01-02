@@ -21,6 +21,7 @@ namespace WemobaLan
 
         private static readonly string[] FallbackArtSkinIds = new string[]
         {
+            "10391",
             "10453",
             "10505",
             "10271",

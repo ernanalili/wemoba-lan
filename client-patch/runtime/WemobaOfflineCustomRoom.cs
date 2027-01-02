@@ -239,6 +239,8 @@ namespace WemobaLan
         public static void OnPvpSystemRefresh(PVPSystemCtrl ctrl)
         {
             if (ctrl == null) return;
+            WemobaLanNativeRoomUI.GuardModeButtons(ctrl.pvEBtn_1, ctrl.pvEBtn_3, ctrl.PvcBtn_5, ctrl.BigPvcBtn_5,
+                ctrl.dld_t, ctrl.unlimt_t, ctrl.clone_t, ctrl.QualifyingBtn_moba, ctrl.QualifyingBtn_JJC);
             SetBtnPosAndLabel(ctrl.dld_t, -320f, "人机对战");
             SetBtnPosAndLabel(ctrl.dld_p, -160f, "离线自定义");
             SetBtnPosAndLabel(ctrl.dld_createTeam, 0f, "创建房间");
@@ -335,6 +337,7 @@ namespace WemobaLan
 
         public static bool EnterFromLobby(int mapId, int pvpModeInt)
         {
+            if (WemobaLanNativeRoomUI.BlockRoomSwitch()) return true;
             try
             {
                 // Enforce strict 3-state mutual exclusion before opening offline custom room
@@ -556,6 +559,13 @@ namespace WemobaLan
                 return;
             }
             _activeTeamPanel = panel;
+            if (panel.chatSender != null)
+            {
+                Transform field = panel.chatSender.transform.Find("InputField");
+                if (field != null) WemobaSpeechToText.AttachRoom(field.GetComponent(typeof(UIInput)) as UIInput, false);
+            }
+            Transform lobby = panel.transform.Find("WemobaHideRoom");
+            if (lobby != null) lobby.gameObject.SetActive(false);
             if (!IsPickingHero && !IsInBattle)
             {
                 WemobaLanNativeRoomUI.BroadcastRegBackImpPublic(_roomBackCallback);
@@ -1659,6 +1669,19 @@ namespace WemobaLan
                 slot = GodxBotRoster.allies + idx;
             }
             return (slot > 0 && slot < GodxBotRoster.names.Length) ? slot : -1;
+        }
+
+        public static void FillFullStatistics(PvpPlayerStatistic row, int money, int damage, int taken, int heroDamage, int heroTaken)
+        {
+            if (row.bStaticsNum2 < 23) row.bStaticsNum2 = 23;
+            row.iMoney = row.StatisticData2[5] = money;
+            row.StatisticData[5] = (ushort)Math.Min(65535, money);
+            row.StatisticData[11] = (ushort)Math.Min(65535, damage);
+            row.StatisticData[12] = (ushort)Math.Min(65535, taken);
+            row.StatisticData2[11] = damage;
+            row.StatisticData2[12] = taken;
+            row.StatisticData2[21] = heroDamage;
+            row.StatisticData2[22] = heroTaken;
         }
 
         public static bool OverrideGodxBotResult(PvpBattleStatistic stats)
