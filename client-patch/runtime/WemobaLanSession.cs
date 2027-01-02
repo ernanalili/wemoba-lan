@@ -14,7 +14,7 @@ namespace WemobaLan
 {
     public static class WemobaLanSession
     {
-        public const string CLIENT_HOTFIX_VERSION = "v27-hf17";
+        public const string CLIENT_HOTFIX_VERSION = "v27-hf18";
         public const string DEFAULT_SERVER_HOST = "42.194.211.103";
         public const int DEFAULT_SERVER_PORT = 19100;
         private const string LEGACY_SERVER_HOST = "moba.920xingke.com";
@@ -621,7 +621,7 @@ namespace WemobaLan
                 if (p != null && !p.IsAi)
                 {
                     humanCount++;
-                    if (!p.Connected || !p.Ready) return false;
+                    if (!p.Connected || !WemobaLanNativeRoomUI.StageReady(snap, p)) return false;
                 }
             }
             return humanCount > 0;
@@ -1388,26 +1388,7 @@ namespace WemobaLan
             {
                 return;
             }
-            try
-            {
-                bool ready = false;
-                if (CurrentRoom != null && CurrentRoom.Players != null)
-                {
-                    for (int i = 0; i < CurrentRoom.Players.Count; i++)
-                    {
-                        RoomPlayerView p = CurrentRoom.Players[i];
-                        if (p != null && p.PlayerId == PlayerId)
-                        {
-                            ready = p.Ready;
-                            break;
-                        }
-                    }
-                }
-                RequestSelectHero(SelectedHeroId, SelectedSkinId, ready, RoomHeroSelectSignal);
-            }
-            catch
-            {
-            }
+            WemobaLanNativeRoomUI.SendStoneSelection();
         }
 
         private static int[] CloneAndClampStoneIds(int[] src)
@@ -1570,6 +1551,13 @@ namespace WemobaLan
         {
             if (!Socket.IsConnected || !IsOnlineRoom || CurrentRoom == null) return;
             int targetMap = WemobaLanDetRandom.ResolveCanonicalMapId(CurrentRoom.Mode, CurrentRoom.MapId > 0 ? CurrentRoom.MapId : GetPreferredMapIdForMode(CurrentRoom.Mode));
+            if (WemobaLanNativeRoomUI.IsStandardSelection(CurrentRoom))
+            {
+                RoomPlayerView me = WemobaLanNativeRoomUI.FindLocalPlayerInSnapshot(CurrentRoom);
+                PVPHeroSelectCtrl ctrl = WemobaLanNativeRoomUI.ActiveHeroSelectPanel;
+                if (!WemobaLanNativeRoomUI.StageReady(CurrentRoom, me) || ctrl == null || ctrl.heroModel == null ||
+                    ctrl.heroModel.heroId != me.HeroId || !WemobaGraphicsQuality.EnsureOnlineHdMapReady(targetMap)) return;
+            }
             JsonData req = new JsonData();
             req["fill_ai"] = FillAiBots;
             req["map_id"] = targetMap;
@@ -3118,7 +3106,7 @@ namespace WemobaLan
                             }
                             else if (WemobaLanNativeRoomUI.IsSelecting(CurrentRoom))
                             {
-                                WemobaLanNativeRoomUI.RestoreSelection(CurrentRoom);
+                                WemobaLanNativeRoomUI.RestoreSelection(CurrentRoom, true);
                                 WemobaLanNativeRoomUI.OnRoomStateUpdated(CurrentRoom);
                             }
                             else if (st == "LOBBY" && CurrentRoom != null)
@@ -3161,7 +3149,7 @@ namespace WemobaLan
                                     }
                                     else if (wantHero != me.HeroId || wantSkin != me.SkinId || localPhase != me.SummonerSkill2 || !AreStoneArraysEqual(GetLocalClampedStoneIds(), me.StoneIds))
                                     {
-                                        bool keepReady = (localPhase == 1) ? me.Ready : false;
+                                        bool keepReady = localPhase == 1 && WemobaLanNativeRoomUI.DesiredLocalReady(wantHero);
                                         RequestSelectHero(wantHero, wantSkin, keepReady, localPhase);
                                     }
                                 }
@@ -4165,7 +4153,7 @@ namespace WemobaLan
             return s != null && !s.IsAi && !s.AutoAiEnabled && !s.VoteExcluded;
         }
 
-        private static bool AreStoneArraysEqual(int[] a, int[] b)
+        internal static bool AreStoneArraysEqual(int[] a, int[] b)
         {
             for (int i = 0; i < 6; i++)
             {

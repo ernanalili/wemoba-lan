@@ -1242,7 +1242,11 @@ namespace WemobaLan
 
         internal static void RegisterReborn(BattleHero hero)
         {
-            if (WemobaLanSession.IsOfficialRankedMatch() || hero.actorInfo.iRole != 46) return;
+            if (WemobaLanSession.IsOfficialRankedMatch()) return;
+            // Keep the optional offline sandbox multiplier outermost so it can still detach.
+            if (hero.actorInfo.iRole == 38 && !WemobaLanSession.IsOnlineGame)
+                MonkeySpeedHook.Install(hero.actorInfo);
+            if (hero.actorInfo.iRole != 46) return;
             ActorBehavior behavior = hero.actorInfo.behavior;
             if (!RebornOwners.Contains(behavior)) RebornOwners.Add(behavior);
             SetActorCallback(behavior.OnDying, Dying, true);
@@ -1277,6 +1281,58 @@ namespace WemobaLan
             ult.mConsume.DoConsume();
         }
 
+        private static bool ActiveMonkeyBuff(ActorInfo owner, int first, int last)
+        {
+            if (owner == null || owner.IsCleanUP || owner.behavior == null || owner.behavior.mBuffMgr == null) return false;
+            List<Buff> buffs = owner.behavior.lstBuff;
+            if (buffs == null) return false;
+            for (int i = 0; i < buffs.Count; ++i)
+            {
+                Buff buff = buffs[i];
+                if (buff != null && buff.buffId >= first && buff.buffId <= last && !buff.IsFinished()) return true;
+            }
+            return false;
+        }
+
+        internal static bool IsMonkeySpinEnhanced(ActorInfo owner)
+        {
+            return !WemobaLanSession.IsOfficialRankedMatch() && ActiveMonkeyBuff(owner, 138050, 138054);
+        }
+
+        private sealed class MonkeySpeedHook : Attr.Hook.AttrHooker
+        {
+            private readonly ActorInfo owner;
+            private readonly Attr.Hook.AttrHooker inner;
+
+            private MonkeySpeedHook(ActorInfo actor, Attr.Hook.AttrHooker previous) : base(null)
+            {
+                owner = actor;
+                inner = previous;
+            }
+
+            internal static void Install(ActorInfo actor)
+            {
+                Attr.CAttrMgr mgr = actor.attrib.AttrMgr;
+                // AttrHooker.Create returns these two native roots. Never wrap an existing
+                // chain again, even when the sandbox temporarily wraps our hook.
+                if (mgr.mHook is Attr.Hook.AttrHookImp || mgr.mHook is Attr.Hook.AttrHookNet)
+                    mgr.mHook = new MonkeySpeedHook(actor, mgr.mHook);
+            }
+
+            public override int GetAttr(AttrType type)
+            {
+                int speed = inner.GetAttr(type);
+                const int id = WemobaDataOverlay.MonkeySpeedBuff;
+                if (type != AttrType.EN_ATTR_MOVE_SPEED || WemobaLanSession.IsOfficialRankedMatch() ||
+                    owner.iRole != 38 || !ActiveMonkeyBuff(owner, id, id)) return speed;
+                return Math.Min(522, (int)((long)speed * 15000L / 10000L));
+            }
+
+            public override void AddNode(Attr.Hook.HookNode node) { inner.AddNode(node); }
+            public override void DelNode(Attr.Hook.HookNode node) { inner.DelNode(node); }
+            public override void OnDeInit() { inner.OnDeInit(); }
+        }
+
         private struct MonkeyCast
         {
             internal BattleActor Owner;
@@ -1301,6 +1357,7 @@ namespace WemobaLan
             rebornViews = false;
             RebornOwners.Clear();
             RebornCasting.Clear();
+            RestoreMonkeyRing();
             for (int i = 0; i < MonkeyCasts.Count; ++i) ReleaseClone(MonkeyCasts[i]);
             MonkeyCasts.Clear();
             CurrentEffects.Clear();
@@ -2564,6 +2621,7 @@ namespace WemobaLan
             if (id >= 1380100 && id <= 1380104)
             {
                 BeginMonkeyCast(skill.owner);
+                if (skill.owner.iRole == 38) MonkeySpeedHook.Install(skill.owner);
                 skill.owner.behavior.Addbuff(WemobaDataOverlay.MonkeySpeedBuff, skill.owner, 1, false, 0, 15000, skill.owner);
             }
             if (id == 1380000 || id == 1380001 || (id >= 1381000 && id <= 1381004))
@@ -2749,11 +2807,72 @@ namespace WemobaLan
             }
         }
 
+        private static UnityEngine.Transform monkeyRing;
+        private static UnityEngine.Vector3 normalRingScale, enhancedRingScale;
+
+        private static void RestoreMonkeyRing()
+        {
+            // A different skill may already have rewritten the shared ring this frame.
+            if (monkeyRing != null && monkeyRing.localScale == enhancedRingScale)
+                monkeyRing.localScale = normalRingScale;
+            monkeyRing = null;
+        }
+
+        private static bool HoldingMonkeySpin(SkillFingerGestureBaseUI[] inputs)
+        {
+            for (int i = 0; i < inputs.Length; ++i)
+            {
+                SkillFingerGestureBaseUI input = inputs[i];
+                if (input != null && input.enabled && input.enable && input.GestureIndex >= 0 &&
+                    input.SkillID >= 1380300 && input.SkillID <= 1380302 && input.gameObject.activeInHierarchy)
+                    return true;
+            }
+            return false;
+        }
+
+        private static void SyncMonkeyRing(BattleActor me, bool ranked)
+        {
+            UnityEngine.GameObject ring = BattleIndicator.skillRadiusLightRing;
+            if (ranked || me == null || me.IsInvalid || me.actorInfo == null || me.actorInfo.iRole != 38 ||
+                me.actorInfo.IsCleanUP || me.actorInfo.IsDead() || ring == null || !ring.activeInHierarchy ||
+                me.actorInfo.sceneObjTransform == null || ring.transform.parent != me.actorInfo.sceneObjTransform ||
+                !(HoldingMonkeySpin(WemobaSkillCancelFix.GetCachedDragRecs()) ||
+                  HoldingMonkeySpin(WemobaSkillCancelFix.GetCachedAids())))
+            {
+                RestoreMonkeyRing();
+                return;
+            }
+            UnityEngine.Transform tr = ring.transform;
+            if (monkeyRing != tr) RestoreMonkeyRing();
+            IndicatorHelper helper = (IndicatorHelper)ring.GetComponent(typeof(IndicatorHelper));
+            float radius = DecimalMath.IntD4ToFloatD3(50000);
+            float enlarged = DecimalMath.IntD4ToFloatD3(57500);
+            if (helper != null)
+            {
+                float scale = tr.parent.lossyScale.x;
+                if (helper.length <= 0f || scale <= 0f) return;
+                radius = radius / helper.length / scale;
+                enlarged = enlarged / helper.length / scale;
+            }
+            // Normal attacks and other previews can take ownership during a multi-touch hold.
+            if (!UnityEngine.Mathf.Approximately(tr.localScale.x, radius) &&
+                (monkeyRing == null || tr.localScale != enhancedRingScale))
+            {
+                RestoreMonkeyRing();
+                return;
+            }
+            monkeyRing = tr;
+            normalRingScale = new UnityEngine.Vector3(radius, 1f, radius);
+            enhancedRingScale = new UnityEngine.Vector3(enlarged, 1f, enlarged);
+            tr.localScale = IsMonkeySpinEnhanced(me.actorInfo) ? enhancedRingScale : normalRingScale;
+        }
+
         internal static void SyncHeroViews()
         {
             Battle battle = BattleUitls.CurrentBattle;
             BattleActor me = BattleUitls.GetOwnerControlledActor();
             bool ranked = WemobaLanSession.IsOfficialRankedMatch();
+            SyncMonkeyRing(me, ranked);
             bool marks = rebornViews && !ranked;
             bool fields = !ranked && WemobaLanSession.IsOnlineGame && !WemobaLanSession.MatchEndReported;
             if ((marks || fields) && battle != null && battle.ActorManager != null && battle.ActorManager.Actors != null &&

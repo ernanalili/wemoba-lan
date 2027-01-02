@@ -166,7 +166,9 @@ namespace WemobaLan
 
         internal static void FinishTdr()
         {
+            // Align the new dictionary with the other tables before applying any mode transition.
             if (official) Swap(tdrRows);
+            SyncMode();
         }
 
         internal static void SyncMode()

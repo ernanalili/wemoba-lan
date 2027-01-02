@@ -45,7 +45,11 @@ namespace WemobaLan
         private static int _lastObserved3DSkinId = -1;
         private static float _next3DPickBroadcastTime = 0f;
         private static float _nextHeroForbidRefreshTime = 0f;
-        private static bool _localHeroExplicitlyLocked = false;
+        private static int _lockedHeroId;
+        private static int _roomStateSeq;
+        private static int _lockRequestedSeq;
+        private static bool _awaitingUnlockEcho;
+        private static int _unlockFromHeroId;
         private static string _lastObservedHostPlayerId = "";
         private static float _lastConflictAutoSelectTime = -10f;
 
@@ -595,7 +599,9 @@ namespace WemobaLan
                     }
                     RestoreSelectionBar();
                     _postExitVerifyDeadline = 0f;
-                    _localHeroExplicitlyLocked = false;
+                    _lockedHeroId = 0;
+                    _awaitingUnlockEcho = false;
+                    _unlockFromHeroId = 0;
                     _lastObservedHostPlayerId = "";
                     RestoreHeroSelectVisuals(ActiveHeroSelectPanel);
                     ClearTeamPanelDragState(ActiveTeamPanel);
@@ -1067,7 +1073,7 @@ namespace WemobaLan
             }
         }
 
-        internal static void RestoreSelection(RoomSnapshotData snap)
+        internal static void RestoreSelection(RoomSnapshotData snap, bool reconnect = false)
         {
             RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
             WemobaLanSession.RoomHeroSelectSignal = 1;
@@ -1075,7 +1081,21 @@ namespace WemobaLan
             WemobaLanSession.SelectedHeroId = me.HeroId;
             WemobaLanSession.SelectedSkinId = me.SkinId;
             WemobaLanSession.SelectedSummonerSkillId = me.SummonerSkillId;
-            _localHeroExplicitlyLocked = me.Ready;
+            PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
+            bool standardStage = IsStandardSelection(snap) && ctrl != null && ctrl.heroModel != null &&
+                ctrl.heroModel.heroId > 0;
+            bool pendingHero = standardStage && ctrl.heroModel.heroId != me.HeroId;
+            _lockedHeroId = me.Ready && !pendingHero ? me.HeroId : 0;
+            _lockRequestedSeq = _roomStateSeq - 1;
+            _awaitingUnlockEcho = false;
+            _unlockFromHeroId = 0;
+            if (standardStage)
+            {
+                // Tick must reconcile the visible choice even if the old socket accepted the write.
+                _lastObserved3DHeroId = me.HeroId;
+                _lastObserved3DSkinId = me.SkinId;
+                if (_lockedHeroId == 0) WemobaLanSession.HostWaitingAutoStart = false;
+            }
             if (me.HeroId > 0)
             {
                 int first, second;
@@ -1095,13 +1115,31 @@ namespace WemobaLan
                     cached.Clear();
                     cached.AddRange(skills);
                 }
-                PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
-                if (ctrl != null && ctrl.TalentSkillChooseCtrl != null)
+                if (!pendingHero && ctrl != null && ctrl.TalentSkillChooseCtrl != null)
                     ctrl.TalentSkillChooseCtrl.ShowTalentSkills(me.HeroId, skills);
             }
             WemobaLanSession.SavePrefs();
-            if (snap.State == "LOBBY" && me.SummonerSkill2 != 1)
+            if (!pendingHero && snap.State == "LOBBY" && me.SummonerSkill2 != 1)
                 WemobaLanSession.RequestSelectHero(me.HeroId, me.SkinId, me.Ready, 1);
+            else if (reconnect && !pendingHero && IsStandardSelection(snap) &&
+                !WemobaLanSession.AreStoneArraysEqual(WemobaLanSession.GetLocalClampedStoneIds(), me.StoneIds))
+                SendStoneSelection();
+        }
+
+        internal static void SendStoneSelection()
+        {
+            int hero = WemobaLanSession.SelectedHeroId;
+            int skin = WemobaLanSession.SelectedSkinId;
+            RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+            PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
+            if (IsStandardSelection(snap) && ctrl != null && ctrl.heroModel != null && ctrl.heroModel.heroId > 0)
+            {
+                // A switch request already includes the latest stone page.
+                if (SyncStageHeroChange(ctrl, snap, Time.realtimeSinceStartup)) return;
+                hero = ctrl.heroModel.heroId;
+                skin = (int)ctrl.heroModel.heroSkin;
+            }
+            WemobaLanSession.RequestSelectHero(hero, skin, DesiredLocalReady(hero), WemobaLanSession.RoomHeroSelectSignal);
         }
 
         private static void OnTalentSkillConfirmed()
@@ -1111,7 +1149,7 @@ namespace WemobaLan
                 ctrl == null || ctrl.heroModel == null || !ctrl.gameObject.activeInHierarchy) return;
             int hero = ctrl.heroModel.heroId;
             if (hero <= 0 || !WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(hero)) return;
-            WemobaLanSession.RequestSelectHero(hero, (int)ctrl.heroModel.heroSkin, WemobaLanSession.IsLocalPlayerReadyInSnapshot(), 1);
+            WemobaLanSession.RequestSelectHero(hero, (int)ctrl.heroModel.heroSkin, DesiredLocalReady(hero), 1);
             RefreshHeroSelectStage(ctrl);
         }
 
@@ -1316,6 +1354,16 @@ namespace WemobaLan
         public static void OnRoomStateUpdated(RoomSnapshotData snap)
         {
             if (snap == null || !WemobaLanSession.IsOnlineRoom) return;
+            ++_roomStateSeq;
+            if (_awaitingUnlockEcho)
+            {
+                RoomPlayerView localEcho = FindLocalPlayerInSnapshot(snap);
+                if (localEcho == null || !localEcho.Ready || localEcho.HeroId != _unlockFromHeroId)
+                {
+                    _awaitingUnlockEcho = false;
+                    _unlockFromHeroId = 0;
+                }
+            }
             if (_roomHiddenInLobby)
             {
                 if (snap.State == "LOADING" || snap.State == "IN_BATTLE")
@@ -1384,13 +1432,16 @@ namespace WemobaLan
             if (!WemobaLanSession.IsOnlineGame && snap.State == "LOBBY" && !WemobaSurrenderAndModeRules.IsAramMap(resolvedMapId))
             {
                 RoomPlayerView localPv = FindLocalPlayerInSnapshot(snap);
-                if (localPv != null && localPv.HeroId <= 0)
+                bool hover;
+                if (localPv != null && localPv.HeroId <= 0 && SideHeadHero(snap, localPv, true, out hover) <= 0)
                 {
                     float nowAuto = Time.realtimeSinceStartup;
                     if (nowAuto - _lastConflictAutoSelectTime >= 0.5f)
                     {
                         _lastConflictAutoSelectTime = nowAuto;
-                        _localHeroExplicitlyLocked = false;
+                        _lockedHeroId = 0;
+                        _awaitingUnlockEcho = false;
+                        _unlockFromHeroId = 0;
                         WemobaLanSession.EnsureDefaultHeroSelectedForRoom(snap);
                         if (WemobaLanSession.SelectedHeroId > 0)
                         {
@@ -1470,7 +1521,9 @@ namespace WemobaLan
             _roomOrigLocalPosMap.Clear();
             _roomOrigWidgetWidthMap.Clear();
             _lastTeamLayoutPanelId = 0;
-            _localHeroExplicitlyLocked = false;
+            _lockedHeroId = 0;
+            _awaitingUnlockEcho = false;
+            _unlockFromHeroId = 0;
             _lastObservedHostPlayerId = "";
             _lastConflictAutoSelectTime = -10f;
             WaitingForCreateSecret = false;
@@ -2861,13 +2914,75 @@ namespace WemobaLan
                 ctrl.SelectHeroFuc(go);
                 LayoutHeroListButton(ctrl);
                 if (WemobaLanSession.PickingHeroViaNativeUI && ctrl.heroModel != null)
-                    WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(ctrl.heroModel.heroId);
+                {
+                    if (!IsStandardSelection(WemobaLanSession.CurrentRoom))
+                        WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(ctrl.heroModel.heroId);
+                    if (SyncStageHeroChange(ctrl, WemobaLanSession.CurrentRoom, Time.realtimeSinceStartup))
+                        AdaptHeroSelect21x9(ctrl);
+                }
             }
+        }
+
+        internal static bool IsStandardSelection(RoomSnapshotData snap)
+        {
+            return SelectionLocked && snap != null && snap.State == "LOBBY" && !snap.Aram.Active &&
+                !WemobaLanBpDraft.IsActiveBpRoom(snap) &&
+                !WemobaSurrenderAndModeRules.IsAramMap(ResolveRoomDisplayMapId(snap));
+        }
+
+        // Cosmetic and loadout updates can overtake the acknowledgement of a lock or a switch.
+        internal static bool DesiredLocalReady(int heroId)
+        {
+            if (!IsStandardSelection(WemobaLanSession.CurrentRoom))
+                return WemobaLanSession.IsLocalPlayerReadyInSnapshot();
+            return heroId > 0 && heroId == _lockedHeroId;
+        }
+
+        // A Ready echo for the previous hero must not turn the host's next lock into Start.
+        internal static bool StageReady(RoomSnapshotData snap, RoomPlayerView p)
+        {
+            return p != null && p.Ready && (p.IsAi || p.PlayerId != WemobaLanSession.PlayerId ||
+                !IsStandardSelection(snap) || (!_awaitingUnlockEcho && _roomStateSeq > _lockRequestedSeq &&
+                    p.HeroId > 0 && p.HeroId == _lockedHeroId && p.HeroId == _lastObserved3DHeroId));
+        }
+
+        // Both the click path and the observer see the accepted model, never the requested icon.
+        private static bool SyncStageHeroChange(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap, float now)
+        {
+            int hero = ctrl.heroModel.heroId;
+            if (hero <= 0 || hero == _lastObserved3DHeroId || !IsStandardSelection(snap)) return false;
+            if (!WemobaLanDetRandom.IsValidPlayableHero(hero)) return false;
+            RoomPlayerView localBefore = FindLocalPlayerInSnapshot(snap);
+            if (localBefore != null && localBefore.Ready)
+            {
+                _awaitingUnlockEcho = true;
+                _unlockFromHeroId = localBefore.HeroId;
+            }
+            _lockedHeroId = 0;
+            WemobaLanSession.HostWaitingAutoStart = false;
+            if (!WemobaLanSession.Socket.IsConnected) return true;
+            if (WemobaLanSession.IsHeroPickedByTeammate(snap, hero))
+            {
+                ShowToast("队友已选择该英雄，请更换其他英雄");
+                RefreshHeroSelectStage(ctrl);
+                return true;
+            }
+            _lastObserved3DHeroId = hero;
+            _lastObserved3DSkinId = (int)ctrl.heroModel.heroSkin;
+            _next3DPickBroadcastTime = now + 0.25f;
+            WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(hero);
+            WemobaLanSession.RequestSelectHero(hero, _lastObserved3DSkinId, false, 1);
+            RefreshHeroSelectStage(ctrl);
+            return true;
         }
 
         private static void RestoreHeroSelectVisuals(PVPHeroSelectCtrl ctrl)
         {
-            if (ctrl != null && ctrl == ActiveHeroSelectPanel) WemobaLanBpDraft.ClosePanel(ctrl);
+            if (ctrl != null && ctrl == ActiveHeroSelectPanel)
+            {
+                SidePortraits.Clear();
+                WemobaLanBpDraft.ClosePanel(ctrl);
+            }
             if (ctrl != null && ctrl.heroList != null)
             {
                 int count = ctrl.heroList.Count;
@@ -3304,7 +3419,10 @@ namespace WemobaLan
                 WemobaLanSession.PickingHeroViaNativeUI = true;
                 _reopenHeroSelect = false;
                 RoomPlayerView local = FindLocalPlayerInSnapshot(snap);
-                _localHeroExplicitlyLocked = local != null && local.SummonerSkill2 == 1 && local.Ready;
+                _lockedHeroId = local != null && local.SummonerSkill2 == 1 && local.Ready ? local.HeroId : 0;
+                _lockRequestedSeq = _roomStateSeq - 1;
+                _awaitingUnlockEcho = false;
+                _unlockFromHeroId = 0;
                 _lastObservedHostPlayerId = snap.HostPlayerId ?? "";
                 _lastObserved3DHeroId = 0;
                 _lastObserved3DSkinId = -1;
@@ -3408,6 +3526,7 @@ namespace WemobaLan
         {
             UntrackHeroListButton(_layoutOwner);
             _layoutOwner = ctrl;
+            WemobaShopAndGems.UpdateSelectBuild(ctrl);
             if (ctrl != null && ctrl.heroListBtn != null)
                 UIEventListener.Get(ctrl.heroListBtn).onClick += OnHeroListToggled;
             LayoutHeroListButton(ctrl);
@@ -3416,6 +3535,7 @@ namespace WemobaLan
         internal static void UntrackHeroListButton(PVPHeroSelectCtrl ctrl)
         {
             if (ctrl != _layoutOwner) return;
+            WemobaShopAndGems.HideSelectBuild();
             if (ctrl != null)
             {
                 if (ctrl.heroListBtn != null) UIEventListener.Get(ctrl.heroListBtn).onClick -= OnHeroListToggled;
@@ -3765,7 +3885,6 @@ namespace WemobaLan
             try
             {
                 // Keep native stoneCtrl visible and synced to selected hero's clamped Lv5 gem page.
-                // Custom equipment builds & gem page presets live in the native outer lobby UI (UIEntryFun.PVPPlayerDefineEquip / PVPSTONE_ENTRY).
                 WemobaShopAndGems.ClampPlayerGemPagesToMaxLv5();
                 if (ctrl.stoneCtrl != null && ctrl.stoneCtrl.gameObject != null)
                 {
@@ -3821,156 +3940,98 @@ namespace WemobaLan
             {
                 return;
             }
-            try
+            RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
+            int stageHeroId = (ctrl.heroModel != null) ? ctrl.heroModel.heroId : 0;
+            // A delayed rejection carries no hero ID. Only roll back a conflict still on stage.
+            if (stageHeroId > 0 && !WemobaLanSession.IsHeroPickedByTeammate(snap, stageHeroId))
             {
-                RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
-                if (me != null && me.Ready)
-                {
-                    return;
-                }
-                int stageHeroId = (ctrl.heroModel != null) ? ctrl.heroModel.heroId : 0;
-                if (stageHeroId <= 0)
-                {
-                    return;
-                }
-                if (!WemobaLanSession.IsHeroPickedByTeammate(snap, stageHeroId) &&
-                    (me == null || me.HeroId == stageHeroId))
-                {
-                    return;
-                }
+                return;
+            }
 
-                // Prefer rolling back to server snapshot's own hero if valid and uncontested; otherwise first free icon in heroList
-                int fallbackHeroId = (me != null && me.HeroId > 0 && !WemobaLanSession.IsHeroPickedByTeammate(snap, me.HeroId))
-                    ? me.HeroId
-                    : 0;
+            // Prefer rolling back to server snapshot's own hero if valid and uncontested; otherwise first free icon in heroList
+            _lockedHeroId = 0;
+            WemobaLanSession.HostWaitingAutoStart = false;
+            int fallbackHeroId = (me != null && me.HeroId > 0 && !WemobaLanSession.IsHeroPickedByTeammate(snap, me.HeroId))
+                ? me.HeroId
+                : 0;
 
-                PVPHeroIconCtrl chosen = null;
-                if (ctrl.heroList != null)
+            PVPHeroIconCtrl chosen = null;
+            if (ctrl.heroList != null)
+            {
+                if (fallbackHeroId > 0)
                 {
-                    if (fallbackHeroId > 0)
+                    for (int i = 0; i < ctrl.heroList.Count; i++)
                     {
-                        for (int i = 0; i < ctrl.heroList.Count; i++)
+                        PVPHeroIconCtrl ic = ctrl.heroList[i];
+                        if (ic != null && ic.heroID == fallbackHeroId && ic.gameObject != null)
                         {
-                            PVPHeroIconCtrl ic = ctrl.heroList[i];
-                            if (ic != null && ic.heroID == fallbackHeroId && ic.gameObject != null)
-                            {
-                                chosen = ic;
-                                break;
-                            }
-                        }
-                    }
-                    if (chosen == null)
-                    {
-                        for (int i = 0; i < ctrl.heroList.Count; i++)
-                        {
-                            PVPHeroIconCtrl ic = ctrl.heroList[i];
-                            if (ic != null && ic.heroID > 0 && ic.gameObject != null &&
-                                (ic.lockObj == null || !ic.lockObj.activeSelf) &&
-                                (ic.banObj == null || !ic.banObj.activeSelf) &&
-                                WemobaLanDetRandom.IsValidPlayableHero(ic.heroID) &&
-                                !WemobaLanSession.IsHeroPickedByTeammate(snap, ic.heroID))
-                            {
-                                chosen = ic;
-                                break;
-                            }
+                            chosen = ic;
+                            break;
                         }
                     }
                 }
-
-                if (chosen != null)
+                if (chosen == null)
                 {
-                    ctrl.SelectHeroFuc(chosen.gameObject);
-                    int rolledHero = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? ctrl.heroModel.heroId : chosen.heroID;
-                    int rolledSkin = (ctrl.heroModel != null) ? (int)ctrl.heroModel.heroSkin : 0;
-                    // Audit #3 [P0-2]: Never re-send a still-conflicting heroId if SelectHeroFuc rejected the slot!
-                    if (WemobaLanSession.IsHeroPickedByTeammate(snap, rolledHero))
+                    for (int i = 0; i < ctrl.heroList.Count; i++)
                     {
-                        rolledHero = chosen.heroID;
-                        rolledSkin = 0;
-                    }
-                    if (ctrl.heroModel != null && ctrl.heroModel.heroId != rolledHero)
-                    {
-                        HeroSkinDesc forcedDesc = (rolledSkin > 0) ? HeroSkinMgr.GetSkinDesc(rolledSkin) : null;
-                        if (forcedDesc == null)
+                        PVPHeroIconCtrl ic = ctrl.heroList[i];
+                        if (ic != null && ic.heroID > 0 && ic.gameObject != null &&
+                            (ic.lockObj == null || !ic.lockObj.activeSelf) &&
+                            (ic.banObj == null || !ic.banObj.activeSelf) &&
+                            WemobaLanDetRandom.IsValidPlayableHero(ic.heroID) &&
+                            !WemobaLanSession.IsHeroPickedByTeammate(snap, ic.heroID))
                         {
-                            HeroDescCompress forcedCfg = HeroCache.GetHeroConfigByID(rolledHero);
-                            if (forcedCfg != null && forcedCfg.stDefaultSkin != null && forcedCfg.stDefaultSkin.iSkinID > 0)
-                            {
-                                forcedDesc = HeroSkinMgr.GetSkinDesc(forcedCfg.stDefaultSkin.iSkinID);
-                            }
+                            chosen = ic;
+                            break;
                         }
-                        ctrl.heroModel.RemoveHero();
-                        if (forcedDesc != null)
-                        {
-                            ctrl.heroModel.SetHeroModel(forcedDesc);
-                        }
-                        ctrl.heroModel.heroId = rolledHero;
-                        ctrl.heroModel.heroSkin = (uint)rolledSkin;
                     }
-                    _lastObserved3DHeroId = rolledHero;
-                    _lastObserved3DSkinId = rolledSkin;
-                    WemobaLanSession.SelectedHeroId = rolledHero;
-                    WemobaLanSession.SelectedSkinId = rolledSkin;
-                    if (!WemobaLanSession.IsHeroPickedByTeammate(snap, rolledHero))
+                }
+            }
+
+            int rolledHero = fallbackHeroId;
+            int rolledSkin = rolledHero > 0 && me.SkinId > 0 && WemobaLanDetRandom.IsValidSkinForHero(rolledHero, me.SkinId)
+                ? me.SkinId : 0;
+            if (chosen != null)
+            {
+                ctrl.SelectHeroFuc(chosen.gameObject);
+                rolledHero = chosen.heroID;
+                rolledSkin = ctrl.heroModel != null && ctrl.heroModel.heroId == rolledHero ? (int)ctrl.heroModel.heroSkin : 0;
+            }
+            else
+            {
+                Debug.LogWarning("[WemobaLan] ResolveLocalStageHeroConflict: no free hero icon available, stageHero=" + stageHeroId + " fallback=" + fallbackHeroId);
+            }
+
+            // SelectHeroFuc can reject the icon. Use the same recovery for an absent icon.
+            if (ctrl.heroModel != null && (chosen == null || ctrl.heroModel.heroId != rolledHero))
+            {
+                ctrl.heroModel.RemoveHero();
+                if (rolledHero > 0)
+                {
+                    HeroSkinDesc desc = rolledSkin > 0 ? HeroSkinMgr.GetSkinDesc(rolledSkin) : null;
+                    if (desc == null)
                     {
-                        WemobaLanSession.RequestSelectHero(rolledHero, rolledSkin, false, WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
+                        HeroDescCompress cfg = HeroCache.GetHeroConfigByID(rolledHero);
+                        if (cfg != null && cfg.stDefaultSkin != null && cfg.stDefaultSkin.iSkinID > 0)
+                            desc = HeroSkinMgr.GetSkinDesc(cfg.stDefaultSkin.iSkinID);
                     }
+                    if (desc != null) ctrl.heroModel.SetHeroModel(desc);
                 }
                 else
                 {
-                    Debug.LogWarning("[WemobaLan] ResolveLocalStageHeroConflict: no free hero icon available, stageHero=" + stageHeroId + " fallback=" + fallbackHeroId);
-                    int revertHero = (me != null && me.HeroId > 0 && !WemobaLanSession.IsHeroPickedByTeammate(snap, me.HeroId)) ? me.HeroId : 0;
-                    int revertSkin = (revertHero > 0 && me != null && me.HeroId == revertHero && me.SkinId > 0 && WemobaLanDetRandom.IsValidSkinForHero(revertHero, me.SkinId))
-                        ? me.SkinId
-                        : 0;
-                    _lastObserved3DHeroId = revertHero;
-                    _lastObserved3DSkinId = revertSkin;
-                    WemobaLanSession.SelectedHeroId = revertHero;
-                    WemobaLanSession.SelectedSkinId = revertSkin;
-                    if (ctrl.heroModel != null)
-                    {
-                        ctrl.heroModel.RemoveHero();
-                        if (revertHero > 0)
-                        {
-                            HeroSkinDesc revertDesc = (revertSkin > 0) ? HeroSkinMgr.GetSkinDesc(revertSkin) : null;
-                            if (revertDesc == null)
-                            {
-                                HeroDescCompress revertCfg = HeroCache.GetHeroConfigByID(revertHero);
-                                if (revertCfg != null && revertCfg.stDefaultSkin != null && revertCfg.stDefaultSkin.iSkinID > 0)
-                                {
-                                    revertDesc = HeroSkinMgr.GetSkinDesc(revertCfg.stDefaultSkin.iSkinID);
-                                }
-                            }
-                            if (revertDesc != null)
-                            {
-                                ctrl.heroModel.SetHeroModel(revertDesc);
-                            }
-                            ctrl.heroModel.heroId = revertHero;
-                            ctrl.heroModel.heroSkin = (uint)revertSkin;
-                        }
-                        else
-                        {
-                            ctrl.heroModel.heroId = 0;
-                            ctrl.heroModel.heroSkin = 0;
-                            if (ctrl.heroInfoObj != null)
-                            {
-                                ctrl.heroInfoObj.SetActive(false);
-                            }
-                            if (ctrl.nameTxt != null)
-                            {
-                                ctrl.nameTxt.text = "";
-                            }
-                            if (me != null && me.HeroId != 0)
-                            {
-                                WemobaLanSession.RequestSelectHero(0, 0, false, WemobaLanSession.PickingHeroViaNativeUI ? 1 : 0);
-                            }
-                        }
-                    }
+                    if (ctrl.heroInfoObj != null) ctrl.heroInfoObj.SetActive(false);
+                    if (ctrl.nameTxt != null) ctrl.nameTxt.text = "";
                 }
+                ctrl.heroModel.heroId = rolledHero;
+                ctrl.heroModel.heroSkin = (uint)rolledSkin;
             }
-            catch
-            {
-            }
+            _lastObserved3DHeroId = rolledHero;
+            _lastObserved3DSkinId = rolledSkin;
+            WemobaLanSession.SelectedHeroId = rolledHero;
+            WemobaLanSession.SelectedSkinId = rolledSkin;
+            if (rolledHero > 0) WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(rolledHero);
+            if (rolledHero > 0 || (me != null && me.HeroId != 0))
+                WemobaLanSession.RequestSelectHero(rolledHero, rolledSkin, false, 1);
         }
 
         private static void RefreshStandardHeroSelectButton(PVPHeroSelectCtrl ctrl, RoomSnapshotData snap, bool isHost)
@@ -3978,7 +4039,8 @@ namespace WemobaLan
             int readyHumans = 0;
             int totalHumans = 0;
             int reconnectingHumans = 0;
-            bool amIReady = false;
+            RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
+            bool amIReady = StageReady(snap, me);
             if (snap.Players != null)
             {
                 for (int i = 0; i < snap.Players.Count; i++)
@@ -3991,11 +4053,10 @@ namespace WemobaLan
                         {
                             reconnectingHumans++;
                         }
-                        else if (p.Ready)
+                        else if (StageReady(snap, p))
                         {
                             readyHumans++;
                         }
-                        if (p.PlayerId == WemobaLanSession.PlayerId && p.Ready) amIReady = true;
                     }
                 }
             }
@@ -4018,7 +4079,7 @@ namespace WemobaLan
             {
                 _lastObservedHostPlayerId = snap.HostPlayerId;
             }
-            if (hostChanged && isHost && amIReady && !_localHeroExplicitlyLocked && WemobaLanSession.PickingHeroViaNativeUI)
+            if (hostChanged && isHost && me != null && me.Ready && _lockedHeroId == 0 && WemobaLanSession.PickingHeroViaNativeUI)
             {
                 int curStageHero = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? ctrl.heroModel.heroId : WemobaLanSession.SelectedHeroId;
                 int curStageSkin = (ctrl.heroModel != null && ctrl.heroModel.heroId > 0) ? (int)ctrl.heroModel.heroSkin : WemobaLanSession.SelectedSkinId;
@@ -4028,7 +4089,7 @@ namespace WemobaLan
             }
 
             // Keep HostWaitingAutoStart synced even if host transferred mid-hero-select after the new host had already locked!
-            if (isHost && amIReady && _localHeroExplicitlyLocked && readyHumans < totalHumans)
+            if (isHost && amIReady && _lockedHeroId > 0 && readyHumans < totalHumans)
             {
                 WemobaLanSession.HostWaitingAutoStart = true;
             }
@@ -4048,7 +4109,7 @@ namespace WemobaLan
             if (me == null || me.HeroId <= 0) return;
             if (_lastObserved3DHeroId != me.HeroId && !me.Ready)
             {
-                _localHeroExplicitlyLocked = false;
+                _lockedHeroId = 0;
                 WemobaLanSession.HostWaitingAutoStart = false;
             }
             WemobaLanAramBenchUI.Show(ctrl, false, me.HeroId, me.SkinId,
@@ -4173,6 +4234,51 @@ namespace WemobaLan
             label.text = name;
         }
 
+        private static int SideHeadHero(RoomSnapshotData snap, RoomPlayerView pv, bool mySide, out bool hover)
+        {
+            PVPHeroSelectCtrl ctrl = ActiveHeroSelectPanel;
+            if (mySide && pv != null && !pv.IsAi && !StageReady(snap, pv) && pv.Slot == WemobaLanSession.MySlot &&
+                pv.PlayerId == WemobaLanSession.PlayerId && IsStandardSelection(snap) &&
+                ctrl != null && ctrl.heroModel != null)
+            {
+                int hero = ctrl.heroModel.heroId;
+                if (hero > 0 && WemobaLanDetRandom.IsValidPlayableHero(hero) &&
+                    !WemobaLanSession.IsHeroPickedByTeammate(snap, hero))
+                {
+                    hover = false;
+                    return hero;
+                }
+            }
+            return WemobaLanBpDraft.ResolveSideHeadDisplayHero(snap, pv, mySide, out hover);
+        }
+
+        // Native HeroSelected also loads random portraits into these widgets. Keep the
+        // expected assets per binding so a late native callback cannot win indefinitely.
+        private sealed class SidePortrait
+        {
+            internal readonly int Hero;
+            private Texture texture;
+            private Material material;
+
+            internal SidePortrait(int hero)
+            {
+                Hero = hero;
+                HeroResMgr.LoadHeroHead(hero, OnTexture, OnMaterial);
+            }
+
+            private void OnTexture(Texture value) { texture = value; }
+            private void OnMaterial(Material value) { material = value; }
+
+            internal void Apply(UITexture icon)
+            {
+                if (icon == null) return;
+                if (icon.mainTexture != texture) icon.mainTexture = texture;
+                if (icon.material != material) icon.material = material;
+            }
+        }
+
+        private static readonly Dictionary<int, SidePortrait> SidePortraits = new Dictionary<int, SidePortrait>();
+
         private static void UpdateHeroSelectSideHeads(PVPHeroHeadCtrl[] heads, RoomSnapshotData snap, int serverTeam, int teamSize)
         {
             if (heads == null) return;
@@ -4205,7 +4311,7 @@ namespace WemobaLan
 
                 bool isMySide = (serverTeam == ((WemobaLanSession.MyTeam == 1) ? 1 : 2));
                 bool isBpHoverOnly = false;
-                int displayHeroId = WemobaLanBpDraft.ResolveSideHeadDisplayHero(snap, pv, isMySide, out isBpHoverOnly);
+                int displayHeroId = SideHeadHero(snap, pv, isMySide, out isBpHoverOnly);
                 if (pv != null && displayHeroId > 0)
                 {
                     MBHeroData hd = HeroCache.GetHeroDataByID(displayHeroId, false);
@@ -4214,11 +4320,15 @@ namespace WemobaLan
                     {
                         head.HeroID = displayHeroId;
                         head.UpdateHead(hd, idx, false);
+                        SidePortrait portrait;
+                        if (!SidePortraits.TryGetValue(serverSlot, out portrait) || portrait.Hero != displayHeroId)
+                            SidePortraits[serverSlot] = portrait = new SidePortrait(displayHeroId);
+                        portrait.Apply(head.icon);
                         if (head.icon != null)
                         {
                             head.icon.alpha = isDisconnectedHuman ? 0.45f : (isBpHoverOnly ? 0.62f : 1.0f);
                         }
-                        head.ReadyHero(!isDisconnectedHuman && !isBpHoverOnly && pv.Ready);
+                        head.ReadyHero(!isDisconnectedHuman && !isBpHoverOnly && StageReady(snap, pv));
                         if (head.cancelIcon != null)
                         {
                             if (canHostKickDisconnected)
@@ -4240,6 +4350,7 @@ namespace WemobaLan
 
                 // Vacated slot, unpicked slot, or 1908 ARAM random-pick player (HeroId == 0):
                 // Wipe any stale portrait or native RandomSelectHero fake AI portrait while preserving Ready checkmark for ARAM!
+                SidePortraits.Remove(serverSlot);
                 ClearHeroHeadSlotVisuals(head, (pv != null && !isDisconnectedHuman && pv.Ready));
                 if (canHostKickDisconnected && head.cancelIcon != null)
                 {
@@ -4266,10 +4377,10 @@ namespace WemobaLan
                 }
                 bool isMySide = (serverTeam == ((WemobaLanSession.MyTeam == 1) ? 1 : 2));
                 bool isHoverOnly;
-                int expectedHero = WemobaLanBpDraft.ResolveSideHeadDisplayHero(snap, pv, isMySide, out isHoverOnly);
+                int expectedHero = SideHeadHero(snap, pv, isMySide, out isHoverOnly);
                 if (expectedHero == 0)
                 {
-                    if (head.HeroID != 0 || (head.icon != null && head.icon.mainTexture != null))
+                    if (head.HeroID != 0 || (head.icon != null && (head.icon.mainTexture != null || head.icon.material != null)))
                     {
                         return true;
                     }
@@ -4281,6 +4392,9 @@ namespace WemobaLan
                 bool isDisconnectedHuman = (pv != null && !pv.IsAi && !pv.Connected);
                 if (expectedHero > 0 && head.icon != null)
                 {
+                    SidePortrait portrait;
+                    if (!SidePortraits.TryGetValue(serverSlot, out portrait) || portrait.Hero != expectedHero) return true;
+                    portrait.Apply(head.icon);
                     float wantAlpha = isDisconnectedHuman ? 0.45f : (isHoverOnly ? 0.62f : 1.0f);
                     if (Mathf.Abs(head.icon.alpha - wantAlpha) > 0.05f)
                     {
@@ -4315,12 +4429,17 @@ namespace WemobaLan
 
             int heroId = ctrl.heroModel.heroId;
             int skinId = (int)ctrl.heroModel.heroSkin;
-            bool alreadyReady = WemobaLanSession.IsLocalPlayerReadyInSnapshot();
+            RoomSnapshotData snap = WemobaLanSession.CurrentRoom;
+            bool standard = IsStandardSelection(snap);
+            if (standard && !WemobaLanSession.Socket.IsConnected) return true;
+            RoomPlayerView me = FindLocalPlayerInSnapshot(snap);
+            bool alreadyReady = StageReady(snap, me);
 
-            // Host clicking again after locking (including when promoted to host mid-hero-select!) immediately starts match
-            if (WemobaLanSession.IsHost() && (WemobaLanSession.HostWaitingAutoStart || alreadyReady))
+            // Waiting is not an acknowledgement. Only a confirmed stage hero can force-start.
+            if (WemobaLanSession.IsHost() && (standard ? alreadyReady && me.HeroId == heroId :
+                WemobaLanSession.HostWaitingAutoStart || alreadyReady))
             {
-                if (!WemobaGraphicsQuality.EnsureOnlineHdMapReady(roomMapId))
+                if (!standard && !WemobaGraphicsQuality.EnsureOnlineHdMapReady(roomMapId))
                 {
                     return true;
                 }
@@ -4336,7 +4455,8 @@ namespace WemobaLan
                 return true;
             }
 
-            _localHeroExplicitlyLocked = true;
+            _lockedHeroId = heroId;
+            _lockRequestedSeq = _roomStateSeq;
             _lastObserved3DHeroId = heroId;
             _lastObserved3DSkinId = skinId;
             WemobaLanSession.RequestSelectHero(heroId, skinId, true, 1);
@@ -4344,7 +4464,11 @@ namespace WemobaLan
             if (WemobaLanSession.IsHost())
             {
                 WemobaLanSession.HostWaitingAutoStart = true;
-                if (WemobaLanSession.AreAllOtherConnectedHumansReady())
+                if (!WemobaLanSession.AreAllOtherConnectedHumansReady())
+                {
+                    ShowToast("已锁定英雄！等待队友确认后自动开局（再点一次可立即开局）", 2.2f);
+                }
+                else if (!standard)
                 {
                     if (!WemobaGraphicsQuality.EnsureOnlineHdMapReady(roomMapId))
                     {
@@ -4353,10 +4477,6 @@ namespace WemobaLan
                     }
                     WemobaLanSession.HostWaitingAutoStart = false;
                     WemobaLanSession.RequestStartMatch();
-                }
-                else
-                {
-                    ShowToast("已锁定英雄！等待队友确认后自动开局（再点一次可立即开局）", 2.2f);
                 }
             }
             else
@@ -4452,11 +4572,25 @@ namespace WemobaLan
                 // 5. Sync online room selection state & notify room if inside an active online room
                 if (!_roomHiddenInLobby && WemobaLanSession.IsOnlineRoom && !WemobaLanSession.IsOnlineGame)
                 {
+                    bool standard = IsStandardSelection(current);
+                    if (standard && !WemobaLanSession.Socket.IsConnected) return true;
+                    if (standard && item.heroId != _lastObserved3DHeroId)
+                    {
+                        RoomPlayerView localBefore = FindLocalPlayerInSnapshot(current);
+                        if (localBefore != null && localBefore.Ready)
+                        {
+                            _awaitingUnlockEcho = true;
+                            _unlockFromHeroId = localBefore.HeroId;
+                        }
+                        _lockedHeroId = 0;
+                        WemobaLanSession.HostWaitingAutoStart = false;
+                        WemobaLanSession.SyncLocalSummonerSkillFromTalentMgr(item.heroId);
+                    }
                     _lastObserved3DHeroId = item.heroId;
                     _lastObserved3DSkinId = item.skinId;
-                    bool preserveReady = WemobaLanSession.PickingHeroViaNativeUI
-                        ? (_localHeroExplicitlyLocked && WemobaLanSession.IsLocalPlayerReadyInSnapshot())
-                        : WemobaLanSession.IsLocalPlayerReadyInSnapshot();
+                    bool preserveReady = DesiredLocalReady(item.heroId);
+                    if (!standard && WemobaLanSession.PickingHeroViaNativeUI && _lockedHeroId == 0)
+                        preserveReady = false;
                     WemobaLanSession.RequestSelectHero(
                         item.heroId,
                         item.skinId,
@@ -4493,6 +4627,8 @@ namespace WemobaLan
         public static void Tick()
         {
             LayoutHeroListButton(_layoutOwner);
+            if (BattleUitls.CurrentBattle == null) WemobaShopAndGems.TrackNativeBuildSaves();
+            if (_layoutOwner != null) WemobaShopAndGems.UpdateSelectBuild(_layoutOwner);
             WemobaBattleChatGuard.Tick();
             LanHooks.RefreshResultRoomButton();
             if (WemobaLanSession.ResultLeavePending) return;
@@ -4648,6 +4784,7 @@ namespace WemobaLan
                 {
                     // UIHeroModelCtrl::SetModeBg may load a new stage background texture on hero/skin swap -> keep 21:9 full-bleed
                     AdaptHeroSelect21x9(ActiveHeroSelectPanel);
+                    if (heroChanged && SyncStageHeroChange(ActiveHeroSelectPanel, snap, now)) return;
                 }
 
                 if (snap != null)
@@ -4693,26 +4830,7 @@ namespace WemobaLan
                     return;
                 }
 
-                bool wasReady = WemobaLanSession.IsLocalPlayerReadyInSnapshot();
-                if (heroChanged && wasReady)
-                {
-                    if (WemobaLanSession.IsHeroPickedByTeammate(snap, curHero))
-                    {
-                        ShowToast("队友已选择该英雄，请更换其他英雄");
-                        RefreshHeroSelectStage(ActiveHeroSelectPanel);
-                        return;
-                    }
-                    // Player switched to a different hero after locking -> unlock automatically & sync new hero immediately
-                    _lastObserved3DHeroId = curHero;
-                    _lastObserved3DSkinId = curSkin;
-                    _next3DPickBroadcastTime = now + 0.20f;
-                    WemobaLanSession.HostWaitingAutoStart = false;
-                    WemobaLanSession.RequestSelectHero(curHero, curSkin, false, 1);
-                    RefreshHeroSelectStage(ActiveHeroSelectPanel);
-                    return;
-                }
-
-                if (curHero > 0 && (heroChanged || skinChanged) && now >= _next3DPickBroadcastTime)
+                if (curHero > 0 && !heroChanged && skinChanged && now >= _next3DPickBroadcastTime)
                 {
                     _lastObserved3DHeroId = curHero;
                     _lastObserved3DSkinId = curSkin;
@@ -4720,7 +4838,7 @@ namespace WemobaLan
 
                     if (!WemobaLanSession.IsHeroPickedByTeammate(snap, curHero))
                     {
-                        WemobaLanSession.RequestSelectHero(curHero, curSkin, wasReady, 1);
+                        WemobaLanSession.RequestSelectHero(curHero, curSkin, DesiredLocalReady(curHero), 1);
                     }
                 }
             }

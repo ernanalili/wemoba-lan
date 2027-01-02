@@ -685,6 +685,7 @@ namespace WemobaLan
 
                 public static void OnGamePlayAwake(GamePlay gp)
                 {
+                    WemobaShopAndGems.SyncLocalOwnerHeroId();
                     WemobaHeroAttrPanel.Reset();
                     WemobaSkillTipUi.Reset();
                     if (gp == null)
@@ -5619,6 +5620,7 @@ namespace WemobaLan
         public static void OnBattleCameraPreLateUpdate(BattleCamera cam)
         {
             WemobaSkillTipUi.Tick();
+            WemobaShopAndGems.TickShop();
             try { WemobaHdTouchProxy.Tick(); }
             catch (Exception ex) { CameraModuleError(10, "touch", ex); }
             try { WemobaBattleRenderGuard.Tick(cam); }
@@ -6962,6 +6964,7 @@ namespace WemobaLan
 
                 public static bool InterceptClearSelArmItem(GameShopingPanelCtrl.ShopingSelectItemHandler handler)
                 {
+                    if (WemobaLanSession.IsOfficialRankedMatch()) return false;
                     if (handler == null)
                     {
                         return true;
@@ -6988,10 +6991,14 @@ namespace WemobaLan
 
                 public static bool InterceptClearSelShopItem(GameShopingPanelCtrl.ShopingSelectItemHandler handler)
                 {
+                    if (WemobaLanSession.IsOfficialRankedMatch()) return false;
                     if (handler == null)
                     {
                         return true;
                     }
+                    if (handler.selShopFunc != null)
+                        WemobaShopAndGems.BindShop(handler.selShopFunc.Target as GameShopingPanelCtrl);
+                    WemobaShopAndGems.TickShop();
                     try
                     {
                         if (handler.lstSelShopItem != null)
@@ -7014,6 +7021,7 @@ namespace WemobaLan
 
                 public static int OverrideArmQuality(int origQuality, uint armId)
                 {
+                    if (WemobaLanSession.IsOfficialRankedMatch()) return origQuality;
                     // Bugfix #3B: Boots 1411 / 5411 / 6411 (重甲战靴-统帅) misconfigured as quality 2 instead of 3
                     if (armId == 1411u || armId == 5411u || armId == 6411u)
                     {
@@ -7052,17 +7060,15 @@ namespace WemobaLan
                     {
                         return;
                     }
-                    try
+                    // The native buy handler reads selShopItem, even on an A-B-A double click.
+                    if (shop.selHandler.selShopItem != item && shop.selHandler.lstSelShopItem != null)
                     {
-                        if (shop.selHandler.selShopItem == null || shop.selHandler.selShopItem != item)
-                        {
-                            shop.selHandler.lstSelShopItem = null;
-                        }
-                        shop.selHandler.SelectShopingPos(item.Pos, item);
+                        shop.selHandler.lstSelShopItem.OnDesel();
+                        if (shop.selHandler.deselShopItemFunc != null)
+                            shop.selHandler.deselShopItemFunc(shop.selHandler.lstSelShopItem);
+                        shop.selHandler.lstSelShopItem = null;
                     }
-                    catch
-                    {
-                    }
+                    shop.selHandler.SelectShopingPos(item.Pos, item);
                 }
 
                 private static bool IsOnlineShopBuyDebounced(uint itemId)
@@ -12979,6 +12985,14 @@ namespace WemobaLan
         {
             WemobaOfflineCustomRoom.OnPvpSystemRefresh(ctrl);
             if (ctrl == null || BattleUitls.CurrentBattle != null) return;
+            WemobaShopAndGems.InitLobbyBuildHero();
+            // The prefab popup at (154,-220) intersects the mode row. Reuse the
+            // hidden preparation button's footer slot next to button_ready.
+            if (ctrl.equBtn != null && ctrl.bzBtn != null && !ctrl.bzBtn.activeSelf)
+            {
+                ctrl.equBtn.transform.localPosition = ctrl.bzBtn.transform.localPosition;
+                ctrl.equBtn.SetActive(true);
+            }
             _pvpSystem = ctrl;
             FitPvpSystemArtwork(ctrl);
             _refreshArtworkAt = Time.realtimeSinceStartup + .45f;
@@ -13712,6 +13726,7 @@ namespace WemobaLan
         {
             if (!WemobaLanSession.IsOnlineGame)
             {
+                WemobaShopAndGems.CheckControlledHeroChange();
                 if (_checkOfflinePortraits && CoreEntry.gameContext != null && CoreEntry.gameContext.OwnerPlayerObjID > 0)
                 {
                     _checkOfflinePortraits = false;
@@ -13940,6 +13955,7 @@ namespace WemobaLan
             WemobaSingleplayerCampaign.SanitizeBotNamePool();
             WemobaSingleplayerCampaign.CleanMainEntryDeadButtons(ctrl);
             WemobaHomeThemeDrawer.AttachToMainEntry(ctrl);
+            WemobaShopAndGems.InitLobbyBuildHero();
             try { WemobaDataOverlay.EnsurePoseidonInRoster(); } catch { }
         }
 
@@ -14443,6 +14459,7 @@ namespace WemobaLan
 
         public static void OnGamePlayPveAwake(GamePlayPVE gp)
         {
+            WemobaShopAndGems.SyncLocalOwnerHeroId();
             WemobaHudPerf.LayoutPvePings(gp);
             WemobaPveSandbox.OnGamePlayPveAwake(gp);
         }
@@ -14460,6 +14477,7 @@ namespace WemobaLan
 
         public static void OnPostGamePlayPveHeroChange(GamePlayPVE gp, Moba.BattlePlayer player)
         {
+            WemobaShopAndGems.RefreshControlledHero();
             WemobaHeroAttrPanel.Reset();
             WemobaSkillTipUi.Reset();
             WemobaPveSandbox.OnPostGamePlayPveHeroChange(gp, player);
@@ -14467,6 +14485,7 @@ namespace WemobaLan
 
         public static void OnPostMobaGamePlayDataHeroChange(MAMI.MobaGamePlayData data, Moba.BattlePlayer player)
         {
+            WemobaShopAndGems.RefreshControlledHero();
             WemobaHeroAttrPanel.Reset();
             WemobaSkillTipUi.Reset();
             WemobaPveSandbox.OnPostMobaGamePlayDataHeroChange(data, player);

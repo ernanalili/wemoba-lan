@@ -81,7 +81,6 @@ namespace WemobaLan
         private static int _pickerPageIdx = 0;
         private static bool _pickerTargetEnemy = false;
         private static FieldInfo _fiHeroInfoActor = null;
-        private static FieldInfo _fiHeroInfoArmRule = null;
         private static MethodInfo _miHeroInfoMoneyChanged = null;
         private static FieldInfo _fiPlaySkillActorInfo = null;
         private static bool _reflectionInitDone = false;
@@ -1371,6 +1370,7 @@ namespace WemobaLan
                 CoreEntry.gameContext.MobaPlayerID = target.actorInfo.iRole;
             }
             ctrlPlayer.ChangeBattleActorByIndex(targetListIdx);
+            WemobaShopAndGems.SyncLocalOwnerHeroId();
             target.EnableAI(true);
             target.EnableAutoAI(false);
             RefreshPerspective(battle.mBlueTeam, prev, target);
@@ -1455,7 +1455,6 @@ namespace WemobaLan
             {
                 BindingFlags bf = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
                 _fiHeroInfoActor = typeof(MobaGameHeroInfo).GetField("_actorInfo", bf);
-                _fiHeroInfoArmRule = typeof(MobaGameHeroInfo).GetField("armRecommendRule", bf);
                 _miHeroInfoMoneyChanged = typeof(MobaGameHeroInfo).GetMethod("MoneryChanged", bf);
                 _fiPlaySkillActorInfo = typeof(PlaySkill).GetField("mActorInfo", bf);
             }
@@ -1540,6 +1539,8 @@ namespace WemobaLan
             MobaGameHeroInfo heroInfo = CoreEntry.uiMgr.DataRoot.gameHeroInfo;
             if (heroInfo == null) return;
             EnsureReflectionCached();
+            if (heroInfo.armRecommendRule == null) heroInfo.armRecommendRule = new ArmRecommendRule();
+            WemobaShopAndGems.RefreshControlledHero();
 
             try
             {
@@ -1557,18 +1558,6 @@ namespace WemobaLan
                         oldActor.moneyChanged = (ActorInfo.MoneyChanged)Delegate.Remove(oldActor.moneyChanged, moneyCb);
                     }
                     _fiHeroInfoActor.SetValue(heroInfo, newActor);
-                }
-
-                if (_fiHeroInfoArmRule != null)
-                {
-                    ArmRecommendRule oldRule = _fiHeroInfoArmRule.GetValue(heroInfo) as ArmRecommendRule;
-                    if (oldRule != null)
-                    {
-                        oldRule.UnInit();
-                    }
-                    ArmRecommendRule newRule = new ArmRecommendRule();
-                    newRule.Init(newActor, ChapterDataCache.CurMainlandID, true, true, true);
-                    _fiHeroInfoArmRule.SetValue(heroInfo, newRule);
                 }
 
                 if (moneyCb != null)

@@ -314,6 +314,8 @@ namespace WemobaLan
         {
             List<string> hashLines = new List<string>(baseHashLines);
             hashLines.Add("combat|v26.4|ranked:1|purify:15000:89:1|hook:8500|buff-formulas:2|spawn-hp:120:20|aram:2:1000|gold-per-sec:2|heroes:38:46:54:90:97|hunt:4|arm-recipes:1|fury:13490001|spear:90000|pick:1");
+            // Join precedes mode selection and reconnect compares the same hash. Fingerprint both tables.
+            hashLines.Add("combat|138025|total-move-speed:15000:522|stealth:138015-138019:138070-138074:25000:cast|ranked:original");
             if (rev > 0 && sha.Length > 0) hashLines.Add("balance_patch|" + rev + "|" + sha);
             SortStringsOrdinal(hashLines);
             StringBuilder sb = new StringBuilder(hashLines.Count * 80);
@@ -1076,7 +1078,8 @@ namespace WemobaLan
             move.bType = 6;
             move.iIntParam1 = 34;
             move.szStringParam1 = 0;
-            move.szStringParam2 = GetCompressedStringId("5000");
+            // 138025 supplies duration and VFX. MonkeySpeedHook multiplies the resolved speed once.
+            move.szStringParam2 = GetCompressedStringId("0");
             BuffDescCompress monkey = new BuffDescCompress();
             monkey.iId = MonkeySpeedBuff;
             monkey.bCategory = 0;
@@ -1110,7 +1113,8 @@ namespace WemobaLan
             BuffDescCompress speed = (BuffDescCompress)WemobaBalanceTables.EditRow(buffs, 12450002);
             speed.bCategory = 0;
             ((BuffDescCompress)WemobaBalanceTables.EditRow(buffs, 12450004)).bCategory = 0;
-            if (!WemobaLanSession.IsOfficialRankedMatch()) ApplyMonkeyBuffs(buffs, speed);
+            // Always stage the custom rows. FinishTdr detaches them during ranked reloads.
+            ApplyMonkeyBuffs(buffs, speed);
 
             // P2 #72 雷神之锤 R: 10s total heal 30%/50% -> 55%/65% max HP.
             SetBuffFirstEffectFormula(buffs, 172031, "tar.EN_ATTR_MAX_HP*55/1000");

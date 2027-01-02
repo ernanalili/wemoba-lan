@@ -57,6 +57,7 @@ namespace WemobaLan
         {
             RestoreEmission();
             WemobaVfxBudget.ResetMatch();
+            foreach (PlayerState state in Players.Values) UnbindSpin(state);
             Players.Clear();
             _cameraFrame = -1;
             _battleCamera = null;
@@ -74,6 +75,10 @@ namespace WemobaLan
             internal TrailRenderer[] Trails;
             internal Renderer[] Renderers;
             internal bool Fog, Guarded;
+            internal bool SpinPrefab;
+            internal BattleActor SpinCaster;
+            internal List<SpinNode> SpinNodes;
+            internal bool SpinScaled;
         }
         private static readonly Dictionary<int, PlayerState> Players = new Dictionary<int, PlayerState>(256);
 
@@ -85,6 +90,7 @@ namespace WemobaLan
             {
                 state = new PlayerState();
                 state.Owner = ep;
+                state.SpinPrefab = IsSpinPrefab(ep.gameObject.name);
                 state.Systems = ep.sysNeedActive;
                 state.PendingTrails = ep.trailNeedActive;
                 Players[key] = state;
@@ -106,6 +112,143 @@ namespace WemobaLan
                     }
             }
             return state;
+        }
+
+        private static bool IsSpinPrefab(string name)
+        {
+            const string fire = "H_douzhanshen_skilla03_fire";
+            if (!name.StartsWith(fire, StringComparison.OrdinalIgnoreCase)) return false;
+            if (name.EndsWith("(Clone)", StringComparison.Ordinal)) name = name.Substring(0, name.Length - 7);
+            return name.Length == fire.Length ||
+                string.Equals(name, fire + "_pifu01", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, fire + "_pifu02", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private struct SpinNode
+        {
+            internal Transform Node;
+            internal Vector3 Original;
+        }
+
+        private static void CacheSpinNodes(PlayerState state)
+        {
+            if (state.SpinNodes == null) state.SpinNodes = new List<SpinNode>();
+            Transform root = state.Owner.selfTrans;
+            List<Transform> visual = new List<Transform>();
+            List<Transform> shaderScaled = new List<Transform>();
+            for (int i = 0; i < state.Renderers.Length; ++i)
+            {
+                Renderer renderer = state.Renderers[i];
+                if (renderer == null || renderer.transform == root) continue;
+                Material[] materials = renderer.sharedMaterials;
+                for (int j = 0; j < materials.Length; ++j)
+                {
+                    Material mat = materials[j];
+                    if (mat == null) continue;
+                    Transform node = renderer.transform;
+                    if (mat.HasProperty("_ScaleSize"))
+                    {
+                        // Never scale the transform of a shader-scaled particle or any of its parents.
+                        for (; node != null && node != root; node = node.parent)
+                            if (!shaderScaled.Contains(node)) shaderScaled.Add(node);
+                        break;
+                    }
+                    if (!visual.Contains(node)) visual.Add(node);
+                }
+            }
+            for (int i = 0; i < visual.Count; ++i)
+            {
+                Transform node = visual[i];
+                if (shaderScaled.Contains(node)) continue;
+                // Nested renderers without the uniform inherit the outer renderer's scale once.
+                Transform parent = node.parent;
+                while (parent != null && parent != root &&
+                    (!visual.Contains(parent) || shaderScaled.Contains(parent))) parent = parent.parent;
+                if (parent != root) continue;
+                SpinNode part = new SpinNode();
+                part.Node = node;
+                part.Original = node.localScale;
+                state.SpinNodes.Add(part);
+            }
+        }
+
+        private static void ScaleSpinNodes(PlayerState state, bool enhanced)
+        {
+            state.SpinScaled = enhanced;
+            for (int i = 0; i < state.SpinNodes.Count; ++i)
+            {
+                SpinNode part = state.SpinNodes[i];
+                if (part.Node != null) part.Node.localScale = enhanced ? part.Original * 1.15f : part.Original;
+            }
+        }
+
+        private static void ResetSpinScale(PlayerState state)
+        {
+            ScaleSpinNodes(state, false);
+            EffectPlayer ep = state.Owner;
+            if (ep == null) return;
+            // Recycle can clear bScale and the camera before this hook. Reset the uniform directly.
+            ep.fScaleSize = 1f;
+            for (int i = 0; i < ep.mats.Count; ++i)
+            {
+                Material mat = ep.mats[i].mat;
+                if (mat != null && mat.HasProperty("_ScaleSize")) mat.SetFloat("_ScaleSize", 1f);
+            }
+            ep.SetParam(1f, 1f);
+            ep.selfTrans.localScale = Vector3.one;
+        }
+
+        private static void UnbindSpin(PlayerState state)
+        {
+            if (state.SpinCaster == null) return;
+            state.SpinCaster = null;
+            ResetSpinScale(state);
+            state.SpinNodes.Clear();
+        }
+
+        private static void SyncSpin(PlayerState state)
+        {
+            BattleActor caster = state.SpinCaster;
+            if (caster == null) return;
+            if (WemobaLanSession.IsOfficialRankedMatch() || caster.IsInvalid || caster.actorInfo == null ||
+                caster.actorInfo.IsCleanUP || caster.actorInfo.iRole != 38 || caster.actorInfo.IsDead())
+            {
+                UnbindSpin(state);
+                return;
+            }
+            EffectPlayer ep = state.Owner;
+            bool enhanced = WemobaHeroFixes.IsMonkeySpinEnhanced(caster.actorInfo);
+            if (!enhanced)
+            {
+                if (state.SpinScaled || ep.bScale || ep.fScaleSize != 1f) ResetSpinScale(state);
+                return;
+            }
+            if (state.SpinScaled && ep.bScale && ep.fScaleSize == 1.15f) return;
+            ScaleSpinNodes(state, true);
+            // CacheMats instantiated renderer.materials in Awake. Reuse those per-player
+            // instances instead of letting OpenScale populate the list from sharedMaterials.
+            ep.allMats.Clear();
+            for (int i = 0; i < ep.mats.Count; ++i)
+                if (ep.mats[i].mat != null && ep.mats[i].mat.HasProperty("_ScaleSize")) ep.allMats.Add(ep.mats[i].mat);
+            ep.selfTrans.localScale = Vector3.one;
+            ep.SetParam(1f, 1.15f);
+            SyncScaleMaterialsNow(ep);
+        }
+
+        private static void BindSpin(PlayerState state, GameObject parent)
+        {
+            UnbindSpin(state);
+            if (WemobaLanSession.IsOfficialRankedMatch() || parent == null) return;
+            ActorEffectCtrl ctrl = state.Owner.parentAttackEffectCtrl;
+            ActorMovement movement = ctrl != null ? ctrl.actorMove : null;
+            for (Transform t = parent.transform; movement == null && t != null; t = t.parent)
+                movement = t.GetComponent(typeof(ActorMovement)) as ActorMovement;
+            if (movement == null) return;
+            BattleActor actor = movement.OwnerActor;
+            if (actor == null || actor.actorInfo == null || actor.actorInfo.iRole != 38) return;
+            CacheSpinNodes(state);
+            state.SpinCaster = actor;
+            SyncSpin(state);
         }
 
         // ClipGroup 3 is the native pool's first discard tier. Never scale critical effects.
@@ -221,10 +364,10 @@ namespace WemobaLan
         public static void OnPostReplayEffect(PoolResItem item, Vector3 pos, GameObject parent)
         {
             if (item == null || item.obj == null || item.effectPlayer == null) return;
+            EffectPlayer ep = item.effectPlayer;
+            PlayerState state = Cached(ep);
             try
             {
-                EffectPlayer ep = item.effectPlayer;
-                PlayerState state = Cached(ep);
                 if (!WemobaVfxBudget.OnPostReplayEffect(item, ep, parent) && ep.ClipGroup == 3 && WemobaGraphicsQuality.GetPictureToggle() == 2)
                     ReduceEmission(ep.particleSys);
                 Transform tr = item.obj.transform;
@@ -278,6 +421,7 @@ namespace WemobaLan
             catch
             {
             }
+            if (state.SpinPrefab) BindSpin(state, parent);
         }
 
         /// <summary>
@@ -287,9 +431,10 @@ namespace WemobaLan
         public static void OnPostEffectPlayerRecycle(EffectPlayer ep)
         {
             if (ep == null) return;
+            PlayerState state = Cached(ep);
+            UnbindSpin(state);
             try
             {
-                PlayerState state = Cached(ep);
                 // 1. Detach all bindList sub-points so LateUpdate never drags stale child VFX during URF high-frequency reuse
                 if (ep.bindList != null)
                 {
@@ -418,6 +563,8 @@ namespace WemobaLan
         {
             if (ep == null || ep.selfTrans == null || ep.renders == null) return;
             if (BattleUitls.CurrentBattle == null) return;
+            PlayerState state = Cached(ep);
+            if (state.SpinCaster != null) SyncSpin(state);
 
             try
             {
@@ -440,7 +587,6 @@ namespace WemobaLan
                         Mathf.Clamp(float.IsNaN(ls.z) ? 1f : ls.z, -MaxSafeScale, MaxSafeScale));
                 }
 
-                PlayerState state = Cached(ep);
                 if (!badPos && !state.Guarded && !state.Fog) return;
                 Camera cam = FrameBattleCamera();
                 if (!badPos && !state.Guarded && cam != null &&

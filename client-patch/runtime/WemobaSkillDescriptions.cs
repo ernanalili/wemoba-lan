@@ -303,8 +303,8 @@ namespace WemobaLan
                 case 138020: return "筋斗云突进至目标处，伤害周围敌人并提升自身攻速。";
                 case 138010:
                     if (!buffs.ContainsKey(DataKey1.Key(WemobaDataOverlay.MonkeySpeedBuff))) return text;
-                    return "隐身并留下假身，持续" + Seconds(138015 + id % 10) + "，假身承伤减半（50%）。移速提高50%，持续" + Seconds(WemobaDataOverlay.MonkeySpeedBuff) + "。闪现不破隐。到期、假身空血爆炸、主动普攻或施放筋斗云、棍影千叠时破隐。";
-                case 138030: return text + "。分身强化使金箍棒变大期间，范围增加15%（5米→5.75米）。";
+                    return "隐身并留下假身，持续" + Seconds(138015 + id % 10) + "，假身承伤减半（50%）。移速变为（基础移速+额外移速）×150%，上限522，持续" + Seconds(WemobaDataOverlay.MonkeySpeedBuff) + "。闪现不破隐。到期、假身空血爆炸、主动普攻或施放筋斗云、棍影千叠时破隐。";
+                case 138030: return text + "。分身强化使金箍棒变大期间，范围增加15%至5.75米。";
                 case 123020: return "召唤分身，优先攻击刃闪的目标。";
                 case 141030: return "立即中断二技能旋转，斩杀目标。";
                 case 139020:
@@ -688,7 +688,7 @@ namespace WemobaLan
             string original;
             if (id != 1902001 && lines.Count == summaryCount && nativeTips.TryGetValue(id, out original) &&
                 !HasServerTip(id) && id / 10 != 146030 && id / 10 != 146200 &&
-                id / 10 != 139020 && id / 10 != 139030)
+                id / 10 != 139020 && id / 10 != 139030 && id / 10 != 138010 && id / 10 != 138030)
             {
                 lines.Clear();
                 Line(lines, original);
@@ -696,7 +696,7 @@ namespace WemobaLan
             string costs = "";
             if (data.iCoolDown > 0) costs = "冷却 " + F.D4(data.iCoolDown) + "秒";
             if (data.iConsume > 0) costs += (data.consumeType == SkillConsumeType.SCT_ENERGE ? "  能量 " : "  蓝耗 ") + data.iConsume;
-            if (data.iDist > 0) costs += "  距离 " + F.D4(data.iDist) + "米";
+            if (data.iDist > 0) costs += (id / 10 == 138030 ? "  基础范围 " : "  距离 ") + F.D4(data.iDist) + "米";
             Line(lines, costs.Trim());
             return string.Join("\n", lines.ToArray());
         }
